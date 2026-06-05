@@ -2530,3 +2530,8 @@ func ISISInterfaceAuthenticationContainerUnsupported(dut *ondatra.DUTDevice) boo
 func SkipGnoiPingRpcAuthzVerification(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSkipGnoiPingRpcAuthzVerification()
 }
+
+// MPLSLabelBlockCustomNamesUnsupported reports whether MPLS label blocks require only well-known names.
+func MPLSLabelBlockCustomNamesUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMplsLabelBlockCustomNamesUnsupported()
+}
