@@ -257,11 +257,6 @@ func Ipv6DiscardedPktsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetIpv6DiscardedPktsUnsupported()
 }
 
-// SwitchoverSubscribeUnsupported returns true if the device does not support gNMI Subscribe during switchover recovery and requires gNMI Get polling instead.
-func SwitchoverSubscribeUnsupported(dut *ondatra.DUTDevice) bool {
-	return lookupDUTDeviations(dut).GetSwitchoverSubscribeUnsupported()
-}
-
 // LinkQualWaitAfterDeleteRequired returns whether the device requires additional time to complete post delete link qualification cleanup.
 // Juniper: https://issuetracker.google.com/587248907
 func LinkQualWaitAfterDeleteRequired(dut *ondatra.DUTDevice) bool {
@@ -1910,10 +1905,11 @@ func GnoiRequiresFreshDialAfterSwitchover(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetGnoiRequiresFreshDialAfterSwitchover()
 }
 
-// GnoiBackToBackSwitchoverDelayS returns the delay in seconds before issuing
-// a back-to-back switchover request.
-func GnoiBackToBackSwitchoverDelayS(dut *ondatra.DUTDevice) uint32 {
-	return lookupDUTDeviations(dut).GetGnoiBackToBackSwitchoverDelayS()
+// SwitchoverSubscribeUnsupported returns true if the device does not support
+// gNMI Subscribe during switchover recovery and requires gNMI Get polling
+// instead.
+func SwitchoverSubscribeUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSwitchoverSubscribeUnsupported()
 }
 
 // ContainerzRequireExplicitConfigSave returns true if the device requires an
