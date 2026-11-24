@@ -1662,7 +1662,12 @@ message Metadata {
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
-    
+
+    // Device returns INVALID_ARGUMENT for invalid AFT global-filter policy
+    // references instead of FAILED_PRECONDITION.
+    // Arista: https://partnerissuetracker.corp.google.com/issues/594250122
+    bool afts_global_filter_policy_config_reference_invalid_argument = 496;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
