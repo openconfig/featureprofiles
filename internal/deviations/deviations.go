@@ -2366,6 +2366,15 @@ func AftsGlobalFilterPolicyConfigReferenceValidationUnsupported(dut *ondatra.DUT
 	return lookupDUTDeviations(dut).GetAftsGlobalFilterPolicyConfigReferenceValidationUnsupported()
 }
 
+// AftsGlobalFilterPolicyConfigReferenceInvalidArgument returns true if the
+// device reports INVALID_ARGUMENT for an invalid AFT global-filter policy
+// reference rather than FAILED_PRECONDITION.
+//
+// See: https://issuetracker.google.com/594250122
+func AftsGlobalFilterPolicyConfigReferenceInvalidArgument(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAftsGlobalFilterPolicyConfigReferenceInvalidArgument()
+}
+
 // VrfSelectionPolicyNonDefaultNIUnsupported returns true if device does not support configuring VRF selection policy under non-default network instance.
 func VrfSelectionPolicyNonDefaultNIUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetVrfSelectionPolicyNonDefaultNiUnsupported()
