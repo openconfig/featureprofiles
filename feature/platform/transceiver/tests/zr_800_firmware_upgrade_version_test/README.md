@@ -130,6 +130,18 @@ logical-channel hierarchy may omit the two logical-channel rows using the
 proposed deviation `terminal_device_logical_channels_unsupported`; all other
 configuration still applies.
 
+When that deviation is set, logical channels `8000` and `8001` are not
+configured, so the FEC checks in the **DLV** cannot read them. Instead, for
+each port the test discovers the platform's own OTN channel: the
+`/terminal-device/logical-channels/channel` whose
+`state/logical-channel-type` is `PROT_OTN` and whose
+`logical-channel-assignments/assignment/state/optical-channel` is that port's
+optical-channel component (`Ethernet4/1-Optical0` or `Ethernet5/1-Optical0`).
+The FEC checks then run on the discovered channels (referred to as the
+**port OTN channels**). If the platform exposes no such channel for a port,
+the FEC checks for that port are skipped and the skip is logged; all other
+DLV checks still apply.
+
 #### Test flags
 
 | Flag | Type | Default | Required | Description and validation |
@@ -144,6 +156,7 @@ configuration still applies.
 | `ping_interval` | duration | `100ms` | No | Interval between echo requests in the DLV. |
 | `link_up_timeout` | duration | `10m` | No | Maximum wait for transceiver `ACTIVE` and interface `UP`. |
 | `link_down_timeout` | duration | `2m` | No | Maximum wait for interface down transitions. |
+| `fhr_window` | duration | `5s` | No | Timestamp tolerance used by the firmware-version history rule (FHR) when matching an empty or deleted `firmware-version` to a non-`ACTIVE` `oper-status`. |
 | `upgrade_timeout` | duration | `90m` | No | Maximum time for an upgrade, downgrade, or failed attempt to complete and the module to re-initialize. |
 | `bounce_iterations` | int | `2` | No | Number of transceiver disable/enable iterations in TRANSCEIVER-3.3.3. |
 | `flap_iterations` | int | `2` | No | Number of interface flap iterations in TRANSCEIVER-3.3.3. |
@@ -257,16 +270,24 @@ Subtests that start an **FHR subscription** open one `gNMI.Subscribe`
 `ON_CHANGE` subscription to `/components/component/state/firmware-version`
 and `/components/component/state/oper-status` on `Ethernet4/1` and
 `Ethernet5/1`, and declare an **allowed set** of versions for each
-transceiver. When the subtest closes the subscription, every received
-`firmware-version` notification must satisfy:
+transceiver. When the subtest closes the subscription, the received
+notifications are ordered by their gNMI notification **timestamps** (device
+time), not by arrival order, because gNMI does not guarantee ordering across
+different leaves. Every `firmware-version` notification must then satisfy:
 
 *   A non-empty value must be in that transceiver's allowed set.
 *   A value equal to `CONCAT(B)` or `LE(B)` of any version in the allowed set
-    is always a failure.
+    is always a failure, regardless of timing.
 *   An empty-string value or a delete notification is accepted **only** if the
-    most recent `oper-status` notification for the same transceiver received
-    before it is not `ACTIVE` (the module is re-initializing). An empty value
-    or delete while the transceiver is `ACTIVE` is a failure.
+    same transceiver's `oper-status` was not `ACTIVE` at some point within
+    ± `fhr_window` (default `5s`) of that notification's timestamp, that is:
+    *   an `oper-status` notification with a value other than `ACTIVE`, or an
+        `oper-status` delete, has a timestamp inside that window; or
+    *   the `oper-status` in effect at that timestamp, reconstructed from the
+        timestamp-ordered notifications, is not `ACTIVE` or has been deleted.
+
+    An `oper-status` delete counts as not `ACTIVE`. An empty value or delete
+    while `oper-status` is `ACTIVE` for the whole window is a failure.
 
 ##### Inventory and stability check (ISC)
 
@@ -277,11 +298,11 @@ Using a single batched `gNMI.Get`, verify on both `Ethernet4/1` and
     `/components/component/state/serial-no`,
     `/components/component/state/mfg-name`, and
     `/components/component/state/hardware-version` equal the values recorded in
-    TRANSCEIVER-3.3.1 Step 3.
+    TRANSCEIVER-3.3.1 Step 4.
 *   `/components/component/state/type` = `TRANSCEIVER` and
     `/components/component/transceiver/state/present` = `PRESENT`.
 *   `/system/state/boot-time` equals the value recorded in TRANSCEIVER-3.3.1
-    Step 3 (`BOOT_TIME`), proving that the DUT did not reboot unexpectedly.
+    Step 4 (`BOOT_TIME`), proving that the DUT did not reboot unexpectedly.
 
 ##### Dual-stack link verification procedure (DLV)
 
@@ -304,7 +325,9 @@ network-instance only through `Ethernet4/1/1` and the fiber.
     `/interfaces/interface/state/counters/in-pkts`, `out-pkts`, `in-errors`,
     `in-fcs-errors`, and `out-errors`; and
     `/terminal-device/logical-channels/channel/otn/state/fec-uncorrectable-blocks`
-    on logical channels `8000` and `8001`.
+    on the port OTN channels (logical channels `8000` and `8001`, or the
+    channels discovered when `terminal_device_logical_channels_unsupported` is
+    set; see **Configuration parameters**).
 3.  **Pings**: Issue the following `gNOI.System.Ping` operations, each with
     `count` = `ping_count` (default `300`), `interval` = `ping_interval`
     (default `100000000` ns, 100 ms), `wait` = `1000000000` ns (1 s), and
@@ -331,11 +354,11 @@ network-instance only through `Ethernet4/1/1` and the fiber.
         delivered locally.
     *   `in-errors`, `in-fcs-errors`, and `out-errors` deltas are `0` on both
         interfaces.
-    *   `fec-uncorrectable-blocks` delta is `0` on logical channels `8000`
-        and `8001`.
+    *   `fec-uncorrectable-blocks` delta is `0` on the port OTN channels.
     *   `/terminal-device/logical-channels/channel/otn/state/pre-fec-ber/instant`
-        is below `pre_fec_ber_threshold` on logical channels `8000` and
-        `8001`.
+        is below `pre_fec_ber_threshold` on the port OTN channels.
+    *   If no port OTN channel could be discovered for a port, the two FEC
+        checks above are skipped for that port and the skip is logged.
 
 ##### General pass/fail rule
 
@@ -354,7 +377,26 @@ value the later subtests depend on. Starting from a known baseline guarantees
 that the upgrade in TRANSCEIVER-3.3.2 actually changes the firmware build, so
 the test cannot pass without exercising the upgrade and decode path.
 
-*   **Step 1 - Configure the DUT**:
+*   **Step 1 - Record the pre-test configuration**:
+    *   Before any configuration is pushed, use one batched `gNMI.Get` with
+        data type `CONFIG` to record the current configuration
+        (`PRE_TEST_CONFIG`) of every subtree this test modifies:
+        *   transceivers `Ethernet4/1` and `Ethernet5/1`
+            (`/components/component/transceiver/config`);
+        *   ports `Ethernet4/1-Port` and `Ethernet5/1-Port`
+            (`/components/component/port/breakout-mode`);
+        *   optical channels `Ethernet4/1-Optical0` and `Ethernet5/1-Optical0`
+            (`/components/component/optical-channel/config`);
+        *   interfaces `Ethernet4/1/1` and `Ethernet5/1/1`, including
+            subinterface `0` (`/interfaces/interface`);
+        *   logical channels `8000`, `80000`, `8001`, and `80001`
+            (`/terminal-device/logical-channels/channel`), unless
+            `terminal_device_logical_channels_unsupported` is set;
+        *   network-instance `VRF-ZR` (`/network-instances/network-instance`).
+    *   Record which of these subtrees did not exist before the test (for
+        example, `VRF-ZR` or the logical channels), so that Cleanup can delete
+        them instead of restoring them.
+*   **Step 2 - Configure the DUT**:
     *   Push the configuration shown in the Canonical OC below with
         `gNMI.Set`. It contains every row of **Configuration parameters** for
         both ports and the IPv4/IPv6 addresses from **Component and interface
@@ -363,9 +405,9 @@ the test cannot pass without exercising the upgrade and decode path.
         (which implement existing vendor deviations) and may apply it in one
         or more `gNMI.Set` requests, provided the resulting configuration is
         equivalent to the Canonical OC.
-*   **Step 2 - Wait for the configuration and the link**:
+*   **Step 3 - Wait for the configuration and the link**:
     *   Run the **CAG**, then the **LUG**.
-*   **Step 3 - Record baseline values**:
+*   **Step 4 - Record baseline values**:
     *   Using a single batched `gNMI.Get`, verify on `Ethernet4/1` and
         `Ethernet5/1` that `/components/component/state/type` =
         `TRANSCEIVER`, `/components/component/transceiver/state/present` =
@@ -380,14 +422,14 @@ the test cannot pass without exercising the upgrade and decode path.
         transceivers as `INITIAL_VERSION_P1` and `INITIAL_VERSION_P2` (logged
         for debugging and used in cleanup).
     *   Record `/system/state/boot-time` as `BOOT_TIME`.
-*   **Step 4 - Install the baseline firmware where needed**:
+*   **Step 5 - Install the baseline firmware where needed**:
     *   For each transceiver (`Ethernet4/1`, then `Ethernet5/1`) whose
         `firmware-version` is not already `baseline_firmware_version`, install
         `baseline_firmware_image` with the vendor-specific helper. Skip the
         install for a transceiver that already runs the baseline, to avoid an
         unnecessary flash cycle.
     *   Run the **LUG** with timeout `upgrade_timeout`.
-*   **Step 5 - Verify the baseline**:
+*   **Step 6 - Verify the baseline**:
     *   Run the **FVV** for `Ethernet4/1` and `Ethernet5/1` with `V` =
         `baseline_firmware_version`.
     *   Run the **ISC**.
@@ -917,13 +959,14 @@ subtest fails:
     report `baseline_firmware_version`. Wait for `ACTIVE` and run the **FVV**
     with `V` = `baseline_firmware_version`. (The lab may optionally restore
     `INITIAL_VERSION_P1` / `INITIAL_VERSION_P2` out of band.)
-*   Remove the `VRF-ZR` network-instance, the IPv4/IPv6 subinterface
-    addresses, and any logical-channel configuration added by this test, and
-    revert the optical-channel and interface configuration to the pre-test
-    baseline using `gNMI.Set`.
-*   Verify via `gNMI.Get` that both transceivers report
-    `/components/component/state/oper-status` = `ACTIVE` and that both
-    interfaces return to their pre-test `/interfaces/interface/state/oper-status`.
+*   Restore the configuration recorded in TRANSCEIVER-3.3.1 Step 1
+    (`PRE_TEST_CONFIG`) using `gNMI.Set`: `REPLACE` each recorded subtree with
+    its recorded value, and `DELETE` each subtree that did not exist before
+    the test (for example, `VRF-ZR` and any logical channels created by the
+    test).
+*   Verify via `gNMI.Get` that the configuration of every recorded subtree
+    matches `PRE_TEST_CONFIG`, and that both transceivers report
+    `/components/component/state/oper-status` = `ACTIVE`.
 
 ## OpenConfig Path and RPC Coverage
 
@@ -1016,8 +1059,10 @@ paths:
   /interfaces/interface/subinterfaces/subinterface/ipv6/neighbors/neighbor/state/link-layer-address:
   /network-instances/network-instance/state/type:
   /system/state/boot-time:
+  /terminal-device/logical-channels/channel/logical-channel-assignments/assignment/state/optical-channel:
   /terminal-device/logical-channels/channel/otn/state/fec-uncorrectable-blocks:
   /terminal-device/logical-channels/channel/otn/state/pre-fec-ber/instant:
+  /terminal-device/logical-channels/channel/state/logical-channel-type:
 
 rpcs:
   gnmi:
