@@ -1846,6 +1846,35 @@ func lookupAllAFTPrefixNHGs(t *testing.T, dut *ondatra.DUTDevice, isIPv6 bool) m
 	return res
 }
 
+// currentPrefixNHG returns the next-hop-group currently referenced by the AFT ipv4-entry or
+// ipv6-entry for pfx, using a keyed lookup and falling back to the wildcard AFT table.
+func currentPrefixNHG(t *testing.T, dut *ondatra.DUTDevice, pfx string) (uint64, bool) {
+	t.Helper()
+	p, err := netip.ParsePrefix(pfx)
+	if err != nil {
+		return 0, false
+	}
+	isIPv6 := p.Addr().Is6()
+	if c, err := system.YGNMIClient(t, dut); err == nil {
+		aftsPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Afts()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if isIPv6 {
+			if v, lErr := ygnmi.Lookup(ctx, c, aftsPath.Ipv6Entry(pfx).State()); lErr == nil && v != nil {
+				if e, ok := v.Val(); ok && e != nil && e.NextHopGroup != nil {
+					return e.GetNextHopGroup(), true
+				}
+			}
+		} else if v, lErr := ygnmi.Lookup(ctx, c, aftsPath.Ipv4Entry(pfx).State()); lErr == nil && v != nil {
+			if e, ok := v.Val(); ok && e != nil && e.NextHopGroup != nil {
+				return e.GetNextHopGroup(), true
+			}
+		}
+	}
+	nhgID, matched := matchPrefixInTable(lookupAllAFTPrefixNHGs(t, dut, isIPv6), pfx)
+	return nhgID, matched && nhgID != 0
+}
+
 func matchPrefixInTable(table map[string]uint64, pfx string) (uint64, bool) {
 	if nhgID, ok := table[pfx]; ok {
 		return nhgID, true
@@ -1870,8 +1899,10 @@ func prefixesEqual(a, b string) bool {
 // verifyNextHopGroupMembers verifies via [OC-Group-C] that the AFT next-hop-group nhgID resolved
 // for sentinel prefix pfx contains exactly the next-hop IP addresses in wantIPs (one per active
 // eBGP peer on the shared egress link), polling for up to nhgMembershipTimeout. Because all ECMP
-// next-hops share Link 1, this is the only ECMP check in the test, so missing next-hop-group
-// membership telemetry is retried once and then reported as a failure.
+// next-hops share Link 1, this is the only ECMP check in the test, so a mismatch or missing
+// next-hop-group membership telemetry is retried once and then reported as a failure. Before the
+// retry, the prefix's current next-hop-group is looked up again, because the DUT may replace the
+// next-hop-group while ECMP membership changes (for example when a peer goes down).
 func verifyNextHopGroupMembers(t *testing.T, dut *ondatra.DUTDevice, pfx string, nhgID uint64, wantIPs []string) {
 	t.Helper()
 	if len(wantIPs) == 0 {
@@ -1879,8 +1910,13 @@ func verifyNextHopGroupMembers(t *testing.T, dut *ondatra.DUTDevice, pfx string,
 	}
 	dni := deviations.DefaultNetworkInstance(dut)
 	gotIPs, populated, ok := system.AwaitNextHopGroupMembers(t, dut, dni, nhgID, wantIPs, nhgMembershipTimeout)
-	if !populated {
-		t.Logf("AFT next-hop-group %d for sentinel %s returned no next-hop ip-addresses within %v on %s; retrying once", nhgID, pfx, nhgMembershipTimeout, dut.Name())
+	if !ok {
+		if cur, found := currentPrefixNHG(t, dut, pfx); found && cur != nhgID {
+			t.Logf("AFT sentinel %s now resolves to next-hop-group %d (was %d); re-checking membership", pfx, cur, nhgID)
+			nhgID = cur
+		} else {
+			t.Logf("AFT next-hop-group %d for sentinel %s did not match %v within %v on %s (got %v); retrying once", nhgID, pfx, wantIPs, nhgMembershipTimeout, dut.Name(), gotIPs)
+		}
 		gotIPs, populated, ok = system.AwaitNextHopGroupMembers(t, dut, dni, nhgID, wantIPs, nhgMembershipTimeout)
 	}
 	switch {

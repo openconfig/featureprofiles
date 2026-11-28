@@ -120,7 +120,7 @@ func isTransientHelperProcess(name string) bool {
 		return true
 	}
 	switch name {
-	case "", "exec", "bash", "sh", "csh", "ksh", "zsh", "login", "Cli", "cli", "mgd", "sudo", "su", "sleep", "cron", "crond", "more", "less", "grep", "awk", "sed", "find", "flock", "ps", "top":
+	case "", "exec", "bash", "sh", "csh", "ksh", "zsh", "login", "Cli", "cli", "mgd", "sudo", "su", "sleep", "cron", "crond", "anacron", "run-parts", "logrotate", "more", "less", "grep", "awk", "sed", "find", "flock", "ps", "top":
 		return true
 	default:
 		return false
