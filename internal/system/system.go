@@ -494,7 +494,7 @@ func (s *InterfaceCounterStream) SnapshotCounters(t testing.TB, dut *ondatra.DUT
 					s.mu.Lock()
 					s.onceUnsupported = true
 					s.mu.Unlock()
-					break
+					continue
 				}
 				if cnt, ok := val.Val(); ok && cnt != nil {
 					inVal := cnt.GetInPkts()
@@ -509,7 +509,7 @@ func (s *InterfaceCounterStream) SnapshotCounters(t testing.TB, dut *ondatra.DUT
 						s.mu.Lock()
 						s.onceUnsupported = true
 						s.mu.Unlock()
-						break
+						continue
 					}
 					s.mu.Lock()
 					if inVal > s.inPkts[pName] {
@@ -538,7 +538,53 @@ func (s *InterfaceCounterStream) SnapshotCounters(t testing.TB, dut *ondatra.DUT
 		outMap[pName] = out
 	}
 	s.mu.Unlock()
+
+	// Ports whose counters were not obtained from the container lookup or the SAMPLE stream are
+	// read directly from the in-pkts and out-pkts leaves.
+	s.fillLeafCounters(t, dut, portNames, inMap, outMap)
 	return inMap, outMap
+}
+
+// fillLeafCounters looks up /interfaces/interface/state/counters/in-pkts and out-pkts directly for
+// every port in portNames whose value in inMap or outMap is still 0, and records the result.
+func (s *InterfaceCounterStream) fillLeafCounters(t testing.TB, dut *ondatra.DUTDevice, portNames []string, inMap, outMap map[string]uint64) {
+	t.Helper()
+	c, err := getYGNMIClient(t, dut)
+	if err != nil {
+		return
+	}
+	dc := gnmi.OC()
+	lookupLeaf := func(q ygnmi.SingletonQuery[uint64]) (uint64, bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		val, lErr := ygnmi.Lookup(ctx, c, q)
+		if lErr != nil || val == nil {
+			return 0, false
+		}
+		return val.Val()
+	}
+	for _, pName := range portNames {
+		if inMap[pName] == 0 {
+			if v, ok := lookupLeaf(dc.Interface(pName).Counters().InPkts().State()); ok {
+				inMap[pName] = v
+				s.mu.Lock()
+				if v > s.inPkts[pName] {
+					s.inPkts[pName] = v
+				}
+				s.mu.Unlock()
+			}
+		}
+		if outMap[pName] == 0 {
+			if v, ok := lookupLeaf(dc.Interface(pName).Counters().OutPkts().State()); ok {
+				outMap[pName] = v
+				s.mu.Lock()
+				if v > s.outPkts[pName] {
+					s.outPkts[pName] = v
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
 }
 
 // Close cancels the background leaf SAMPLE subscriptions.
