@@ -2030,22 +2030,17 @@ type BGPNeighborPrefixLimitCfg struct {
 	IsIPv4              bool
 	MaxPrefixes         uint32
 	WarningThresholdPct uint8
-	RestartTime         uint16
 }
 
 // ConfigureBGPNeighborPrefixLimit appends BGP prefix-limit configuration (max-prefixes and
 // warning-threshold-pct, under prefix-limit-received when the BGPExplicitPrefixLimitReceived
-// deviation is set) and, when cfg.RestartTime > 0, timers/config/restart-time for a neighbor in the
-// default network instance to sb, and returns sb. Nothing is sent to the DUT until the caller
-// applies sb.
+// deviation is set) for a neighbor in the default network instance to sb, and returns sb. Nothing
+// is sent to the DUT until the caller applies sb. Use ConfigureBGPNeighborRestartTime after sb is
+// applied to set timers/config/restart-time.
 func ConfigureBGPNeighborPrefixLimit(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, cfg BGPNeighborPrefixLimitCfg) *gnmi.SetBatch {
 	t.Helper()
 	dni := deviations.DefaultNetworkInstance(dut)
 	nbrPath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(cfg.NeighborIP)
-
-	if cfg.RestartTime > 0 {
-		gnmi.BatchReplace(sb, nbrPath.Timers().RestartTime().Config(), cfg.RestartTime)
-	}
 
 	// max-prefixes and warning-threshold-pct are sent together as one update of the prefix-limit
 	// config container, because some platforms map both to a single setting and reject a per-leaf
@@ -2082,13 +2077,12 @@ func ConfigureBGPNeighborPrefixLimit(t *testing.T, dut *ondatra.DUTDevice, sb *g
 }
 
 // DeleteBGPNeighborPrefixLimit appends deletes of the BGP prefix-limit configuration (or
-// prefix-limit-received when the BGPExplicitPrefixLimitReceived deviation is set) and
-// timers/config/restart-time for a neighbor in the default network instance to sb, and returns sb.
+// prefix-limit-received when the BGPExplicitPrefixLimitReceived deviation is set) for a neighbor in
+// the default network instance to sb, and returns sb.
 func DeleteBGPNeighborPrefixLimit(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, neighborIP string, isIPv4 bool) *gnmi.SetBatch {
 	t.Helper()
 	dni := deviations.DefaultNetworkInstance(dut)
 	nbrPath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(neighborIP)
-	gnmi.BatchDelete(sb, nbrPath.Timers().RestartTime().Config())
 
 	if isIPv4 {
 		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast()
@@ -2150,4 +2144,40 @@ func AwaitBGPPrefixLimitExceeded(t *testing.T, dut *ondatra.DUTDevice, neighborI
 		t.Logf("Neighbor %s prefix-limit-exceeded state leaf was not populated within %v", neighborIP, watchTimeout)
 	}
 	return false
+}
+
+// ConfigureBGPNeighborRestartTime replaces timers/config/restart-time on a neighbor in the default
+// network instance with a single typed gNMI Set. Call it after the neighbor's configuration batch
+// has been applied. It returns the error from the DUT, without failing the test, so that callers
+// whose procedure allows an alternative session recovery (for example toggling the neighbor's
+// enabled leaf) can proceed on platforms that reject this leaf.
+func ConfigureBGPNeighborRestartTime(t *testing.T, dut *ondatra.DUTDevice, neighborIP string, restartTime uint16) error {
+	t.Helper()
+	c, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.Name()))
+	if err != nil {
+		return err
+	}
+	dni := deviations.DefaultNetworkInstance(dut)
+	q := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(neighborIP).Timers().RestartTime().Config()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err = ygnmi.Replace(ctx, c, q, restartTime)
+	return err
+}
+
+// DeleteBGPNeighborRestartTime deletes timers/config/restart-time on a neighbor in the default
+// network instance with a single gNMI Set and returns the error from the DUT without failing the
+// test.
+func DeleteBGPNeighborRestartTime(t *testing.T, dut *ondatra.DUTDevice, neighborIP string) error {
+	t.Helper()
+	c, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.Name()))
+	if err != nil {
+		return err
+	}
+	dni := deviations.DefaultNetworkInstance(dut)
+	q := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(neighborIP).Timers().RestartTime().Config()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err = ygnmi.Delete(ctx, c, q)
+	return err
 }

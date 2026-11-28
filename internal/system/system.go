@@ -132,7 +132,7 @@ func isTransientHelperProcess(name string) bool {
 // keyed by PID. Kernel threads reporting memory-usage == 0 and transient shell/CLI helpers are filtered out.
 func CollectUserSpaceProcesses(t testing.TB, dut *ondatra.DUTDevice) map[uint64]ProcessSample {
 	t.Helper()
-	procs := gnmi.GetAll[*oc.System_Process](t, dut, gnmi.OC().System().ProcessAny().State())
+	procs := getAllProcessesWithRetry(t, dut)
 	samples := make(map[uint64]ProcessSample, len(procs))
 	for _, proc := range procs {
 		if proc == nil || proc.GetMemoryUsage() == 0 || isTransientHelperProcess(proc.GetName()) {
@@ -639,7 +639,9 @@ func CollectControlPlaneMemory(t *testing.T, dut *ondatra.DUTDevice) map[string]
 		cancel()
 	}
 	if !ok || root == nil {
-		root, ok = gnmi.Lookup(t, dut, batch.State()).Val()
+		// Retry with non-fatal lookups so that a transient gNMI error (for example the DUT telemetry
+		// front-end briefly returning an empty response) does not abort the test.
+		root, ok = lookupWithRetry(t, dut, batch.State())
 	}
 	if !ok || root == nil {
 		return nil
@@ -958,4 +960,50 @@ func LogProcessMemoryDeltas(t testing.TB, stepLabel string, tracked, baseline, a
 		}
 		t.Logf("%s Memory: pid=%d name=%q baseline=%dB after=%dB delta=%+dB (%+.2f%%)", stepLabel, pid, ref.Name, base.MemoryUsage, aft.MemoryUsage, delta, pct)
 	}
+}
+
+// telemetryRetryAttempts bounds the non-fatal retries of telemetry queries that would otherwise
+// fail the test on a transient gNMI error.
+const telemetryRetryAttempts = 3
+
+// lookupWithRetry looks up q on dut with non-fatal ygnmi lookups, retrying up to
+// telemetryRetryAttempts times on error. It returns the last value and whether it was present.
+func lookupWithRetry[T any](t testing.TB, dut *ondatra.DUTDevice, q ygnmi.SingletonQuery[T]) (T, bool) {
+	t.Helper()
+	var zero T
+	c, err := getYGNMIClient(t, dut)
+	if err != nil {
+		t.Logf("lookupWithRetry: cannot create gNMI client: %v", err)
+		return zero, false
+	}
+	for attempt := 1; attempt <= telemetryRetryAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		val, lErr := ygnmi.Lookup(ctx, c, q)
+		cancel()
+		if lErr == nil && val != nil {
+			return val.Val()
+		}
+		t.Logf("lookupWithRetry: attempt %d/%d on %s failed: %v", attempt, telemetryRetryAttempts, dut.Name(), lErr)
+	}
+	return zero, false
+}
+
+// getAllProcessesWithRetry returns /system/processes/process/state for all processes using
+// non-fatal ygnmi lookups, retrying up to telemetryRetryAttempts times on a transient gNMI error.
+// If every attempt fails, it falls back to gnmi.GetAll, which reports the error and fails the test.
+func getAllProcessesWithRetry(t testing.TB, dut *ondatra.DUTDevice) []*oc.System_Process {
+	t.Helper()
+	q := gnmi.OC().System().ProcessAny().State()
+	if c, err := getYGNMIClient(t, dut); err == nil {
+		for attempt := 1; attempt <= telemetryRetryAttempts; attempt++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			vals, lErr := ygnmi.GetAll(ctx, c, q)
+			cancel()
+			if lErr == nil && len(vals) > 0 {
+				return vals
+			}
+			t.Logf("getAllProcessesWithRetry: attempt %d/%d on %s failed: %v", attempt, telemetryRetryAttempts, dut.Name(), lErr)
+		}
+	}
+	return gnmi.GetAll[*oc.System_Process](t, dut, q)
 }

@@ -1067,16 +1067,22 @@ func runHealth135BGPMaxPrefixLimitViolation(t *testing.T, env *testEnvironment) 
 		IsIPv4:              true,
 		MaxPrefixes:         bgpMaxPrefixLimit,
 		WarningThresholdPct: bgpWarningThresholdPct,
-		RestartTime:         bgpPrefixLimitRestartTime,
 	})
 	cfgplugins.ConfigureBGPNeighborPrefixLimit(t, env.dut, sb, cfgplugins.BGPNeighborPrefixLimitCfg{
 		NeighborIP:          peer1.ateAttr.IPv6,
 		IsIPv4:              false,
 		MaxPrefixes:         bgpMaxPrefixLimit,
 		WarningThresholdPct: bgpWarningThresholdPct,
-		RestartTime:         bgpPrefixLimitRestartTime,
 	})
 	sb.Set(t, env.dut)
+	// timers/config/restart-time is applied after the prefix-limit batch. Peer 1 is re-established in
+	// Step 4 by toggling the neighbor's enabled leaf (the README alternative to restart-time), so a
+	// platform that rejects restart-time does not block the max-prefix enforcement checks.
+	for _, nbrIP := range []string{peer1.ateAttr.IPv4, peer1.ateAttr.IPv6} {
+		if err := cfgplugins.ConfigureBGPNeighborRestartTime(t, env.dut, nbrIP, bgpPrefixLimitRestartTime); err != nil {
+			t.Logf("Health-1.3.5 Step 1: timers/config/restart-time=%d on neighbor %s was not accepted (%v); Peer 1 recovery in Step 4 uses the neighbor enabled toggle", bgpPrefixLimitRestartTime, nbrIP, err)
+		}
+	}
 
 	prefixLimitCleanedUp := false
 	cleanupPrefixLimit := func() {
@@ -1088,6 +1094,11 @@ func runHealth135BGPMaxPrefixLimitViolation(t *testing.T, env *testEnvironment) 
 		cfgplugins.DeleteBGPNeighborPrefixLimit(t, env.dut, cleanBatch, peer1.ateAttr.IPv4, true)
 		cfgplugins.DeleteBGPNeighborPrefixLimit(t, env.dut, cleanBatch, peer1.ateAttr.IPv6, false)
 		cleanBatch.Set(t, env.dut)
+		for _, nbrIP := range []string{peer1.ateAttr.IPv4, peer1.ateAttr.IPv6} {
+			if err := cfgplugins.DeleteBGPNeighborRestartTime(t, env.dut, nbrIP); err != nil {
+				t.Logf("Health-1.3.5 cleanup: deleting timers/config/restart-time on neighbor %s returned %v", nbrIP, err)
+			}
+		}
 		if deviations.BGPMissingOCMaxPrefixesConfiguration(env.dut) {
 			cfgplugins.DeviationAristaBGPNeighborMaxPrefixes(t, env.dut, peer1.ateAttr.IPv4, 0)
 			cfgplugins.DeviationAristaBGPNeighborMaxPrefixes(t, env.dut, peer1.ateAttr.IPv6, 0)
