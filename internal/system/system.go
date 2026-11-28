@@ -17,6 +17,7 @@ package system
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"net/netip"
 	"sort"
@@ -710,7 +711,8 @@ func LinearRegression(values []float64) (slope, rSquared float64) {
 }
 
 // VerifyProcessMemoryWithinBounds checks that all tracked persistent daemons remain present with the
-// same PID/name and that their memory-usage growth from baseline to after does not exceed maxPct AND maxBytes.
+// same PID/name (reporting a failure for any daemon that disappeared or restarted) and that their
+// memory-usage growth from baseline to after does not exceed maxPct AND maxBytes.
 func VerifyProcessMemoryWithinBounds(
 	t *testing.T,
 	stepLabel string,
@@ -732,33 +734,26 @@ func VerifyProcessMemoryWithinBounds(
 		}
 		afterSample, present := after[pid]
 		if !present || afterSample.Name != refProc.Name {
-			// Check whether the daemon crashed and respawned under a new PID (only when no baseline
-			// instance of refProc.Name remains running at its original PID).
-			var baselineInstanceStillRunning bool
-			for basePID, bProc := range baseline {
-				if bProc.Name == refProc.Name {
-					if cur, ok := after[basePID]; ok && cur.Name == refProc.Name {
-						baselineInstanceStillRunning = true
-						break
-					}
+			if len(persistent) == 0 {
+				// No persistent daemon set was identified; baseline may contain short-lived helpers,
+				// so only memory growth of processes still present is evaluated.
+				continue
+			}
+			// A tracked persistent daemon must not disappear or restart. This fails even if other
+			// processes with the same name (for example, the remaining workers of a multi-worker
+			// daemon) are still running; a new pid with the same name that did not exist at baseline
+			// is reported as a respawn.
+			reason := "disappeared (pid no longer reported)"
+			for candPID, candProc := range after {
+				if candPID == pid || candProc.Name != refProc.Name {
+					continue
+				}
+				if _, existedAtBaseline := baseline[candPID]; !existedAtBaseline {
+					reason = fmt.Sprintf("restarted under new pid=%d", candPID)
+					break
 				}
 			}
-			if !baselineInstanceStillRunning {
-				var respawnedPID uint64
-				for candPID, candProc := range after {
-					if candPID != pid && candProc.Name == refProc.Name {
-						if _, existedAtBaseline := baseline[candPID]; !existedAtBaseline {
-							respawnedPID = candPID
-							break
-						}
-					}
-				}
-				if respawnedPID != 0 {
-					t.Errorf("%s Fail: Persistent daemon pid=%d name=%q restarted under new pid=%d", stepLabel, pid, refProc.Name, respawnedPID)
-				} else {
-					t.Logf("%s: Persistent daemon pid=%d name=%q disappeared without a respawned instance; no longer tracked", stepLabel, pid, refProc.Name)
-				}
-			}
+			t.Errorf("%s Fail: Persistent daemon pid=%d name=%q %s", stepLabel, pid, refProc.Name, reason)
 			delete(persistent, pid)
 			continue
 		}

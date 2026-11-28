@@ -2022,3 +2022,132 @@ func AwaitBGPNeighborsNotEstablished(t *testing.T, dut *ondatra.DUTDevice, dni s
 	}
 	return true
 }
+
+// BGPNeighborPrefixLimitCfg holds parameters for configuring per-AFI-SAFI BGP prefix limits
+// and the session restart timer for a neighbor.
+type BGPNeighborPrefixLimitCfg struct {
+	NeighborIP          string
+	IsIPv4              bool
+	MaxPrefixes         uint32
+	WarningThresholdPct uint8
+	RestartTime         uint16
+}
+
+// ConfigureBGPNeighborPrefixLimit appends BGP prefix-limit configuration (max-prefixes and
+// warning-threshold-pct, under prefix-limit-received when the BGPExplicitPrefixLimitReceived
+// deviation is set) and, when cfg.RestartTime > 0, timers/config/restart-time for a neighbor in the
+// default network instance to sb, and returns sb. Nothing is sent to the DUT until the caller
+// applies sb.
+func ConfigureBGPNeighborPrefixLimit(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, cfg BGPNeighborPrefixLimitCfg) *gnmi.SetBatch {
+	t.Helper()
+	dni := deviations.DefaultNetworkInstance(dut)
+	nbrPath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(cfg.NeighborIP)
+
+	if cfg.RestartTime > 0 {
+		gnmi.BatchReplace(sb, nbrPath.Timers().RestartTime().Config(), cfg.RestartTime)
+	}
+
+	// max-prefixes and warning-threshold-pct are sent together as one update of the prefix-limit
+	// config container, because some platforms map both to a single setting and reject a per-leaf
+	// replace of warning-threshold-pct.
+	maxPrefixes, warningPct := ygot.Uint32(cfg.MaxPrefixes), ygot.Uint8(cfg.WarningThresholdPct)
+	if cfg.IsIPv4 {
+		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast()
+		if deviations.BGPExplicitPrefixLimitReceived(dut) {
+			gnmi.BatchUpdate(sb, afPath.PrefixLimitReceived().Config(), &oc.NetworkInstance_Protocol_Bgp_Neighbor_AfiSafi_Ipv4Unicast_PrefixLimitReceived{
+				MaxPrefixes:         maxPrefixes,
+				WarningThresholdPct: warningPct,
+			})
+		} else {
+			gnmi.BatchUpdate(sb, afPath.PrefixLimit().Config(), &oc.NetworkInstance_Protocol_Bgp_Neighbor_AfiSafi_Ipv4Unicast_PrefixLimit{
+				MaxPrefixes:         maxPrefixes,
+				WarningThresholdPct: warningPct,
+			})
+		}
+		return sb
+	}
+	afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast()
+	if deviations.BGPExplicitPrefixLimitReceived(dut) {
+		gnmi.BatchUpdate(sb, afPath.PrefixLimitReceived().Config(), &oc.NetworkInstance_Protocol_Bgp_Neighbor_AfiSafi_Ipv6Unicast_PrefixLimitReceived{
+			MaxPrefixes:         maxPrefixes,
+			WarningThresholdPct: warningPct,
+		})
+	} else {
+		gnmi.BatchUpdate(sb, afPath.PrefixLimit().Config(), &oc.NetworkInstance_Protocol_Bgp_Neighbor_AfiSafi_Ipv6Unicast_PrefixLimit{
+			MaxPrefixes:         maxPrefixes,
+			WarningThresholdPct: warningPct,
+		})
+	}
+	return sb
+}
+
+// DeleteBGPNeighborPrefixLimit appends deletes of the BGP prefix-limit configuration (or
+// prefix-limit-received when the BGPExplicitPrefixLimitReceived deviation is set) and
+// timers/config/restart-time for a neighbor in the default network instance to sb, and returns sb.
+func DeleteBGPNeighborPrefixLimit(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, neighborIP string, isIPv4 bool) *gnmi.SetBatch {
+	t.Helper()
+	dni := deviations.DefaultNetworkInstance(dut)
+	nbrPath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(neighborIP)
+	gnmi.BatchDelete(sb, nbrPath.Timers().RestartTime().Config())
+
+	if isIPv4 {
+		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast()
+		if deviations.BGPExplicitPrefixLimitReceived(dut) {
+			gnmi.BatchDelete(sb, afPath.PrefixLimitReceived().Config())
+		} else {
+			gnmi.BatchDelete(sb, afPath.PrefixLimit().Config())
+		}
+		return sb
+	}
+	afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast()
+	if deviations.BGPExplicitPrefixLimitReceived(dut) {
+		gnmi.BatchDelete(sb, afPath.PrefixLimitReceived().Config())
+	} else {
+		gnmi.BatchDelete(sb, afPath.PrefixLimit().Config())
+	}
+	return sb
+}
+
+// AwaitBGPPrefixLimitExceeded watches the prefix-limit-exceeded state leaf of a neighbor in the
+// default network instance (under prefix-limit-received when the BGPExplicitPrefixLimitReceived
+// deviation is set) and returns true once it equals wantExceeded within timeout (capped at 20s).
+func AwaitBGPPrefixLimitExceeded(t *testing.T, dut *ondatra.DUTDevice, neighborIP string, isIPv4 bool, wantExceeded bool, timeout time.Duration) bool {
+	t.Helper()
+	dni := deviations.DefaultNetworkInstance(dut)
+	nbrPath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(neighborIP)
+
+	watchTimeout := timeout
+	if watchTimeout > 20*time.Second {
+		watchTimeout = 20 * time.Second
+	}
+	pred := func(v *ygnmi.Value[bool]) bool {
+		got, present := v.Val()
+		return present && got == wantExceeded
+	}
+
+	var leafQuery ygnmi.SingletonQuery[bool]
+	if isIPv4 {
+		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast()
+		if deviations.BGPExplicitPrefixLimitReceived(dut) {
+			leafQuery = afPath.PrefixLimitReceived().PrefixLimitExceeded().State()
+		} else {
+			leafQuery = afPath.PrefixLimit().PrefixLimitExceeded().State()
+		}
+	} else {
+		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast()
+		if deviations.BGPExplicitPrefixLimitReceived(dut) {
+			leafQuery = afPath.PrefixLimitReceived().PrefixLimitExceeded().State()
+		} else {
+			leafQuery = afPath.PrefixLimit().PrefixLimitExceeded().State()
+		}
+	}
+
+	lastVal, ok := gnmi.Watch(t, dut, leafQuery, watchTimeout, pred).Await(t)
+	if ok {
+		return true
+	}
+	if lastVal == nil || !lastVal.IsPresent() {
+		t.Logf("Neighbor %s prefix-limit-exceeded state leaf was not populated within %v", neighborIP, watchTimeout)
+	}
+	return false
+}

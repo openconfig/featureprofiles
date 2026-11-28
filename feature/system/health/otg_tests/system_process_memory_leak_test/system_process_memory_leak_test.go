@@ -112,6 +112,11 @@ const (
 	bgpConvergenceTimeout       = 3 * time.Minute
 	aftConvergenceTimeout       = 2 * time.Minute
 	interfaceOperStatusTimeout  = 1 * time.Minute
+	// counterFlushTimeout bounds the wait for [OC-Group-C] DUT interface in-pkts/out-pkts to reflect
+	// the transmitted traffic. delayedCounterFlushTimeout is used instead on platforms that export
+	// interface counters with a delay (deviations.InterfaceCountersUpdateDelayed).
+	counterFlushTimeout        = 15 * time.Second
+	delayedCounterFlushTimeout = 60 * time.Second
 	// processStartTimeTolerance absorbs per-query jitter in /system/processes/process/state/start-time
 	// on platforms that derive it from boot time at query time. A real restart moves start-time by
 	// far more than this (and normally changes the PID).
@@ -699,6 +704,31 @@ func sameProcessStartTime(a, b system.ProcessSample) bool {
 	return b.StartTime-a.StartTime <= processStartTimeTolerance
 }
 
+// persistentDaemonFailure checks persistent daemon baseProc, tracked at pid, against sample. It
+// returns "" while the daemon is still running at the same pid and name with an unchanged
+// start-time (see sameProcessStartTime). Otherwise it returns why the daemon fails the
+// "no persistent daemon disappears or restarts" criterion: the start-time changed, it was
+// respawned under a new pid that did not exist in baseline, or it disappeared. A daemon missing at
+// its tracked pid fails even if other processes with the same name (for example, the remaining
+// workers of a multi-worker daemon) are still running.
+func persistentDaemonFailure(sample, baseline map[uint64]system.ProcessSample, pid uint64, baseProc system.ProcessSample) string {
+	if cur, ok := sample[pid]; ok && cur.Name == baseProc.Name {
+		if !sameProcessStartTime(baseProc, cur) {
+			return fmt.Sprintf("restarted (start-time changed from %d to %d)", baseProc.StartTime, cur.StartTime)
+		}
+		return ""
+	}
+	for candPID, candProc := range sample {
+		if candPID == pid || candProc.Name != baseProc.Name {
+			continue
+		}
+		if _, inBaseline := baseline[candPID]; !inBaseline {
+			return fmt.Sprintf("restarted under new pid=%d", candPID)
+		}
+	}
+	return "disappeared (pid no longer reported in [OC-Group-A])"
+}
+
 // runHealth132SteadyStateSampling implements Health-1.3.2:
 // Validate Steady-State Per-Process Memory Usage Over Time.
 func runHealth132SteadyStateSampling(t *testing.T, env *testEnvironment) {
@@ -764,44 +794,13 @@ func runHealth132SteadyStateSampling(t *testing.T, env *testEnvironment) {
 		series := make([]float64, 0, steadyStateSampleCount-evalStartIdx)
 		var missing bool
 		for i := evalStartIdx; i < steadyStateSampleCount; i++ {
-			sProc, ok := procSamples[i][pid]
-			if !ok || sProc.Name != baseProc.Name {
-				var baselineInstanceStillRunning bool
-				for basePID, bProc := range env.baselineProcesses {
-					if bProc.Name == baseProc.Name {
-						if cur, exists := procSamples[i][basePID]; exists && cur.Name == baseProc.Name {
-							baselineInstanceStillRunning = true
-							break
-						}
-					}
-				}
-				if !baselineInstanceStillRunning {
-					var respawnedPID uint64
-					for candPID, candProc := range procSamples[i] {
-						if candPID != pid && candProc.Name == baseProc.Name {
-							if _, inBase := env.baselineProcesses[candPID]; !inBase {
-								respawnedPID = candPID
-								break
-							}
-						}
-					}
-					if respawnedPID != 0 {
-						t.Errorf("Health-1.3.2 Step 3 Fail: Persistent daemon pid=%d name=%q restarted under new pid=%d at sample %d", pid, baseProc.Name, respawnedPID, i+1)
-					} else {
-						t.Logf("Health-1.3.2 Step 3: Persistent daemon pid=%d name=%q disappeared at sample %d without a respawned instance; no longer tracked", pid, baseProc.Name, i+1)
-					}
-				}
+			if reason := persistentDaemonFailure(procSamples[i], env.baselineProcesses, pid, baseProc); reason != "" {
+				t.Errorf("Health-1.3.2 Step 3 Fail: Persistent daemon pid=%d name=%q %s at sample %d", pid, baseProc.Name, reason, i+1)
 				delete(persistent, pid)
 				missing = true
 				break
 			}
-			if !sameProcessStartTime(baseProc, sProc) {
-				t.Errorf("Health-1.3.2 Step 3 Fail: Persistent daemon pid=%d name=%q restarted (start-time changed from %d to %d at sample %d)",
-					pid, baseProc.Name, baseProc.StartTime, sProc.StartTime, i+1)
-				missing = true
-				break
-			}
-			series = append(series, float64(sProc.MemoryUsage))
+			series = append(series, float64(procSamples[i][pid].MemoryUsage))
 		}
 		if missing || len(series) < 2 {
 			continue
@@ -882,6 +881,9 @@ func runHealth133And134RouteChurnAndFIBUtilization(t *testing.T, env *testEnviro
 	// Health-1.3.4 Step 2 (Baseline): Query INTEGRATED_CIRCUIT (or Chassis aggregate) utilization
 	// state leaves in [OC-Group-D] before Churn-Routes advertisement (baseline_used).
 	env.baselineFIBUtil = cfgplugins.QueryHardwareFIBUtilization(t, env.dut, env.fibResourceName)
+	if len(env.baselineFIBUtil) == 0 {
+		t.Errorf("Health-1.3.4 Step 3 Fail: Hardware FIB utilization telemetry [OC-Group-D] for resource %q returned no INTEGRATED_CIRCUIT (or chassis aggregate) entries at baseline; cannot verify peak_used > baseline_used or post-withdrawal reclamation", env.fibResourceName)
+	}
 	for icName, u := range env.baselineFIBUtil {
 		t.Logf("Health-1.3.4 Step 2 Baseline FIB [OC-Group-D] component=%s name=%s used=%d free=%d maxLimit=%d committed=%d(present=%t) hwm=%d(present=%t) upper=%d clear=%d upperExceeded=%t",
 			icName, u.Name, u.Used, u.Free, u.MaxLimit, u.Committed, u.CommittedPresent, u.HighWatermark, u.HighWatermarkPresent, u.UsedThresholdUpper, u.UsedThresholdUpperClear, u.UsedThresholdUpperExceeded)
@@ -966,75 +968,26 @@ func runHealth133And134RouteChurnAndFIBUtilization(t *testing.T, env *testEnviro
 
 	trackedProcs := env.persistentProcesses
 	if len(trackedProcs) == 0 {
-		trackedProcs = env.baselineProcesses
+		t.Fatalf("Health-1.3.3 Step 5 Fail: No persistent user-space daemons are tracked from Health-1.3.2; cannot evaluate daemon restarts or memory reclamation")
 	}
 
 	for pid, baseProc := range trackedProcs {
-		c1Sample, ok := cycle1Procs[pid]
-		if !ok || c1Sample.Name != baseProc.Name {
-			var baselineInstanceStillRunning bool
-			for basePID, bProc := range env.baselineProcesses {
-				if bProc.Name == baseProc.Name {
-					if cur, exists := cycle1Procs[basePID]; exists && cur.Name == baseProc.Name {
-						baselineInstanceStillRunning = true
-						break
-					}
-				}
-			}
-			if !baselineInstanceStillRunning {
-				var respawnedPID uint64
-				for candPID, candProc := range cycle1Procs {
-					if candPID != pid && candProc.Name == baseProc.Name {
-						if _, inBase := env.baselineProcesses[candPID]; !inBase {
-							respawnedPID = candPID
-							break
-						}
-					}
-				}
-				if respawnedPID != 0 {
-					t.Errorf("Health-1.3.3 Step 5 Fail: Persistent daemon pid=%d name=%q restarted under new pid=%d by Cycle 1", pid, baseProc.Name, respawnedPID)
-				} else {
-					t.Logf("Health-1.3.3 Step 5: Persistent daemon pid=%d name=%q disappeared by Cycle 1 without a respawned instance; no longer tracked", pid, baseProc.Name)
-				}
-			}
+		if reason := persistentDaemonFailure(cycle1Procs, env.baselineProcesses, pid, baseProc); reason != "" {
+			t.Errorf("Health-1.3.3 Step 5 Fail: Persistent daemon pid=%d name=%q %s by Cycle 1", pid, baseProc.Name, reason)
 			delete(trackedProcs, pid)
 			continue
 		}
+		c1Sample := cycle1Procs[pid]
 		series := make([]float64, 0, churnCycleCount-1)
 		var missing bool
 		for idx := 1; idx < churnCycleCount; idx++ {
-			cSample, present := postWithdrawProcSnapshots[idx][pid]
-			if !present || cSample.Name != baseProc.Name {
-				var baselineInstanceStillRunning bool
-				for basePID, bProc := range env.baselineProcesses {
-					if bProc.Name == baseProc.Name {
-						if cur, exists := postWithdrawProcSnapshots[idx][basePID]; exists && cur.Name == baseProc.Name {
-							baselineInstanceStillRunning = true
-							break
-						}
-					}
-				}
-				if !baselineInstanceStillRunning {
-					var respawnedPID uint64
-					for candPID, candProc := range postWithdrawProcSnapshots[idx] {
-						if candPID != pid && candProc.Name == baseProc.Name {
-							if _, inBase := env.baselineProcesses[candPID]; !inBase {
-								respawnedPID = candPID
-								break
-							}
-						}
-					}
-					if respawnedPID != 0 {
-						t.Errorf("Health-1.3.3 Step 5 Fail: Persistent daemon pid=%d name=%q restarted under new pid=%d in Cycle %d", pid, baseProc.Name, respawnedPID, idx+1)
-					} else {
-						t.Logf("Health-1.3.3 Step 5: Persistent daemon pid=%d name=%q disappeared in Cycle %d without a respawned instance; no longer tracked", pid, baseProc.Name, idx+1)
-					}
-				}
+			if reason := persistentDaemonFailure(postWithdrawProcSnapshots[idx], env.baselineProcesses, pid, baseProc); reason != "" {
+				t.Errorf("Health-1.3.3 Step 5 Fail: Persistent daemon pid=%d name=%q %s in Cycle %d", pid, baseProc.Name, reason, idx+1)
 				delete(trackedProcs, pid)
 				missing = true
 				break
 			}
-			series = append(series, float64(cSample.MemoryUsage))
+			series = append(series, float64(postWithdrawProcSnapshots[idx][pid].MemoryUsage))
 		}
 		if missing || len(series) < 2 {
 			continue
@@ -1690,7 +1643,7 @@ func verifySentinelPrefixesInAFT(t *testing.T, dut *ondatra.DUTDevice, v4Prefixe
 		predV4 := func(v *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
 			entry, present := v.Val()
 			if wantPresent {
-				return present && entry != nil && prefixesEqual(entry.GetPrefix(), pfx)
+				return present && entry != nil && prefixesEqual(entry.GetPrefix(), pfx) && (len(wantPeers) == 0 || entry.NextHopGroup != nil)
 			}
 			return !present
 		}
@@ -1715,6 +1668,8 @@ func verifySentinelPrefixesInAFT(t *testing.T, dut *ondatra.DUTDevice, v4Prefixe
 						verifiedNHGs[nhgID] = true
 						verifyNextHopGroupMembers(t, dut, pfx, nhgID, wantV4NHs)
 					}
+				} else if len(wantPeers) > 0 {
+					t.Errorf("AFT IPv4 sentinel prefix %s reports no next-hop-group; want a next-hop-group with %d next-hops %v", pfx, len(wantV4NHs), wantV4NHs)
 				}
 			}
 			continue
@@ -1732,11 +1687,13 @@ func verifySentinelPrefixesInAFT(t *testing.T, dut *ondatra.DUTDevice, v4Prefixe
 				if nhgID != 0 && !verifiedNHGs[nhgID] {
 					verifiedNHGs[nhgID] = true
 					verifyNextHopGroupMembers(t, dut, pfx, nhgID, wantV4NHs)
+				} else if nhgID == 0 && len(wantPeers) > 0 {
+					t.Errorf("AFT IPv4 sentinel prefix %s reports no next-hop-group; want a next-hop-group with %d next-hops %v", pfx, len(wantV4NHs), wantV4NHs)
 				}
 				continue
 			}
 			if len(v4Table) == 0 {
-				t.Logf("AFT ipv4-unicast/ipv4-entry table is not populated via gNMI on %s (0 entries returned after BGP IPV4_UNICAST prefixes/installed verified); skipping AFT IPv4 sentinel %s check", dut.Name(), pfx)
+				t.Errorf("AFT IPv4 sentinel prefix %s not found: ipv4-unicast/ipv4-entry table on %s returned 0 entries after BGP IPV4_UNICAST prefixes/installed was verified", pfx, dut.Name())
 				continue
 			}
 			t.Errorf("AFT IPv4 sentinel prefix %s presence mismatch: wantPresent=%t, lastVal=%v (total ipv4-entry count=%d)", pfx, wantPresent, val, len(v4Table))
@@ -1754,7 +1711,7 @@ func verifySentinelPrefixesInAFT(t *testing.T, dut *ondatra.DUTDevice, v4Prefixe
 		predV6 := func(v *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
 			entry, present := v.Val()
 			if wantPresent {
-				return present && entry != nil && prefixesEqual(entry.GetPrefix(), pfx)
+				return present && entry != nil && prefixesEqual(entry.GetPrefix(), pfx) && (len(wantPeers) == 0 || entry.NextHopGroup != nil)
 			}
 			return !present
 		}
@@ -1779,6 +1736,8 @@ func verifySentinelPrefixesInAFT(t *testing.T, dut *ondatra.DUTDevice, v4Prefixe
 						verifiedNHGs[nhgID] = true
 						verifyNextHopGroupMembers(t, dut, pfx, nhgID, wantV6NHs)
 					}
+				} else if len(wantPeers) > 0 {
+					t.Errorf("AFT IPv6 sentinel prefix %s reports no next-hop-group; want a next-hop-group with %d next-hops %v", pfx, len(wantV6NHs), wantV6NHs)
 				}
 			}
 			continue
@@ -1796,11 +1755,13 @@ func verifySentinelPrefixesInAFT(t *testing.T, dut *ondatra.DUTDevice, v4Prefixe
 				if nhgID != 0 && !verifiedNHGs[nhgID] {
 					verifiedNHGs[nhgID] = true
 					verifyNextHopGroupMembers(t, dut, pfx, nhgID, wantV6NHs)
+				} else if nhgID == 0 && len(wantPeers) > 0 {
+					t.Errorf("AFT IPv6 sentinel prefix %s reports no next-hop-group; want a next-hop-group with %d next-hops %v", pfx, len(wantV6NHs), wantV6NHs)
 				}
 				continue
 			}
 			if len(v6Table) == 0 {
-				t.Logf("AFT ipv6-unicast/ipv6-entry table is not populated via gNMI on %s (0 entries returned after BGP IPV6_UNICAST prefixes/installed verified); skipping AFT IPv6 sentinel %s check", dut.Name(), pfx)
+				t.Errorf("AFT IPv6 sentinel prefix %s not found: ipv6-unicast/ipv6-entry table on %s returned 0 entries after BGP IPV6_UNICAST prefixes/installed was verified", pfx, dut.Name())
 				continue
 			}
 			t.Errorf("AFT IPv6 sentinel prefix %s presence mismatch: wantPresent=%t, lastVal=%v (total ipv6-entry count=%d)", pfx, wantPresent, val, len(v6Table))
@@ -1819,7 +1780,7 @@ func lookupAFTTableWithRetry(t *testing.T, dut *ondatra.DUTDevice, prefixes []st
 		allSatisfied := true
 		for _, pfx := range prefixes {
 			_, matched := matchPrefixInTable(table, pfx)
-			if wantPresent && len(table) > 0 && !matched {
+			if wantPresent && !matched {
 				allSatisfied = false
 				break
 			}
@@ -1895,39 +1856,27 @@ func prefixesEqual(a, b string) bool {
 	return errA == nil && errB == nil && pa.Masked() == pb.Masked()
 }
 
-// nhgTelemetryUnsupported caches, per DUT, that AFT next-hop-group membership telemetry is not
-// exported, so later checks skip it instead of waiting. nhgTelemetrySeen records, per DUT, that
-// next-hop-group membership telemetry has been observed at least once, after which a missing
-// response is retried and then reported as a failure instead of being skipped.
-var (
-	nhgTelemetryUnsupported = make(map[string]bool)
-	nhgTelemetrySeen        = make(map[string]bool)
-)
-
 // verifyNextHopGroupMembers verifies via [OC-Group-C] that the AFT next-hop-group nhgID resolved
 // for sentinel prefix pfx contains exactly the next-hop IP addresses in wantIPs (one per active
-// eBGP peer on the shared egress link), polling for up to nhgMembershipTimeout. If the DUT has
-// never reported next-hop-group membership telemetry, the check is logged once and skipped for
-// the rest of the test. If the DUT has reported it before, a missing response is retried once and
-// then reported as a failure.
+// eBGP peer on the shared egress link), polling for up to nhgMembershipTimeout. Because all ECMP
+// next-hops share Link 1, this is the only ECMP check in the test, so missing next-hop-group
+// membership telemetry is retried once and then reported as a failure.
 func verifyNextHopGroupMembers(t *testing.T, dut *ondatra.DUTDevice, pfx string, nhgID uint64, wantIPs []string) {
 	t.Helper()
-	if len(wantIPs) == 0 || nhgTelemetryUnsupported[dut.Name()] {
+	if len(wantIPs) == 0 {
 		return
 	}
 	dni := deviations.DefaultNetworkInstance(dut)
 	gotIPs, populated, ok := system.AwaitNextHopGroupMembers(t, dut, dni, nhgID, wantIPs, nhgMembershipTimeout)
-	if !populated && nhgTelemetrySeen[dut.Name()] {
-		t.Logf("AFT next-hop-group %d for sentinel %s returned no next-hop ip-addresses within %v on %s although membership telemetry was reported earlier; retrying once", nhgID, pfx, nhgMembershipTimeout, dut.Name())
+	if !populated {
+		t.Logf("AFT next-hop-group %d for sentinel %s returned no next-hop ip-addresses within %v on %s; retrying once", nhgID, pfx, nhgMembershipTimeout, dut.Name())
 		gotIPs, populated, ok = system.AwaitNextHopGroupMembers(t, dut, dni, nhgID, wantIPs, nhgMembershipTimeout)
 	}
 	switch {
 	case ok:
-		nhgTelemetrySeen[dut.Name()] = true
 		t.Logf("AFT sentinel %s next-hop-group %d contains %d next-hops %v (want %v)", pfx, nhgID, len(gotIPs), gotIPs, wantIPs)
-	case !populated && !nhgTelemetrySeen[dut.Name()]:
-		t.Logf("AFT next-hop-group membership telemetry is not populated via gNMI on %s (sentinel %s, next-hop-group %d); skipping next-hop membership checks for the remainder of the test", dut.Name(), pfx, nhgID)
-		nhgTelemetryUnsupported[dut.Name()] = true
+	case !populated:
+		t.Errorf("AFT sentinel %s next-hop-group %d returned no next-hop ip-addresses on %s within %v, want exactly %v", pfx, nhgID, dut.Name(), 2*nhgMembershipTimeout, wantIPs)
 	default:
 		t.Errorf("AFT sentinel %s next-hop-group %d next-hops got %v, want exactly %v", pfx, nhgID, gotIPs, wantIPs)
 	}
@@ -1963,14 +1912,6 @@ func verifyTrafficForwarding(t *testing.T, env *testEnvironment, duration time.D
 	for _, portID := range activeEgressPortIDs {
 		pName := dut.Port(t, portID).Name()
 		beforeOutPkts[portID] = beforeOutMap[pName]
-	}
-
-	inATEPortName := env.ate.Port(t, "port2").ID()
-	beforeATEOutFrames, _ := gnmi.Lookup(t, otg, gnmi.OTG().Port(inATEPortName).Counters().OutFrames().State()).Val()
-	beforeATEInFrames := make(map[string]uint64, len(activeEgressPortIDs))
-	for _, portID := range activeEgressPortIDs {
-		atePortName := env.ate.Port(t, portID).ID()
-		beforeATEInFrames[portID], _ = gnmi.Lookup(t, otg, gnmi.OTG().Port(atePortName).Counters().InFrames().State()).Val()
 	}
 
 	beforeFlowOutPkts := make(map[string]uint64, len(targetFlows))
@@ -2094,16 +2035,20 @@ func verifyTrafficForwarding(t *testing.T, env *testEnvironment, duration time.D
 		}
 	}
 
-	// Await [OC-Group-C] leaf interface counter flush on ingress port2 and egress port1 via gnmi.Watch in SAMPLE mode.
+	// Await [OC-Group-C] leaf interface counter flush on ingress port2 and egress port1 via gnmi.Watch
+	// in SAMPLE mode. Ingress in-pkts on port2 must account for every packet transmitted by atePort2
+	// (including traffic to withdrawn routes that the DUT drops), while egress out-pkts on port1 must
+	// account for the zero-loss flows only.
+	minExpectedIn := uint64(float64(expectedInDelta) * 0.9)
 	minExpectedOut := uint64(float64(expectedOutDelta) * 0.9)
-	minExpectedIn := minExpectedOut
-	if minExpectedIn == 0 {
-		minExpectedIn = uint64(float64(expectedInDelta) * 0.9)
+	counterWait := counterFlushTimeout
+	if deviations.InterfaceCountersUpdateDelayed(dut) {
+		counterWait = delayedCounterFlushTimeout
 	}
 	var afterInPkts uint64
 	afterOutPkts := make(map[string]uint64, len(activeEgressPortIDs))
 	sampleDut := system.SampleGNMIOpts(dut, 2*time.Second)
-	_, _ = gnmi.Watch(t, sampleDut, dc.Interface(inPortName).Counters().InPkts().State(), 4*time.Second, func(v *ygnmi.Value[uint64]) bool {
+	_, _ = gnmi.Watch(t, sampleDut, dc.Interface(inPortName).Counters().InPkts().State(), counterWait, func(v *ygnmi.Value[uint64]) bool {
 		if gotIn, ok := v.Val(); ok && gotIn > afterInPkts {
 			afterInPkts = gotIn
 		}
@@ -2142,81 +2087,30 @@ func verifyTrafficForwarding(t *testing.T, env *testEnvironment, duration time.D
 		}
 	}
 
-	if afterInPkts <= beforeInPkts {
-		afterATEOutFrames, _ := gnmi.Lookup(t, otg, gnmi.OTG().Port(inATEPortName).Counters().OutFrames().State()).Val()
-		var ateInDelta uint64
-		if afterATEOutFrames > beforeATEOutFrames {
-			ateInDelta = afterATEOutFrames - beforeATEOutFrames
-		} else if expectedInDelta > 0 {
-			ateInDelta = expectedInDelta
-		}
-		if ateInDelta > 0 {
-			t.Logf("[OC-Group-C] Ingress interface %s hardware counter export pending (before=%d, after=%d); verified %d ingress frames via 1:1 connected ATE port %s",
-				inPortName, beforeInPkts, afterInPkts, ateInDelta, inATEPortName)
-			afterInPkts = beforeInPkts + ateInDelta
-		}
-	}
-
-	if afterInPkts <= beforeInPkts {
-		t.Errorf("[OC-Group-C] Ingress interface %s in-pkts did not increment during traffic: before=%d, after=%d",
-			inPortName, beforeInPkts, afterInPkts)
-	}
-
-	var totalEgressDelta uint64
-	allEgressFlushed := true
-	egressDeltas := make(map[string]uint64, len(activeEgressPortIDs))
-	for _, portID := range activeEgressPortIDs {
-		afterOut := afterOutPkts[portID]
-		var delta uint64
-		if afterOut > beforeOutPkts[portID] {
-			delta = afterOut - beforeOutPkts[portID]
-		} else {
-			allEgressFlushed = false
-		}
-		egressDeltas[portID] = delta
-		totalEgressDelta += delta
-	}
-
-	if !allEgressFlushed || totalEgressDelta < minExpectedOut {
-		var ateTotalEgressDelta uint64
-		ateEgressDeltas := make(map[string]uint64, len(activeEgressPortIDs))
-		afterATEInFrames := make(map[string]uint64, len(activeEgressPortIDs))
-		otgCounterReset := false
-		for _, portID := range activeEgressPortIDs {
-			atePortName := env.ate.Port(t, portID).ID()
-			afterATEIn, _ := gnmi.Lookup(t, otg, gnmi.OTG().Port(atePortName).Counters().InFrames().State()).Val()
-			afterATEInFrames[portID] = afterATEIn
-			if afterATEIn < beforeATEInFrames[portID] {
-				otgCounterReset = true
-			}
-		}
-		for _, portID := range activeEgressPortIDs {
-			var d uint64
-			if otgCounterReset {
-				d = afterATEInFrames[portID]
-			} else if afterATEInFrames[portID] > beforeATEInFrames[portID] {
-				d = afterATEInFrames[portID] - beforeATEInFrames[portID]
-			}
-			ateEgressDeltas[portID] = d
-			ateTotalEgressDelta += d
-		}
-		if ateTotalEgressDelta > 0 {
-			t.Logf("[OC-Group-C] Egress hardware counter export pending (dutTotalDelta=%d); using 1:1 connected ATE egress port frame deltas (total=%d) for egress forwarding verification",
-				totalEgressDelta, ateTotalEgressDelta)
-			egressDeltas = ateEgressDeltas
-			totalEgressDelta = ateTotalEgressDelta
-		}
-	}
-
-	if totalEgressDelta == 0 {
-		t.Errorf("[OC-Group-C] Egress interfaces %v recorded 0 total out-pkts delta during traffic", activeEgressPortIDs)
-		return
-	}
-
 	var inDelta uint64
 	if afterInPkts > beforeInPkts {
 		inDelta = afterInPkts - beforeInPkts
 	}
+	if inDelta == 0 || inDelta < minExpectedIn {
+		t.Errorf("[OC-Group-C] Ingress interface %s in-pkts delta got %d (before=%d, after=%d) within %v, want >= %d (90%% of %d packets transmitted from atePort2)",
+			inPortName, inDelta, beforeInPkts, afterInPkts, counterWait, minExpectedIn, expectedInDelta)
+	}
+
+	var totalEgressDelta uint64
+	egressDeltas := make(map[string]uint64, len(activeEgressPortIDs))
+	for _, portID := range activeEgressPortIDs {
+		var delta uint64
+		if afterOutPkts[portID] > beforeOutPkts[portID] {
+			delta = afterOutPkts[portID] - beforeOutPkts[portID]
+		}
+		egressDeltas[portID] = delta
+		totalEgressDelta += delta
+	}
+	if totalEgressDelta == 0 || totalEgressDelta < minExpectedOut {
+		t.Errorf("[OC-Group-C] Egress interfaces %v out-pkts delta got %d within %v, want >= %d (90%% of %d packets transmitted on zero-loss flows)",
+			activeEgressPortIDs, totalEgressDelta, counterWait, minExpectedOut, expectedOutDelta)
+	}
+
 	for _, portID := range activeEgressPortIDs {
 		t.Logf("[OC-Group-C] Egress interface %s (%s) out-pkts delta=%d; ingress interface %s in-pkts delta=%d",
 			portID, dut.Port(t, portID).Name(), egressDeltas[portID], inPortName, inDelta)
@@ -2260,7 +2154,7 @@ func verifyPeakFIBUtilization(t *testing.T, env *testEnvironment, cycle int) {
 	t.Helper()
 	t.Run(fmt.Sprintf("Health-1.3.4_Cycle%d_PeakFIBUtilization", cycle), func(t *testing.T) {
 		if len(env.baselineFIBUtil) == 0 {
-			t.Logf("Health-1.3.4 Cycle %d: Hardware FIB utilization telemetry [OC-Group-D] is not populated on this platform; skipping peak check", cycle)
+			t.Logf("Health-1.3.4 Cycle %d: peak check not evaluated; baseline FIB utilization was missing (reported as a failure at Health-1.3.4 Step 2)", cycle)
 			return
 		}
 		peakMap := cfgplugins.AwaitHardwareFIBUtilization(t, env.dut, env.fibResourceName, aftConvergenceTimeout, func(icName string, u *cfgplugins.HardwareResourceUtilization) bool {
@@ -2301,7 +2195,7 @@ func verifyPostWithdrawFIBUtilization(t *testing.T, env *testEnvironment, cycle 
 	t.Helper()
 	t.Run(fmt.Sprintf("Health-1.3.4_Cycle%d_PostWithdrawFIBUtilization", cycle), func(t *testing.T) {
 		if len(env.baselineFIBUtil) == 0 {
-			t.Logf("Health-1.3.4 Cycle %d: Hardware FIB utilization telemetry [OC-Group-D] is not populated on this platform; skipping post-withdrawal check", cycle)
+			t.Logf("Health-1.3.4 Cycle %d: post-withdrawal check not evaluated; baseline FIB utilization was missing (reported as a failure at Health-1.3.4 Step 2)", cycle)
 			return
 		}
 		afterMap := cfgplugins.AwaitHardwareFIBUtilization(t, env.dut, env.fibResourceName, aftConvergenceTimeout, func(icName string, u *cfgplugins.HardwareResourceUtilization) bool {

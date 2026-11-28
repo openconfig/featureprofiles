@@ -28,7 +28,6 @@ package cfgplugins
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"strings"
 	"sync"
@@ -87,16 +86,6 @@ type HardwareResourceUtilization struct {
 	UsedThresholdUpper         uint8
 	UsedThresholdUpperClear    uint8
 	UsedThresholdUpperExceeded bool
-}
-
-// BGPNeighborPrefixLimitCfg holds parameters for configuring per-AFI-SAFI BGP prefix limits
-// and session restart timers under [OC-Group-E].
-type BGPNeighborPrefixLimitCfg struct {
-	NeighborIP          string
-	IsIPv4              bool
-	MaxPrefixes         uint32
-	WarningThresholdPct uint8
-	RestartTime         uint16
 }
 
 // CreateGNMIServer creates a gNMI server on the DUT on a given network-instance.
@@ -436,10 +425,16 @@ func QueryHardwareFIBUtilization(t *testing.T, dut *ondatra.DUTDevice, resourceN
 		for ic, resList := range byIC {
 			var matched *oc.Component_IntegratedCircuit_Utilization_Resource
 			var totalUsed, totalFree, totalMax uint64
+			// freeFromState records whether the DUT reported state/free (for every bank summed into
+			// totalFree), in which case it is used as is.
+			freeFromState := len(resList) > 0
 			for _, r := range resList {
 				totalUsed += r.GetUsed()
 				totalFree += r.GetFree()
 				totalMax += r.GetMaxLimit()
+				if r.Free == nil {
+					freeFromState = false
+				}
 				if r.GetName() == lookupName || r.GetName() == resourceName {
 					matched = r
 				}
@@ -467,8 +462,10 @@ func QueryHardwareFIBUtilization(t *testing.T, dut *ondatra.DUTDevice, resourceN
 					UsedThresholdUpperClear:    matched.GetUsedThresholdUpperClear(),
 					UsedThresholdUpperExceeded: matched.GetUsedThresholdUpperExceeded(),
 				}
+				freeFromState = matched.Free != nil
 			}
-			if u.MaxLimit >= u.Used && u.MaxLimit > 0 {
+			// Derive free from max-limit and used only when the DUT does not report state/free.
+			if !freeFromState && u.MaxLimit >= u.Used && u.MaxLimit > 0 {
 				u.Free = u.MaxLimit - u.Used
 			}
 			if u.Used > 0 || u.Free > 0 || u.MaxLimit > 0 {
@@ -514,12 +511,17 @@ func QueryHardwareFIBUtilization(t *testing.T, dut *ondatra.DUTDevice, resourceN
 			}
 		}
 
+		// freeFromState records whether the DUT reported state/free for the bank that used and
+		// max-limit come from, in which case it is used as is.
+		freeFromState := ok && resVal != nil && resVal.Free != nil
+
 		if len(ftOpts) > 0 {
 			ftRes, ftComp := ftCompatibleResourceAndComponent(lookupName, ic)
 			ftPath := gnmi.OC().Component(ftComp).IntegratedCircuit().Utilization().Resource(ftRes)
 			optDut := dut.GNMIOpts().WithYGNMIOpts(ftOpts...)
 			if v, ok := gnmi.Lookup(t, optDut, ftPath.Used().State()).Val(); ok {
 				u.Used = v
+				freeFromState = false
 			}
 			if v, ok := gnmi.Lookup(t, optDut, ftPath.UsedThresholdUpperClear().State()).Val(); ok {
 				u.UsedThresholdUpperClear = v
@@ -529,6 +531,7 @@ func QueryHardwareFIBUtilization(t *testing.T, dut *ondatra.DUTDevice, resourceN
 			}
 			if v, ok := gnmi.Lookup(t, optDut, ftPath.MaxLimit().State()).Val(); ok {
 				u.MaxLimit = v
+				freeFromState = false
 			}
 			if v, ok := gnmi.Lookup(t, optDut, ftPath.Name().State()).Val(); ok && v != "" {
 				u.Name = strings.ReplaceAll(v, "-", "_")
@@ -552,13 +555,15 @@ func QueryHardwareFIBUtilization(t *testing.T, dut *ondatra.DUTDevice, resourceN
 			if totalFTUsed > u.Used && totalFTMax > 0 {
 				u.Used = totalFTUsed
 				u.MaxLimit = totalFTMax
+				freeFromState = false
 			}
 		}
 
 		if (!ok || resVal == nil) && u.Used == 0 && u.Free == 0 && u.MaxLimit == 0 {
 			continue
 		}
-		if u.MaxLimit >= u.Used && u.MaxLimit > 0 {
+		// Functional translator banks do not report free; derive it only when state/free is not populated.
+		if !freeFromState && u.MaxLimit >= u.Used && u.MaxLimit > 0 {
 			u.Free = u.MaxLimit - u.Used
 		}
 		results[ic] = u
@@ -775,6 +780,10 @@ func buildICUtilization(resourceName, lookupName string, nativeRes map[string]*o
 		}
 	}
 
+	// freeFromState records whether the DUT reported state/free for the bank that used and
+	// max-limit come from, in which case it is used as is.
+	freeFromState := r != nil && r.Free != nil
+
 	if len(banks) > 0 {
 		var totalUsed, totalMax uint64
 		for _, b := range banks {
@@ -784,6 +793,7 @@ func buildICUtilization(resourceName, lookupName string, nativeRes map[string]*o
 		if b, ok := banks[ftRes]; ok {
 			if b.usedPresent {
 				u.Used = b.used
+				freeFromState = false
 			}
 			if b.clearPresent {
 				u.UsedThresholdUpperClear = uint8(b.upperClear)
@@ -793,6 +803,7 @@ func buildICUtilization(resourceName, lookupName string, nativeRes map[string]*o
 			}
 			if b.maxPresent {
 				u.MaxLimit = b.maxLimit
+				freeFromState = false
 			}
 			u.Name = strings.ReplaceAll(ftRes, "-", "_")
 		}
@@ -801,13 +812,15 @@ func buildICUtilization(resourceName, lookupName string, nativeRes map[string]*o
 		if totalUsed > u.Used && totalMax > 0 {
 			u.Used = totalUsed
 			u.MaxLimit = totalMax
+			freeFromState = false
 		}
 	}
 
 	if r == nil && u.Used == 0 && u.Free == 0 && u.MaxLimit == 0 {
 		return nil
 	}
-	if u.MaxLimit >= u.Used && u.MaxLimit > 0 {
+	// Functional translator banks do not report free; derive it only when state/free is not populated.
+	if !freeFromState && u.MaxLimit >= u.Used && u.MaxLimit > 0 {
 		u.Free = u.MaxLimit - u.Used
 	}
 	return u
@@ -882,188 +895,4 @@ func AwaitHardwareFIBUtilization(
 		lastMap = QueryHardwareFIBUtilization(t, dut, resourceName)
 	}
 	return lastMap
-}
-
-func setBGPNeighborRestartTime(t *testing.T, dut *ondatra.DUTDevice, dni, neighborIP string, restartTime uint16) {
-	t.Helper()
-	path := &gpb.Path{
-		Elem: []*gpb.PathElem{
-			{Name: "network-instances"},
-			{Name: "network-instance", Key: map[string]string{"name": dni}},
-			{Name: "protocols"},
-			{Name: "protocol", Key: map[string]string{"identifier": "BGP", "name": "BGP"}},
-			{Name: "bgp"},
-			{Name: "neighbors"},
-			{Name: "neighbor", Key: map[string]string{"neighbor-address": neighborIP}},
-			{Name: "timers"},
-			{Name: "config"},
-			{Name: "restart-time"},
-		},
-	}
-	candidates := []string{
-		fmt.Sprintf("%d", restartTime),
-		fmt.Sprintf("%q", fmt.Sprintf("%.1f", float64(restartTime))),
-	}
-	var lastErr error
-	for _, payload := range candidates {
-		req := &gpb.SetRequest{
-			Replace: []*gpb.Update{
-				{
-					Path: path,
-					Val:  &gpb.TypedValue{Value: &gpb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(payload)}},
-				},
-			},
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_, err := dut.RawAPIs().GNMI(t).Set(ctx, req)
-		cancel()
-		if err == nil {
-			return
-		}
-		lastErr = err
-	}
-	t.Logf("Note: timers/config/restart-time=%d on neighbor %s not accepted by platform (%v); proceeding with prefix-limit enforcement", restartTime, neighborIP, lastErr)
-}
-
-func deleteBGPNeighborRestartTime(t *testing.T, dut *ondatra.DUTDevice, dni, neighborIP string) {
-	t.Helper()
-	path := &gpb.Path{
-		Elem: []*gpb.PathElem{
-			{Name: "network-instances"},
-			{Name: "network-instance", Key: map[string]string{"name": dni}},
-			{Name: "protocols"},
-			{Name: "protocol", Key: map[string]string{"identifier": "BGP", "name": "BGP"}},
-			{Name: "bgp"},
-			{Name: "neighbors"},
-			{Name: "neighbor", Key: map[string]string{"neighbor-address": neighborIP}},
-			{Name: "timers"},
-			{Name: "config"},
-			{Name: "restart-time"},
-		},
-	}
-	req := &gpb.SetRequest{
-		Delete: []*gpb.Path{path},
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if _, err := dut.RawAPIs().GNMI(t).Set(ctx, req); err != nil {
-		t.Logf("Note: deleting timers/config/restart-time on neighbor %s returned non-fatal error: %v", neighborIP, err)
-	}
-}
-
-// ConfigureBGPNeighborPrefixLimit adds [OC-Group-E] BGP prefix-limit and restart-time configuration
-// for a neighbor to the provided gnmi.SetBatch, handling BGPExplicitPrefixLimitReceived deviation,
-// and returns sb. timers/config/restart-time is set separately with a non-fatal per-encoding
-// fallback because platforms differ in the accepted encoding.
-func ConfigureBGPNeighborPrefixLimit(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, cfg BGPNeighborPrefixLimitCfg) *gnmi.SetBatch {
-	t.Helper()
-	dni := deviations.DefaultNetworkInstance(dut)
-	nbrPath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(cfg.NeighborIP)
-
-	if cfg.RestartTime > 0 {
-		setBGPNeighborRestartTime(t, dut, dni, cfg.NeighborIP, cfg.RestartTime)
-	}
-
-	// max-prefixes and warning-threshold-pct are sent together as one update of the prefix-limit
-	// config container. Some platforms (e.g. Cisco IOS XR, where both map to a single
-	// maximum-prefix setting) reject a per-leaf replace of warning-threshold-pct with
-	// "missing-element prefix-limit".
-	maxPrefixes, warningPct := ygot.Uint32(cfg.MaxPrefixes), ygot.Uint8(cfg.WarningThresholdPct)
-	if cfg.IsIPv4 {
-		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast()
-		if deviations.BGPExplicitPrefixLimitReceived(dut) {
-			gnmi.BatchUpdate(sb, afPath.PrefixLimitReceived().Config(), &oc.NetworkInstance_Protocol_Bgp_Neighbor_AfiSafi_Ipv4Unicast_PrefixLimitReceived{
-				MaxPrefixes:         maxPrefixes,
-				WarningThresholdPct: warningPct,
-			})
-		} else {
-			gnmi.BatchUpdate(sb, afPath.PrefixLimit().Config(), &oc.NetworkInstance_Protocol_Bgp_Neighbor_AfiSafi_Ipv4Unicast_PrefixLimit{
-				MaxPrefixes:         maxPrefixes,
-				WarningThresholdPct: warningPct,
-			})
-		}
-	} else {
-		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast()
-		if deviations.BGPExplicitPrefixLimitReceived(dut) {
-			gnmi.BatchUpdate(sb, afPath.PrefixLimitReceived().Config(), &oc.NetworkInstance_Protocol_Bgp_Neighbor_AfiSafi_Ipv6Unicast_PrefixLimitReceived{
-				MaxPrefixes:         maxPrefixes,
-				WarningThresholdPct: warningPct,
-			})
-		} else {
-			gnmi.BatchUpdate(sb, afPath.PrefixLimit().Config(), &oc.NetworkInstance_Protocol_Bgp_Neighbor_AfiSafi_Ipv6Unicast_PrefixLimit{
-				MaxPrefixes:         maxPrefixes,
-				WarningThresholdPct: warningPct,
-			})
-		}
-	}
-	return sb
-}
-
-// DeleteBGPNeighborPrefixLimit removes [OC-Group-E] BGP prefix-limit and restart-time configuration
-// for a neighbor, appending the prefix-limit deletes to sb, and returns sb.
-func DeleteBGPNeighborPrefixLimit(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, neighborIP string, isIPv4 bool) *gnmi.SetBatch {
-	t.Helper()
-	dni := deviations.DefaultNetworkInstance(dut)
-	nbrPath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(neighborIP)
-	deleteBGPNeighborRestartTime(t, dut, dni, neighborIP)
-
-	if isIPv4 {
-		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast()
-		if deviations.BGPExplicitPrefixLimitReceived(dut) {
-			gnmi.BatchDelete(sb, afPath.PrefixLimitReceived().Config())
-		} else {
-			gnmi.BatchDelete(sb, afPath.PrefixLimit().Config())
-		}
-	} else {
-		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast()
-		if deviations.BGPExplicitPrefixLimitReceived(dut) {
-			gnmi.BatchDelete(sb, afPath.PrefixLimitReceived().Config())
-		} else {
-			gnmi.BatchDelete(sb, afPath.PrefixLimit().Config())
-		}
-	}
-	return sb
-}
-
-// AwaitBGPPrefixLimitExceeded uses gnmi.Watch on [OC-Group-E] prefix-limit-exceeded state leaf
-// (or prefix-limit-received when BGPExplicitPrefixLimitReceived is enabled) to await wantExceeded.
-func AwaitBGPPrefixLimitExceeded(t *testing.T, dut *ondatra.DUTDevice, neighborIP string, isIPv4 bool, wantExceeded bool, timeout time.Duration) bool {
-	t.Helper()
-	dni := deviations.DefaultNetworkInstance(dut)
-	nbrPath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(neighborIP)
-
-	watchTimeout := timeout
-	if watchTimeout > 20*time.Second {
-		watchTimeout = 20 * time.Second
-	}
-	pred := func(v *ygnmi.Value[bool]) bool {
-		got, present := v.Val()
-		return present && got == wantExceeded
-	}
-
-	var leafQuery ygnmi.SingletonQuery[bool]
-	if isIPv4 {
-		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast()
-		if deviations.BGPExplicitPrefixLimitReceived(dut) {
-			leafQuery = afPath.PrefixLimitReceived().PrefixLimitExceeded().State()
-		} else {
-			leafQuery = afPath.PrefixLimit().PrefixLimitExceeded().State()
-		}
-	} else {
-		afPath := nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast()
-		if deviations.BGPExplicitPrefixLimitReceived(dut) {
-			leafQuery = afPath.PrefixLimitReceived().PrefixLimitExceeded().State()
-		} else {
-			leafQuery = afPath.PrefixLimit().PrefixLimitExceeded().State()
-		}
-	}
-
-	lastVal, ok := gnmi.Watch(t, dut, leafQuery, watchTimeout, pred).Await(t)
-	if ok {
-		return true
-	}
-	if lastVal == nil || !lastVal.IsPresent() {
-		t.Logf("Neighbor %s prefix-limit-exceeded state leaf was not populated within %v", neighborIP, watchTimeout)
-	}
-	return false
 }
