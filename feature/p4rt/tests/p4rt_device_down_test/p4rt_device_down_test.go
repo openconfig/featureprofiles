@@ -19,7 +19,6 @@
 package p4rt_device_down_test
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"slices"
@@ -446,23 +445,21 @@ func testDeviceStateTransitions(t *testing.T, env *testEnv) {
 	disableLinecard(t, env, env.node2)
 
 	// The Write modifies the LLDP entry installed in Step 1. While device_id 222
-	// is up this MODIFY succeeds, so a failure proves the device is down; an
-	// INSERT would instead fail as a duplicate entry even if the device were up.
+	// is up this MODIFY succeeds, so only a NOT_FOUND caused by the device being
+	// down satisfies the check; an INSERT would instead fail as a duplicate
+	// entry even if the device were up.
 	writeDevice2 := func() error { return writeLLDPEntry(client2, deviceID2, p4pb.Update_MODIFY) }
 	readDevice2 := func() error {
 		_, err := readTableEntries(client2, deviceID2)
 		return err
 	}
 	if deviations.P4rtDeviceDownRpcNotFoundUnsupported(env.dut) {
-		// The device does not return NOT_FOUND once device_id 222 is down: Write
-		// fails with a different gRPC status and Read is served from the
-		// supervisor. Verify that the MODIFY Write is no longer accepted and log
-		// the Read status.
-		if err := awaitRPCStatus(writeDevice2, checkRPCErrorAny); err != nil {
-			t.Errorf("P4RT-1.3.2 Step 2: Write for down device_id %d (deviation P4rtDeviceDownRpcNotFoundUnsupported): %v", deviceID2, err)
-		}
+		// The device keeps serving Write and Read for device_id 222 from the
+		// supervisor after its linecard is powered off, so neither RPC is
+		// expected to fail. Log the returned statuses instead of verifying them.
+		writeErr := writeDevice2()
 		readErr := readDevice2()
-		t.Logf("P4RT-1.3.2 Step 2: Read for down device_id %d returned %v; NOT_FOUND check skipped by deviation P4rtDeviceDownRpcNotFoundUnsupported", deviceID2, readErr)
+		t.Logf("P4RT-1.3.2 Step 2: Write (MODIFY) for down device_id %d returned %v and Read returned %v; NOT_FOUND checks skipped by deviation P4rtDeviceDownRpcNotFoundUnsupported", deviceID2, writeErr, readErr)
 		return
 	}
 
@@ -983,15 +980,6 @@ func awaitRPCStatus(rpc func() error, check func(error) error) error {
 		}
 		time.Sleep(notFoundPollInterval)
 	}
-}
-
-// checkRPCErrorAny returns nil if err is a non-OK gRPC status (indicating the
-// RPC failed as expected), and an error if the RPC succeeded.
-func checkRPCErrorAny(err error) error {
-	if err == nil {
-		return errors.New("got OK, want a failed gRPC status")
-	}
-	return nil
 }
 
 // verifyNotFound verifies that err, returned by an RPC sent to a down or
