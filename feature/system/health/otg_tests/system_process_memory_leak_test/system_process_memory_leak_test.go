@@ -1959,6 +1959,11 @@ func verifyTrafficForwarding(t *testing.T, env *testEnvironment, duration time.D
 	for _, portID := range activeEgressPortIDs {
 		pName := dut.Port(t, portID).Name()
 		beforeOutPkts[portID] = beforeOutMap[pName]
+		// Also read the out-pkts leaf in SAMPLE mode, like the ingress in-pkts check below, in case
+		// the counter snapshot returned an older value.
+		if v := sampleCounter(t, dut, dc.Interface(pName).Counters().OutPkts().State()); v > beforeOutPkts[portID] {
+			beforeOutPkts[portID] = v
+		}
 	}
 
 	beforeFlowOutPkts := make(map[string]uint64, len(targetFlows))
@@ -2134,6 +2139,22 @@ func verifyTrafficForwarding(t *testing.T, env *testEnvironment, duration time.D
 		}
 	}
 
+	// If the counter snapshot has not reflected the egress traffic yet, watch the out-pkts leaf
+	// directly in SAMPLE mode, as is done for ingress in-pkts above.
+	for _, portID := range activeEgressPortIDs {
+		base := beforeOutPkts[portID]
+		if afterOutPkts[portID] > base && afterOutPkts[portID]-base >= minExpectedOut {
+			continue
+		}
+		pName := dut.Port(t, portID).Name()
+		_, _ = gnmi.Watch(t, sampleDut, dc.Interface(pName).Counters().OutPkts().State(), counterWait, func(v *ygnmi.Value[uint64]) bool {
+			if got, ok := v.Val(); ok && got > afterOutPkts[portID] {
+				afterOutPkts[portID] = got
+			}
+			return afterOutPkts[portID] > base && afterOutPkts[portID]-base >= minExpectedOut
+		}).Await(t)
+	}
+
 	var inDelta uint64
 	if afterInPkts > beforeInPkts {
 		inDelta = afterInPkts - beforeInPkts
@@ -2288,4 +2309,19 @@ func fibAllowedDelta(baselineUsed uint64) uint64 {
 		return onePct
 	}
 	return fibEntryToleranceFloor
+}
+
+// sampleCounter returns the first value of the counter leaf q received on a SAMPLE subscription
+// within 10 seconds, or 0 if none is received.
+func sampleCounter(t *testing.T, dut *ondatra.DUTDevice, q ygnmi.SingletonQuery[uint64]) uint64 {
+	t.Helper()
+	var got uint64
+	_, _ = gnmi.Watch(t, system.SampleGNMIOpts(dut, 2*time.Second), q, 10*time.Second, func(v *ygnmi.Value[uint64]) bool {
+		val, ok := v.Val()
+		if ok {
+			got = val
+		}
+		return ok
+	}).Await(t)
+	return got
 }

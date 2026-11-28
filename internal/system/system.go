@@ -120,11 +120,19 @@ func isTransientHelperProcess(name string) bool {
 		return true
 	}
 	switch name {
-	case "", "exec", "bash", "sh", "csh", "ksh", "zsh", "login", "Cli", "cli", "mgd", "sudo", "su", "sleep", "cron", "crond", "anacron", "run-parts", "logrotate", "more", "less", "grep", "awk", "sed", "find", "flock", "ps", "top":
+	case "", "exec", "bash", "sh", "csh", "ksh", "zsh", "login", "Cli", "cli", "mgd", "sudo", "su", "sleep", "cron", "crond", "anacron", "run-parts", "logrotate", "(sd-pam)", "more", "less", "grep", "awk", "sed", "find", "flock", "ps", "top":
 		return true
 	default:
 		return false
 	}
+}
+
+// isTransientProcess returns true for processes that are not persistent system daemons: transient
+// helpers (see isTransientHelperProcess) and per-login systemd user instances ("systemd" with a pid
+// other than 1), which start and exit with user sessions.
+func isTransientProcess(proc *oc.System_Process) bool {
+	name := proc.GetName()
+	return isTransientHelperProcess(name) || (name == "systemd" && proc.GetPid() != 1)
 }
 
 // CollectUserSpaceProcesses queries /system/processes/process/state in a single wildcard
@@ -135,7 +143,7 @@ func CollectUserSpaceProcesses(t testing.TB, dut *ondatra.DUTDevice) map[uint64]
 	procs := getAllProcessesWithRetry(t, dut)
 	samples := make(map[uint64]ProcessSample, len(procs))
 	for _, proc := range procs {
-		if proc == nil || proc.GetMemoryUsage() == 0 || isTransientHelperProcess(proc.GetName()) {
+		if proc == nil || proc.GetMemoryUsage() == 0 || isTransientProcess(proc) {
 			continue
 		}
 		pid := proc.GetPid()
@@ -218,7 +226,7 @@ func NewProcessSampleStream(t testing.TB, dut *ondatra.DUTDevice, interval time.
 
 // record stores a user-space process sample received from a SAMPLE update.
 func (s *ProcessSampleStream) record(proc *oc.System_Process) {
-	if proc == nil || proc.GetMemoryUsage() == 0 || isTransientHelperProcess(proc.GetName()) {
+	if proc == nil || proc.GetMemoryUsage() == 0 || isTransientProcess(proc) {
 		return
 	}
 	s.mu.Lock()
