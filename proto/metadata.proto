@@ -1393,7 +1393,9 @@ message Metadata {
     bool vlan_subinterface_oc_unsupported = 440;
 
     // Device has max route count based on specific platform
-    // Juniper : For devices which has different max route count based on platform, this deviation can be used to set the max route count for the device. This will be used in scale test cases to set the max route count for the device.
+    // Juniper : For devices which has different max route count based on platform,
+    // this deviation can be used to set the max route count for the device. This
+    // will be used in scale test cases to set the max route count for the device.
     uint32 max_out_fib_route_count = 441;
 
     // https://partnerissuetracker.corp.google.com/issues/536260803
@@ -1411,6 +1413,7 @@ message Metadata {
     // Devices that do not support afts global filter policy
     // Arista: https://partnerissuetracker.corp.google.com/issues/514565554
     bool afts_global_filter_policy_oc_unsupported = 446;
+
     // Device accepts the OpenConfig BGP dynamic-neighbor-prefix
     // path via gNMI but silently ignores it — the corresponding "bgp listen range" is never programmed. 
     // Arista: https://partnerissuetracker.corp.google.com/u/2/issues/534817001
@@ -1434,7 +1437,7 @@ message Metadata {
 
     // No P4RT AAA role based Authorization support
     bool p4rt_aaa_role_based_authz_unsupported = 452;
-    
+
     // Extra minutes the device needs beyond the 5-minute base timeout for
     // switchover-related waits (post-switchover verification, switchover-ready
     // polling, and SwitchControlProcessor retry). Supervisors may restart
@@ -1479,37 +1482,41 @@ message Metadata {
     // Arista: https://partnerissuetracker.corp.google.com/issues/562517133
     bool sflow_egress_sampling_rate_unsupported = 460;
 
+    // Device does not support configuring route-reflector-client
+    // Juniper: b/534122367
+    bool route_reflector_client_unsupported = 461;
+    
     // Device does not populate /interfaces/interface/state/counters/last-clear
     // after the interface counters are cleared.
     // Arista: https://partnerissuetracker.corp.google.com/issues/570578230
     // Juniper: https://partnerissuetracker.corp.google.com/issues/570575610
-    bool interface_last_clear_unsupported = 461;
+    bool interface_last_clear_unsupported = 462;
 
     // Device does not update subinterface 0 IPv4/IPv6 packet counters during
     // transit traffic.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/570573973
-    bool default_subinterface_ip_counters_unsupported = 462;
+    bool default_subinterface_ip_counters_unsupported = 463;
 
     // Device does not support
     // /lacp/interfaces/interface/members/member/state/counters/lacp-tx-errors.
     // Cisco: https://partnerissuetracker.corp.google.com/issues/570398368
-    bool lacp_tx_errors_unsupported = 463;
+    bool lacp_tx_errors_unsupported = 464;
 
     // Device wipes out LACP interface configuration (such as system-id-mac) when
     // /interfaces/interface[name=<aggID>]/config is replaced, requiring LACP
     // configuration to be re-applied after the aggregate interface is replaced.
     // Cisco: https://partnerissuetracker.corp.google.com/issues/570892225
-    bool lacp_config_after_aggregate_replace = 464;
+    bool lacp_config_after_aggregate_replace = 465;
 
     // Device requires vendor-specific configuration before the test configuration.
-    bool vendor_pre_config_required = 465;
+    bool vendor_pre_config_required = 466;
 
     // Devices that do not report
     // /network-instances/network-instance/afts/next-hops/next-hop/state/origin-protocol
     // in AFT telemetry.
     // Nokia: https://partnerissuetracker.corp.google.com/issues/573621518
     // Arista: https://partnerissuetracker.corp.google.com/issues/573618644
-    bool aft_next_hop_origin_protocol_unsupported = 466;
+    bool aft_next_hop_origin_protocol_unsupported = 467;
 
     // Devices that do not report
     // /network-instances/network-instance/afts/next-hops/next-hop/state/encapsulate-header
@@ -1517,66 +1524,66 @@ message Metadata {
     // Nokia: https://partnerissuetracker.corp.google.com/issues/573623715
     // Juniper: https://partnerissuetracker.corp.google.com/issues/573625327
     // Arista: https://partnerissuetracker.corp.google.com/issues/573618570
-    bool aft_next_hop_encapsulate_header_unsupported = 467;
+    bool aft_next_hop_encapsulate_header_unsupported = 468;
 
     // Devices that do not report
     // /network-instances/network-instance/afts/next-hop-groups/next-hop-group/state/backup-next-hop-group
     // in AFT telemetry.
     // Arista: https://partnerissuetracker.corp.google.com/issues/573620862
-    bool aft_next_hop_group_backup_nhg_unsupported = 468;
+    bool aft_next_hop_group_backup_nhg_unsupported = 469;
 
     // Expected name of the Routed VLAN interface for SVIs (if not standard
     // "Vlan<id>").
     // Juniper: https://partnerissuetracker.corp.google.com/issues/573046775
-    string routed_vlan_interface_name = 469;
+    string routed_vlan_interface_name = 470;
 
     // Device does not support switched-vlan configuration in ethernet.
     // NOKIA: https://partnerissuetracker.corp.google.com/issues/572757293
     // CISCO: https://partnerissuetracker.corp.google.com/issues/571920136
-    bool switched_vlan_unsupported = 470;
+    bool switched_vlan_unsupported = 471;
 
     // Functional translator for CFM state telemetry (e.g. present-rdi).
     // Arista: https://partnerissuetracker.corp.google.com/issues/574322407
-    string cfm_state_ft = 471;
+    string cfm_state_ft = 472;
 
     // Functional translator for CFM performance measurement telemetry.
     // Arista: https://partnerissuetracker.corp.google.com/issues/574326691
-    string cfm_pm_ft = 472;
+    string cfm_pm_ft = 473;
 
     // qos_queue_index_required specifies if device requires queue-index.
-    bool qos_queue_index_required = 473;
+    bool qos_queue_index_required = 474;
 
     // qos_max_burst_size_required specifies if device requires
     // maximum-burst-size.
-    bool qos_max_burst_size_required = 474;
+    bool qos_max_burst_size_required = 475;
 
     // qos_red_unsupported specifies if device does not support RED under
     // queue-management-profiles.
-    bool qos_red_unsupported = 475;
+    bool qos_red_unsupported = 476;
 
     // Devices that don't pre-check invalid interface numbers when configured
     // Cisco: https://partnerissuetracker.corp.google.com/issues/570523357
-    bool invalid_interface_number_allowed = 476;
+    bool invalid_interface_number_allowed = 477;
 
     // Device does not support configuring BGP send-community-type under
     // /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/config/send-community-type
     // and requires configuring it under peer-group/config/send-community-type instead.
     // Arista: https://partnerissuetracker.corp.google.com/issues/567652475
-    bool bgp_afi_safi_send_community_type_unsupported = 477;
+    bool bgp_afi_safi_send_community_type_unsupported = 478;
 
     // Device does not support configuring IS-IS interface authentication under
     // /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/authentication
     // and requires /isis/interfaces/interface/levels/level/hello-authentication instead.
     // Arista: https://partnerissuetracker.corp.google.com/issues/567813121
-    bool isis_interface_authentication_container_unsupported = 478;
+    bool isis_interface_authentication_container_unsupported = 479;
 
     // deviation to skip authz verification of gnoi ping rpc
     // Arista: https://partnerissuetracker.corp.google.com/issues/219953165
-    bool skip_gnoi_ping_rpc_authz_verification = 479;
+    bool skip_gnoi_ping_rpc_authz_verification = 480;
 
     // Device does not support IS-IS interface level packet-counters/lsp/state/retransmit leaf.
     // Nokia: https://partnerissuetracker.corp.google.com/issues/570885559
-    bool isis_lsp_retransmit_counter_unsupported = 480;
+    bool isis_lsp_retransmit_counter_unsupported = 481;
 
     // Devices that do not validate that max-threshold is strictly greater than
     // min-threshold, so a min > max configuration is accepted instead of
@@ -1584,47 +1591,47 @@ message Metadata {
     // Arista: https://partnerissuetracker.corp.google.com/issues/573059610
     // Nokia: https://partnerissuetracker.corp.google.com/issues/573067365
     // Cisco: https://partnerissuetracker.corp.google.com/issues/573074330
-    bool ecn_min_greater_max_threshold_unsupported = 481;
+    bool ecn_min_greater_max_threshold_unsupported = 482;
 
     // Maximum number of decap entries supported by the device.
-    uint32 max_supported_decap_entries = 482;
+    uint32 max_supported_decap_entries = 483;
 
     // Device does not support /interfaces/interface/ethernet/state/negotiated-port-speed telemetry path.
     // Nokia: https://partnerissuetracker.corp.google.com/issues/572214470
-    bool negotiated_port_speed_unsupported = 483;
+    bool negotiated_port_speed_unsupported = 484;
 
     // Device does not support /interfaces/interface/subinterfaces/subinterface/state/ifindex telemetry path.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/572208368
-    bool subinterface_ifindex_unsupported = 484;
+    bool subinterface_ifindex_unsupported = 485;
 
     // Device requires all remote syslog servers to use the same facility and
     // severity selector when configured via OpenConfig.
     // Arista: https://partnerissuetracker.corp.google.com/issues/574820175
-    bool syslog_uniform_selector_required = 485;
+    bool syslog_uniform_selector_required = 486;
 
     // Device omits /system/logging/remote-servers/remote-server/state/network-instance
     // when the remote syslog server is configured in the default network instance.
     // Arista: https://partnerissuetracker.corp.google.com/issues/574820175
     // Juniper: https://partnerissuetracker.corp.google.com/issues/574811352
-    bool syslog_default_ni_state_unsupported = 486;
+    bool syslog_default_ni_state_unsupported = 487;
 
     // Device does not support configuring DEBUG severity for remote syslog
     // selectors via OpenConfig.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/574811352
-    bool syslog_debug_severity_unsupported = 487;
+    bool syslog_debug_severity_unsupported = 488;
 
     // Device does not support /system/mount-points/mount-point/state/storage-component
     // telemetry (including via the system_mount_point_state_ft functional translator).
     // Cisco: https://partnerissuetracker.corp.google.com/issues/429234456
-    bool mount_point_storage_component_unsupported = 488;
+    bool mount_point_storage_component_unsupported = 489;
 
     // Device requires explicit GR helper stale-route policy configuration
     // for hold-timer-expiry to trigger GR helper mode (RFC 8538 Section 4).
     // https://issuetracker.google.com/581463773
-    bool bgp_gr_helper_hold_timer_expiry_requires_stale_policy = 489;
+    bool bgp_gr_helper_hold_timer_expiry_requires_stale_policy = 490;
 
     // https://partnerissuetracker.corp.google.com/issues/529388485
-    bool decap_nh_without_nexthop_ni_unsupported = 490;
+    bool decap_nh_without_nexthop_ni_unsupported = 491;
 
     // Device rejects setting
     // /components/component/controller-card/config/power-admin-state to
@@ -1637,7 +1644,7 @@ message Metadata {
     // power down the former PRIMARY.
     // Arista: https://issuetracker.google.com/issues/582304398
     // Cisco: https://issuetracker.google.com/issues/372605838
-    bool controller_card_primary_power_disable_unsupported = 491;
+    bool controller_card_primary_power_disable_unsupported = 492;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
