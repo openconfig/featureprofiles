@@ -477,16 +477,21 @@ func testDeviceStateTransitions(t *testing.T, env *testEnv) {
 }
 
 // verifyPacketOutToDownDevice implements P4RT-1.3.1 Step 5. A new StreamChannel
-// is opened for device_id 222 (the Step 2 stream was already terminated by the
-// server), a MasterArbitrationUpdate followed by a PacketOut whose egress_port is
-// DUT port-2 (on the disabled Linecard 2) is sent, and the test verifies the server
-// either returns an error or drops the packet (no frame received on ATE port-2).
+// is opened for device_id 222, a MasterArbitrationUpdate followed by a PacketOut
+// whose egress_port is DUT port-2 (on the disabled Linecard 2) is sent, and the
+// test verifies the server either returns an error or drops the packet (no frame
+// received on ATE port-2).
 func verifyPacketOutToDownDevice(t *testing.T, env *testEnv, client *p4rt_client.P4RTClient) {
 	t.Helper()
 	const streamName = "p4rt_1_3_1_packetout_dev222"
 	atePort2Name := env.ate.Port(t, env.node2.portID).ID()
 	rxBefore, rxBeforeOK := gnmi.Lookup(t, env.ate.OTG(), gnmi.OTG().Port(atePort2Name).Counters().InFrames().State()).Val()
 
+	// A server that accepted the Step 2 arbitration for device_id 222 keeps that
+	// StreamChannel open with the same election id, and would reject the new
+	// stream's arbitration as a duplicate election id instead of handling the
+	// PacketOut. Tear the Step 2 stream down first so that the PacketOut is sent.
+	env.destroyStreams(deviceID2)
 	p4rtutils.DrainStreamTermErr(client.StreamTermErr)
 	params := streamParams(streamName, deviceID2)
 	if err := client.StreamChannelCreate(params); err != nil {
@@ -509,6 +514,7 @@ func verifyPacketOutToDownDevice(t *testing.T, env *testEnv, client *p4rt_client
 	termErr := p4rtutils.StreamTermErrForStream(client.StreamTermErr, streamName, streamTermTimeout)
 	if termErr != nil || sendErr != nil {
 		// The server returned an error for the PacketOut to the down device.
+		t.Logf("P4RT-1.3.1 Step 5: PacketOut to down device_id %d returned an error (send: %v, stream: %v)", deviceID2, sendErr, termErr)
 		return
 	}
 	// No error returned: verify the server dropped the packet, i.e. nothing was
@@ -516,7 +522,9 @@ func verifyPacketOutToDownDevice(t *testing.T, env *testEnv, client *p4rt_client
 	rxAfter, rxAfterOK := gnmi.Lookup(t, env.ate.OTG(), gnmi.OTG().Port(atePort2Name).Counters().InFrames().State()).Val()
 	if rxBeforeOK && rxAfterOK && rxAfter > rxBefore {
 		t.Errorf("P4RT-1.3.1 Step 5: PacketOut to down device_id %d was neither rejected nor dropped: ATE %s in-frames increased %d -> %d", deviceID2, atePort2Name, rxBefore, rxAfter)
+		return
 	}
+	t.Logf("P4RT-1.3.1 Step 5: PacketOut to down device_id %d was accepted and dropped: ATE %s in-frames %d -> %d", deviceID2, atePort2Name, rxBefore, rxAfter)
 }
 
 // operStatusComponents returns the components whose oper-status represents the
