@@ -232,7 +232,7 @@ func TestBGPPMTUD(t *testing.T) {
 			o.StopProtocols(outerT)
 		})
 		controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
-		awaitEstablished(t, dut1, dut2, o, allNeighbors)
+		awaitEstablished(t, dut2, o, allNeighbors)
 	}) {
 		return
 	}
@@ -279,7 +279,7 @@ func TestBGPPMTUD(t *testing.T) {
 
 		setOTGBGPPeersState(t, o, rxNeighbors, gosnappi.StateProtocolBgpPeersState.UP)
 		rxDown = false
-		awaitEstablished(t, dut1, dut2, o, rxNeighbors)
+		awaitEstablished(t, dut2, o, rxNeighbors)
 
 		for _, n := range rxNeighbors {
 			got, ok := lookupNeighborPMTUD(t, dut2, n.address)
@@ -352,7 +352,7 @@ func TestBGPPMTUD(t *testing.T) {
 		})
 		setPeerGroupPMTUD(t, dut2, &enabled)
 		restartOTGBGPPeers(t, dut2, o, rxNeighbors)
-		awaitEstablished(t, dut1, dut2, o, rxNeighbors)
+		awaitEstablished(t, dut2, o, rxNeighbors)
 
 		for _, pg := range rxPeerGroups {
 			got, ok := lookupPeerGroupPMTUD(t, dut2, pg)
@@ -373,7 +373,7 @@ func TestBGPPMTUD(t *testing.T) {
 			})
 			setNeighborPMTUD(t, dut2, overrideNeighbors, &disabled)
 			restartOTGBGPPeers(t, dut2, o, overrideNeighbors)
-			awaitEstablished(t, dut1, dut2, o, overrideNeighbors)
+			awaitEstablished(t, dut2, o, overrideNeighbors)
 
 			for _, n := range overrideNeighbors {
 				got, ok := lookupNeighborPMTUD(t, dut2, n.address)
@@ -401,7 +401,7 @@ func TestBGPPMTUD(t *testing.T) {
 
 		t.Run("Restore peer-group inheritance after removing override", func(t *testing.T) {
 			restartOTGBGPPeers(t, dut2, o, overrideNeighbors)
-			awaitEstablished(t, dut1, dut2, o, overrideNeighbors)
+			awaitEstablished(t, dut2, o, overrideNeighbors)
 			for _, n := range overrideNeighbors {
 				got, ok := lookupNeighborPMTUD(t, dut2, n.address)
 				if !ok || !got {
@@ -538,14 +538,6 @@ func dut2BGPConfig(dut *ondatra.DUTDevice) *oc.NetworkInstance_Protocol {
 			ap := pg.GetOrCreateApplyPolicy()
 			ap.ImportPolicy = []string{policyName}
 			ap.ExportPolicy = []string{policyName}
-			continue
-		}
-		for _, afi := range []oc.E_BgpTypes_AFI_SAFI_TYPE{oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST, oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST} {
-			af := pg.GetOrCreateAfiSafi(afi)
-			af.Enabled = ygot.Bool(true)
-			ap := af.GetOrCreateApplyPolicy()
-			ap.ImportPolicy = []string{policyName}
-			ap.ExportPolicy = []string{policyName}
 		}
 	}
 
@@ -554,16 +546,13 @@ func dut2BGPConfig(dut *ondatra.DUTDevice) *oc.NetworkInstance_Protocol {
 		nbr.PeerGroup = ygot.String(n.peerGroup)
 		nbr.PeerAs = ygot.Uint32(n.peerAS)
 		nbr.Enabled = ygot.Bool(true)
-		enableAFI := oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST
-		disableAFI := oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST
-		if n.isV4 {
-			enableAFI = oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST
-			disableAFI = oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST
+		af := nbr.GetOrCreateAfiSafi(n.afiSafi())
+		af.Enabled = ygot.Bool(true)
+		if !deviations.RoutePolicyUnderAFIUnsupported(dut) {
+			ap := af.GetOrCreateApplyPolicy()
+			ap.ImportPolicy = []string{policyName}
+			ap.ExportPolicy = []string{policyName}
 		}
-		nbr.GetOrCreateAfiSafi(enableAFI).Enabled = ygot.Bool(true)
-		// Explicitly disable the opposite AFI so IPv4/IPv6 sessions do not
-		// inherit dual-stack MP-BGP capabilities from the shared peer group.
-		nbr.GetOrCreateAfiSafi(disableAFI).Enabled = ygot.Bool(false)
 		if n.isEBGP {
 			mh := nbr.GetOrCreateEbgpMultihop()
 			mh.Enabled = ygot.Bool(true)
@@ -702,47 +691,16 @@ func awaitDUTReceivedPrefixes(t *testing.T, dut *ondatra.DUTDevice, nbrs []bgpNe
 	}
 }
 
-func logEstablishmentDiagnostics(t *testing.T, dut1, dut2 *ondatra.DUTDevice, o *otg.OTG) {
+func logEstablishmentDiagnostics(t *testing.T, dut2 *ondatra.DUTDevice, o *otg.OTG) {
 	t.Helper()
 	for _, n := range allNeighbors {
 		os, ok := gnmi.Lookup(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State()).Val()
 		ds, dok := gnmi.Lookup(t, dut2, bgpPath(dut2).Neighbor(n.address).SessionState().State()).Val()
 		t.Logf("BGP diag %s (%s): otg=(%v,%t) dut2=(%v,%t)", n.address, n.peerGroup, os, ok, ds, dok)
-		if ds != oc.Bgp_Neighbor_SessionState_ESTABLISHED {
-			q := bgpPath(dut2).Neighbor(n.address).State()
-			if nbr, present := gnmi.Lookup(t, dut2, q).Val(); present {
-				fptest.LogQuery(t, fmt.Sprintf("DUT2 BGP neighbor %s state", n.address), q, nbr)
-			}
-		}
-	}
-	for _, prefix := range []string{ateSubnetV4, ateSubnetV6} {
-		q := staticPath(dut2).Static(prefix).State()
-		sr, ok := gnmi.Lookup(t, dut2, q).Val()
-		if !ok {
-			t.Logf("DUT2 static %s: present=false", prefix)
-			continue
-		}
-		t.Logf("DUT2 static %s: present=true nexthops=%d", prefix, len(sr.NextHop))
-		fptest.LogQuery(t, fmt.Sprintf("DUT2 static %s state", prefix), q, sr)
-	}
-	for _, target := range []struct {
-		label string
-		dut   *ondatra.DUTDevice
-		port  string
-	}{
-		{"DUT1", dut1, dut1Port1.Name},
-		{"DUT1", dut1, dut1Port2.Name},
-		{"DUT2", dut2, dut2Port1.Name},
-	} {
-		p := target.dut.Port(t, target.port).Name()
-		sub := gnmi.OC().Interface(p).Subinterface(0)
-		v4n := gnmi.LookupAll(t, target.dut, sub.Ipv4().NeighborAny().State())
-		v6n := gnmi.LookupAll(t, target.dut, sub.Ipv6().NeighborAny().State())
-		t.Logf("%s %s (%s) neighbors: ipv4=%d ipv6=%d", target.label, target.port, p, len(v4n), len(v6n))
 	}
 }
 
-func awaitEstablished(t *testing.T, dut1, dut2 *ondatra.DUTDevice, o *otg.OTG, nbrs []bgpNeighbor) {
+func awaitEstablished(t *testing.T, dut2 *ondatra.DUTDevice, o *otg.OTG, nbrs []bgpNeighbor) {
 	t.Helper()
 	for _, n := range nbrs {
 		_, ok := gnmi.Watch(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State(), protocolTimeout, func(v *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
@@ -751,7 +709,7 @@ func awaitEstablished(t *testing.T, dut1, dut2 *ondatra.DUTDevice, o *otg.OTG, n
 		}).Await(t)
 		if !ok {
 			got, _ := gnmi.Lookup(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State()).Val()
-			logEstablishmentDiagnostics(t, dut1, dut2, o)
+			logEstablishmentDiagnostics(t, dut2, o)
 			t.Fatalf("OTG BGP peer %q session-state = %v after %v, want ESTABLISHED", n.otgPeer, got, protocolTimeout)
 		}
 	}
@@ -763,7 +721,7 @@ func awaitEstablished(t *testing.T, dut1, dut2 *ondatra.DUTDevice, o *otg.OTG, n
 		}).Await(t)
 		if !ok {
 			got, _ := gnmi.Lookup(t, dut2, path).Val()
-			logEstablishmentDiagnostics(t, dut1, dut2, o)
+			logEstablishmentDiagnostics(t, dut2, o)
 			t.Fatalf("DUT2 BGP neighbor %q session-state = %v after %v, want ESTABLISHED", n.address, got, protocolTimeout)
 		}
 	}
