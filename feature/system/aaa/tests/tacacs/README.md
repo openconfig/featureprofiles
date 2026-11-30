@@ -134,39 +134,77 @@ through to the next configured method (LOCAL), the SSH login of a valid local
 user must succeed, and the SSH server process on the DUT must remain stable
 (no crash, abort, restart, or core dump).
 
-#### Topology and EOF server emulation
+#### Topology and TACACS+ EOF server
 
-*   The test uses the DUT-only topology defined above. No ATE ports are needed.
-*   The test harness hosts a scripted TCP listener that emulates a misbehaving
-    TACACS+ server. The listener:
-    *   Listens on TCP port 49 on `192.0.2.10` (IPv4) and `2001:db8::10` (IPv6).
-        These are documentation addresses used as placeholders; the actual
-        harness addresses must be reachable from the DUT management interface.
-    *   Accepts each incoming TCP connection from the DUT.
-    *   Reads the TACACS+ authentication START packet sent by the DUT.
-    *   Immediately closes the socket (TCP FIN) without sending any TACACS+
-        REPLY, producing an "unexpected EOF from server" condition on the DUT.
-    *   Counts accepted connections so the test can confirm that the DUT
+*   Testbed: [`featureprofiles/topologies/dut.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed)
+    (`TESTBED_DUT`), the same DUT-only testbed used by the rest of SYS-3.1. No
+    ATE ports are used by this subtest.
+*   The misbehaving TACACS+ server ("EOF server") is a peer that is provided
+    by the testbed environment rather than bound by the Ondatra test runner
+    itself, because unprivileged test runners cannot bind privileged ports
+    and proxied labs often do not allow the DUT to reach back into the runner.
+    Acceptable deployments include a container or VM on the lab management
+    network, a KNE pod in the same topology, or a lab-provided server. The
+    EOF server:
+    *   Listens on a configurable TCP port. The port is passed to the test as a
+        flag (for example `--tacacs_eof_server_port`), defaulting to the
+        unprivileged port `4949`; the standard TACACS+ port `49` may be used
+        when the deployment allows it. The same value is configured on the DUT
+        in `tacacs/config/port`.
+    *   Is reachable from the DUT at an IPv4 address and, if the lab supports
+        it, an IPv6 address, passed to the test as flags (for example
+        `--tacacs_eof_server_ipv4` and `--tacacs_eof_server_ipv6`). This README
+        uses the documentation addresses `192.0.2.10` and `2001:db8::10` as
+        placeholders. If no IPv6 address is provided, the IPv6 TACACS+ server
+        case is skipped with an explicit log message.
+    *   Accepts each incoming TCP connection from the DUT, reads the TACACS+
+        authentication START packet, and immediately closes the socket (TCP
+        FIN) without sending any TACACS+ REPLY, producing an "unexpected EOF
+        from server" condition on the DUT.
+    *   Exposes the number of accepted connections (for example through a log
+        or a simple status endpoint) so the test can confirm that the DUT
         actually attempted TACACS+ authentication.
+*   SSH transport: all SSH logins in this subtest use the standard Ondatra SSH
+    target for the DUT (the same target used by the binding for SSH/CLI access,
+    for example as returned by the `credz.GetDutTarget` helper). The address
+    family of the TACACS+ server is independent of the SSH transport: the
+    IPv4 and IPv6 cases below change only the TACACS+ server address that the
+    DUT connects to, not the address used to reach the DUT over SSH.
 
 #### Configuration
 
 *   Ensure the local user `testuser` with role `SYSTEM_ROLE_ADMIN` from
     SYS-3.1.1 is present on the DUT. This user is the local fallback identity
     used to log in after the TACACS+ attempt fails.
+    *   Use `/system/aaa/authentication/users/user/config/password` to set the
+        password when OC password configuration is allowed.
+    *   When the gNSI server is enabled and Credentialz is supported, the OC
+        `password` and `password-hashed` leaves are invalid (see
+        `openconfig-gnsi-credentialz.yang`). In that case, create the user
+        with the role through OC (or through the native model when the
+        `set_native_user` deviation is set) and set the password using
+        `gnsi.Credentialz.RotateAccountCredentials`.
 *   Configure a TACACS+ server-group named `tacacs_eof_group` with a single
-    server pointing to the IPv4 address of the EOF listener:
+    server pointing to the IPv4 address of the EOF server:
     *   Server name: `tacacs_eof_server`
     *   Address: `192.0.2.10`
-    *   Port: `49`
+    *   Port: `4949` (the configured EOF server port)
     *   Secret key: `tacacs_password`
     *   Timeout: `5` seconds
 *   Configure the authentication method list so that the TACACS+ server-group
     is tried first and local authentication is the fallback:
     `authentication-method: ["tacacs_eof_group", LOCAL]`.
-*   Push the configuration using gNMI.Set with UPDATE (or REPLACE at the
-    `/system/aaa` subtree) so that unrelated baseline AAA configuration is
-    preserved.
+*   Push the configuration using gNMI.Set with UPDATE only. Do not REPLACE the
+    `/system/aaa` subtree, because that would wipe pre-existing lab users and
+    AAA configuration and can lock the test runner out of the DUT. If REPLACE
+    is required by an implementation, it must be scoped to exactly these
+    nodes:
+    *   `/system/aaa/server-groups/server-group[name=tacacs_eof_group]`
+    *   `/system/aaa/authentication/users/user[username=testuser]`
+    *   `/system/aaa/authentication/config/authentication-method`
+*   Before applying the configuration, record whether
+    `/system/aaa/authentication/config/authentication-method` was already set
+    and, if so, its value, so it can be restored during cleanup.
 
 #### Canonical OC
 
@@ -213,7 +251,7 @@ user must succeed, and the SSH server process on the DUT must remain stable
                   },
                   "tacacs": {
                     "config": {
-                      "port": 49,
+                      "port": 4949,
                       "secret-key": "tacacs_password"
                     }
                   }
@@ -231,13 +269,14 @@ user must succeed, and the SSH server process on the DUT must remain stable
 #### Procedure (IPv4 TACACS+ server)
 
 *   Step 1 - Verify configuration
-    *   Use gNMI Get on
+    *   Use gNMI Get on the server entry keyed by server-group
+        `tacacs_eof_group` and address `192.0.2.10`:
         `/system/aaa/server-groups/server-group/servers/server/state/address`,
         `/system/aaa/server-groups/server-group/servers/server/state/timeout`,
         and
-        `/system/aaa/server-groups/server-group/servers/server/tacacs/state/port`
-        to verify that the server `192.0.2.10`, port `49`, and timeout `5` are
-        applied.
+        `/system/aaa/server-groups/server-group/servers/server/tacacs/state/port`.
+        Verify that the address `192.0.2.10`, the configured EOF server port,
+        and timeout `5` are applied.
     *   Use gNMI Get on
         `/system/aaa/authentication/state/authentication-method` to verify the
         method list is exactly `["tacacs_eof_group", LOCAL]` in that order.
@@ -247,33 +286,41 @@ user must succeed, and the SSH server process on the DUT must remain stable
         `/system/processes/process/state/name`,
         `/system/processes/process/state/pid`, and
         `/system/processes/process/state/start-time`.
-    *   Record `/system/ssh-server/state/counters/access-accepts` and
+    *   Where supported (skip when the `ssh_server_counters_unsupported`
+        deviation is set), record
+        `/system/ssh-server/state/counters/access-accepts` and
         `/system/ssh-server/state/counters/access-rejects`.
-    *   Record the TACACS+ server counters
+    *   Where supported, record the TACACS+ server counters
         `/system/aaa/server-groups/server-group/servers/server/state/connection-opens`,
         `/system/aaa/server-groups/server-group/servers/server/state/connection-aborts`,
         and
-        `/system/aaa/server-groups/server-group/servers/server/state/errors-received`
-        where supported.
+        `/system/aaa/server-groups/server-group/servers/server/state/errors-received`.
     *   Record the baseline list of core dump files on the DUT using
-        `gnoi.file.File.Stat` on the platform-specific core dump directory
-        (the same per-vendor directory and file name pattern used by the
-        featureprofiles core file validator). The baseline is needed so that
-        pre-existing core files on the DUT are not attributed to this test.
+        `gnoi.file.File.Stat` on the platform-specific core dump directory,
+        traversing it recursively (calling `File.Stat` on each returned
+        subdirectory, as `internal/core/core.go` does) so that cores stored in
+        subdirectories such as `re0/` or `coredumps/` are included. Match
+        files using the same per-vendor directory and file name pattern used
+        by the featureprofiles core file validator. The baseline ensures that
+        pre-existing core files are not attributed to this test.
 *   Step 3 - Trigger the TACACS+ EOF condition
-    *   Start the EOF listener on `192.0.2.10:49`.
-    *   Sequentially open 5 SSH sessions to the DUT management IPv4 address as
-        `testuser` with password `password`. For each session, open a session
-        channel, wait for the session to be established, and then close it.
+    *   Confirm the EOF server is listening on `192.0.2.10` at the configured
+        port.
+    *   Sequentially open 5 SSH sessions to the DUT using the standard Ondatra
+        SSH target, as `testuser` with the fallback password. For each
+        session, open a session channel, wait for the session to be
+        established, and then close it.
     *   Each SSH login triggers a TACACS+ authentication START toward the EOF
-        listener, which closes the connection without a REPLY. The DUT is
+        server, which closes the connection without a REPLY. The DUT is
         expected to treat this as a TACACS+ failure and fall back to LOCAL.
 *   Step 4 - Validate behavior
     *   Each of the 5 SSH logins completes successfully within 30 seconds.
-    *   The EOF listener reports at least 5 accepted connections from the DUT,
+    *   The EOF server reports at least 5 accepted connections from the DUT,
         confirming the TACACS+ EOF path was exercised and not bypassed.
-    *   Use `gnmi.Watch` on `/system/ssh-server/state/counters/access-accepts`
-        until it increases by at least 5 relative to the baseline;
+    *   Where supported (skip when the `ssh_server_counters_unsupported`
+        deviation is set), use `gnmi.Watch` on
+        `/system/ssh-server/state/counters/access-accepts` until it increases
+        by at least 5 relative to the baseline;
         `/system/ssh-server/state/counters/access-rejects` must not increase.
     *   Where supported, the TACACS+ server counters reflect the aborted
         sessions (`connection-opens` increases, and `connection-aborts` or
@@ -286,45 +333,74 @@ user must succeed, and the SSH server process on the DUT must remain stable
         or has a changed `start-time`, apart from short-lived per-session child
         processes. This confirms the SSH server did not crash, abort, or
         restart while handling the TACACS+ EOF.
-    *   Use `gnoi.file.File.Stat` on the same platform-specific core dump
-        directory and compare the result against the baseline recorded in
-        Step 2. No new core dump file may be present. An abnormal termination
-        of the SSH server (or any other process) while handling the TACACS+
-        EOF typically leaves a core file even if the process is restarted
-        quickly enough to escape the process snapshot comparison, so this check
-        is the authoritative crash signal.
+    *   Allow core file generation to settle before taking the post-test core
+        snapshot, because some platforms write and compress core files (for
+        example into `.tar.gz` or `.core.gz` archives) asynchronously after
+        the process terminates. Repeat the recursive `gnoi.file.File.Stat`
+        listing until two consecutive listings are identical, bounded by a
+        maximum settle time of 60 seconds.
+    *   Compare the settled recursive `gnoi.file.File.Stat` listing of the
+        platform-specific core dump directory against the Step 2 baseline. No
+        new core dump file may be present. An abnormal termination of the SSH
+        server (or any other process) while handling the TACACS+ EOF
+        typically leaves a core file even if the process is restarted quickly
+        enough to escape the process snapshot comparison, so this check is the
+        authoritative crash signal.
 
 #### Procedure (IPv6 TACACS+ server)
 
-*   Replace the server in `tacacs_eof_group` with one whose address is
-    `2001:db8::10` (port `49`, timeout `5`, same secret key) and verify it via
-    `/system/aaa/server-groups/server-group/servers/server/state/address`.
-*   Start the EOF listener on `[2001:db8::10]:49`.
-*   Repeat Steps 2 through 4, opening the 5 SSH sessions to the DUT management
-    IPv6 address. All pass criteria are identical to the IPv4 case.
+*   Skip this case with an explicit log message if no IPv6 EOF server address
+    is provided for the testbed.
+*   Because `servers/server` is keyed by `address`, switch the server-group to
+    the IPv6 EOF server by deleting the existing server entry
+    `/system/aaa/server-groups/server-group[name=tacacs_eof_group]/servers/server[address=192.0.2.10]`
+    and then adding a new server entry with address `2001:db8::10` (name
+    `tacacs_eof_server`, the configured EOF server port, timeout `5`, same
+    secret key). Alternatively, REPLACE only the
+    `server-group[name=tacacs_eof_group]/servers` container with the single
+    IPv6 server entry.
+*   Verify with gNMI Get on the server entry keyed by server-group
+    `tacacs_eof_group` and address `2001:db8::10`
+    (`/system/aaa/server-groups/server-group/servers/server/state/address`),
+    and verify that no server entry with address `192.0.2.10` remains in
+    `tacacs_eof_group`.
+*   Confirm the EOF server is listening on `2001:db8::10` at the configured
+    port.
+*   Repeat Steps 2 through 4. The SSH sessions still use the standard Ondatra
+    SSH target for the DUT; only the TACACS+ server address family changes.
+    All pass criteria are identical to the IPv4 case.
 
 #### Cleanup
 
-*   Stop the EOF listener on the test harness.
-*   Restore `/system/aaa/authentication/config/authentication-method` to the
-    value recorded before this subtest.
-*   Delete the `tacacs_eof_group` server-group.
-*   Remove `testuser` if it was created by this test, so the DUT is returned to
-    its baseline AAA configuration regardless of pass or fail.
+Cleanup is registered so that it runs regardless of pass or fail, and is
+performed in the following order so that the authentication method list
+never references a deleted server-group:
+
+*   Restore `/system/aaa/authentication/config/authentication-method`:
+    *   If it was set before this subtest, restore the recorded value.
+    *   If it was not set before this subtest, delete
+        `/system/aaa/authentication/config/authentication-method`.
+*   Delete the `/system/aaa/server-groups/server-group[name=tacacs_eof_group]`
+    server-group.
+*   Remove `testuser` if it was created by this test (through OC, the native
+    model, or gNSI Credentialz, matching how it was created).
+*   Stop or release the EOF server if it was started for this test.
 
 #### Pass/Fail criteria
 
-*   **Pass**: All SSH logins for both the IPv4 and IPv6 TACACS+ server cases
-    succeed via LOCAL fallback, `access-accepts` increases by at least 5 per
-    address family with no increase in `access-rejects`, the EOF listener
-    observes the DUT connections, `boot-time` is unchanged, no SSH server
-    process restart or crash is observed, and `gnoi.file.File.Stat` shows no
-    new core dump files relative to the baseline.
+*   **Pass**: All SSH logins for both the IPv4 and IPv6 (when available)
+    TACACS+ server cases succeed via LOCAL fallback; where supported,
+    `access-accepts` increases by at least 5 per case with no increase in
+    `access-rejects`; the EOF server observes the DUT connections;
+    `boot-time` is unchanged; no SSH server process restart or crash is
+    observed; and the settled recursive `gnoi.file.File.Stat` listing shows
+    no new core dump files relative to the baseline.
 *   **Fail**: Any SSH login is rejected, hangs, or times out; the SSH server
-    process crashes, aborts, or restarts; `gnoi.file.File.Stat` reports any
-    new core dump file in the platform core dump directory; the DUT
-    reboots or stops responding to gNMI; or the EOF listener observes no
-    connection from the DUT (TACACS+ path not exercised).
+    process crashes, aborts, or restarts; the recursive
+    `gnoi.file.File.Stat` listing reports any new core dump file in the
+    platform core dump directory; the DUT reboots or stops responding to
+    gNMI; or the EOF server observes no connection from the DUT (TACACS+ path
+    not exercised).
 
 ## OpenConfig Path and RPC Coverage
 
@@ -334,6 +410,7 @@ The below yaml defines the OC paths intended to be covered by this test.
 paths:
   ## Config paths
   /system/aaa/authentication/users/user/config/username:
+  /system/aaa/authentication/users/user/config/password:
   /system/aaa/authentication/users/user/config/password-hashed:
   /system/aaa/authentication/users/user/config/role:
   /system/aaa/authorization/config/authorization-method:
@@ -383,6 +460,8 @@ rpcs:
     gNMI.Subscribe:
   gnoi:
     file.File.Stat:
+  gnsi:
+    credentialz.v1.Credentialz.RotateAccountCredentials:
 ```
 
 ## Minimum DUT platform requirement
