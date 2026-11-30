@@ -10,7 +10,6 @@ platform_exceptions: {
     vendor: ARISTA
   }
   deviations: {
-    omit_l2_mtu: true
     interface_enabled: true
     default_network_instance: "default"
     static_protocol_name: "STATIC"
@@ -23,7 +22,6 @@ platform_exceptions: {
   }
   deviations: {
     explicit_interface_in_default_vrf: true
-    omit_l2_mtu: true
     interface_enabled: true
     static_protocol_name: "static"
   }

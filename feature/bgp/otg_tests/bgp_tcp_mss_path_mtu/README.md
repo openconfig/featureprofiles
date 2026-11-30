@@ -50,10 +50,11 @@ graph LR
 ### Initial Setup
 
 *   Connect `ATE:port1` to `DUT1:port1` and `DUT1:port2` to `DUT2:port1`.
-*   Configure `DUT1` interfaces per the table above (`DUT1:port1` MTU 1400
-    bytes, `DUT1:port2` MTU 1500 bytes). `DUT1` runs no routing protocols; both
-    subnets are directly connected.
-*   Configure `DUT2:port1` (MTU 1500 bytes) and static routes in the `DEFAULT`
+*   Configure `DUT1` interfaces per the table above, setting only IPv4 and IPv6
+    L3 MTU to 1400 bytes on `DUT1:port1` (leaving L2 MTU and `DUT1:port2` MTU at
+    their defaults). `DUT1` runs no routing protocols; both subnets are directly
+    connected.
+*   Configure `DUT2:port1` (default MTU) and static routes in the `DEFAULT`
     network instance to `192.0.2.0/29` (next-hop `192.0.2.9`) and
     `2001:db8:1::/125` (next-hop `2001:db8:2::1`).
 *   Configure an accept-all routing policy (`ACCEPT-ALL`) on `DUT2`.
@@ -73,40 +74,40 @@ graph LR
 *   Configure `transport/config/mtu-discovery: true` on all four receive-only
     neighbors on `DUT2` (`192.0.2.3`, `2001:db8:1::3`, `192.0.2.4`,
     `2001:db8:1::4`).
-*   Re-establish all BGP sessions and verify they reach `ESTABLISHED` and report
+*   Start a packet capture on `ATE:port1`, re-establish the four `Rx` BGP
+    sessions, and verify they reach `ESTABLISHED` and report
     `transport/state/mtu-discovery: true`.
-*   Start a packet capture on `ATE:port1` and advertise 2000 IPv4 prefixes
-    (`100.64.0.0/24` onwards) and 2000 IPv6 prefixes (`2001:db8:100::/64`
-    onwards) from the `Feeder` peers (MTU 1300, passing cleanly through
-    `DUT1:port1`).
-*   `DUT2` re-advertises those prefixes to `iBGP Rx` and `eBGP Rx` (MTU 1500,
-    advertising 1460/1440 MSS). Outbound 1500-byte packets hit `DUT1:port1` (MTU
-    1400), triggering ICMPv4 Fragmentation Needed / ICMPv6 Packet Too Big back
-    to `DUT2`.
+*   Advertise 2000 IPv4 prefixes (`100.64.0.0/24` onwards) and 2000 IPv6
+    prefixes (`2001:db8:100::/64` onwards) from the `Feeder` peers (MTU 1300,
+    passing cleanly through `DUT1:port1`).
+*   `DUT2` re-advertises those prefixes to `iBGP Rx` and `eBGP Rx` (default MTU
+    1500, advertising 1460/1440 MSS). Outbound 1500-byte packets hit
+    `DUT1:port1` (L3 MTU 1400), triggering ICMPv4 Fragmentation Needed / ICMPv6
+    Packet Too Big back to `DUT2`.
 *   Verify:
     *   All four `Rx` peers receive all 2000 IPv4 or 2000 IPv6 prefixes.
     *   All six BGP sessions remain `ESTABLISHED` with no session resets during
         route transfer.
     *   In the `ATE:port1` capture, for each of the four `DUT2 -> Rx` sessions,
         BGP TCP segments carry the bulk UPDATE payload, the largest IP packet is
-        strictly greater than 1280 bytes and at most 1400 bytes, and zero IPv4
-        or IPv6 fragments are sent.
+        strictly greater than 1280 bytes and at most 1400 bytes, zero IPv4 or
+        IPv6 fragments are sent, and IPv4 data segments carry `DF=1`.
 *   Withdraw the prefixes and remove neighbor-level
     `transport/config/mtu-discovery`.
 
 ### RT-1.21.2: Peer-group-level PMTUD and neighbor override
 
 *   Configure `transport/config/mtu-discovery: true` on `IBGP-PEERS` and
-    `EBGP-PEERS`, re-establish all sessions, and verify `ESTABLISHED` and
-    `transport/state/mtu-discovery: true` on both peer groups and all four `Rx`
-    neighbors.
+    `EBGP-PEERS`, re-establish the four `Rx` sessions, and verify `ESTABLISHED`
+    and `transport/state/mtu-discovery: true` on both peer groups and all four
+    `Rx` neighbors.
 *   Keep `mtu-discovery: true` on both peer groups and configure
     `transport/config/mtu-discovery: false` on `192.0.2.3` and `192.0.2.4`.
-    Re-establish all sessions and verify `transport/state/mtu-discovery` is
-    `false` on `192.0.2.3` and `192.0.2.4`, and `true` on `2001:db8:1::3`,
+    Re-establish those two sessions and verify `transport/state/mtu-discovery`
+    is `false` on `192.0.2.3` and `192.0.2.4`, and `true` on `2001:db8:1::3`,
     `2001:db8:1::4`, `IBGP-PEERS`, and `EBGP-PEERS`.
 *   Remove `transport/config/mtu-discovery` from `192.0.2.3` and `192.0.2.4`,
-    re-establish all sessions, and verify both neighbors inherit
+    re-establish those two sessions, and verify both neighbors inherit
     `transport/state/mtu-discovery: true` from their peer groups.
 
 ### Cleanup
@@ -114,14 +115,13 @@ graph LR
 *   Stop ATE protocols.
 *   Remove BGP configuration, `ACCEPT-ALL` routing policy, and static routes
     from `DUT2`.
-*   Remove the 1400-byte MTU override from `DUT1:port1`.
+*   Remove the 1400-byte IPv4/IPv6 L3 MTU override from `DUT1:port1`.
 
 ## OpenConfig Path and RPC Coverage
 
 ```yaml
 paths:
   ## Config Parameter Coverage
-  /interfaces/interface/config/mtu:
   /interfaces/interface/subinterfaces/subinterface/ipv4/config/mtu:
   /interfaces/interface/subinterfaces/subinterface/ipv6/config/mtu:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/ebgp-multihop/config/enabled:

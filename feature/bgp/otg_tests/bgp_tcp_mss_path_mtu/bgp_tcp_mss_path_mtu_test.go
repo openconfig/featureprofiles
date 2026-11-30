@@ -45,13 +45,14 @@ import (
 
 // The testbed is TESTBED_DUT_DUT_ATE_2LINKS:
 //
-//	ATE port-1 <-> DUT1 port-1 [L3 transit, MTU 1400] DUT1 port-2 [MTU 1500] <-> DUT2 port-1 [MTU 1500]
+//	ATE port-1 <-> DUT1 port-1 [L3 MTU 1400] DUT1 port-2 <-> DUT2 port-1
 //
-// DUT1 is a stateless L3 transit router whose port-1 MTU (1400 bytes) forms the
-// egress bottleneck. All BGP sessions run end-to-end between ATE port-1 and
-// DUT2: an ATE Feeder device (MTU 1300) advertises prefixes safely through
-// DUT1:port1 to DUT2, and DUT2 re-advertises them to receive-only iBGP and eBGP
-// ATE peers (MTU 1500), triggering IPv4/IPv6 PMTUD on DUT2.
+// DUT1 is a stateless L3 transit router whose port-1 L3 MTU (1400 bytes) forms
+// the egress bottleneck; DUT1:port2 and DUT2:port1 stay at their default 1500B
+// MTU. All BGP sessions run end-to-end between ATE port-1 and DUT2: an ATE
+// Feeder device (MTU 1300) advertises prefixes safely through DUT1:port1 to
+// DUT2, and DUT2 re-advertises them to receive-only iBGP and eBGP ATE peers
+// (default MTU 1500), triggering IPv4/IPv6 PMTUD on DUT2.
 
 const (
 	bgpName    = "BGP"
@@ -73,7 +74,6 @@ const (
 
 	mtuFeeder     = 1300
 	mtuBottleneck = 1400
-	mtuDefault    = 1500
 	// DUT2 packets in the capture must exceed 1280 bytes so the DUT proves it
 	// discovered the ~1400-byte path MTU rather than falling back to a minimum
 	// default MSS (536 for IPv4, 1220 for IPv6).
@@ -88,6 +88,7 @@ const (
 	v4RouteName  = "ateFeeder.v4.routes"
 	v6RouteName  = "ateFeeder.v6.routes"
 
+	stateTimeout    = time.Minute
 	protocolTimeout = 3 * time.Minute
 )
 
@@ -103,7 +104,7 @@ type bgpNeighbor struct {
 type ateDeviceSpec struct {
 	attr   *attrs.Attributes
 	asn    uint32
-	mtu    uint32
+	mtu    uint32 // 0 keeps the OTG default (1500)
 	isEBGP bool
 	feeder bool
 	v4Peer string
@@ -121,13 +122,12 @@ type captureStats struct {
 
 var (
 	dut1Port1 = attrs.Attributes{
-		Desc:    "DUT1 port-1 to ATE port-1 (egress MTU bottleneck)",
+		Desc:    "DUT1 port-1 to ATE port-1 (egress L3 MTU bottleneck)",
 		Name:    "port1",
 		IPv4:    "192.0.2.1",
 		IPv6:    "2001:db8:1::1",
 		IPv4Len: atePlenV4,
 		IPv6Len: atePlenV6,
-		MTU:     mtuBottleneck,
 	}
 	dut1Port2 = attrs.Attributes{
 		Desc:    "DUT1 port-2 to DUT2 port-1",
@@ -136,7 +136,6 @@ var (
 		IPv6:    "2001:db8:2::1",
 		IPv4Len: linkPlenV4,
 		IPv6Len: linkPlenV6,
-		MTU:     mtuDefault,
 	}
 	dut2Port1 = attrs.Attributes{
 		Desc:    "DUT2 port-1 to DUT1 port-2 (DUT under test)",
@@ -145,7 +144,6 @@ var (
 		IPv6:    "2001:db8:2::2",
 		IPv4Len: linkPlenV4,
 		IPv6Len: linkPlenV6,
-		MTU:     mtuDefault,
 	}
 
 	ateFeeder = attrs.Attributes{
@@ -175,8 +173,8 @@ var (
 
 	ateDevices = []ateDeviceSpec{
 		{attr: &ateFeeder, asn: ateFeederAS, mtu: mtuFeeder, isEBGP: true, feeder: true, v4Peer: "ateFeeder.v4.bgp", v6Peer: "ateFeeder.v6.bgp"},
-		{attr: &ateIBGPRx, asn: dut2AS, mtu: mtuDefault, v4Peer: "ateIBGPRx.v4.bgp", v6Peer: "ateIBGPRx.v6.bgp"},
-		{attr: &ateEBGPRx, asn: ateEBGPAS, mtu: mtuDefault, isEBGP: true, v4Peer: "ateEBGPRx.v4.bgp", v6Peer: "ateEBGPRx.v6.bgp"},
+		{attr: &ateIBGPRx, asn: dut2AS, v4Peer: "ateIBGPRx.v4.bgp", v6Peer: "ateIBGPRx.v6.bgp"},
+		{attr: &ateEBGPRx, asn: ateEBGPAS, isEBGP: true, v4Peer: "ateEBGPRx.v4.bgp", v6Peer: "ateEBGPRx.v6.bgp"},
 	}
 
 	feederV4 = bgpNeighbor{address: ateFeeder.IPv4, peerGroup: feederPG, peerAS: ateFeederAS, otgPeer: "ateFeeder.v4.bgp", isV4: true, isEBGP: true}
@@ -205,15 +203,14 @@ func TestBGPPMTUD(t *testing.T) {
 	dut2 := ondatra.DUT(t, "dut2")
 	ate := ondatra.ATE(t, "ate")
 	o := ate.OTG()
-	otgStarted := false
 
 	outerT := t
 	if !t.Run("Initial setup", func(t *testing.T) {
-		configureDUTInterfaces(t, dut1, []*attrs.Attributes{&dut1Port1, &dut1Port2})
+		configureDUTInterfaces(t, dut1, []*attrs.Attributes{&dut1Port1, &dut1Port2}, map[string]uint16{dut1Port1.Name: mtuBottleneck})
 		outerT.Cleanup(func() {
-			restorePortMTU(outerT, dut1, dut1.Port(outerT, dut1Port1.Name))
+			restorePortL3MTU(outerT, dut1, dut1.Port(outerT, dut1Port1.Name))
 		})
-		configureDUTInterfaces(t, dut2, []*attrs.Attributes{&dut2Port1})
+		configureDUTInterfaces(t, dut2, []*attrs.Attributes{&dut2Port1}, nil)
 		configureStaticRoutes(t, dut2)
 		outerT.Cleanup(func() {
 			b := &gnmi.SetBatch{}
@@ -229,11 +226,16 @@ func TestBGPPMTUD(t *testing.T) {
 		outerT.Cleanup(func() {
 			gnmi.Delete(outerT, dut2, bgpProtoPath(dut2).Config())
 		})
-		startOTG(t, ate, &otgStarted, false, false)
+
+		cfg := buildOTGConfig(t, ate)
+		o.PushConfig(t, cfg)
+		o.StartProtocols(t)
 		outerT.Cleanup(func() {
 			o.StopProtocols(outerT)
 		})
-		awaitEstablished(t, dut2, o)
+		controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
+		waitForOTGNeighbors(t, dut1, dut2, o, cfg)
+		awaitEstablished(t, dut2, o, allNeighbors)
 	}) {
 		return
 	}
@@ -241,11 +243,15 @@ func TestBGPPMTUD(t *testing.T) {
 	t.Run("RT-1.21.1: Neighbor-level PMTUD", func(t *testing.T) {
 		enabled := true
 		t.Cleanup(func() {
+			controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
 			setNeighborPMTUD(t, dut2, rxNeighbors, nil)
 		})
 		setNeighborPMTUD(t, dut2, rxNeighbors, &enabled)
-		restartOTGBGPPeers(t, dut2, o)
-		awaitEstablished(t, dut2, o)
+
+		cs := otgutils.StartCapture(t, o)
+
+		restartOTGBGPPeers(t, dut2, o, rxNeighbors)
+		awaitEstablished(t, dut2, o, rxNeighbors)
 
 		for _, n := range rxNeighbors {
 			got, ok := lookupNeighborPMTUD(t, dut2, n.address)
@@ -254,26 +260,20 @@ func TestBGPPMTUD(t *testing.T) {
 			}
 		}
 
-		// Record transitions before stopping OTG so any session flap during
-		// bulk UPDATE transfer pushes established-transitions beyond +1.
+		// Record transitions before advertising routes so any session flap
+		// during bulk UPDATE transfer is caught.
 		before := establishedTransitions(t, dut2)
 
-		// Push OTG with port-1 capture started before protocols and routes
-		// enabled on the low-MTU feeder so DUT2 builds fresh TCP sessions with
-		// PMTUD enabled and sends bulk IPv4/IPv6 UPDATEs across DUT1:port1.
-		t.Cleanup(func() {
-			startOTG(t, ate, &otgStarted, false, false)
-		})
-		stopAndAwaitDown(t, dut2, o, &otgStarted)
-		cs := startOTG(t, ate, &otgStarted, true, true)
-		awaitEstablished(t, dut2, o)
+		controlRoutes(t, o, gosnappi.StateProtocolRouteState.ADVERTISE)
 		awaitReceivedPrefixes(t, o)
-		awaitEstablished(t, dut2, o)
 
 		after := establishedTransitions(t, dut2)
 		for _, n := range allNeighbors {
-			if want := before[n.address] + 1; after[n.address] != want {
-				t.Errorf("DUT2 neighbor %q established-transitions = %d, want %d (single intentional re-establishment with no flaps during route transfer)", n.address, after[n.address], want)
+			if after[n.address] != before[n.address] {
+				t.Errorf("DUT2 neighbor %q established-transitions = %d, want %d (no flaps during route transfer)", n.address, after[n.address], before[n.address])
+			}
+			if got := gnmi.Get(t, dut2, bgpPath(dut2).Neighbor(n.address).SessionState().State()); got != oc.Bgp_Neighbor_SessionState_ESTABLISHED {
+				t.Errorf("DUT2 neighbor %q session-state = %v, want ESTABLISHED", n.address, got)
 			}
 		}
 
@@ -321,8 +321,8 @@ func TestBGPPMTUD(t *testing.T) {
 			setPeerGroupPMTUD(t, dut2, nil)
 		})
 		setPeerGroupPMTUD(t, dut2, &enabled)
-		restartOTGBGPPeers(t, dut2, o)
-		awaitEstablished(t, dut2, o)
+		restartOTGBGPPeers(t, dut2, o, rxNeighbors)
+		awaitEstablished(t, dut2, o, rxNeighbors)
 
 		for _, pg := range rxPeerGroups {
 			got, ok := lookupPeerGroupPMTUD(t, dut2, pg)
@@ -342,8 +342,8 @@ func TestBGPPMTUD(t *testing.T) {
 				setNeighborPMTUD(t, dut2, overrideNeighbors, nil)
 			})
 			setNeighborPMTUD(t, dut2, overrideNeighbors, &disabled)
-			restartOTGBGPPeers(t, dut2, o)
-			awaitEstablished(t, dut2, o)
+			restartOTGBGPPeers(t, dut2, o, overrideNeighbors)
+			awaitEstablished(t, dut2, o, overrideNeighbors)
 
 			for _, n := range overrideNeighbors {
 				got, ok := lookupNeighborPMTUD(t, dut2, n.address)
@@ -370,8 +370,8 @@ func TestBGPPMTUD(t *testing.T) {
 		})
 
 		t.Run("Restore peer-group inheritance after removing override", func(t *testing.T) {
-			restartOTGBGPPeers(t, dut2, o)
-			awaitEstablished(t, dut2, o)
+			restartOTGBGPPeers(t, dut2, o, overrideNeighbors)
+			awaitEstablished(t, dut2, o, overrideNeighbors)
 			for _, n := range overrideNeighbors {
 				got, ok := lookupNeighborPMTUD(t, dut2, n.address)
 				if !ok || !got {
@@ -404,13 +404,17 @@ func lookupPeerGroupPMTUD(t *testing.T, dut *ondatra.DUTDevice, pg string) (bool
 	return gnmi.Lookup(t, dut, bgpPath(dut).PeerGroup(pg).Transport().MtuDiscovery().State()).Val()
 }
 
-func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice, ports []*attrs.Attributes) {
+func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice, ports []*attrs.Attributes, l3MTUs map[string]uint16) {
 	t.Helper()
-	fptest.ConfigureDefaultNetworkInstance(t, dut)
 	b := &gnmi.SetBatch{}
 	for _, a := range ports {
 		p := dut.Port(t, a.Name)
 		intf := a.NewOCInterface(p.Name(), dut)
+		if mtu := l3MTUs[a.Name]; mtu > 0 {
+			sub := intf.GetOrCreateSubinterface(0)
+			sub.GetOrCreateIpv4().Mtu = ygot.Uint16(mtu)
+			sub.GetOrCreateIpv6().Mtu = ygot.Uint32(uint32(mtu))
+		}
 		if deviations.FrBreakoutFix(dut) && p.PMD() == ondatra.PMD100GBASEFR {
 			e := intf.GetOrCreateEthernet()
 			e.SetAutoNegotiate(false)
@@ -420,27 +424,33 @@ func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice, ports []*attrs
 		gnmi.BatchReplace(b, gnmi.OC().Interface(p.Name()).Config(), intf)
 	}
 	b.Set(t, dut)
-	if deviations.ExplicitPortSpeed(dut) {
-		for _, a := range ports {
-			fptest.SetPortSpeed(t, dut.Port(t, a.Name))
+
+	fptest.ConfigureDefaultNetworkInstance(t, dut)
+	for _, a := range ports {
+		p := dut.Port(t, a.Name)
+		if deviations.ExplicitPortSpeed(dut) {
+			fptest.SetPortSpeed(t, p)
+		}
+		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
+			fptest.AssignToNetworkInstance(t, dut, p.Name(), deviations.DefaultNetworkInstance(dut), 0)
 		}
 	}
-	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-		for _, a := range ports {
-			fptest.AssignToNetworkInstance(t, dut, dut.Port(t, a.Name).Name(), deviations.DefaultNetworkInstance(dut), 0)
-		}
+	for _, a := range ports {
+		p := dut.Port(t, a.Name)
+		intf := gnmi.OC().Interface(p.Name())
+		gnmi.Await(t, dut, intf.OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
+		sub := intf.Subinterface(0)
+		gnmi.Await(t, dut, sub.Ipv4().Address(a.IPv4).PrefixLength().State(), stateTimeout, a.IPv4Len)
+		gnmi.Await(t, dut, sub.Ipv6().Address(a.IPv6).PrefixLength().State(), stateTimeout, a.IPv6Len)
 	}
 }
 
-func restorePortMTU(t *testing.T, dut *ondatra.DUTDevice, port *ondatra.Port) {
+func restorePortL3MTU(t *testing.T, dut *ondatra.DUTDevice, port *ondatra.Port) {
 	t.Helper()
 	b := &gnmi.SetBatch{}
-	intf := gnmi.OC().Interface(port.Name())
-	if !deviations.OmitL2MTU(dut) {
-		gnmi.BatchDelete(b, intf.Mtu().Config())
-	}
-	gnmi.BatchDelete(b, intf.Subinterface(0).Ipv4().Mtu().Config())
-	gnmi.BatchDelete(b, intf.Subinterface(0).Ipv6().Mtu().Config())
+	sub := gnmi.OC().Interface(port.Name()).Subinterface(0)
+	gnmi.BatchDelete(b, sub.Ipv4().Mtu().Config())
+	gnmi.BatchDelete(b, sub.Ipv6().Mtu().Config())
 	b.Set(t, dut)
 }
 
@@ -519,14 +529,17 @@ func dut2BGPConfig(dut *ondatra.DUTDevice) *oc.NetworkInstance_Protocol {
 	return proto
 }
 
-func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, advertiseRoutes, enableCapture bool) gosnappi.Config {
+func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 	t.Helper()
 	cfg := gosnappi.NewConfig()
 	port1 := cfg.Ports().Add().SetName(ate.Port(t, "port1").ID())
 
 	for _, d := range ateDevices {
 		dev := cfg.Devices().Add().SetName(d.attr.Name)
-		eth := dev.Ethernets().Add().SetName(d.attr.Name + ".Eth").SetMac(d.attr.MAC).SetMtu(d.mtu)
+		eth := dev.Ethernets().Add().SetName(d.attr.Name + ".Eth").SetMac(d.attr.MAC)
+		if d.mtu > 0 {
+			eth.SetMtu(d.mtu)
+		}
 		eth.Connection().SetPortName(port1.Name())
 		ip4 := eth.Ipv4Addresses().Add().SetName(d.attr.Name + ".IPv4").SetAddress(d.attr.IPv4).SetGateway(dut1Port1.IPv4).SetPrefix(uint32(d.attr.IPv4Len))
 		ip6 := eth.Ipv6Addresses().Add().SetName(d.attr.Name + ".IPv6").SetAddress(d.attr.IPv6).SetGateway(dut1Port1.IPv6).SetPrefix(uint32(d.attr.IPv6Len))
@@ -546,15 +559,10 @@ func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, advertiseRoutes, enabl
 		peer6.SetPeerAddress(dut2Port1.IPv6).SetAsNumber(d.asn).SetAsType(asType6)
 		peer6.Capability().SetIpv4Unicast(false).SetIpv6Unicast(true)
 
-		if d.isEBGP {
-			peer4.Advanced().SetTimeToLive(64)
-			peer6.Advanced().SetTimeToLive(64)
-		}
 		if !d.feeder {
 			peer4.LearnedInformationFilter().SetUnicastIpv4Prefix(true)
 			peer6.LearnedInformationFilter().SetUnicastIpv6Prefix(true)
-		}
-		if advertiseRoutes && d.feeder {
+		} else {
 			v4Start := netip.MustParsePrefix(v4RouteStart)
 			r4 := peer4.V4Routes().Add().SetName(v4RouteName).SetNextHopIpv4Address(d.attr.IPv4).
 				SetNextHopAddressType(gosnappi.BgpV4RouteRangeNextHopAddressType.IPV4).
@@ -569,73 +577,100 @@ func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, advertiseRoutes, enabl
 		}
 	}
 
-	if enableCapture {
-		cfg.Captures().Add().SetName(port1.Name() + ".capture").SetPortNames([]string{port1.Name()}).SetFormat(gosnappi.CaptureFormat.PCAP)
-		// Hardware ATEs require at least one flow when packet capture is enabled.
-		// This dummy flow is never started.
-		flow := cfg.Flows().Add().SetName("dummy")
-		flow.Metrics().SetEnable(true)
-		flow.TxRx().Device().SetTxNames([]string{ateFeeder.Name + ".IPv4"}).SetRxNames([]string{ateIBGPRx.Name + ".IPv4"})
-		flow.Size().SetFixed(512)
-		flow.Rate().SetPps(1)
-		flow.Packet().Add().Ethernet().Src().SetValue(ateFeeder.MAC)
-		v4 := flow.Packet().Add().Ipv4()
-		v4.Src().SetValue(ateFeeder.IPv4)
-		v4.Dst().SetValue(ateIBGPRx.IPv4)
-	}
+	cfg.Captures().Add().SetName(port1.Name() + ".capture").SetPortNames([]string{port1.Name()}).SetFormat(gosnappi.CaptureFormat.PCAP)
+	// Hardware ATEs require at least one flow when packet capture is enabled.
+	// This dummy flow is never started.
+	flow := cfg.Flows().Add().SetName("dummy")
+	flow.Metrics().SetEnable(true)
+	flow.TxRx().Device().SetTxNames([]string{ateFeeder.Name + ".IPv4"}).SetRxNames([]string{ateIBGPRx.Name + ".IPv4"})
+	flow.Size().SetFixed(512)
+	flow.Rate().SetPps(1)
+	flow.Packet().Add().Ethernet().Src().SetValue(ateFeeder.MAC)
+	v4 := flow.Packet().Add().Ipv4()
+	v4.Src().SetValue(ateFeeder.IPv4)
+	v4.Dst().SetValue(ateIBGPRx.IPv4)
 	return cfg
 }
 
-func stopAndAwaitDown(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG, started *bool) {
+func waitForOTGNeighbors(t *testing.T, dut1, dut2 *ondatra.DUTDevice, o *otg.OTG, cfg gosnappi.Config) {
 	t.Helper()
-	if !*started {
-		return
-	}
-	o.StopProtocols(t)
-	*started = false
-	for _, n := range allNeighbors {
-		path := bgpPath(dut).Neighbor(n.address).SessionState().State()
-		_, ok := gnmi.Watch(t, dut, path, protocolTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
-			s, present := v.Val()
-			return present && s != oc.Bgp_Neighbor_SessionState_ESTABLISHED
-		}).Await(t)
-		if !ok {
-			t.Fatalf("DUT2 BGP neighbor %q stayed ESTABLISHED for %v after OTG StopProtocols", n.address, protocolTimeout)
+	for _, d := range cfg.Devices().Items() {
+		eth := d.Ethernets().Items()[0].Name()
+		if !watchOTGNeighbor(t, o, eth, true, 20*time.Second) {
+			t.Logf("OTG interface %q IPv4 ARP pending; re-issuing StartProtocols", eth)
+			o.StartProtocols(t)
+			controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
+			if !watchOTGNeighbor(t, o, eth, true, stateTimeout) {
+				logNeighborDiagnostics(t, dut1, dut2, o, cfg)
+				t.Fatalf("OTG interface %q did not resolve IPv4 gateway %s within %v", eth, dut1Port1.IPv4, stateTimeout)
+			}
+		}
+		if !watchOTGNeighbor(t, o, eth, false, stateTimeout) {
+			logNeighborDiagnostics(t, dut1, dut2, o, cfg)
+			t.Fatalf("OTG interface %q did not resolve IPv6 gateway %s within %v", eth, dut1Port1.IPv6, stateTimeout)
 		}
 	}
 }
 
-func startOTG(t *testing.T, ate *ondatra.ATEDevice, started *bool, advertiseRoutes, enableCapture bool) gosnappi.ControlState {
+func watchOTGNeighbor(t *testing.T, o *otg.OTG, eth string, isV4 bool, timeout time.Duration) bool {
 	t.Helper()
-	o := ate.OTG()
-	if *started {
-		o.StopProtocols(t)
-		*started = false
+	if isV4 {
+		_, ok := gnmi.WatchAll(t, o, gnmi.OTG().Interface(eth).Ipv4NeighborAny().LinkLayerAddress().State(), timeout, func(v *ygnmi.Value[string]) bool {
+			return v.IsPresent()
+		}).Await(t)
+		return ok
 	}
-	cfg := buildOTGConfig(t, ate, advertiseRoutes, enableCapture)
-	o.PushConfig(t, cfg)
-	var cs gosnappi.ControlState
-	if enableCapture {
-		cs = otgutils.StartCapture(t, o)
-	}
-	o.StartProtocols(t)
-	*started = true
-	otgutils.WaitForARP(t, o, cfg, "IPv4")
-	otgutils.WaitForARP(t, o, cfg, "IPv6")
-	return cs
+	_, ok := gnmi.WatchAll(t, o, gnmi.OTG().Interface(eth).Ipv6NeighborAny().LinkLayerAddress().State(), timeout, func(v *ygnmi.Value[string]) bool {
+		return v.IsPresent()
+	}).Await(t)
+	return ok
 }
 
-func restartOTGBGPPeers(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG) {
+func logNeighborDiagnostics(t *testing.T, dut1, dut2 *ondatra.DUTDevice, o *otg.OTG, cfg gosnappi.Config) {
 	t.Helper()
-	var peers []string
+	for _, d := range cfg.Devices().Items() {
+		eth := d.Ethernets().Items()[0].Name()
+		v4 := gnmi.LookupAll(t, o, gnmi.OTG().Interface(eth).Ipv4NeighborAny().LinkLayerAddress().State())
+		v6 := gnmi.LookupAll(t, o, gnmi.OTG().Interface(eth).Ipv6NeighborAny().LinkLayerAddress().State())
+		t.Logf("OTG interface %s: ipv4Neighbors=%d ipv6Neighbors=%d", eth, len(v4), len(v6))
+	}
 	for _, n := range allNeighbors {
+		os, ok := gnmi.Lookup(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State()).Val()
+		ds, dok := gnmi.Lookup(t, dut2, bgpPath(dut2).Neighbor(n.address).SessionState().State()).Val()
+		t.Logf("BGP %s: otg=(%v, %t) dut2=(%v, %t)", n.address, os, ok, ds, dok)
+	}
+	p1 := dut1.Port(t, dut1Port1.Name).Name()
+	sub := gnmi.OC().Interface(p1).Subinterface(0)
+	for _, v := range gnmi.LookupAll(t, dut1, sub.Ipv4().NeighborAny().State()) {
+		if nbr, ok := v.Val(); ok {
+			t.Logf("DUT1 %s IPv4 neighbor: ip=%s mac=%s", p1, nbr.GetIp(), nbr.GetLinkLayerAddress())
+		}
+	}
+	for _, v := range gnmi.LookupAll(t, dut1, sub.Ipv6().NeighborAny().State()) {
+		if nbr, ok := v.Val(); ok {
+			t.Logf("DUT1 %s IPv6 neighbor: ip=%s mac=%s", p1, nbr.GetIp(), nbr.GetLinkLayerAddress())
+		}
+	}
+}
+
+func controlRoutes(t *testing.T, o *otg.OTG, state gosnappi.StateProtocolRouteStateEnum) {
+	t.Helper()
+	cs := gosnappi.NewControlState()
+	cs.Protocol().Route().SetNames([]string{v4RouteName, v6RouteName}).SetState(state)
+	o.SetControlState(t, cs)
+}
+
+func restartOTGBGPPeers(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG, nbrs []bgpNeighbor) {
+	t.Helper()
+	peers := make([]string, 0, len(nbrs))
+	for _, n := range nbrs {
 		peers = append(peers, n.otgPeer)
 	}
 	down := gosnappi.NewControlState()
 	down.Protocol().Bgp().Peers().SetPeerNames(peers).SetState(gosnappi.StateProtocolBgpPeersState.DOWN)
 	o.SetControlState(t, down)
 
-	for _, n := range allNeighbors {
+	for _, n := range nbrs {
 		_, ok := gnmi.Watch(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State(), protocolTimeout, func(v *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
 			s, present := v.Val()
 			return present && s != otgtelemetry.BgpPeer_SessionState_ESTABLISHED
@@ -658,9 +693,9 @@ func restartOTGBGPPeers(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG) {
 	o.SetControlState(t, up)
 }
 
-func awaitEstablished(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG) {
+func awaitEstablished(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG, nbrs []bgpNeighbor) {
 	t.Helper()
-	for _, n := range allNeighbors {
+	for _, n := range nbrs {
 		_, ok := gnmi.Watch(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State(), protocolTimeout, func(v *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
 			s, present := v.Val()
 			return present && s == otgtelemetry.BgpPeer_SessionState_ESTABLISHED
@@ -670,7 +705,7 @@ func awaitEstablished(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG) {
 			t.Fatalf("OTG BGP peer %q session-state = %v after %v, want ESTABLISHED", n.otgPeer, got, protocolTimeout)
 		}
 	}
-	for _, n := range allNeighbors {
+	for _, n := range nbrs {
 		path := bgpPath(dut).Neighbor(n.address).SessionState().State()
 		_, ok := gnmi.Watch(t, dut, path, protocolTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
 			s, present := v.Val()
