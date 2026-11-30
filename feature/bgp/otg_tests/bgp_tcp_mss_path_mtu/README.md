@@ -28,7 +28,7 @@ TCP MSS configuration and validation is covered by RT-1.22 (`bgp_tcp_mss`).
 
 ```mermaid
 graph LR
-    ATE["ATE port-1<br/>Feeder (MTU 1300, AS 64502)<br/>iBGP Rx (MTU 1500, AS 64500)<br/>eBGP Rx (MTU 1500, AS 64501)"] <-->|"port-1 (MTU 1400)"| DUT1["DUT1<br/>L3 transit only"]
+    ATE["ATE port-1<br/>Feeder (MTU 1500, AS 64502)<br/>iBGP Rx (MTU 1500, AS 64500)<br/>eBGP Rx (MTU 1500, AS 64501)"] <-->|"port-1 (L3 MTU 1400 in RT-1.21.1)"| DUT1["DUT1<br/>L3 transit only"]
     DUT1 <-->|"port-2 (MTU 1500) to port-1 (MTU 1500)"| DUT2["DUT2 (DUT under test)<br/>AS 64500"]
 ```
 
@@ -37,10 +37,10 @@ graph LR
 <!-- mdformat off(reason: standard GFM table rendering in Critique and Code Search) -->
 | Device | Port | Role / Peer Group | IPv4 | IPv6 | MTU | AS |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| ATE | Port 1 | Feeder (`FEEDER-PEERS`, eBGP multihop) | `192.0.2.2/29` | `2001:db8:1::2/125` | 1300 | 64502 |
+| ATE | Port 1 | Feeder (`FEEDER-PEERS`, eBGP multihop) | `192.0.2.2/29` | `2001:db8:1::2/125` | 1500 | 64502 |
 | ATE | Port 1 | iBGP Rx (`IBGP-PEERS`, receive-only) | `192.0.2.3/29` | `2001:db8:1::3/125` | 1500 | 64500 |
 | ATE | Port 1 | eBGP Rx (`EBGP-PEERS`, receive-only, eBGP multihop) | `192.0.2.4/29` | `2001:db8:1::4/125` | 1500 | 64501 |
-| DUT1 | Port 1 | L3 transit (egress bottleneck) | `192.0.2.1/29` | `2001:db8:1::1/125` | 1400 | — |
+| DUT1 | Port 1 | L3 transit (egress bottleneck in RT-1.21.1) | `192.0.2.1/29` | `2001:db8:1::1/125` | 1500 (1400 L3 in RT-1.21.1) | — |
 | DUT1 | Port 2 | L3 transit | `192.0.2.9/30` | `2001:db8:2::1/126` | 1500 | — |
 | DUT2 | Port 1 | DUT under test | `192.0.2.10/30` | `2001:db8:2::2/126` | 1500 | 64500 |
 <!-- mdformat on -->
@@ -50,10 +50,8 @@ graph LR
 ### Initial Setup
 
 *   Connect `ATE:port1` to `DUT1:port1` and `DUT1:port2` to `DUT2:port1`.
-*   Configure `DUT1` interfaces per the table above, setting only IPv4 and IPv6
-    L3 MTU to 1400 bytes on `DUT1:port1` (leaving L2 MTU and `DUT1:port2` MTU at
-    their defaults). `DUT1` runs no routing protocols; both subnets are directly
-    connected.
+*   Configure `DUT1` interfaces per the table above with default MTUs. `DUT1`
+    runs no routing protocols; both subnets are directly connected.
 *   Configure `DUT2:port1` (default MTU) and static routes in the `DEFAULT`
     network instance to `192.0.2.0/29` (next-hop `192.0.2.9`) and
     `2001:db8:1::/125` (next-hop `2001:db8:2::1`).
@@ -65,34 +63,42 @@ graph LR
     *   `IBGP-PEERS` (AS `64500`): IPv4 `192.0.2.3` and IPv6 `2001:db8:1::3`.
     *   `EBGP-PEERS` (AS `64501`): IPv4 `192.0.2.4` and IPv6 `2001:db8:1::4`
         with `ebgp-multihop` (`enabled: true`, `multihop-ttl: 2`).
-*   Configure the matching three emulated ATE devices on `ATE:port1` with
-    gateway `DUT1:port1` (`192.0.2.1` / `2001:db8:1::1`) and verify all six BGP
-    sessions reach `ESTABLISHED`.
+*   Configure the matching three emulated ATE devices on `ATE:port1` (default
+    MTU 1500) with gateway `DUT1:port1` (`192.0.2.1` / `2001:db8:1::1`) and
+    verify all six BGP sessions reach `ESTABLISHED`.
 
 ### RT-1.21.1: Neighbor-level PMTUD
 
+*   Bring down the four receive-only `Rx` BGP peers on `ATE:port1`.
+*   While `DUT1:port1` is still at its default 1500-byte MTU, advertise 2000
+    IPv4 prefixes (`100.64.0.0/24` onwards) and 2000 IPv6 prefixes
+    (`2001:db8:100::/64` onwards) from the `Feeder` peers and wait until `DUT2`
+    reports 2000 received prefixes from each `Feeder` peer
+    (`afi-safis/afi-safi/state/prefixes/received`).
+*   Set IPv4 and IPv6 L3 MTU to 1400 bytes on `DUT1:port1` (`subinterface 0`
+    `ipv4/config/mtu` and `ipv6/config/mtu`, leaving L2 MTU and all other ports
+    at their defaults) and wait for `ipv4/state/mtu` and `ipv6/state/mtu` to
+    report 1400.
 *   Configure `transport/config/mtu-discovery: true` on all four receive-only
     neighbors on `DUT2` (`192.0.2.3`, `2001:db8:1::3`, `192.0.2.4`,
     `2001:db8:1::4`).
-*   Start a packet capture on `ATE:port1`, re-establish the four `Rx` BGP
-    sessions, and verify they reach `ESTABLISHED` and report
+*   Start a packet capture on `ATE:port1`, bring up the four `Rx` BGP peers, and
+    verify they reach `ESTABLISHED` and report
     `transport/state/mtu-discovery: true`.
-*   Advertise 2000 IPv4 prefixes (`100.64.0.0/24` onwards) and 2000 IPv6
-    prefixes (`2001:db8:100::/64` onwards) from the `Feeder` peers (MTU 1300,
-    passing cleanly through `DUT1:port1`).
-*   `DUT2` re-advertises those prefixes to `iBGP Rx` and `eBGP Rx` (default MTU
-    1500, advertising 1460/1440 MSS). Outbound 1500-byte packets hit
-    `DUT1:port1` (L3 MTU 1400), triggering ICMPv4 Fragmentation Needed / ICMPv6
-    Packet Too Big back to `DUT2`.
+*   `DUT2` immediately floods the pre-loaded prefixes to `iBGP Rx` and `eBGP Rx`
+    (default MTU 1500, advertising 1460/1440 MSS). Outbound 1500-byte packets
+    hit `DUT1:port1` (L3 MTU 1400), triggering ICMPv4 Fragmentation Needed /
+    ICMPv6 Packet Too Big back to `DUT2`.
 *   Verify:
     *   All four `Rx` peers receive all 2000 IPv4 or 2000 IPv6 prefixes.
-    *   All six BGP sessions remain `ESTABLISHED` with no session resets during
-        route transfer.
+    *   All six BGP sessions remain `ESTABLISHED` with no extra session resets
+        during route transfer.
     *   In the `ATE:port1` capture, for each of the four `DUT2 -> Rx` sessions,
         BGP TCP segments carry the bulk UPDATE payload, the largest IP packet is
         strictly greater than 1280 bytes and at most 1400 bytes, zero IPv4 or
         IPv6 fragments are sent, and IPv4 data segments carry `DF=1`.
-*   Withdraw the prefixes and remove neighbor-level
+*   Remove the 1400-byte IPv4/IPv6 L3 MTU override from `DUT1:port1`, withdraw
+    the `Feeder` prefixes, and remove neighbor-level
     `transport/config/mtu-discovery`.
 
 ### RT-1.21.2: Peer-group-level PMTUD and neighbor override
@@ -115,7 +121,6 @@ graph LR
 *   Stop ATE protocols.
 *   Remove BGP configuration, `ACCEPT-ALL` routing policy, and static routes
     from `DUT2`.
-*   Remove the 1400-byte IPv4/IPv6 L3 MTU override from `DUT1:port1`.
 
 ## OpenConfig Path and RPC Coverage
 
@@ -131,6 +136,9 @@ paths:
   /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/next-hop:
 
   ## Telemetry Parameter Coverage
+  /interfaces/interface/subinterfaces/subinterface/ipv4/state/mtu:
+  /interfaces/interface/subinterfaces/subinterface/ipv6/state/mtu:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/state/prefixes/received:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/established-transitions:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/transport/state/mtu-discovery:
