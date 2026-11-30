@@ -1912,6 +1912,8 @@ func VerifyBGPNeighborSessionState(t *testing.T, dut *ondatra.DUTDevice, neighbo
 		t.Fatalf("BGP neighbor %s session-state: got %v, want %s within %v", neighborAddress, val, wantDesc, timeout)
 	}
 	t.Logf("BGP neighbor %s session-state reached wantEstablished=%v", neighborAddress, wantEstablished)
+}
+
 // bgpPathKey returns the value of key on the first path element named elemName in p.
 func bgpPathKey(p *gnmipb.Path, elemName, key string) string {
 	for _, e := range p.GetElem() {
