@@ -196,4 +196,4 @@ rpcs:
 
 ## Minimum DUT platform requirement
 
-*   FFF
+*   vRX - virtual router device
