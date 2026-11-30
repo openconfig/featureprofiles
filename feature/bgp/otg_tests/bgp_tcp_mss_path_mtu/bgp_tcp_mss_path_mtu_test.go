@@ -234,7 +234,6 @@ func TestBGPPMTUD(t *testing.T) {
 			o.StopProtocols(outerT)
 		})
 		controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
-		waitForOTGNeighbors(t, dut1, dut2, o, cfg)
 		awaitEstablished(t, dut2, o, allNeighbors)
 	}) {
 		return
@@ -590,67 +589,6 @@ func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 	v4.Src().SetValue(ateFeeder.IPv4)
 	v4.Dst().SetValue(ateIBGPRx.IPv4)
 	return cfg
-}
-
-func waitForOTGNeighbors(t *testing.T, dut1, dut2 *ondatra.DUTDevice, o *otg.OTG, cfg gosnappi.Config) {
-	t.Helper()
-	for _, d := range cfg.Devices().Items() {
-		eth := d.Ethernets().Items()[0].Name()
-		if !watchOTGNeighbor(t, o, eth, true, 20*time.Second) {
-			t.Logf("OTG interface %q IPv4 ARP pending; re-issuing StartProtocols", eth)
-			o.StartProtocols(t)
-			controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
-			if !watchOTGNeighbor(t, o, eth, true, stateTimeout) {
-				logNeighborDiagnostics(t, dut1, dut2, o, cfg)
-				t.Fatalf("OTG interface %q did not resolve IPv4 gateway %s within %v", eth, dut1Port1.IPv4, stateTimeout)
-			}
-		}
-		if !watchOTGNeighbor(t, o, eth, false, stateTimeout) {
-			logNeighborDiagnostics(t, dut1, dut2, o, cfg)
-			t.Fatalf("OTG interface %q did not resolve IPv6 gateway %s within %v", eth, dut1Port1.IPv6, stateTimeout)
-		}
-	}
-}
-
-func watchOTGNeighbor(t *testing.T, o *otg.OTG, eth string, isV4 bool, timeout time.Duration) bool {
-	t.Helper()
-	if isV4 {
-		_, ok := gnmi.WatchAll(t, o, gnmi.OTG().Interface(eth).Ipv4NeighborAny().LinkLayerAddress().State(), timeout, func(v *ygnmi.Value[string]) bool {
-			return v.IsPresent()
-		}).Await(t)
-		return ok
-	}
-	_, ok := gnmi.WatchAll(t, o, gnmi.OTG().Interface(eth).Ipv6NeighborAny().LinkLayerAddress().State(), timeout, func(v *ygnmi.Value[string]) bool {
-		return v.IsPresent()
-	}).Await(t)
-	return ok
-}
-
-func logNeighborDiagnostics(t *testing.T, dut1, dut2 *ondatra.DUTDevice, o *otg.OTG, cfg gosnappi.Config) {
-	t.Helper()
-	for _, d := range cfg.Devices().Items() {
-		eth := d.Ethernets().Items()[0].Name()
-		v4 := gnmi.LookupAll(t, o, gnmi.OTG().Interface(eth).Ipv4NeighborAny().LinkLayerAddress().State())
-		v6 := gnmi.LookupAll(t, o, gnmi.OTG().Interface(eth).Ipv6NeighborAny().LinkLayerAddress().State())
-		t.Logf("OTG interface %s: ipv4Neighbors=%d ipv6Neighbors=%d", eth, len(v4), len(v6))
-	}
-	for _, n := range allNeighbors {
-		os, ok := gnmi.Lookup(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State()).Val()
-		ds, dok := gnmi.Lookup(t, dut2, bgpPath(dut2).Neighbor(n.address).SessionState().State()).Val()
-		t.Logf("BGP %s: otg=(%v, %t) dut2=(%v, %t)", n.address, os, ok, ds, dok)
-	}
-	p1 := dut1.Port(t, dut1Port1.Name).Name()
-	sub := gnmi.OC().Interface(p1).Subinterface(0)
-	for _, v := range gnmi.LookupAll(t, dut1, sub.Ipv4().NeighborAny().State()) {
-		if nbr, ok := v.Val(); ok {
-			t.Logf("DUT1 %s IPv4 neighbor: ip=%s mac=%s", p1, nbr.GetIp(), nbr.GetLinkLayerAddress())
-		}
-	}
-	for _, v := range gnmi.LookupAll(t, dut1, sub.Ipv6().NeighborAny().State()) {
-		if nbr, ok := v.Val(); ok {
-			t.Logf("DUT1 %s IPv6 neighbor: ip=%s mac=%s", p1, nbr.GetIp(), nbr.GetLinkLayerAddress())
-		}
-	}
 }
 
 func controlRoutes(t *testing.T, o *otg.OTG, state gosnappi.StateProtocolRouteStateEnum) {
