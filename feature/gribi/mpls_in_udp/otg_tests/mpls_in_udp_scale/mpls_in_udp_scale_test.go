@@ -173,9 +173,7 @@ type packetResult struct {
 	udpDstPort uint16
 	ipTTL      uint8
 	srcIP      string
-	dstIP      string
-	dscp       uint8
-	outerIPv4  bool // true if the outer header must be IPv4 (Profile 6), false for IPv6
+	dstIP      string	
 }
 
 type testCase struct {
