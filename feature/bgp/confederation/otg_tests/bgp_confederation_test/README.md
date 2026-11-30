@@ -192,7 +192,6 @@ rpcs:
       replace: true
       delete: true
     gNMI.Subscribe:
-      on_change: true
 ```
 
 ## Minimum DUT platform requirement
