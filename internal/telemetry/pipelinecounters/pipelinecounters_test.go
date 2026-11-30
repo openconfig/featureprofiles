@@ -408,3 +408,233 @@ func TestAggregateDeltaDecrease(t *testing.T) {
 		t.Errorf("AggregateDelta(decrease) err = %v, want ErrDecreased", err)
 	}
 }
+
+// TestAwaitRoundChangedOnlyQuiet verifies that on a changed-only SAMPLE device
+// with zero background drops (no notifications during the window), AwaitRound
+// completes after 1.5 sample intervals instead of stalling until the timeout,
+// while a stream error still fails immediately.
+func TestAwaitRoundChangedOnlyQuiet(t *testing.T) {
+	s := newStream()
+	s.interval = 40 * time.Millisecond
+	a := vendorElems("NPU0", "Acme", "asic1", "packet-processing", "state", "A")
+	s.apply(&gpb.Notification{Update: []*gpb.Update{uintUpdate(a, 5)}})
+
+	start := time.Now()
+	snap, ok, err := s.AwaitRound(5 * time.Second)
+	if err != nil || !ok {
+		t.Fatalf("AwaitRound() on quiet changed-only stream = ok %t, err %v; want ok true, err nil", ok, err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("AwaitRound() took %v, want about 60ms (1.5 sample intervals)", elapsed)
+	}
+	key := LeafKey{Component: "NPU0", RelPath: "Acme/asic1/packet-processing/state/A", Class: ClassPacketProcessing}
+	if got := snap[key]; got != 5 {
+		t.Errorf("AwaitRound() value = %d, want 5 (last value kept)", got)
+	}
+
+	// Verify stream errors still surface immediately.
+	s.mu.Lock()
+	s.err = errors.New("stream broken")
+	s.mu.Unlock()
+	if _, ok, err := s.AwaitRound(5 * time.Second); err == nil || ok {
+		t.Errorf("AwaitRound() after stream error = ok %t, err %v; want ok false, non-nil err", ok, err)
+	}
+}
+
+type stubFT struct {
+	inputs    map[string][]*gpb.Path
+	translate func(*gpb.SubscribeResponse) (*gpb.SubscribeResponse, error)
+	calls     []*gpb.Notification
+}
+
+func (f *stubFT) Translate(sr *gpb.SubscribeResponse) (*gpb.SubscribeResponse, error) {
+	f.calls = append(f.calls, sr.GetUpdate())
+	return f.translate(sr)
+}
+
+func (f *stubFT) OutputToInputMap() map[string][]*gpb.Path {
+	return f.inputs
+}
+
+func TestIsOCNotification(t *testing.T) {
+	tests := []struct {
+		desc string
+		n    *gpb.Notification
+		want bool
+	}{
+		{
+			desc: "pipeline-counters in prefix",
+			n:    &gpb.Notification{Prefix: &gpb.Path{Elem: []*gpb.PathElem{{Name: "components"}, {Name: "pipeline-counters"}}}},
+			want: true,
+		},
+		{
+			desc: "pipeline-counters in update path",
+			n:    &gpb.Notification{Update: []*gpb.Update{uintUpdate(vendorElems("NPU0", "Acme", "state", "A"), 1)}},
+			want: true,
+		},
+		{
+			desc: "native vendor path",
+			n:    &gpb.Notification{Update: []*gpb.Update{uintUpdate([]*gpb.PathElem{{Name: "Cisco-IOS-XR-ofa-npu-stats-oper"}, {Name: "drop"}}, 1)}},
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			if got := isOCNotification(tc.n); got != tc.want {
+				t.Errorf("isOCNotification() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFTInputPaths(t *testing.T) {
+	p1 := &gpb.Path{Origin: "Cisco-IOS-XR-ofa-npu-stats-oper", Elem: []*gpb.PathElem{{Name: "ofa"}}}
+	p2 := &gpb.Path{Origin: "Cisco-IOS-XR-ofa-npu-stats-oper", Elem: []*gpb.PathElem{{Name: "npu"}}}
+	p1Dup := &gpb.Path{Origin: "Cisco-IOS-XR-ofa-npu-stats-oper", Elem: []*gpb.PathElem{{Name: "ofa"}}}
+	ft := &stubFT{
+		inputs: map[string][]*gpb.Path{
+			"out1": {p1, p2},
+			"out2": {p1Dup},
+		},
+	}
+	got := ftInputPaths(ft)
+	if len(got) != 2 {
+		t.Fatalf("ftInputPaths() returned %d paths, want 2 (deduplicated): %v", len(got), got)
+	}
+}
+
+func TestHandleNotificationWithFT(t *testing.T) {
+	translatedPath := vendorElems("0/0/CPU0-NPU0", "CiscoXR", "spitfire", "packet-processing", "state", "L3_NULL_ADJ")
+	ft := &stubFT{
+		translate: func(sr *gpb.SubscribeResponse) (*gpb.SubscribeResponse, error) {
+			u := sr.GetUpdate().GetUpdate()
+			if len(u) == 0 {
+				return &gpb.SubscribeResponse{}, nil
+			}
+			switch u[0].GetPath().GetElem()[0].GetName() {
+			case "err-path":
+				return nil, errors.New("translate boom")
+			case "nil-path":
+				return &gpb.SubscribeResponse{}, nil
+			default:
+				return &gpb.SubscribeResponse{
+					Response: &gpb.SubscribeResponse_Update{
+						Update: &gpb.Notification{
+							Update: []*gpb.Update{uintUpdate(translatedPath, u[0].GetVal().GetUintVal())},
+						},
+					},
+				}, nil
+			}
+		},
+	}
+	s := newStream()
+	s.ft = ft
+
+	// 1. Native notification with prefix gets merged and translated.
+	native := &gpb.Notification{
+		Prefix: &gpb.Path{Target: "dut", Origin: "native", Elem: []*gpb.PathElem{{Name: "ofa"}}},
+		Update: []*gpb.Update{uintUpdate([]*gpb.PathElem{{Name: "null-adj"}}, 42)},
+	}
+	s.handleNotification(native)
+	if len(ft.calls) != 1 {
+		t.Fatalf("Translate called %d times, want 1", len(ft.calls))
+	}
+	if got := ft.calls[0].GetUpdate()[0].GetPath().GetOrigin(); got != "native" {
+		t.Errorf("merged origin = %q, want native", got)
+	}
+	wantKey := LeafKey{Component: "0/0/CPU0-NPU0", RelPath: "CiscoXR/spitfire/packet-processing/state/L3_NULL_ADJ", Class: ClassPacketProcessing}
+	if got := s.Latest()[wantKey]; got != 42 {
+		t.Errorf("translated leaf value = %d, want 42", got)
+	}
+
+	// 2. OpenConfig pipeline-counters notification bypasses Translate.
+	ocAgg := []*gpb.PathElem{
+		{Name: "components"},
+		{Name: "component", Key: map[string]string{"name": "0/0/CPU0-NPU0"}},
+		{Name: "integrated-circuit"},
+		{Name: "pipeline-counters"},
+		{Name: "drop"},
+		{Name: "state"},
+		{Name: "packet-processing-aggregate"},
+	}
+	s.handleNotification(&gpb.Notification{Update: []*gpb.Update{uintUpdate(ocAgg, 42)}})
+	if len(ft.calls) != 1 {
+		t.Errorf("OC notification triggered Translate (%d calls), want 1", len(ft.calls))
+	}
+	ocKey := LeafKey{Component: "0/0/CPU0-NPU0", RelPath: "state/packet-processing-aggregate", Class: ClassOC}
+	if got := s.Latest()[ocKey]; got != 42 {
+		t.Errorf("OC aggregate value = %d, want 42", got)
+	}
+
+	// 3. Nil translated update is ignored cleanly without error.
+	s.handleNotification(&gpb.Notification{Update: []*gpb.Update{uintUpdate([]*gpb.PathElem{{Name: "nil-path"}}, 1)}})
+	if got := s.TranslationErrors(); got != 0 {
+		t.Errorf("TranslationErrors() after nil update = %d, want 0", got)
+	}
+
+	// 4. Translation error increments TranslationErrors.
+	s.handleNotification(&gpb.Notification{Update: []*gpb.Update{uintUpdate([]*gpb.PathElem{{Name: "err-path"}}, 1)}})
+	if got := s.TranslationErrors(); got != 1 {
+		t.Errorf("TranslationErrors() after error = %d, want 1", got)
+	}
+}
+
+func TestApplyOnceWithFT(t *testing.T) {
+	translatedA := vendorElems("NPU0", "CiscoXR", "spitfire", "packet-processing", "state", "A")
+	translatedB := vendorElems("NPU0", "CiscoXR", "spitfire", "packet-processing", "state", "B")
+	ft := &stubFT{
+		translate: func(sr *gpb.SubscribeResponse) (*gpb.SubscribeResponse, error) {
+			us := sr.GetUpdate().GetUpdate()
+			if len(us) != 2 {
+				return nil, errors.New("expected both sibling native updates in one notification")
+			}
+			return &gpb.SubscribeResponse{
+				Response: &gpb.SubscribeResponse_Update{
+					Update: &gpb.Notification{
+						Update: []*gpb.Update{
+							uintUpdate(translatedA, us[0].GetVal().GetUintVal()),
+							uintUpdate(translatedB, us[1].GetVal().GetUintVal()),
+						},
+					},
+				},
+			}, nil
+		},
+	}
+	s := newStream()
+	s.ft = ft
+
+	ocAgg := []*gpb.PathElem{
+		{Name: "components"},
+		{Name: "component", Key: map[string]string{"name": "NPU0"}},
+		{Name: "integrated-circuit"},
+		{Name: "pipeline-counters"},
+		{Name: "drop"},
+		{Name: "state"},
+		{Name: "adverse-aggregate"},
+	}
+	ns := []*gpb.Notification{
+		{Prefix: &gpb.Path{Target: "dut", Origin: "native", Elem: []*gpb.PathElem{{Name: "ofa"}}}, Update: []*gpb.Update{uintUpdate([]*gpb.PathElem{{Name: "a"}}, 10)}},
+		{Update: []*gpb.Update{uintUpdate(ocAgg, 0)}},
+		{Prefix: &gpb.Path{Target: "dut", Origin: "native", Elem: []*gpb.PathElem{{Name: "ofa"}}}, Update: []*gpb.Update{uintUpdate([]*gpb.PathElem{{Name: "b"}}, 20)}},
+	}
+	if err := s.applyOnce(ns); err != nil {
+		t.Fatalf("applyOnce() unexpected error: %v", err)
+	}
+	if len(ft.calls) != 1 {
+		t.Fatalf("applyOnce() called Translate %d times, want 1 merged call", len(ft.calls))
+	}
+	snap := s.Latest()
+	if got := snap[LeafKey{Component: "NPU0", RelPath: "CiscoXR/spitfire/packet-processing/state/A", Class: ClassPacketProcessing}]; got != 10 {
+		t.Errorf("leaf A = %d, want 10", got)
+	}
+	if got := snap[LeafKey{Component: "NPU0", RelPath: "CiscoXR/spitfire/packet-processing/state/B", Class: ClassPacketProcessing}]; got != 20 {
+		t.Errorf("leaf B = %d, want 20", got)
+	}
+
+	// Verify translation errors are returned from applyOnce.
+	sErr := newStream()
+	sErr.ft = ft
+	if err := sErr.applyOnce([]*gpb.Notification{{Update: []*gpb.Update{uintUpdate([]*gpb.PathElem{{Name: "only-one"}}, 1)}}}); err == nil {
+		t.Errorf("applyOnce() with translation error = nil, want non-nil error")
+	}
+}

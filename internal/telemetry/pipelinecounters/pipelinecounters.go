@@ -134,8 +134,6 @@ type Stream struct {
 	// interval is the requested sample interval. It is 0 in unit tests that
 	// build a Stream without a subscription.
 	interval time.Duration
-	// notifs counts the notifications that carried at least one drop counter.
-	notifs int
 }
 
 func newStream() *Stream {
@@ -355,7 +353,6 @@ func mergePrefix(n *gpb.Notification) *gpb.Notification {
 func (s *Stream) apply(n *gpb.Notification) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	counted := false
 	for _, u := range n.GetUpdate() {
 		elems := append(append([]*gpb.PathElem{}, n.GetPrefix().GetElem()...), u.GetPath().GetElem()...)
 		key, ok := parseLeaf(elems)
@@ -392,10 +389,6 @@ func (s *Stream) apply(n *gpb.Notification) {
 		s.lastSeen[key] = now
 		s.values[key] = val
 		s.updates[key]++
-		counted = true
-	}
-	if counted {
-		s.notifs++
 	}
 	s.notifyLocked()
 }
@@ -580,8 +573,9 @@ func (s *Stream) AwaitSync(timeout time.Duration) (bool, error) {
 // AwaitRound waits for one complete sample round. A round is complete when
 // every leaf known when the call started has been updated at least once more,
 // or, for devices that only resend counters whose value changed, when 1.5
-// sample intervals have passed and at least one new notification with drop
-// counters arrived (leaves that were not resent keep their last value). If no
+// sample intervals have passed on an active stream (leaves that were not resent
+// keep their last value; stream errors still fail immediately, and periodic
+// cadence is verified separately via UpdateCount and LeavesExceedingGap). If no
 // leaf is known, the round completes immediately. It returns a copy of the
 // latest values.
 func (s *Stream) AwaitRound(timeout time.Duration) (Snapshot, bool, error) {
@@ -597,7 +591,6 @@ func (s *Stream) awaitRound(timeout time.Duration) (Snapshot, []LeafKey, error) 
 	for k, v := range s.updates {
 		start[k] = v
 	}
-	startNotifs := s.notifs
 	s.mu.Unlock()
 	begin := time.Now()
 	minRound := s.interval * 3 / 2
@@ -611,7 +604,12 @@ func (s *Stream) awaitRound(timeout time.Duration) (Snapshot, []LeafKey, error) 
 			// trivially complete.
 			return true
 		}
-		if s.interval > 0 && s.notifs > startNotifs && time.Since(begin) >= minRound {
+		if s.interval > 0 && time.Since(begin) >= minRound {
+			// On a changed-only SAMPLE device with zero background drops, no
+			// notifications arrive during a quiet window. Completing at 1.5
+			// sample intervals avoids timing out AwaitQuietBaseline /
+			// validateNoDrops while waitForWake still fails immediately if the
+			// subscription errors or closes.
 			return true
 		}
 		for k, v := range start {

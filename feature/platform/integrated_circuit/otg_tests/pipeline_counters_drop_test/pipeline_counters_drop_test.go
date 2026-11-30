@@ -1007,11 +1007,22 @@ func validateEdgeCutDrops(t *testing.T, env *testEnv, specs []flowSpec) dropResu
 
 // readControlPlaneDrops returns the sum of
 // /components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/dropped-aggregate
-// over all integrated circuits that report it.
-func readControlPlaneDrops(t *testing.T, dut *ondatra.DUTDevice) uint64 {
+// over ics when non-empty (falling back to all integrated circuits if ics is
+// empty or none of them report the leaf).
+func readControlPlaneDrops(t *testing.T, dut *ondatra.DUTDevice, ics []string) uint64 {
 	t.Helper()
 	var sum uint64
 	reported := 0
+	for _, ic := range ics {
+		if d, ok := gnmi.Lookup(t, dut, gnmi.OC().Component(ic).IntegratedCircuit().PipelineCounters().ControlPlaneTraffic().DroppedAggregate().State()).Val(); ok {
+			sum += d
+			reported++
+		}
+	}
+	if reported > 0 {
+		t.Logf("Control plane dropped-aggregate: %d (summed over %d ingress integrated circuit(s): %v).", sum, reported, ics)
+		return sum
+	}
 	for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().ComponentAny().IntegratedCircuit().PipelineCounters().ControlPlaneTraffic().DroppedAggregate().State()) {
 		if d, ok := v.Val(); ok {
 			sum += d
@@ -1024,14 +1035,25 @@ func readControlPlaneDrops(t *testing.T, dut *ondatra.DUTDevice) uint64 {
 
 // readControlPlanePunted returns the sum of
 // /components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/queued-aggregate
-// and .../dropped-aggregate over all integrated circuits that report them:
-// every packet punted to the control plane is either enqueued to the CPU or
-// dropped by control plane policing.
-func readControlPlanePunted(t *testing.T, dut *ondatra.DUTDevice) uint64 {
+// and .../dropped-aggregate over ics when non-empty (falling back to all
+// integrated circuits if ics is empty or none of them report the leaf): every
+// packet punted to the control plane is either enqueued to the CPU or dropped
+// by control plane policing.
+func readControlPlanePunted(t *testing.T, dut *ondatra.DUTDevice, ics []string) uint64 {
 	t.Helper()
-	cp := gnmi.OC().ComponentAny().IntegratedCircuit().PipelineCounters().ControlPlaneTraffic()
 	var queued uint64
 	reported := 0
+	for _, ic := range ics {
+		if q, ok := gnmi.Lookup(t, dut, gnmi.OC().Component(ic).IntegratedCircuit().PipelineCounters().ControlPlaneTraffic().QueuedAggregate().State()).Val(); ok {
+			queued += q
+			reported++
+		}
+	}
+	if reported > 0 {
+		t.Logf("Control plane queued-aggregate: %d (summed over %d ingress integrated circuit(s): %v).", queued, reported, ics)
+		return queued + readControlPlaneDrops(t, dut, ics)
+	}
+	cp := gnmi.OC().ComponentAny().IntegratedCircuit().PipelineCounters().ControlPlaneTraffic()
 	for _, v := range gnmi.LookupAll(t, dut, cp.QueuedAggregate().State()) {
 		if q, ok := v.Val(); ok {
 			queued += q
@@ -1039,7 +1061,7 @@ func readControlPlanePunted(t *testing.T, dut *ondatra.DUTDevice) uint64 {
 		}
 	}
 	t.Logf("Control plane queued-aggregate: %d (summed over %d integrated circuits).", queued, reported)
-	return queued + readControlPlaneDrops(t, dut)
+	return queued + readControlPlaneDrops(t, dut, nil)
 }
 
 // validateDropsOpt implements validateDrops. If cpFallback is true, P4 also
@@ -1074,7 +1096,7 @@ func validateDropsOpt(t *testing.T, env *testEnv, specs []flowSpec, cpFallback b
 	var cpBase uint64
 	if cpFallback {
 		t.Log("Record the control plane dropped-aggregate baseline.")
-		cpBase = readControlPlaneDrops(t, env.dut)
+		cpBase = readControlPlaneDrops(t, env.dut, ics)
 	}
 
 	counts := runFlows(t, env, specs)
@@ -1122,7 +1144,7 @@ func validateDropsOpt(t *testing.T, env *testEnv, specs []flowSpec, cpFallback b
 	matches := pipelinecounters.LeavesWithSum(sums, n)
 	if len(matches) == 0 {
 		if cpFallback {
-			checkControlPlaneFallback(t, env, d, sums, n, cpBase)
+			checkControlPlaneFallback(t, env, d, sums, ics, n, cpBase)
 		} else {
 			t.Errorf("P4: no vendor-specific leaf under .../drop/vendor has an ingress sum of exactly %d; sums: %v", n, sums)
 		}
@@ -1152,7 +1174,7 @@ func validateDropsOpt(t *testing.T, env *testEnv, specs []flowSpec, cpFallback b
 // when no vendor leaf has an ingress sum of exactly n. If no vendor drop leaf
 // incremented at all, the drops must be accounted for by the control plane
 // dropped-aggregate (delta >= n). Partial vendor counts still fail P4.
-func checkControlPlaneFallback(t *testing.T, env *testEnv, d pipelinecounters.Snapshot, sums map[string]uint64, n, cpBase uint64) {
+func checkControlPlaneFallback(t *testing.T, env *testEnv, d pipelinecounters.Snapshot, sums map[string]uint64, ics []string, n, cpBase uint64) {
 	t.Helper()
 	var totalVendorDrops uint64
 	for _, v := range pipelinecounters.VendorOnly(d) {
@@ -1163,7 +1185,7 @@ func checkControlPlaneFallback(t *testing.T, env *testEnv, d pipelinecounters.Sn
 		return
 	}
 	t.Log("P4: no vendor drop leaf incremented; check the control plane dropped-aggregate.")
-	cpEnd := readControlPlaneDrops(t, env.dut)
+	cpEnd := readControlPlaneDrops(t, env.dut, ics)
 	var cpDelta uint64
 	if cpEnd < cpBase {
 		t.Logf("Control plane dropped-aggregate decreased from %d to %d (logged only); delta treated as 0.", cpBase, cpEnd)
@@ -1278,6 +1300,9 @@ func ciscoLeavesAvailable(env *testEnv) bool {
 
 // testCiscoLeafStreamed implements gNMI-1.29.1 and gNMI-1.29.3.
 func testCiscoLeafStreamed(t *testing.T, env *testEnv, c ciscoLeaf) {
+	if env.dut.Vendor() != ondatra.CISCO {
+		t.Skipf("The %s leaf %v* is only exposed by Cisco XR; skipping on %s", c.desc, c.names, env.dut.Vendor())
+	}
 	ensureStream(t, env)
 	if !ciscoLeavesAvailable(env) {
 		t.Skipf("The %s leaf %v* is only exposed by Cisco XR, through the ciscoxr_vendordrop_ft functional translator or natively; no such leaf is streamed", c.desc, c.names)
@@ -1307,6 +1332,9 @@ func testCiscoLeafStreamed(t *testing.T, env *testEnv, c ciscoLeaf) {
 
 // testLegacyNullAdj implements gNMI-1.29.2.
 func testLegacyNullAdj(t *testing.T, env *testEnv) {
+	if env.dut.Vendor() != ondatra.CISCO {
+		t.Skipf("The %s leaf %v* is only exposed by Cisco XR; skipping on %s", ciscoNullAdj.desc, ciscoNullAdj.names, env.dut.Vendor())
+	}
 	ensureStream(t, env)
 	if !ciscoLeavesAvailable(env) {
 		t.Skipf("The %s leaf %v* is only exposed by Cisco XR, through the ciscoxr_vendordrop_ft functional translator or natively; no such leaf is streamed", ciscoNullAdj.desc, ciscoNullAdj.names)
@@ -1690,7 +1718,6 @@ func (e *testEnv) ingressICsOrAll(ports ...int) []string {
 
 // testNegative implements gNMI-1.29.9.
 func testNegative(t *testing.T, env *testEnv) {
-	ensureStream(t, env)
 	t.Log("Built-in negative checks: gNMI-1.29.5 / v4-ctrl in gNMI-1.29.7 (no drops for forwarded traffic) and P5 in gNMI-1.29.6 to gNMI-1.29.8 (no adverse drops).")
 
 	t.Run("gNMI-1.29.9.1 Counters Do Not Reset", func(t *testing.T) { testCountersDoNotReset(t, env) })
@@ -1723,6 +1750,7 @@ func testNegative(t *testing.T, env *testEnv) {
 
 // testCountersDoNotReset implements gNMI-1.29.9.1.
 func testCountersDoNotReset(t *testing.T, env *testEnv) {
+	ensureStream(t, env)
 	// onceFailed records whether Subscribe ONCE returned an error, so that it
 	// is reported once and the remaining reads and checks still run.
 	onceFailed := false
@@ -1805,6 +1833,7 @@ func symmetricDiff(want, got pipelinecounters.Snapshot) []string {
 
 // testDropReasonChange implements gNMI-1.29.9.2 and gNMI-1.29.9.3.
 func testDropReasonChange(t *testing.T, env *testEnv, prefix, dst string, ipv6 bool) {
+	ensureStream(t, env)
 	if env.defaultRoute != "" {
 		t.Errorf("Cannot validate no-route drops: a default route is present (%s); the discard route is kept and no traffic is sent", env.defaultRoute)
 		return
@@ -1853,18 +1882,37 @@ func testDropReasonChange(t *testing.T, env *testEnv, prefix, dst string, ipv6 b
 
 // testTTLExpiry implements gNMI-1.29.9.5.
 func testTTLExpiry(t *testing.T, env *testEnv) {
+	ensureStream(t, env)
 	punted := deviations.PipelineDropTTLExpiredPunted(env.dut)
+	cpICs := env.ingressICs(0)
 	for _, f := range []flowSpec{
 		{name: "v4-ttl", ingress: 0, egress: 3, dsts: []string{controlDstV4}, ttl: 1, dropped: true},
 		{name: "v6-ttl", ingress: 0, egress: 3, dsts: []string{controlDstV6}, ipv6: true, ttl: 1, dropped: true},
 	} {
 		t.Run(f.name, func(t *testing.T) {
+			var cpQuietStart uint64
+			var tQuietStart time.Time
+			if punted {
+				tQuietStart = time.Now()
+				cpQuietStart = readControlPlanePunted(t, env.dut, cpICs)
+			}
 			base := env.stream.AwaitQuietBaseline(t, quietRetries, roundTimeout)
 			aggBase := pipelinecounters.AggregatesFrom(base, env.ics)
 			var cpBase uint64
+			var tBase time.Time
+			var bgRate float64
 			if punted {
-				t.Log("Deviation pipeline_drop_ttl_expired_punted: record the control plane queued-aggregate + dropped-aggregate baseline.")
-				cpBase = readControlPlanePunted(t, env.dut)
+				t.Log("Deviation pipeline_drop_ttl_expired_punted: record the control plane queued-aggregate + dropped-aggregate baseline and quiet background rate.")
+				tBase = time.Now()
+				cpBase = readControlPlanePunted(t, env.dut, cpICs)
+				var quietDelta uint64
+				if cpBase >= cpQuietStart {
+					quietDelta = cpBase - cpQuietStart
+				}
+				if quietSec := tBase.Sub(tQuietStart).Seconds(); quietSec > 0 {
+					bgRate = float64(quietDelta) / quietSec
+				}
+				t.Logf("Control plane quiet window: %v, delta=%d, background rate=%.2f pps.", tBase.Sub(tQuietStart).Round(time.Millisecond), quietDelta, bgRate)
 			}
 			counts := runFlows(t, env, []flowSpec{f})
 			if counts[f.name][0] != pktCount {
@@ -1872,11 +1920,27 @@ func testTTLExpiry(t *testing.T, env *testEnv) {
 			}
 			var final pipelinecounters.Snapshot
 			if punted {
-				t.Logf("Deviation pipeline_drop_ttl_expired_punted: TTL expired packets are punted to the CPU; verify the control plane queued-aggregate + dropped-aggregate delta is at least %d.", pktCount)
-				final = env.stream.AwaitRounds(t, 2, roundTimeout)
-				cpEnd := readControlPlanePunted(t, env.dut)
-				if cpEnd < cpBase || cpEnd-cpBase < pktCount {
-					t.Errorf("Control plane queued-aggregate + dropped-aggregate went from %d to %d, want a delta of at least %d", cpBase, cpEnd, pktCount)
+				t.Logf("Deviation pipeline_drop_ttl_expired_punted: TTL expired packets are punted to the CPU; verify the control plane queued-aggregate + dropped-aggregate rose by at least %d above the background rate.", pktCount)
+				final = env.stream.AwaitRounds(t, 1, roundTimeout)
+				tEnd := time.Now()
+				cpEnd := readControlPlanePunted(t, env.dut, cpICs)
+				expectedBg := bgRate * tEnd.Sub(tBase).Seconds()
+				if cpEnd < cpBase {
+					t.Errorf("Control plane queued-aggregate + dropped-aggregate decreased from %d to %d", cpBase, cpEnd)
+				} else {
+					cpDelta := cpEnd - cpBase
+					netAboveBg := float64(cpDelta) - expectedBg
+					t.Logf("Control plane active window: %v, delta=%d, expected background=%.1f, net above background=%.1f.", tEnd.Sub(tBase).Round(time.Millisecond), cpDelta, expectedBg, netAboveBg)
+					wantNet := float64(pktCount)
+					if expectedBg > 0 {
+						// Allow 20% headroom for background CP rate jitter while
+						// still requiring a clear >= 800-packet jump above
+						// background so idle CP traffic cannot false-pass.
+						wantNet = 0.8 * float64(pktCount)
+					}
+					if cpDelta < pktCount || netAboveBg < wantNet {
+						t.Errorf("Control plane queued-aggregate + dropped-aggregate delta = %d (net above %.1f expected background = %.1f), want delta >= %d and net >= %.0f", cpDelta, expectedBg, netAboveBg, pktCount, wantNet)
+					}
 				}
 			} else {
 				t.Logf("Verify that at least one vendor drop leaf has a delta of at least %d.", pktCount)
@@ -1949,12 +2013,14 @@ func testNonExistentVendor(t *testing.T, env *testEnv) {
 			t.Errorf("Unexpected updates for a non-existent vendor container: %v", resp.GetUpdate())
 		}
 	}
-	t.Log("Verify every integrated circuit remains ACTIVE and the drop subscription is still streaming.")
+	t.Log("Verify every integrated circuit remains ACTIVE and, if opened, the drop subscription is still streaming.")
 	awaitICsActive(t, env)
-	if err := env.stream.Err(); err != nil {
-		t.Errorf("Drop subscription failed: %v", err)
+	if env.stream != nil {
+		if err := env.stream.Err(); err != nil {
+			t.Errorf("Drop subscription failed: %v", err)
+		}
+		env.stream.AwaitRounds(t, 1, roundTimeout)
 	}
-	env.stream.AwaitRounds(t, 1, roundTimeout)
 }
 
 // registerCleanup registers the README "Cleanup" steps. Each step is a
