@@ -258,6 +258,7 @@ func Ipv6DiscardedPktsUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // LinkQualWaitAfterDeleteRequired returns whether the device requires additional time to complete post delete link qualification cleanup.
+// Juniper: https://issuetracker.google.com/587248907
 func LinkQualWaitAfterDeleteRequired(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetLinkQualWaitAfterDeleteRequired()
 }
@@ -2603,6 +2604,11 @@ func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetControllerCardPrimaryPowerDisableUnsupported()
 }
 
+// PLQGeneratorCapabilitiesMaxBPS returns supported max_bps for devices that do not support packet link qualification(PLQ) Generator max_bps at the port line rate (https://issuetracker.google.com/issues/508691244).
+func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
+	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
+}
+
 // TerminalDeviceEthFecUncorrectableBlocksUnsupported returns true for devices that do not report
 // /terminal-device/logical-channels/channel/ethernet/state/fec-uncorrectable-blocks.
 // Arista: https://partnerissuetracker.corp.google.com/issues/TBD_ARISTA_ETH_FEC
@@ -2619,13 +2625,6 @@ func TerminalDeviceEthFecUncorrectableBlocksUnsupported(dut *ondatra.DUTDevice) 
 // Nokia: https://partnerissuetracker.corp.google.com/issues/TBD_NOKIA_OCH_FEC
 func OpticalChannelFecUncorrectableBlocksUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetOpticalChannelFecUncorrectableBlocksUnsupported()
-}
-
-// PLQGeneratorCapabilitiesMaxBPS returns the minimum PLQ generator max_bps expected from devices
-// whose generator cannot reach 100 Gbps. Zero means no deviation.
-// Cisco: https://partnerissuetracker.corp.google.com/issues/TBD_CISCO_PLQ_BPS
-func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
-	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
 }
 
 // InterfaceMacAddressFromHardwareRequired returns true for devices that need the interface MAC
