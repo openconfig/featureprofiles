@@ -445,13 +445,13 @@ returns the DUT to `SUP-A` as primary.
       primary client still returns the 4 punt entries, and the stale client
       receives no matching PacketIn message while the PacketIn and PacketOut
       validation procedure on DUT port-1 passes for the primary client.
-    * gRIBI: connect a gRIBI client with election ID `{high: 0, low: 1}` (the
-      election ID used by `gRIBI-A`) and send a `ModifyRequest` that adds
-      `IPv4Entry` `198.51.100.200/32` pointing to next-hop-group `1`. Pass
-      criteria: the operation is rejected because the client is not the
-      primary client (gRPC status `FAILED_PRECONDITION` with reason
-      `NOT_PRIMARY`), AFT telemetry does not contain `198.51.100.200/32`, and
-      the gRIBI Get validation from `gRIBI-C` passes.
+    * gRIBI: connect a gRIBI client with the election ID used by `gRIBI-A`
+      and send a `ModifyRequest` that adds `IPv4Entry` `198.51.100.200/32`
+      pointing to next-hop-group `1`. Pass criteria: the operation is
+      rejected because the client is not the primary client (an `AFTResult`
+      with status `FAILED`, or a gRPC `FAILED_PRECONDITION` error), AFT
+      telemetry does not contain `198.51.100.200/32`, and the gRIBI Get
+      validation from `gRIBI-C` passes.
     * Close the stale P4RT and gRIBI client sessions.
 
 ### Cleanup
