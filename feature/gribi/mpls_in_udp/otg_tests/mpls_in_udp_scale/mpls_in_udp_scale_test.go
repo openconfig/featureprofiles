@@ -173,7 +173,9 @@ type packetResult struct {
 	udpDstPort uint16
 	ipTTL      uint8
 	srcIP      string
-	dstIP      string	
+	dstIP      string
+	dscp       uint8
+	outerIPv4  bool // true if the outer header must be IPv4 (Profile 6), false for IPv6
 }
 
 type testCase struct {
@@ -1181,7 +1183,7 @@ func staticARPWithUniversalIP(t *testing.T, dut *ondatra.DUTDevice, vrfsList, po
 }
 
 // validateMPLSPacketCapture analyzes a packet capture on the given OTG port and validates MPLS-in-UDP encapsulation against the expected parameters. Returns an error if validation fails.
-func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName string, pr *packetResult, tDstLists, srcLists []string, labelLists []uint64, profile vrfProfile) error {
+func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName string, pr *packetResult, tDstLists, srcLists []string, labelLists []uint64) error {
 	t.Helper()
 	t.Logf("=== PACKET CAPTURE VALIDATION START for port %s ===", otgPortName)
 	// Get raw packet bytes.
@@ -1242,7 +1244,7 @@ func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName
 			outerPayload []byte
 			outerProto   layers.IPProtocol
 		)
-		if profile == profileMultiVRFIPv4ECMP {
+		if pr.outerIPv4 {
 			if v4Layer == nil {
 				return fmt.Errorf("packet %d: expected IPv4 outer header for Profile 6, got IPv6", packetCount)
 			}
@@ -1267,7 +1269,7 @@ func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName
 			outerPayload, outerProto = v4.LayerPayload(), v4.Protocol
 		} else {
 			if v6Layer == nil {
-				return fmt.Errorf("packet %d: expected IPv6 outer header for profile %d, got IPv4", packetCount, profile)
+				return fmt.Errorf("packet %d: expected IPv6 outer header, got IPv4", packetCount)
 			}
 			v6 := v6Layer
 			// Validate IPv6 destination.
@@ -1297,12 +1299,12 @@ func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName
 		if len(outerPayload) < 8 {
 			return fmt.Errorf("packet %d: outer UDP header truncated (len=%d)", packetCount, len(outerPayload))
 		}
-		if gotDstPort := binary.BigEndian.Uint16(outerPayload[2:4]); gotDstPort != outerDstUDPPort {
-			return fmt.Errorf("packet %d: got UDP destination port %d, want %d", packetCount, gotDstPort, outerDstUDPPort)
+		if gotDstPort := binary.BigEndian.Uint16(outerPayload[2:4]); gotDstPort != pr.udpDstPort {
+			return fmt.Errorf("packet %d: got UDP destination port %d, want %d", packetCount, gotDstPort, pr.udpDstPort)
 		}
 		// Validate outer IP DSCP.
-		if gotDSCP != outerDSCP {
-			return fmt.Errorf("packet %d: got outer IP DSCP %d, want %d", packetCount, gotDSCP, outerDSCP)
+		if gotDSCP != pr.dscp {
+			return fmt.Errorf("packet %d: got outer IP DSCP %d, want %d", packetCount, gotDSCP, pr.dscp)
 		}
 		// Extract outer UDP payload (MPLS header).
 		payload := outerPayload[8:]
@@ -1578,6 +1580,8 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		ipTTL:      testCaseArgs.wantOuterTTL,
 		srcIP:      testCaseArgs.wantOuterSrcIP,
 		dstIP:      testCaseArgs.wantOuterDstIP,
+		dscp:       uint8(outerDSCP),
+		outerIPv4:  profile == profileMultiVRFIPv4ECMP,
 	}
 	switch profile {
 	case profileMultiVRFIPv4ECMP, profileMultiVRFIPv6ECMP:
@@ -1594,12 +1598,12 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 	sendTraffic(t, tArgs, testCaseArgs.flows, true)
 	for _, port := range testCaseArgs.capturePorts {
 		if profile == profileMultiVRFIPv4ECMP {
-			err := validateMPLSPacketCapture(t, ate, port, expectedPkt, tV4DstLists, srcLists, labelLists, profile)
+			err := validateMPLSPacketCapture(t, ate, port, expectedPkt, tV4DstLists, srcLists, labelLists)
 			if err != nil {
 				return fmt.Errorf("profile %d capture validation failed: %v", profile, err)
 			}
 		} else {
-			err := validateMPLSPacketCapture(t, ate, port, expectedPkt, tV6DstLists, srcLists, labelLists, profile)
+			err := validateMPLSPacketCapture(t, ate, port, expectedPkt, tV6DstLists, srcLists, labelLists)
 			if err != nil {
 				return fmt.Errorf("profile %d capture validation failed: %v", profile, err)
 			}
