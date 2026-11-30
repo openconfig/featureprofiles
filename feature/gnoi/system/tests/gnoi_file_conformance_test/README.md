@@ -148,7 +148,7 @@ graph LR
         *   Permissions: `640` (UNIX mode `0640`)
         *   ASCII Content (`43` bytes):
             `"gnoi-conformance-md5-192.0.2.1-2001:db8::1\n"`
-        *   Hash Method: `types.HashType_MD5` (`2`)
+        *   Hash Method: `types.HashType_MD5` (`3`)
         *   Expected 16-Byte Digest (32 lowercase hex chars):
             `5488fc814e0791d457dc8953b529ed7d` (exercises `< 0x10` byte `0x07`
             and 9 high-bit bytes `>= 0x80`: `0x88`, `0xfc`, `0x81`, `0x91`,
@@ -191,15 +191,17 @@ graph LR
         1.  Await `/system/state/hostname` equals the re-applied hostname and
             verify `/system/state/current-datetime` via `gNMI.Get` is
             non-empty.
-        2.  Await `/interfaces/interface/state/oper-status` == `UP` on the test
+        2.  If the test loopback was configured in Step 1 (see `Topology`),
+            await `/interfaces/interface/state/oper-status` == `UP` on the test
             loopback (falling back to `/interfaces/interface/state/enabled` ==
             `true` on platforms that do not stream loopback `oper-status`).
-        3.  Await
+        3.  If the test loopback was configured in Step 1, await
             `/interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/state/ip`
             == `"192.0.2.1"` (`prefix-length` == `32`) and
             `/interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/state/ip`
             == `"2001:db8::1"` (`prefix-length` == `128`) on the test loopback
-            subinterface.
+            subinterface. Sub-steps 2 and 3 are skipped on platforms where the
+            test loopback configuration is skipped.
         4.  Query `/system/mount-points/mount-point/state/name`,
             `/system/mount-points/mount-point/state/size`,
             `/system/mount-points/mount-point/state/available`, and
@@ -261,7 +263,9 @@ state.
         *   Verify `permissions` equals the requested value (`644` or `640`,
             octal digits with no base conversion) or, if the DUT applies its
             file creation mask, the requested permissions with the reported
-            `umask` applied (`permissions & ~umask`). `umask` is not required
+            `umask` applied (interpreting both `permissions` and `umask` as
+            decimal-encoded octal digits before masking, i.e.,
+            `octal(permissions) & ~octal(umask)`). `umask` is not required
             to be non-zero; a gNOI server running with `umask` `0` legitimately
             reports `0`.
         *   Verify all 3 files appear in the directory `File.Stat` response for
@@ -276,14 +280,17 @@ state.
             byte-for-byte (`25`, `43`, and `262144` bytes respectively).
         *   Verify the trailing `GetResponse{hash}` has `method` equal to
             `SHA256` (`32` raw bytes) or `MD5` (`16` raw bytes), and when
-            rendered as fixed-length lowercase hex produces the exact
-            64-character
+            rendered as fixed-length lowercase hex matches the payload's
+            expected digest for the returned `method`: 64-character `SHA256`
             (`00d3573788b8879253860be8c1894fbea1a995fc6c5d55cc9be77658b2d72b3b`
             for Payload A,
             `5437d7315570842dec1cc16a4cc3968538047bdc4a0f640ec5bffe41b3b6881c`
-            for Payload C) or 32-character (`5488fc814e0791d457dc8953b529ed7d`
-            for Payload B) digest string with no `ffffff` sign-extension on
-            bytes `>= 0x80` and no dropped leading zero on bytes `< 0x10`.
+            for Payload C) or 32-character `MD5`
+            (`5488fc814e0791d457dc8953b529ed7d` for Payload B,
+            `b2ac06500bae108061e445f5b6f46751` for Payload C, or the
+            corresponding `MD5`/`SHA256` digest of the uploaded bytes) with no
+            `ffffff` sign-extension on bytes `>= 0x80` and no dropped leading
+            zero on bytes `< 0x10`.
     *   **State Retention**: Do **not** remove the 3 baseline files at the end
         of `gNOI-5.4.1`; keep them committed in `<scratch_dir>` for
         `gNOI-5.4.2` through `gNOI-5.4.5`.
@@ -343,9 +350,9 @@ digest in the error message as fixed-length unsigned hex, and leaves the
 
 *   **Step 1 - Transmit `gnoi.file.File.Put` with Intentionally Mismatched
     `SHA256` Digest**:
-    *   Open a `gnoi.file.File.Put` stream for
-        `"<scratch_dir>/gnoi_conformance_hash_mismatch.txt"` (`permissions`:
-        `644`).
+    *   Open a `gnoi.file.File.Put` stream and send `PutRequest{open}` with
+        `remote_file`: `"<scratch_dir>/gnoi_conformance_hash_mismatch.txt"` and
+        `permissions`: `644`.
     *   Send `PutRequest{contents}` with `"payload-with-wrong-sha256"` (`25`
         bytes, true SHA-256:
         `00d3573788b8879253860be8c1894fbea1a995fc6c5d55cc9be77658b2d72b3b`).
