@@ -1066,13 +1066,13 @@ func PolicyForwardingInterfaceID(dut *ondatra.DUTDevice, intf string, subif uint
 	return intf
 }
 
-// VrfSelectionDstRule is one VRF_SELECTION_POLICY rule that steers packets
-// whose destination address matches DestinationAddress (an IPv4 or IPv6
-// prefix) into network instance NetworkInstance.
-type VrfSelectionDstRule struct {
-	SeqID              uint32
-	DestinationAddress string
-	NetworkInstance    string
+// VrfSelectionSrcRule is one VRF_SELECTION_POLICY rule that steers packets
+// whose source address matches SourceAddress (an IPv4 or IPv6 prefix) into
+// network instance NetworkInstance.
+type VrfSelectionSrcRule struct {
+	SeqID           uint32
+	SourceAddress   string
+	NetworkInstance string
 }
 
 // VrfSelectionPolicyConfig is the configuration of NewVrfSelectionPolicy.
@@ -1081,14 +1081,14 @@ type VrfSelectionPolicyConfig struct {
 	// deviations.DefaultNetworkInstance(dut).
 	NetworkInstance string
 	PolicyName      string
-	Rules           []VrfSelectionDstRule
+	Rules           []VrfSelectionSrcRule
 	// Interfaces are the interfaces whose subinterface 0 the policy is bound
 	// to with apply-vrf-selection-policy.
 	Interfaces []string
 }
 
 // NewVrfSelectionPolicy appends to sb a gNMI update that configures a
-// VRF_SELECTION_POLICY whose rules match the IPv4 or IPv6 destination address
+// VRF_SELECTION_POLICY whose rules match the IPv4 or IPv6 source address
 // and steer into a network instance, and binds it to subinterface 0 of each of
 // cfg.Interfaces. The policy-forwarding interface-id honours the
 // InterfaceRefInterfaceIDFormat and InterfaceIDFormatRequiredForPolicyForwarding
@@ -1104,17 +1104,17 @@ func NewVrfSelectionPolicy(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBat
 	var maxSeq uint32
 	var hasIPv4, hasIPv6 bool
 	for _, r := range cfg.Rules {
-		pfx, err := netip.ParsePrefix(r.DestinationAddress)
+		pfx, err := netip.ParsePrefix(r.SourceAddress)
 		if err != nil {
-			t.Fatalf("NewVrfSelectionPolicy: rule %d destination-address %q: %v", r.SeqID, r.DestinationAddress, err)
+			t.Fatalf("NewVrfSelectionPolicy: rule %d source-address %q: %v", r.SeqID, r.SourceAddress, err)
 		}
 		rule := policy.GetOrCreateRule(r.SeqID)
 		if pfx.Addr().Is4() {
 			hasIPv4 = true
-			rule.GetOrCreateIpv4().SetDestinationAddress(r.DestinationAddress)
+			rule.GetOrCreateIpv4().SetSourceAddress(r.SourceAddress)
 		} else {
 			hasIPv6 = true
-			rule.GetOrCreateIpv6().SetDestinationAddress(r.DestinationAddress)
+			rule.GetOrCreateIpv6().SetSourceAddress(r.SourceAddress)
 		}
 		rule.GetOrCreateAction().SetNetworkInstance(r.NetworkInstance)
 		if r.SeqID > maxSeq {
@@ -1123,17 +1123,27 @@ func NewVrfSelectionPolicy(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBat
 	}
 	if deviations.PfRequireMatchDefaultRule(dut) {
 		// Append default fallback rules per configured address family so unmatched
-		// packets are routed in cfg.NetworkInstance instead of dropped. IPv6 uses
-		// source-address "::/0" rather than l2/ethertype (rejected on PTX10008).
+		// packets are routed in cfg.NetworkInstance instead of dropped. Juniper
+		// PTX10008 rejects l2/ethertype, so Juniper uses an unconditional IPv4
+		// catch-all plus ipv6 source-address "::/0"; other vendors follow the
+		// documented L2 ethertype match contract for pf_require_match_default_rule.
 		nextSeq := maxSeq
 		if hasIPv4 {
 			nextSeq += seqIDBase
-			policy.GetOrCreateRule(nextSeq).GetOrCreateAction().SetNetworkInstance(cfg.NetworkInstance)
+			r4 := policy.GetOrCreateRule(nextSeq)
+			if dut.Vendor() != ondatra.JUNIPER {
+				r4.GetOrCreateL2().SetEthertype(ethertypeIPv4)
+			}
+			r4.GetOrCreateAction().SetNetworkInstance(cfg.NetworkInstance)
 		}
 		if hasIPv6 {
 			nextSeq += seqIDBase
 			r6 := policy.GetOrCreateRule(nextSeq)
-			r6.GetOrCreateIpv6().SetSourceAddress("::/0")
+			if dut.Vendor() == ondatra.JUNIPER {
+				r6.GetOrCreateIpv6().SetSourceAddress("::/0")
+			} else {
+				r6.GetOrCreateL2().SetEthertype(ethertypeIPv6)
+			}
 			r6.GetOrCreateAction().SetNetworkInstance(cfg.NetworkInstance)
 		}
 	}

@@ -51,14 +51,16 @@ const (
 	ruleSeqIPv4 = 10
 	ruleSeqIPv6 = 20
 
-	matchIPv4Prefix   = "198.51.100.0/24"
-	matchIPv6Prefix   = "2001:db8:100::/48"
-	nomatchIPv4Prefix = "203.0.113.0/24"
-	nomatchIPv6Prefix = "2001:db8:200::/48"
-	matchIPv4Dst      = "198.51.100.1"
-	matchIPv6Dst      = "2001:db8:100::1"
-	nomatchIPv4Dst    = "203.0.113.1"
-	nomatchIPv6Dst    = "2001:db8:200::1"
+	matchIPv4SrcPrefix   = "198.18.1.0/24"
+	matchIPv6SrcPrefix   = "2001:db8:10::/48"
+	matchIPv4DstPrefix   = "198.51.100.0/24"
+	matchIPv6DstPrefix   = "2001:db8:100::/48"
+	nomatchIPv4DstPrefix = "203.0.113.0/24"
+	nomatchIPv6DstPrefix = "2001:db8:200::/48"
+	matchIPv4Dst         = "198.51.100.1"
+	matchIPv6Dst         = "2001:db8:100::1"
+	nomatchIPv4Dst       = "203.0.113.1"
+	nomatchIPv6Dst       = "2001:db8:200::1"
 
 	// RT-3.6.1: 4 flows of 10,000 packets of 512 bytes at 1,000 pps per ingress port.
 	packetsPerFlow = 10000
@@ -264,6 +266,7 @@ func setupEnvironment(t *testing.T) *testEnv {
 		ate:                ondatra.ATE(t, "ate"),
 		lastEgressInFrames: make(map[string]uint64),
 	}
+	requireModularDUT(t, env.dut)
 	env.defaultNI = deviations.DefaultNetworkInstance(env.dut)
 
 	// Cleanup: snapshot the config the test modifies so that it can be restored exactly, rather
@@ -280,6 +283,21 @@ func setupEnvironment(t *testing.T) *testEnv {
 	// Cleanup: stop ATE traffic. Registered after the DUT cleanup, so it runs first.
 	t.Cleanup(func() { env.ate.OTG().StopTraffic(t) })
 	return env
+}
+
+// requireModularDUT skips the test before any DUT configuration (including non-reverted hardware
+// init) is pushed when the DUT does not report at least 2 LINECARD components.
+func requireModularDUT(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	var lcs int
+	for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().ComponentAny().Type().State()) {
+		if typ, ok := v.Val(); ok && typ == oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_LINECARD {
+			lcs++
+		}
+	}
+	if lcs < 2 {
+		t.Skipf("DUT reports %d LINECARD component(s); RT-3.6 requires a modular DUT with at least 2 linecards", lcs)
+	}
 }
 
 // mapLinecards implements the README linecard resolution step: it maps each of port1..port8 to
@@ -371,8 +389,9 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, defaultNI string) {
 	configureVRFEgress(t, dut)
 
 	// Setup, in one gNMI Set: address port1..port7 (subinterface 0 stays in DEFAULT), the static
-	// routes in VRF-1 and DEFAULT, and CLUSTER_FACING_POLICY with rule 10 (IPv4 198.51.100.0/24 ->
-	// VRF-1) and rule 20 (IPv6 2001:db8:100::/48 -> VRF-1) bound to subinterface 0 of port1..port6.
+	// routes in VRF-1 and DEFAULT, and CLUSTER_FACING_POLICY with rule 10 (IPv4 source-address
+	// 198.18.1.0/24 -> VRF-1) and rule 20 (IPv6 source-address 2001:db8:10::/48 -> VRF-1) bound to
+	// subinterface 0 of port1..port6.
 	b := &gnmi.SetBatch{}
 	for _, p := range allPorts {
 		if p != vrfEgress {
@@ -384,11 +403,11 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, defaultNI string) {
 	for _, p := range ingressPorts {
 		ingressNames = append(ingressNames, dut.Port(t, p).Name())
 	}
-	rules := []cfgplugins.VrfSelectionDstRule{
-		{SeqID: ruleSeqIPv4, DestinationAddress: matchIPv4Prefix, NetworkInstance: vrfName},
+	rules := []cfgplugins.VrfSelectionSrcRule{
+		{SeqID: ruleSeqIPv4, SourceAddress: matchIPv4SrcPrefix, NetworkInstance: vrfName},
 	}
 	if ipv6RuleSupported(dut) {
-		rules = append(rules, cfgplugins.VrfSelectionDstRule{SeqID: ruleSeqIPv6, DestinationAddress: matchIPv6Prefix, NetworkInstance: vrfName})
+		rules = append(rules, cfgplugins.VrfSelectionSrcRule{SeqID: ruleSeqIPv6, SourceAddress: matchIPv6SrcPrefix, NetworkInstance: vrfName})
 	}
 	cfgplugins.NewVrfSelectionPolicy(t, dut, b, cfgplugins.VrfSelectionPolicyConfig{
 		NetworkInstance: defaultNI,
@@ -540,32 +559,32 @@ func configureVRFEgress(t *testing.T, dut *ondatra.DUTDevice) {
 		base := &oc.Interface{Name: intf.Name, Type: intf.Type, Enabled: intf.Enabled}
 		base.GetOrCreateSubinterface(0)
 		gnmi.Update(t, dut, intfPath, base)
-		fptest.AssignToNetworkInstance(t, dut, intf.GetName(), vrfName, 0)
+		cfgplugins.AssignToNetworkInstance(t, dut, intf.GetName(), vrfName, 0)
 		gnmi.Update(t, dut, intfPath, intf)
 		return
 	}
 	// Subinterface 0 must exist before it is assigned.
 	gnmi.Update(t, dut, intfPath, intf)
-	fptest.AssignToNetworkInstance(t, dut, intf.GetName(), vrfName, 0)
+	cfgplugins.AssignToNetworkInstance(t, dut, intf.GetName(), vrfName, 0)
 }
 
 // staticRoute is one static route: prefix in network instance ni via next hop nh.
 type staticRoute struct{ ni, prefix, nh string }
 
-// staticRoutes returns the README setup static routes: the matched prefixes routed in both
-// VRF-1 (via ATE port8, 192.0.2.30 / 2001:db8:0:8::2) and DEFAULT (via ATE port7, 192.0.2.26 /
-// 2001:db8:0:7::2), so traffic that bypasses the policy is delivered to port7 instead of port8,
-// and the unmatched prefixes routed in DEFAULT only.
+// staticRoutes returns the README setup static routes: the matched flow destination prefixes
+// routed in both VRF-1 (via ATE port8, 192.0.2.30 / 2001:db8:0:8::2) and DEFAULT (via ATE port7,
+// 192.0.2.26 / 2001:db8:0:7::2), so traffic that bypasses the policy is delivered to port7 instead
+// of port8, and the unmatched destination prefixes routed in DEFAULT only.
 func staticRoutes(defaultNI string) []staticRoute {
 	_, defaultATE := portAttrs(portNum(defaultEgress))
 	_, vrfATE := portAttrs(portNum(vrfEgress))
 	return []staticRoute{
-		{vrfName, matchIPv4Prefix, vrfATE.IPv4},
-		{vrfName, matchIPv6Prefix, vrfATE.IPv6},
-		{defaultNI, matchIPv4Prefix, defaultATE.IPv4},
-		{defaultNI, matchIPv6Prefix, defaultATE.IPv6},
-		{defaultNI, nomatchIPv4Prefix, defaultATE.IPv4},
-		{defaultNI, nomatchIPv6Prefix, defaultATE.IPv6},
+		{vrfName, matchIPv4DstPrefix, vrfATE.IPv4},
+		{vrfName, matchIPv6DstPrefix, vrfATE.IPv6},
+		{defaultNI, matchIPv4DstPrefix, defaultATE.IPv4},
+		{defaultNI, matchIPv6DstPrefix, defaultATE.IPv6},
+		{defaultNI, nomatchIPv4DstPrefix, defaultATE.IPv4},
+		{defaultNI, nomatchIPv6DstPrefix, defaultATE.IPv6},
 	}
 }
 
@@ -588,22 +607,26 @@ func addStaticRoutes(t *testing.T, dut *ondatra.DUTDevice, b *gnmi.SetBatch, def
 
 // flowSpec describes one ingress flow and the only egress port allowed to receive it.
 type flowSpec struct {
-	name, ipType, dst, egress string
+	name, ipType, src, dst, egress string
 }
 
 // ingressFlows returns the 4 RT-3.6.1 flows sent from ingress port p in traffic window window:
-// IPV4-MATCH and IPV6-MATCH expected on port8, IPV4-NOMATCH and IPV6-NOMATCH expected on port7.
-// Without rule 20 (MixedAFPolicyForwardingUnsupported) IPV6-MATCH is expected on port7.
+// IPV4-MATCH (src 198.18.1.N, dst 198.51.100.1) and IPV6-MATCH (src 2001:db8:10::N, dst
+// 2001:db8:100::1) expected on port8; IPV4-NOMATCH (src 192.0.2.(4N-2), dst 203.0.113.1) and
+// IPV6-NOMATCH (src 2001:db8:0:N::2, dst 2001:db8:200::1) expected on port7. Without rule 20
+// (MixedAFPolicyForwardingUnsupported) IPV6-MATCH is expected on port7.
 func ingressFlows(dut *ondatra.DUTDevice, window, p string) []flowSpec {
+	n := portNum(p)
+	_, ateAttrs := portAttrs(n)
 	ipv6MatchEgress := vrfEgress
 	if !ipv6RuleSupported(dut) {
 		ipv6MatchEgress = defaultEgress
 	}
 	return []flowSpec{
-		{fmt.Sprintf("%s-%s-IPV4-MATCH", window, p), "IPv4", matchIPv4Dst, vrfEgress},
-		{fmt.Sprintf("%s-%s-IPV6-MATCH", window, p), "IPv6", matchIPv6Dst, ipv6MatchEgress},
-		{fmt.Sprintf("%s-%s-IPV4-NOMATCH", window, p), "IPv4", nomatchIPv4Dst, defaultEgress},
-		{fmt.Sprintf("%s-%s-IPV6-NOMATCH", window, p), "IPv6", nomatchIPv6Dst, defaultEgress},
+		{fmt.Sprintf("%s-%s-IPV4-MATCH", window, p), "IPv4", fmt.Sprintf("198.18.1.%d", n), matchIPv4Dst, vrfEgress},
+		{fmt.Sprintf("%s-%s-IPV6-MATCH", window, p), "IPv6", fmt.Sprintf("2001:db8:10::%x", n), matchIPv6Dst, ipv6MatchEgress},
+		{fmt.Sprintf("%s-%s-IPV4-NOMATCH", window, p), "IPv4", ateAttrs.IPv4, nomatchIPv4Dst, defaultEgress},
+		{fmt.Sprintf("%s-%s-IPV6-NOMATCH", window, p), "IPv6", ateAttrs.IPv6, nomatchIPv6Dst, defaultEgress},
 	}
 }
 
@@ -644,12 +667,12 @@ func addFlow(cfg gosnappi.Config, f flowSpec, src, dst attrs.Attributes) {
 	flow.Packet().Add().Ethernet().Src().SetValue(src.MAC)
 	if f.ipType == "IPv4" {
 		ip := flow.Packet().Add().Ipv4()
-		ip.Src().SetValue(src.IPv4)
+		ip.Src().SetValue(f.src)
 		ip.Dst().SetValue(f.dst)
 		return
 	}
 	ip := flow.Packet().Add().Ipv6()
-	ip.Src().SetValue(src.IPv6)
+	ip.Src().SetValue(f.src)
 	ip.Dst().SetValue(f.dst)
 }
 
@@ -666,27 +689,33 @@ func stateBatch(t *testing.T, queries ...ygnmi.UntypedQuery) ygnmi.SingletonQuer
 }
 
 // awaitAll watches query (a batch of state paths) until notReady reports nothing, and returns
-// what is still not ready when timeout passes. It uses components.WatchWithRetry, so a DUT
-// that is still unreachable after a reboot is retried until the timeout instead of failing.
+// what is still not ready when timeout passes. It checks gnmi.Lookup before each bounded
+// components.WatchWithRetry slice so that non-streaming leaves converge on the next slice even
+// if the initial lookup fails while the DUT is still recovering from a reboot.
 func awaitAll(t *testing.T, dut *ondatra.DUTDevice, query ygnmi.SingletonQuery[*oc.Root], timeout time.Duration, notReady func(*oc.Root) []string) []string {
 	t.Helper()
+	deadline := time.Now().Add(timeout)
 	var last *oc.Root
-	// Read the current state once first: some devices answer a one-time read of a leaf (e.g.
-	// policy-forwarding interface state) without sending it in the initial sync of a streaming
-	// subscription. The lookup is captured so that a DUT that is not reachable yet falls through
-	// to the retrying watch below instead of failing the test.
-	if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
-		last, _ = gnmi.Lookup(t, dut, query).Val()
-	}); errMsg != nil {
-		t.Logf("Initial state lookup failed, watching instead: %s", *errMsg)
-	} else if len(notReady(last)) == 0 {
-		return nil
+	for {
+		if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
+			last, _ = gnmi.Lookup(t, dut, query).Val()
+		}); errMsg != nil {
+			t.Logf("State lookup failed, watching instead: %s", *errMsg)
+		} else if len(notReady(last)) == 0 {
+			return nil
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return notReady(last)
+		}
+		slice := min(rem, retryInterval)
+		if _, ok := components.WatchWithRetry(t, dut, query, slice, slice, func(v *ygnmi.Value[*oc.Root]) bool {
+			last, _ = v.Val()
+			return len(notReady(last)) == 0
+		}); ok {
+			return nil
+		}
 	}
-	components.WatchWithRetry(t, dut, query, timeout, retryInterval, func(v *ygnmi.Value[*oc.Root]) bool {
-		last, _ = v.Val()
-		return len(notReady(last)) == 0
-	})
-	return notReady(last)
 }
 
 // awaitIngressBindings waits for every ingress port to report
@@ -717,7 +746,7 @@ func awaitIngressBindings(t *testing.T, env *testEnv, step string, timeout time.
 }
 
 // awaitPolicyRules implements the RT-3.6.2 policy body persistence check: rules 10 and 20 of
-// CLUSTER_FACING_POLICY must be present in state with their sequence-id, destination-address and
+// CLUSTER_FACING_POLICY must be present in state with their sequence-id, source-address and
 // network-instance (VRF-1). It fails the test fatally, labelled with step, if they are not within
 // timeout.
 func awaitPolicyRules(t *testing.T, env *testEnv, step string, timeout time.Duration) {
@@ -729,18 +758,18 @@ func awaitPolicyRules(t *testing.T, env *testEnv, step string, timeout time.Dura
 		prefix string
 		ipv6   bool
 	}
-	want := []wantRule{{seq: ruleSeqIPv4, prefix: matchIPv4Prefix}}
+	want := []wantRule{{seq: ruleSeqIPv4, prefix: matchIPv4SrcPrefix}}
 	if ipv6RuleSupported(dut) {
-		want = append(want, wantRule{seq: ruleSeqIPv6, prefix: matchIPv6Prefix, ipv6: true})
+		want = append(want, wantRule{seq: ruleSeqIPv6, prefix: matchIPv6SrcPrefix, ipv6: true})
 	}
 	var queries []ygnmi.UntypedQuery
 	for _, w := range want {
 		r := pol.Rule(w.seq)
 		queries = append(queries, r.SequenceId().State(), r.Action().NetworkInstance().State())
 		if w.ipv6 {
-			queries = append(queries, r.Ipv6().DestinationAddress().State())
+			queries = append(queries, r.Ipv6().SourceAddress().State())
 		} else {
-			queries = append(queries, r.Ipv4().DestinationAddress().State())
+			queries = append(queries, r.Ipv4().SourceAddress().State())
 		}
 	}
 	missing := awaitAll(t, dut, stateBatch(t, queries...), timeout, func(root *oc.Root) []string {
@@ -748,12 +777,12 @@ func awaitPolicyRules(t *testing.T, env *testEnv, step string, timeout time.Dura
 		p := root.GetNetworkInstance(env.defaultNI).GetPolicyForwarding().GetPolicy(policyName)
 		for _, w := range want {
 			r := p.GetRule(w.seq)
-			dst := r.GetIpv4().GetDestinationAddress()
+			src := r.GetIpv4().GetSourceAddress()
 			if w.ipv6 {
-				dst = r.GetIpv6().GetDestinationAddress()
+				src = r.GetIpv6().GetSourceAddress()
 			}
-			if r.GetSequenceId() != w.seq || dst != w.prefix || r.GetAction().GetNetworkInstance() != vrfName {
-				out = append(out, fmt.Sprintf("rule %d (got destination-address %q, network-instance %q)", w.seq, dst, r.GetAction().GetNetworkInstance()))
+			if r.GetSequenceId() != w.seq || src != w.prefix || r.GetAction().GetNetworkInstance() != vrfName {
+				out = append(out, fmt.Sprintf("rule %d (got source-address %q, network-instance %q)", w.seq, src, r.GetAction().GetNetworkInstance()))
 			}
 		}
 		return out

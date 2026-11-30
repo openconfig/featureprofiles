@@ -382,7 +382,12 @@ func awaitHardwarePorts(t testing.TB, dut *ondatra.DUTDevice, ports []*ondatra.P
 				}
 			}
 		}
-		return len(got) == len(ports)
+		for _, p := range ports {
+			if got[p.Name()] == "" {
+				return false
+			}
+		}
+		return true
 	}).Await(t)
 	return got
 }

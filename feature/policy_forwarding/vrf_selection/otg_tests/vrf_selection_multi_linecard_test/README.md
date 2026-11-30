@@ -54,11 +54,12 @@ D8[DUT port8] <-->|Egress VRF-1| A8[ATE port8]
     `2001:db8:0:8::2` (ATE port8).
   * `DEFAULT`: `198.51.100.0/24` and `203.0.113.0/24` via `192.0.2.26`,
     `2001:db8:100::/48` and `2001:db8:200::/48` via `2001:db8:0:7::2` (ATE port7).
-  * The matched prefixes are routed in both instances, so traffic that bypasses
-    the policy is delivered to port7 instead of port8.
+  * The matched flow destinations (`198.51.100.0/24` and `2001:db8:100::/48`)
+    are routed in both instances, so traffic that bypasses the policy is
+    delivered to port7 instead of port8.
 * Policy `CLUSTER_FACING_POLICY` (`VRF_SELECTION_POLICY`) in `DEFAULT`:
-  * rule `10`: IPv4 `destination-address 198.51.100.0/24` -> `VRF-1`
-  * rule `20`: IPv6 `destination-address 2001:db8:100::/48` -> `VRF-1`
+  * rule `10`: IPv4 `source-address 198.18.1.0/24` -> `VRF-1`
+  * rule `20`: IPv6 `source-address 2001:db8:10::/48` -> `VRF-1`
 * Bind the policy with `apply-vrf-selection-policy` to subinterface 0 of port1..6.
 * Devices that do not support IPv4 and IPv6 rules in one
   `VRF_SELECTION_POLICY` (deviation `mixed_af_policy_forwarding_unsupported`)
@@ -135,13 +136,13 @@ D8[DUT port8] <-->|Egress VRF-1| A8[ATE port8]
                     {
                       "action": { "config": { "network-instance": "VRF-1" } },
                       "config": { "sequence-id": 10 },
-                      "ipv4": { "config": { "destination-address": "198.51.100.0/24" } },
+                      "ipv4": { "config": { "source-address": "198.18.1.0/24" } },
                       "sequence-id": 10
                     },
                     {
                       "action": { "config": { "network-instance": "VRF-1" } },
                       "config": { "sequence-id": 20 },
-                      "ipv6": { "config": { "destination-address": "2001:db8:100::/48" } },
+                      "ipv6": { "config": { "source-address": "2001:db8:10::/48" } },
                       "sequence-id": 20
                     }
                   ]
@@ -160,11 +161,12 @@ D8[DUT port8] <-->|Egress VRF-1| A8[ATE port8]
 
 * Wait for `apply-vrf-selection-policy == CLUSTER_FACING_POLICY` in state on all
   ingress ports, and for ARP/ND.
-* From each ingress port send 4 flows of 10,000 packets of 512 bytes at
-  1,000 pps: `IPV4-MATCH` (`198.51.100.1`) and `IPV6-MATCH` (`2001:db8:100::1`)
-  expected on port8; `IPV4-NOMATCH` (`203.0.113.1`) and `IPV6-NOMATCH`
-  (`2001:db8:200::1`) expected on port7. Each flow's only receiver is its
-  expected egress port.
+* From each ingress port N (1..6) send 4 flows of 10,000 packets of 512 bytes at
+  1,000 pps: `IPV4-MATCH` (src `198.18.1.N`, dst `198.51.100.1`) and
+  `IPV6-MATCH` (src `2001:db8:10::N`, dst `2001:db8:100::1`) expected on port8;
+  `IPV4-NOMATCH` (src `192.0.2.(4N-2)`, dst `203.0.113.1`) and `IPV6-NOMATCH`
+  (src `2001:db8:0:N::2`, dst `2001:db8:200::1`) expected on port7. Each flow's
+  only receiver is its expected egress port.
 * All 24 flows (6 ingress ports x 4 flows) are sent concurrently.
 * Verify for every flow `Tx == 10,000` and `Rx == Tx`. Verify that ATE port7 and
   port8 each received the expected total of 120,000 packets (6 ingress ports x
@@ -185,7 +187,7 @@ D8[DUT port8] <-->|Egress VRF-1| A8[ATE port8]
   * the bindings (`apply-vrf-selection-policy == CLUSTER_FACING_POLICY` on all
     ingress ports), and
   * the policy body: rules `10` and `20` are present in state with their
-    `destination-address` and `network-instance` (`VRF-1`).
+    `source-address` and `network-instance` (`VRF-1`).
   A missing binding or rule is reported as a configuration persistence failure,
   not as a traffic failure.
 * Push no DUT configuration and no ATE configuration; only restart ATE protocols
@@ -257,12 +259,12 @@ paths:
   /network-instances/network-instance/policy-forwarding/policies/policy/config/policy-id:
   /network-instances/network-instance/policy-forwarding/policies/policy/config/type:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/config/sequence-id:
-  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv4/config/destination-address:
-  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv6/config/destination-address:
+  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv4/config/source-address:
+  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv6/config/source-address:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/action/config/network-instance:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/state/sequence-id:
-  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv4/state/destination-address:
-  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv6/state/destination-address:
+  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv4/state/source-address:
+  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv6/state/source-address:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/action/state/network-instance:
   /network-instances/network-instance/policy-forwarding/interfaces/interface/config/interface-id:
   /network-instances/network-instance/policy-forwarding/interfaces/interface/config/apply-vrf-selection-policy:
