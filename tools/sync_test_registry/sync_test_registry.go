@@ -10,10 +10,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/golang/glog"
+	"github.com/protocolbuffers/txtpbfmt/parser"
 	"google.golang.org/protobuf/encoding/prototext"
 
 	mpb "github.com/openconfig/featureprofiles/proto/metadata_go_proto"
@@ -24,6 +26,9 @@ var (
 	registryFile = flag.String("registry", "testregistry.textproto", "Path to testregistry.textproto")
 	featureDir   = flag.String("feature_dir", "feature", "Path to feature directory")
 )
+
+// planIDRE matches valid test plan IDs such as "RT-1.1", "gNMI-1.10", "TE-16.1.2" or "MGT-1".
+var planIDRE = regexp.MustCompile(`^[A-Za-z0-9]+-[0-9]+(\.[0-9]+)*$`)
 
 func main() {
 	flag.Parse()
@@ -82,6 +87,10 @@ func processMetadataFile(path string, tests map[string]*tpb.Test) error {
 
 	if m.GetPlanId() == "" {
 		return fmt.Errorf("plan_id is empty")
+	}
+
+	if !planIDRE.MatchString(m.GetPlanId()) {
+		return fmt.Errorf("invalid plan_id %q in %s: must match %s, for example \"RT-1.1\"", m.GetPlanId(), path, planIDRE)
 	}
 
 	dir := filepath.Dir(path)
@@ -153,5 +162,10 @@ func writeRegistry(path string, r *tpb.TestRegistry) error {
 	b.WriteString("# Auto-generated file. Use `make sync-test-registry` to re-generate.\n\n")
 	b.Write(s)
 
-	return os.WriteFile(path, b.Bytes(), 0644)
+	formatted, err := parser.Format(b.Bytes())
+	if err != nil {
+		return fmt.Errorf("cannot format txtpb: %v", err)
+	}
+
+	return os.WriteFile(path, formatted, 0644)
 }

@@ -4,13 +4,15 @@
 uuid: "7e1f1570-a141-4758-8aa5-228c932e3bee"
 plan_id: "FP-1.1"
 description: "Power admin DOWN/UP Test"
-testbed: TESTBED_DUT_ATE_2LINKS
+testbed: TESTBED_DUT
 platform_exceptions: {
   platform: {
     vendor: ARISTA
   }
   deviations: {
     missing_value_for_defaults: true
+    controller_card_primary_power_disable_unsupported: true
+    gnoi_subcomponent_path: true
   }
 }
 platform_exceptions: {
@@ -25,6 +27,15 @@ platform_exceptions: {
 platform_exceptions: {
   platform: {
     vendor: CISCO
+  }
+  deviations: {
+    power_disable_enable_leaf_ref_validation: true
+    controller_card_primary_power_disable_unsupported: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
   }
   deviations: {
     power_disable_enable_leaf_ref_validation: true
