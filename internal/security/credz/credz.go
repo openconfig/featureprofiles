@@ -512,11 +512,11 @@ func createHibaKeysCopy(t *testing.T, certsDir, keysDir string) {
 		"users/testuser.pub",
 		"users/testuser-cert.pub",
 	}
-	err := os.Mkdir(fmt.Sprintf("%s/hosts", keysDir), 0o700)
+	err := os.Mkdir(filepath.Join(keysDir, "hosts"), 0o700)
 	if err != nil {
 		t.Fatalf("Failed ensuring hosts dir in temp dir, error: %s", err)
 	}
-	err = os.Mkdir(fmt.Sprintf("%s/users", keysDir), 0o700)
+	err = os.Mkdir(filepath.Join(keysDir, "users"), 0o700)
 	if err != nil {
 		t.Fatalf("Failed ensuring users dir in temp dir, error: %s", err)
 	}
@@ -528,7 +528,7 @@ func createHibaKeysCopy(t *testing.T, certsDir, keysDir string) {
 		if err != nil {
 			t.Fatalf("Error reading file %v, error: %s", srcPath, err)
 		}
-		err = os.WriteFile(fmt.Sprintf("%s/%s", keysDir, keyFile), input, 0o600)
+		err = os.WriteFile(filepath.Join(keysDir, keyFile), input, 0o600)
 		if err != nil {
 			t.Fatalf("Failed copying key file %s to temp test dir, error: %s", keyFile, err)
 		}
