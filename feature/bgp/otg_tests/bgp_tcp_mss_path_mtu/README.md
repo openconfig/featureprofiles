@@ -12,10 +12,13 @@ sessions:
     only, while other neighbors in the peer group inherit the peer-group value,
     and removing the neighbor override restores peer-group inheritance.
 *   IPv4 and IPv6 iBGP and eBGP sessions.
-*   Dataplane verification that PMTUD lowers TCP segment size without IP
-    fragmentation when an intermediate transit router (`DUT1`) reports a smaller
-    egress MTU (1400 bytes) via ICMPv4 Fragmentation Needed or ICMPv6 Packet Too
-    Big.
+*   Dataplane verification across both subtests that PMTUD lowers TCP segment
+    size without IP fragmentation when an intermediate transit router (`DUT1`)
+    reports a smaller egress L3 MTU (stepped down from 1440 to 1320 bytes so
+    each phase triggers fresh ICMPv4 Fragmentation Needed / ICMPv6 Packet Too
+    Big discovery), and that a neighbor-level `mtu-discovery: false` override
+    disables PMTUD for that neighbor while sibling peer-group members keep using
+    PMTUD.
 
 TCP MSS configuration and validation is covered by RT-1.22 (`bgp_tcp_mss`).
 
@@ -28,7 +31,7 @@ TCP MSS configuration and validation is covered by RT-1.22 (`bgp_tcp_mss`).
 
 ```mermaid
 graph LR
-    ATE["ATE port-1<br/>Feeder (MTU 1500, AS 64502)<br/>iBGP Rx (MTU 1500, AS 64500)<br/>eBGP Rx (MTU 1500, AS 64501)"] <-->|"port-1 (L3 MTU 1400 in RT-1.21.1)"| DUT1["DUT1<br/>L3 transit only"]
+    ATE["ATE port-1<br/>Feeder (MTU 1500, AS 64502)<br/>iBGP Rx (MTU 1500, AS 64500)<br/>eBGP Rx (MTU 1500, AS 64501)"] <-->|"port-1 (L3 MTU 1440..1320)"| DUT1["DUT1<br/>L3 transit only"]
     DUT1 <-->|"port-2 (MTU 1500) to port-1 (MTU 1500)"| DUT2["DUT2 (DUT under test)<br/>AS 64500"]
 ```
 
@@ -40,7 +43,7 @@ graph LR
 | ATE | Port 1 | Feeder (`FEEDER-PEERS`, eBGP multihop) | `192.0.2.2/29` | `2001:db8:1::2/125` | 1500 | 64502 |
 | ATE | Port 1 | iBGP Rx (`IBGP-PEERS`, receive-only) | `192.0.2.3/29` | `2001:db8:1::3/125` | 1500 | 64500 |
 | ATE | Port 1 | eBGP Rx (`EBGP-PEERS`, receive-only, eBGP multihop) | `192.0.2.4/29` | `2001:db8:1::4/125` | 1500 | 64501 |
-| DUT1 | Port 1 | L3 transit (egress bottleneck in RT-1.21.1) | `192.0.2.1/29` | `2001:db8:1::1/125` | 1500 (1400 L3 in RT-1.21.1) | — |
+| DUT1 | Port 1 | L3 transit (stepped egress L3 bottleneck) | `192.0.2.1/29` | `2001:db8:1::1/125` | 1500 (L3 stepped 1440..1320) | — |
 | DUT1 | Port 2 | L3 transit | `192.0.2.9/30` | `2001:db8:2::1/126` | 1500 | — |
 | DUT2 | Port 1 | DUT under test | `192.0.2.10/30` | `2001:db8:2::2/126` | 1500 | 64500 |
 <!-- mdformat on -->
@@ -66,19 +69,19 @@ graph LR
 *   Configure the matching three emulated ATE devices on `ATE:port1` (default
     MTU 1500) with gateway `DUT1:port1` (`192.0.2.1` / `2001:db8:1::1`) and
     verify all six BGP sessions reach `ESTABLISHED`.
-
-### RT-1.21.1: Neighbor-level PMTUD
-
-*   Bring down the four receive-only `Rx` BGP peers on `ATE:port1`.
-*   While `DUT1:port1` is still at its default 1500-byte MTU, advertise 2000
-    IPv4 prefixes (`100.64.0.0/24` onwards) and 2000 IPv6 prefixes
+*   Bring down the four receive-only `Rx` BGP peers on `ATE:port1`. While
+    `DUT1:port1` is still at its default 1500-byte MTU, advertise 2000 IPv4
+    prefixes (`100.64.0.0/24` onwards) and 2000 IPv6 prefixes
     (`2001:db8:100::/64` onwards) from the `Feeder` peers and wait until `DUT2`
     reports 2000 received prefixes from each `Feeder` peer
     (`afi-safis/afi-safi/state/prefixes/received`).
-*   Set IPv4 and IPv6 L3 MTU to 1400 bytes on `DUT1:port1` (`subinterface 0`
+
+### RT-1.21.1: Neighbor-level PMTUD
+
+*   Set IPv4 and IPv6 L3 MTU to 1440 bytes on `DUT1:port1` (`subinterface 0`
     `ipv4/config/mtu` and `ipv6/config/mtu`, leaving L2 MTU and all other ports
     at their defaults) and wait for `ipv4/state/mtu` and `ipv6/state/mtu` to
-    report 1400.
+    report 1440.
 *   Configure `transport/config/mtu-discovery: true` on all four receive-only
     neighbors on `DUT2` (`192.0.2.3`, `2001:db8:1::3`, `192.0.2.4`,
     `2001:db8:1::4`).
@@ -87,7 +90,7 @@ graph LR
     `transport/state/mtu-discovery: true`.
 *   `DUT2` immediately floods the pre-loaded prefixes to `iBGP Rx` and `eBGP Rx`
     (default MTU 1500, advertising 1460/1440 MSS). Outbound 1500-byte packets
-    hit `DUT1:port1` (L3 MTU 1400), triggering ICMPv4 Fragmentation Needed /
+    hit `DUT1:port1` (L3 MTU 1440), triggering ICMPv4 Fragmentation Needed /
     ICMPv6 Packet Too Big back to `DUT2`.
 *   Verify:
     *   All four `Rx` peers receive all 2000 IPv4 or 2000 IPv6 prefixes.
@@ -95,29 +98,54 @@ graph LR
         during route transfer.
     *   In the `ATE:port1` capture, for each of the four `DUT2 -> Rx` sessions,
         BGP TCP segments carry the bulk UPDATE payload, the largest IP packet is
-        strictly greater than 1280 bytes and at most 1400 bytes, zero IPv4 or
+        strictly greater than 1280 bytes and at most 1440 bytes, zero IPv4 or
         IPv6 fragments are sent, and IPv4 data segments carry `DF=1`.
-*   Remove the 1400-byte IPv4/IPv6 L3 MTU override from `DUT1:port1`, withdraw
-    the `Feeder` prefixes, and remove neighbor-level
-    `transport/config/mtu-discovery`.
+*   Remove neighbor-level `transport/config/mtu-discovery`.
 
 ### RT-1.21.2: Peer-group-level PMTUD and neighbor override
 
-*   Configure `transport/config/mtu-discovery: true` on `IBGP-PEERS` and
-    `EBGP-PEERS`, re-establish the four `Rx` sessions, and verify `ESTABLISHED`
-    and `transport/state/mtu-discovery: true` on both peer groups and all four
-    `Rx` neighbors.
-*   Keep `mtu-discovery: true` on both peer groups and configure
-    `transport/config/mtu-discovery: false` on `192.0.2.3` and `192.0.2.4`.
-    Re-establish those two sessions and verify `transport/state/mtu-discovery`
-    is `false` on `192.0.2.3` and `192.0.2.4`, and `true` on `2001:db8:1::3`,
-    `2001:db8:1::4`, `IBGP-PEERS`, and `EBGP-PEERS`.
-*   Remove `transport/config/mtu-discovery` from `192.0.2.3` and `192.0.2.4`,
-    re-establish those two sessions, and verify both neighbors inherit
-    `transport/state/mtu-discovery: true` from their peer groups.
+Each sub-step below lowers `DUT1:port1` L3 MTU by another 40 bytes (`1400`,
+`1360`, `1320`) before bringing the target `Rx` sessions up under packet capture
+so `DUT2` cannot reuse a cached PMTU from an earlier phase.
+
+*   **Peer-group inheritance (L3 MTU 1400):** Bring down the four `Rx` peers,
+    set `DUT1:port1` IPv4/IPv6 L3 MTU to 1400 bytes, configure
+    `transport/config/mtu-discovery: true` on `IBGP-PEERS` and `EBGP-PEERS`,
+    start capture, and bring up the four `Rx` peers. Verify:
+    *   `transport/state/mtu-discovery: true` on both peer groups and all four
+        `Rx` neighbors.
+    *   All four `Rx` peers receive all 2000 prefixes with no extra flaps, and
+        the capture shows PMTUD discovery (`1280 < maxPacket <= 1400`, zero
+        fragments, `DF=1` on IPv4).
+*   **Neighbor-level override (L3 MTU 1360):** Bring down the four `Rx` peers,
+    set `DUT1:port1` IPv4/IPv6 L3 MTU to 1360 bytes, keep `mtu-discovery: true`
+    on both peer groups, and configure `transport/config/mtu-discovery: false`
+    on `192.0.2.3` and `192.0.2.4`. Start capture and bring up all four `Rx`
+    peers. Verify:
+    *   `transport/state/mtu-discovery` is `false` on `192.0.2.3` and
+        `192.0.2.4`, and `true` on `2001:db8:1::3`, `2001:db8:1::4`,
+        `IBGP-PEERS`, and `EBGP-PEERS`.
+    *   All four `Rx` peers receive all 2000 prefixes with no extra flaps.
+    *   For `2001:db8:1::3` and `2001:db8:1::4` (inheriting `true`), the capture
+        shows PMTUD discovery (`1280 < maxPacket <= 1360`, zero fragments).
+    *   For `192.0.2.3` and `192.0.2.4` (overridden to `false`), the capture
+        shows IPv4 PMTUD is disabled (either `DF=0`/IPv4 fragmentation or a
+        conservative non-PMTUD packet size `<= 1280` bytes, never unfragmented
+        `DF=1` packets in `1281..1360`).
+*   **Restore peer-group inheritance (L3 MTU 1320):** Remove
+    `transport/config/mtu-discovery` from `192.0.2.3` and `192.0.2.4`, bring
+    down those two peers, set `DUT1:port1` IPv4/IPv6 L3 MTU to 1320 bytes, start
+    capture, and bring them up. Verify:
+    *   Both neighbors report `transport/state/mtu-discovery: true`.
+    *   Both neighbors receive all 2000 IPv4 prefixes with no extra flaps on any
+        session, and the capture shows PMTUD discovery
+        (`1280 < maxPacket <= 1320`, zero fragments, `DF=1`).
 
 ### Cleanup
 
+*   Remove `transport/config/mtu-discovery` from `IBGP-PEERS` and `EBGP-PEERS`.
+*   Remove the L3 MTU override from `DUT1:port1` (restoring default 1500-byte
+    MTU) before withdrawing the `Feeder` prefixes.
 *   Stop ATE protocols.
 *   Remove BGP configuration, `ACCEPT-ALL` routing policy, and static routes
     from `DUT2`.
