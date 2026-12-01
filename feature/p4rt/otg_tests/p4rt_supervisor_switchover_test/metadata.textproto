@@ -34,6 +34,7 @@ platform_exceptions: {
   deviations: {
     ipv4_missing_enabled: true
     system_mount_point_state_ft: "ciscoxr-mount-ft"
+    p4rt_interface_id_on_aggregate_unsupported: true
   }
 }
 platform_exceptions: {

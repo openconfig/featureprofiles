@@ -84,14 +84,12 @@ const (
 
 	vrf1 = "VRF-1"
 
-	// P4RT interface IDs of the DUT ports (README test environment setup). lag1
-	// has no P4RT interface ID: PacketIn messages for packets received on lag1
-	// carry the member port ID, and some DUTs only accept P4RT interface IDs on
-	// physical interfaces.
+	// P4RT interface IDs (README test environment setup).
 	port1ID = uint32(1)
 	port2ID = uint32(2)
 	port3ID = uint32(3)
 	port4ID = uint32(4)
+	lag1ID  = uint32(10)
 
 	// gRIBI next hops and next-hop-groups.
 	nhIndexV4 = uint64(1)
@@ -366,7 +364,8 @@ func configureDUT(t *testing.T, s *testState) {
 	gnmi.Replace(t, dut, d.Interface(p1.Name()).Config(), dutInterface(dut, p1.Name(), port1ID, &dutPort1, oc.IETFInterfaces_InterfaceType_ethernetCsmacd))
 	gnmi.Replace(t, dut, d.Interface(p4.Name()).Config(), dutInterface(dut, p4.Name(), port4ID, &dutPort4, oc.IETFInterfaces_InterfaceType_ethernetCsmacd))
 
-	// lag1: LACP ACTIVE / FAST and IPv4/IPv6 addresses, without a P4RT interface ID.
+	// lag1: LACP ACTIVE / FAST, IPv4/IPv6 addresses and P4RT interface ID 10
+	// (no P4RT interface ID with deviation p4rt_interface_id_on_aggregate_unsupported).
 	lacp := &oc.Lacp_Interface{Name: ygot.String(s.aggID), LacpMode: oc.Lacp_LacpActivityType_ACTIVE, Interval: oc.Lacp_LacpPeriodType_FAST}
 	if deviations.AggregateAtomicUpdate(dut) {
 		// The DUT requires the aggregate interface to exist before the LACP
@@ -375,7 +374,7 @@ func configureDUT(t *testing.T, s *testState) {
 		setupAggregateAtomically(t, s, lacp)
 	}
 	gnmi.Replace(t, dut, d.Lacp().Interface(s.aggID).Config(), lacp)
-	agg := dutInterface(dut, s.aggID, 0, &dutLAG, oc.IETFInterfaces_InterfaceType_ieee8023adLag)
+	agg := dutInterface(dut, s.aggID, lagP4RTID(dut), &dutLAG, oc.IETFInterfaces_InterfaceType_ieee8023adLag)
 	agg.GetOrCreateAggregation().LagType = oc.IfAggregate_AggregationType_LACP
 	gnmi.Replace(t, dut, d.Interface(s.aggID).Config(), agg)
 	if deviations.LacpConfigAfterAggregateReplace(dut) {
@@ -478,10 +477,23 @@ func configureNodeIDs(t *testing.T, s *testState) {
 	t.Logf("Bound DUT ports are hosted on %d integrated circuit(s): %v (multi-IC coverage is best effort and depends on testbed cabling)", len(s.nodes), names)
 }
 
-// verifyInterfaceIDs verifies /interfaces/interface/state/id for the DUT ports.
+// lagP4RTID returns the P4RT interface ID configured on lag1, or 0 (no P4RT
+// interface ID) with deviation p4rt_interface_id_on_aggregate_unsupported.
+func lagP4RTID(dut *ondatra.DUTDevice) uint32 {
+	if deviations.P4RTInterfaceIDOnAggregateUnsupported(dut) {
+		return 0
+	}
+	return lag1ID
+}
+
+// verifyInterfaceIDs verifies /interfaces/interface/state/id for all interfaces
+// that have a P4RT interface ID.
 func verifyInterfaceIDs(t *testing.T, s *testState) {
 	t.Helper()
 	want := map[string]uint32{}
+	if id := lagP4RTID(s.dut); id != 0 {
+		want[s.aggID] = id
+	}
 	for pid, id := range portIDs {
 		want[s.dut.Port(t, pid).Name()] = id
 	}
@@ -2251,9 +2263,18 @@ func registerCleanup(t *testing.T, s *testState) {
 				})
 			}
 		}
-		// The LACP configuration references lag1, so it is deleted first.
-		step("deleting the LACP configuration of "+s.aggID, func(tb testing.TB) { gnmi.Delete(tb, dut, d.Lacp().Interface(s.aggID).Config()) })
-		step("deleting "+s.aggID, func(tb testing.TB) { gnmi.Delete(tb, dut, d.Interface(s.aggID).Config()) })
+		// The LACP configuration references lag1, so it is deleted first. Some
+		// DUTs only accept deleting the LACP configuration after the aggregate
+		// interface is deleted; in that case lag1 is deleted first and the LACP
+		// deletion is retried.
+		lacpPath := d.Lacp().Interface(s.aggID).Config()
+		if errMsg := testt.CaptureFatal(t, func(tb testing.TB) { gnmi.Delete(tb, dut, lacpPath) }); errMsg != nil {
+			t.Logf("Cleanup: deleting the LACP configuration of %s before %s was rejected (%s); deleting %s first", s.aggID, s.aggID, *errMsg, s.aggID)
+			step("deleting "+s.aggID, func(tb testing.TB) { gnmi.Delete(tb, dut, d.Interface(s.aggID).Config()) })
+			step("deleting the LACP configuration of "+s.aggID, func(tb testing.TB) { gnmi.Delete(tb, dut, lacpPath) })
+		} else {
+			step("deleting "+s.aggID, func(tb testing.TB) { gnmi.Delete(tb, dut, d.Interface(s.aggID).Config()) })
+		}
 		for name, orig := range origIntf {
 			step("restoring "+name, func(tb testing.TB) {
 				if v, ok := orig.Val(); ok {
