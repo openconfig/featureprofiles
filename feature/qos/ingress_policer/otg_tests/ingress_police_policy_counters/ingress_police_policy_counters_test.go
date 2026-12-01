@@ -79,12 +79,13 @@ const (
 	// sampleInterval is the sample interval of all subscriptions to the
 	// counters.
 	sampleInterval = 30 * time.Second
-	// streamingStartDelay is the time for which the traffic of DP-2.7.6 is sent
-	// before the subscription is created, so that the DUT reports the traffic
-	// in the counters from the first sample interval.
-	streamingStartDelay = 2 * sampleInterval
-	// streamingRounds is the number of sample intervals of DP-2.7.6, including
-	// the first update.
+	// streamingActiveTimeout is the time allowed from creating the DP-2.7.6
+	// subscription until a sample interval reports every counter above its
+	// pre-traffic value.
+	streamingActiveTimeout = 4 * sampleInterval
+	// streamingRounds is the number of consecutive sample intervals validated
+	// for counter growth in DP-2.7.6, starting with the first active sample
+	// interval.
 	streamingRounds = 6
 	// intervalTolerance is the allowed difference between the sample interval
 	// and the time between the updates of two sample intervals.
@@ -201,6 +202,19 @@ func (s counterSnapshot) equalFor(o counterSnapshot, counters []string) bool {
 	for _, c := range counters {
 		if !maps.Equal(s[c], o[c]) {
 			return false
+		}
+	}
+	return true
+}
+
+// allGreaterThan reports whether every counter leaf of counters in s is
+// strictly greater than its value in o.
+func (s counterSnapshot) allGreaterThan(o counterSnapshot, counters []string) bool {
+	for _, c := range counters {
+		for _, leaf := range counterLeaves {
+			if s[c][leaf] <= o[c][leaf] {
+				return false
+			}
 		}
 	}
 	return true
@@ -581,6 +595,31 @@ func (s *counterStream) awaitRounds(t *testing.T, n int, timeout time.Duration) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]counterRound{}, s.rounds[:n]...)
+}
+
+// awaitFirstActiveRound waits until a completed round has every counter leaf of
+// the expected policy-counters strictly greater than before, and returns the
+// zero-based index of the first such round.
+func (s *counterStream) awaitFirstActiveRound(t *testing.T, before counterSnapshot, timeout time.Duration) int {
+	t.Helper()
+	find := func() int {
+		for i, r := range s.rounds {
+			if r.values.allGreaterThan(before, s.expected) {
+				return i
+			}
+		}
+		return -1
+	}
+	if err := s.wait(timeout, func() bool { return find() >= 0 }); err != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		t.Fatalf("Waiting for policer counters of %v to increase above %v: %v; got %d updates, counters %v", s.expected, before, err, len(s.rounds), s.current)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := find()
+	t.Logf("Policer counters first exceeded pre-traffic values in sample interval %d", idx)
+	return idx
 }
 
 // awaitSettled waits until accounted returns true for the counters and two
@@ -1200,28 +1239,36 @@ func TestPolicerCounters(t *testing.T) {
 		before := onceCounters(t, dut)
 		end := startTraffic(t, ate, topo, rates, longTrafficDuration)
 
-		// Subscribe after the traffic was sent for streamingStartDelay and keep
-		// the subscription open for 150 seconds after the first update. The
-		// start delay and the timeouts of the first update and of the remaining
-		// sample intervals add up to 290 seconds, so that all sample intervals
-		// are within the duration of the traffic.
-		time.Sleep(streamingStartDelay)
+		// Subscribe immediately, verify the first update arrives within
+		// firstUpdateTimeout, wait until a sample interval reports all counters
+		// above their pre-traffic values (within streamingActiveTimeout of
+		// creating the subscription), and keep the subscription open for 150
+		// seconds after that sample interval. streamingActiveTimeout and the
+		// timeout of the remaining sample intervals add up to 290 seconds, so
+		// that all sample intervals are within the duration of the traffic.
+		subscribeStart := time.Now()
 		stream := startCounterStream(t, dut, sampleInterval, allCounters)
 		stream.awaitRounds(t, 1, firstUpdateTimeout)
-		rounds := stream.awaitRounds(t, streamingRounds, (streamingRounds-1)*sampleInterval+2*intervalTolerance)
+		startIdx := stream.awaitFirstActiveRound(t, before, max(time.Until(subscribeStart.Add(streamingActiveTimeout)), 0))
+		allRounds := stream.awaitRounds(t, startIdx+streamingRounds, (streamingRounds-1)*sampleInterval+2*intervalTolerance)
 		if err := stream.streamErr(); err != nil {
 			t.Errorf("gNMI Subscribe RPC ended with an error: %v", err)
 		}
-		// Every sample interval has an update of each counter, and each value is
-		// greater than the value of the previous sample interval.
-		for i := 1; i < len(rounds); i++ {
-			if gap := rounds[i].at.Sub(rounds[i-1].at); gap < sampleInterval-intervalTolerance || gap > sampleInterval+intervalTolerance {
+		// Every consecutive pair of sample intervals is sampleInterval apart
+		// within intervalTolerance.
+		for i := 1; i < len(allRounds); i++ {
+			if gap := allRounds[i].at.Sub(allRounds[i-1].at); gap < sampleInterval-intervalTolerance || gap > sampleInterval+intervalTolerance {
 				t.Errorf("Updates of sample interval %d were received %v after the previous sample interval, want %v within %v", i, gap, sampleInterval, intervalTolerance)
 			}
+		}
+		// Starting from the first active sample interval, each counter value is
+		// greater than the value of the previous sample interval.
+		rounds := allRounds[startIdx:]
+		for i := 1; i < len(rounds); i++ {
 			for _, counter := range allCounters {
 				for _, leaf := range counterLeaves {
 					if prev, cur := rounds[i-1].values[counter][leaf], rounds[i].values[counter][leaf]; cur <= prev {
-						t.Errorf("Policy-counter %s: %s is %d in sample interval %d, want a value greater than %d of the previous sample interval", counter, leaf, cur, i, prev)
+						t.Errorf("Policy-counter %s: %s is %d in sample interval %d, want a value greater than %d of the previous sample interval", counter, leaf, cur, startIdx+i, prev)
 					}
 				}
 			}

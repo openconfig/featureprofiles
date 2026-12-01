@@ -244,10 +244,10 @@ type StaticIPNextHopGroup struct {
 
 // NewPolicyForwardingPolicers configures the policer profiles, the policers
 // and the policy of cfg, and applies the policy to the input of
-// cfg.InterfaceID. The OpenConfig configuration is added to sb, which the
-// caller must apply. Platforms with the deviation
+// cfg.InterfaceID. The OpenConfig configuration is added to sb, which is
+// returned for the caller to apply. Platforms with the deviation
 // PolicyForwardingPolicerOCUnsupported are configured through their native
-// configuration instead, and nothing is added to sb.
+// configuration instead, and nil is returned.
 //
 // TODO: Configure the policers through OpenConfig when the paths of
 // https://github.com/openconfig/public/pull/1612 are available in the oc
@@ -263,7 +263,7 @@ func NewPolicyForwardingPolicers(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.
 	default:
 		t.Fatalf("Deviation PolicyForwardingPolicerOCUnsupported is not handled for vendor %s", dut.Vendor())
 	}
-	return sb
+	return nil
 }
 
 // DeletePolicyForwardingPolicerRules deletes the rules of cfg which have one of
@@ -436,7 +436,9 @@ func aristaPolicerPolicyCLI(t *testing.T, cfg PolicyForwardingPolicerConfig) str
 
 // NewStaticIPNextHopGroups configures the static next-hop-groups and the static
 // routes which use them in networkInstance. The OpenConfig configuration is
-// added to sb, which the caller must apply.
+// added to sb, which is returned for the caller to apply. Platforms with the
+// deviation NextHopGroupOCUnsupported are configured through their native
+// configuration instead, and nil is returned.
 func NewStaticIPNextHopGroups(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, networkInstance string, groups []StaticIPNextHopGroup) *gnmi.SetBatch {
 	t.Helper()
 	if deviations.NextHopGroupOCUnsupported(dut) {
@@ -446,7 +448,7 @@ func NewStaticIPNextHopGroups(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.Set
 		default:
 			t.Fatalf("Deviation NextHopGroupOCUnsupported is not handled for vendor %s", dut.Vendor())
 		}
-		return sb
+		return nil
 	}
 
 	static := &oc.NetworkInstance_Static{}
@@ -472,8 +474,10 @@ func NewStaticIPNextHopGroups(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.Set
 }
 
 // RemoveStaticIPNextHopGroups removes the configuration which was applied by
-// NewStaticIPNextHopGroups. The OpenConfig deletes are added to sb, which the
-// caller must apply.
+// NewStaticIPNextHopGroups. The OpenConfig deletes are added to sb, which is
+// returned for the caller to apply. Platforms with the deviation
+// NextHopGroupOCUnsupported are configured through their native configuration
+// instead, and nil is returned.
 func RemoveStaticIPNextHopGroups(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, networkInstance string, groups []StaticIPNextHopGroup) *gnmi.SetBatch {
 	t.Helper()
 	if deviations.NextHopGroupOCUnsupported(dut) {
@@ -483,7 +487,7 @@ func RemoveStaticIPNextHopGroups(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.
 		default:
 			t.Fatalf("Deviation NextHopGroupOCUnsupported is not handled for vendor %s", dut.Vendor())
 		}
-		return sb
+		return nil
 	}
 
 	staticPath := gnmi.OC().NetworkInstance(networkInstance).Static()

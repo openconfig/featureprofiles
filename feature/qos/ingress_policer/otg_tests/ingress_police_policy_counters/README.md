@@ -402,23 +402,25 @@ public OpenConfig data models yet and is left out of the Canonical OC:
 
 *   Send all five flows at the same time for 300 seconds. Use the rates of
     DP-2.7.3, DP-2.7.4 and DP-2.7.5.
-*   After the flows have been sent for 60 seconds, create a gNMI Subscribe RPC
-    with mode `STREAM`. Subscribe to `conforming-pkts`, `conforming-bytes`,
+*   Immediately after starting the flows, create a gNMI Subscribe RPC with mode
+    `STREAM`. Subscribe to `conforming-pkts`, `conforming-bytes`,
     `exceeding-pkts` and `exceeding-bytes` of all policy-counters of policy
     `policer-policy`. Use subscription mode `SAMPLE` with a `sample_interval`
-    of 30 seconds. The traffic is sent for 60 seconds first, so that the DUT
-    reports it in the counters from the first sample interval.
-*   Verify that the first update of all counters is received within 60
-    seconds. Keep the subscription open for 150 seconds after the first update
-    is received.
+    of 30 seconds.
+*   Verify that the first update of all counters is received within 60 seconds,
+    and that a sample interval in which every counter is greater than its
+    pre-traffic value is received within 120 seconds of creating the
+    subscription. Keep the subscription open for 150 seconds after that sample
+    interval.
 *   Verify that the DUT does not close the Subscribe RPC and does not return an
     error.
 *   Verify that the DUT sends an update for each of the four counters of each of
     the three policy-counters in every sample interval, and that the updates of
     consecutive sample intervals are 30 seconds apart, with a tolerance of 10
     seconds.
-*   Verify that each counter value is greater than the value of the previous
-    sample interval.
+*   Starting from the first sample interval in which every counter is greater
+    than its pre-traffic value, verify that each counter value is greater than
+    the value of the previous sample interval.
 *   After the traffic stops, create a new gNMI Subscribe RPC and wait for the
     counters as described in step 2 of the counter validation. The test fails
     if the counters are not stable after 210 seconds, which includes 60
