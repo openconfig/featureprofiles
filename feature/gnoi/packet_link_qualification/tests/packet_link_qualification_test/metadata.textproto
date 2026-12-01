@@ -23,6 +23,7 @@ platform_exceptions: {
   }
   deviations: {
     interface_enabled: true
+    plq_generator_capabilities_max_bps: 100000000000
   }
 }
 platform_exceptions: {
@@ -35,5 +36,6 @@ platform_exceptions: {
     plq_reflector_stats_unsupported: true
     plq_generator_capabilities_max_mtu: 512
     plq_generator_capabilities_max_pps: 40000000
+    plq_generator_capabilities_max_bps: 188928264000
   }
 }
