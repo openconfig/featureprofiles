@@ -6,12 +6,34 @@ Validate state of flow control for a interface
 
 ## Procedure
 
-*   Connect DUT-1 port 1 to ATE-1 port 1.
+*   Select a DUT port (`DUT-1 port 1`).
 
 *   Enable flow control on the interface and check the state of the flow-control
   for the port. it should return true
 *   Disable flow control on the interface and check the state of the
   flow-control for the port. it should return false
+
+#### Canonical OC
+
+```json
+{
+  "interfaces": {
+    "interface": [
+      {
+        "config": {
+          "name": "Ethernet1"
+        },
+        "ethernet": {
+          "config": {
+            "enable-flow-control": true
+          }
+        },
+        "name": "Ethernet1"
+      }
+    ]
+  }
+}
+```
 
 
 ## OpenConfig Path and RPC Coverage

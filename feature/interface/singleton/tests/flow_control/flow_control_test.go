@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/ondatra"
@@ -42,24 +41,13 @@ var (
 		IPv4Len: plen4,
 		IPv6Len: plen6,
 	}
-
-	ateSrc = attrs.Attributes{
-		Name:    "src",
-		IPv4:    "192.0.2.2",
-		IPv6:    "2001:db8::2",
-		MAC:     "02:1a:c0:00:02:02", // 02:1a+192.0.2.2
-		IPv4Len: plen4,
-		IPv6Len: plen6,
-	}
 )
 
 func TestMain(m *testing.M) {
 	fptest.RunTests(m)
 }
 
-// The testbed utilizes of ate:port1 -> dut:port1
-//
-//   - Source: ate:port1 -> dut:port1 subnet 192.0.2.0/30 2001:db8::0/126
+// The testbed utilizes dut:port1.
 //
 // Note that the first (.0, .4) and last (.3, .7) IPv4 addresses are
 // reserved from the subnet for broadcast, so a /30 leaves exactly 2
@@ -95,9 +83,6 @@ func verifyFlowControl(t *testing.T, dut *ondatra.DUTDevice, flowControlMode boo
 
 func TestFlowControl(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
-	p1 := dut.Port(t, "port1")
-	config := gosnappi.NewConfig()
-	ateSrc.AddToOTG(config, p1, &dutSrc)
 	flowControlEnabled := []bool{true, false}
 	for _, mode := range flowControlEnabled {
 		t.Run(fmt.Sprintf("FlowControl with mode: %v", mode), func(t *testing.T) {
