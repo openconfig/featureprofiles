@@ -14,11 +14,11 @@ sessions:
 *   IPv4 and IPv6 iBGP and eBGP sessions.
 *   Dataplane verification across both subtests that PMTUD lowers TCP segment
     size without IP fragmentation when an intermediate transit router (`DUT1`)
-    reports a smaller egress L3 MTU (stepped down from 1440 to 1320 bytes so
-    each phase triggers fresh ICMPv4 Fragmentation Needed / ICMPv6 Packet Too
-    Big discovery), and that a neighbor-level `mtu-discovery: false` override
-    disables PMTUD for that neighbor while sibling peer-group members keep using
-    PMTUD.
+    reports a smaller egress L3 MTU (stepped down symmetrically from 1440 to
+    1360 bytes so each PMTUD-enabled phase triggers fresh ICMPv4 Fragmentation
+    Needed / ICMPv6 Packet Too Big discovery), and that a neighbor-level
+    `mtu-discovery: false` override disables PMTUD for that neighbor while
+    sibling peer-group members keep using PMTUD.
 
 TCP MSS configuration and validation is covered by RT-1.22 (`bgp_tcp_mss`).
 
@@ -31,7 +31,7 @@ TCP MSS configuration and validation is covered by RT-1.22 (`bgp_tcp_mss`).
 
 ```mermaid
 graph LR
-    ATE["ATE port-1<br/>Feeder (MTU 1500, AS 64502)<br/>iBGP Rx (MTU 1500, AS 64500)<br/>eBGP Rx (MTU 1500, AS 64501)"] <-->|"port-1 (L3 MTU 1440..1320)"| DUT1["DUT1<br/>L3 transit only"]
+    ATE["ATE port-1<br/>Feeder (MTU 1500, AS 64502)<br/>iBGP Rx (MTU 1500, AS 64500)<br/>eBGP Rx (MTU 1500, AS 64501)"] <-->|"port-1 (L3 MTU 1440..1360)"| DUT1["DUT1<br/>L3 transit only"]
     DUT1 <-->|"port-2 (MTU 1500) to port-1 (MTU 1500)"| DUT2["DUT2 (DUT under test)<br/>AS 64500"]
 ```
 
@@ -43,7 +43,7 @@ graph LR
 | ATE | Port 1 | Feeder (`FEEDER-PEERS`, eBGP multihop) | `192.0.2.2/29` | `2001:db8:1::2/125` | 1500 | 64502 |
 | ATE | Port 1 | iBGP Rx (`IBGP-PEERS`, receive-only) | `192.0.2.3/29` | `2001:db8:1::3/125` | 1500 | 64500 |
 | ATE | Port 1 | eBGP Rx (`EBGP-PEERS`, receive-only, eBGP multihop) | `192.0.2.4/29` | `2001:db8:1::4/125` | 1500 | 64501 |
-| DUT1 | Port 1 | L3 transit (stepped egress L3 bottleneck) | `192.0.2.1/29` | `2001:db8:1::1/125` | 1500 (L3 stepped 1440..1320) | — |
+| DUT1 | Port 1 | L3 transit (stepped egress L3 bottleneck) | `192.0.2.1/29` | `2001:db8:1::1/125` | 1500 (L3 stepped 1440..1360) | — |
 | DUT1 | Port 2 | L3 transit | `192.0.2.9/30` | `2001:db8:2::1/126` | 1500 | — |
 | DUT2 | Port 1 | DUT under test | `192.0.2.10/30` | `2001:db8:2::2/126` | 1500 | 64500 |
 <!-- mdformat on -->
@@ -104,8 +104,8 @@ graph LR
 
 ### RT-1.21.2: Peer-group-level PMTUD and neighbor override
 
-Each PMTUD-enabled sub-step below lowers `DUT1:port1` L3 MTU by another 40 bytes
-(`1400`, `1360` for IPv6, `1320` for IPv4) before bringing the target `Rx`
+Each PMTUD-enabled sub-step below lowers `DUT1:port1` IPv4 and IPv6 L3 MTU
+symmetrically by another 40 bytes (`1400`, then `1360`) before bringing the `Rx`
 sessions up under packet capture so `DUT2` cannot reuse a cached PMTU from an
 earlier phase.
 
@@ -118,11 +118,11 @@ earlier phase.
     *   All four `Rx` peers receive all 2000 prefixes with no extra flaps, and
         the capture shows PMTUD discovery (`1280 < maxPacket <= 1400`, zero
         fragments, `DF=1` on IPv4).
-*   **Neighbor-level override (IPv4 L3 MTU default 1500, IPv6 L3 MTU 1360):**
-    Bring down the four `Rx` peers, restore `DUT1:port1` IPv4 L3 MTU to default
-    1500 bytes (so `DUT2`'s `DF=0` packets do not depend on `DUT1` transit IPv4
-    fragmentation), set `DUT1:port1` IPv6 L3 MTU to 1360 bytes, keep
-    `mtu-discovery: true` on both peer groups, and configure
+*   **Neighbor-level override (L3 MTU default 1500):** Bring down the four `Rx`
+    peers, restore `DUT1:port1` IPv4/IPv6 L3 MTU symmetrically to default 1500
+    bytes (so `DUT2`'s `DF=0` IPv4 packets do not depend on `DUT1` transit IPv4
+    fragmentation, while keeping IPv4 and IPv6 MTUs equal on single-IP-MTU
+    platforms), keep `mtu-discovery: true` on both peer groups, and configure
     `transport/config/mtu-discovery: false` on `192.0.2.3` and `192.0.2.4`.
     Start capture and bring up all four `Rx` peers. Verify:
     *   `transport/state/mtu-discovery` is `false` on `192.0.2.3` and
@@ -130,19 +130,20 @@ earlier phase.
         `IBGP-PEERS`, and `EBGP-PEERS`.
     *   All four `Rx` peers receive all 2000 prefixes with no extra flaps.
     *   For `2001:db8:1::3` and `2001:db8:1::4` (inheriting `true`), the capture
-        shows PMTUD discovery (`1280 < maxPacket <= 1360`, zero fragments).
+        shows PMTUD remains active (`1280 < maxPacket <= 1500`, zero fragments).
     *   For `192.0.2.3` and `192.0.2.4` (overridden to `false`), the capture
         shows IPv4 PMTUD is disabled (`DF=0` on data segments, or a conservative
         non-PMTUD packet size `<= 1280` bytes; never `> 1280`-byte packets with
         `DF=1`).
-*   **Restore peer-group inheritance (IPv4 L3 MTU 1320):** Remove
+*   **Restore peer-group inheritance (L3 MTU 1360):** Remove
     `transport/config/mtu-discovery` from `192.0.2.3` and `192.0.2.4`, bring
-    down those two peers, set `DUT1:port1` IPv4 L3 MTU to 1320 bytes, start
-    capture, and bring them up. Verify:
-    *   Both neighbors report `transport/state/mtu-discovery: true`.
-    *   Both neighbors receive all 2000 IPv4 prefixes with no extra flaps on any
-        session, and the capture shows PMTUD discovery
-        (`1280 < maxPacket <= 1320`, zero fragments, `DF=1`).
+    down the four `Rx` peers, set `DUT1:port1` IPv4/IPv6 L3 MTU to 1360 bytes,
+    start capture, and bring all four `Rx` peers up. Verify:
+    *   `192.0.2.3` and `192.0.2.4` report `transport/state/mtu-discovery: true`
+        again.
+    *   All four `Rx` peers receive all 2000 prefixes with no extra flaps on any
+        session, and the capture shows fresh PMTUD discovery
+        (`1280 < maxPacket <= 1360`, zero fragments, `DF=1` on IPv4).
 
 ### Cleanup
 
