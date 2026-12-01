@@ -1155,9 +1155,7 @@ func TestTwoSPQueueTraffic(t *testing.T) {
 					dutQosPktsAfterTraffic[queue], _ = val.Val()
 				} else {
 					t.Logf("Warning: TransmitPkts count for queue %q on interface %q did not reach expected value %d within %v", queue, dp3.Name(), wantPkts, timeout)
-					if got := gnmi.Lookup(t, dut, gnmi.OC().Qos().Interface(dp3.Name()).Output().Queue(queue).TransmitPkts().State()); got.IsPresent() {
-						dutQosPktsAfterTraffic[queue], _ = got.Val()
-					} else if val != nil && val.IsPresent() {
+					if val != nil && val.IsPresent() {
 						dutQosPktsAfterTraffic[queue], _ = val.Val()
 					}
 				}
