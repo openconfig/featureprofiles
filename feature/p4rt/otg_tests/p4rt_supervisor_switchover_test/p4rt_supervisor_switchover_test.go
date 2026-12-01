@@ -159,7 +159,7 @@ const (
 	// ATE configuration therefore contains one flow set for the no-punt check
 	// and maxValidations flow sets for the PacketIn validation procedure (the
 	// test runs it at most 5 times: baseline, P4RT-1.4.1 Steps 2 and 3, and
-	// P4RT-1.4.2 Steps 3 and 6).
+	// P4RT-1.4.2 Steps 3 and 6; one spare flow set is configured).
 	noPuntFlowSet    = "np"
 	maxValidations   = 6
 	reconnectBackoff = 5 * time.Second
@@ -649,11 +649,15 @@ func configureATE(t *testing.T, s *testState) {
 }
 
 // addLAGTracerouteFlows adds the IPv4 and IPv6 LAG traceroute flows of a flow
-// set from each ATE LAG member port towards the DUT lag1 MAC address.
+// set from each ATE LAG member port towards the DUT lag1 MAC address. Each
+// member port uses its own block of UDP source ports, so the LAG traceroute
+// packets use UDP source ports lagUDPSrcPortBase to
+// lagUDPSrcPortBase+lagTracerouteCnt-1.
 func addLAGTracerouteFlows(top gosnappi.Config, members []*ondatra.Port, dutLAGMAC, set string) {
-	for _, p := range members {
-		addLAGTracerouteFlow(top, p.ID(), dutLAGMAC, false, set)
-		addLAGTracerouteFlow(top, p.ID(), dutLAGMAC, true, set)
+	for i, p := range members {
+		srcPort := uint32(lagUDPSrcPortBase + i*lagTracerouteCnt/2)
+		addLAGTracerouteFlow(top, p.ID(), dutLAGMAC, false, set, srcPort)
+		addLAGTracerouteFlow(top, p.ID(), dutLAGMAC, true, set, srcPort)
 	}
 }
 
@@ -732,8 +736,8 @@ func dutLAGMACAddress(t *testing.T, s *testState) string {
 // addLAGTracerouteFlow adds a raw IPv4 TTL=1 or IPv6 hop-limit=1 flow sent from
 // an ATE LAG member port with the marker source MAC, the ATE LAG source address
 // and the DUT lag1 destination MAC. Each member port sends half of the LAG
-// traceroute packets, with distinct UDP source ports.
-func addLAGTracerouteFlow(top gosnappi.Config, portID, dutLAGMAC string, v6 bool, set string) {
+// traceroute packets, with UDP source ports starting at srcPort.
+func addLAGTracerouteFlow(top gosnappi.Config, portID, dutLAGMAC string, v6 bool, set string, srcPort uint32) {
 	count := uint32(lagTracerouteCnt / 2)
 	flow := top.Flows().Add().SetName(lagTracerouteFlowName(portID, v6, set))
 	flow.Metrics().SetEnable(true)
@@ -756,7 +760,7 @@ func addLAGTracerouteFlow(top gosnappi.Config, portID, dutLAGMAC string, v6 bool
 		ip.TimeToLive().SetValue(1)
 	}
 	udp := flow.Packet().Add().Udp()
-	udp.SrcPort().Increment().SetStart(lagUDPSrcPortBase).SetStep(1).SetCount(count)
+	udp.SrcPort().Increment().SetStart(srcPort).SetStep(1).SetCount(count)
 	udp.DstPort().SetValue(33434)
 }
 
