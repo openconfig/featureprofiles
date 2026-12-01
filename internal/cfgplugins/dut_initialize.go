@@ -59,6 +59,10 @@ const (
 	FeatureLoadBalanceHashReset
 	FeatureLoadBalanceHashPerturb
 	FeatureVrfSelectionFallbackDecap
+	// FeaturePolicyForwardingPolicer is the hardware configuration which a DUT
+	// requires for policy-forwarding rules with a policer action and for the
+	// counters of the policers.
+	FeaturePolicyForwardingPolicer
 
 	aristaTcamProfileMplsTracking = `
 hardware counter feature traffic-policy in
@@ -1593,6 +1597,7 @@ var (
 		FeatureHierarchicalFIB:           aristaHierarchicalFIB,
 		FeatureLoadBalanceHashReset:      aristaLoadBalanceHashReset,
 		FeatureLoadBalanceHashPerturb:    aristaLoadBalanceHashPerturb,
+		FeaturePolicyForwardingPolicer:   aristaTCAMProfilePolicyForwardingPolicer,
 	}
 
 	nokiaHardwareInitMap = map[FeatureType]string{

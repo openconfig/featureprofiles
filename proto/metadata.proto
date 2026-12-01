@@ -1645,6 +1645,19 @@ message Metadata {
     // Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
     uint64 plq_generator_capabilities_max_bps = 492;
 
+    // Device does not support configuring policer profiles, policers and the
+    // policer action of policy-forwarding rules through OpenConfig. The
+    // policy-forwarding policy which uses the policers, its rules and its
+    // application to the interface are then configured through the native
+    // configuration of the device. The OpenConfig paths are proposed in
+    // https://github.com/openconfig/public/pull/1612
+    bool policy_forwarding_policer_oc_unsupported = 493;
+
+    // Name of the functional translator which provides the policer counters of
+    // policy-forwarding policy-counters
+    // (/network-instances/network-instance/policy-forwarding/policies/policy/policy-counters/policy-counter/state/counters).
+    string policy_forwarding_policer_counters_ft = 494;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }

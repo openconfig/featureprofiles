@@ -403,6 +403,12 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/ingress_policer/otg_tests/ingress_police_two_rate_three_color_with_classifier/ingress_police_two_rate_three_color_with_classifier_test.go"
 }
 test: {
+  id: "DP-2.7"
+  description: "Policer counters for policy-forwarding rules"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/ingress_policer/otg_tests/ingress_police_policy_counters/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/ingress_policer/otg_tests/ingress_police_policy_counters/ingress_police_policy_counters_test.go"
+}
+test: {
   id: "FP-1.1"
   description: "Power admin DOWN/UP Test"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/platform/tests/power_admin_down_up_test/README.md"

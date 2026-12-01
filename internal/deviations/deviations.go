@@ -2608,3 +2608,21 @@ func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
 func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
 }
+
+// PolicyForwardingPolicerOCUnsupported returns true if the device does not
+// support configuring policer profiles, policers and the policer action of
+// policy-forwarding rules through OpenConfig. The policy-forwarding policy
+// which uses the policers, its rules and its application to the interface are
+// then configured through the native configuration of the device.
+// https://github.com/openconfig/public/pull/1612
+func PolicyForwardingPolicerOCUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetPolicyForwardingPolicerOcUnsupported()
+}
+
+// PolicyForwardingPolicerCountersFt returns the name of the functional
+// translator which provides the policer counters of policy-forwarding
+// policy-counters. It returns an empty string if the device reports the
+// counters natively.
+func PolicyForwardingPolicerCountersFt(dut *ondatra.DUTDevice) string {
+	return lookupDUTDeviations(dut).GetPolicyForwardingPolicerCountersFt()
+}
