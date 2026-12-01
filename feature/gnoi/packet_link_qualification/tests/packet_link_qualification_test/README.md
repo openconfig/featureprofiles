@@ -1,4 +1,4 @@
-# gNOI-2.1: Packet-based Link Qualification on 100G and 400G links
+# gNOI-2.4: Packet-based Link Qualification on 100G and 400G links
 
 ## Summary
 
@@ -43,7 +43,7 @@ and 100g links within 1 DUT.
 *   Record the baseline configuration of `port1` through `port4` so that it can
     be restored in [Cleanup](#cleanup).
 
-### gNOI-2.1.1 - Capabilities, Error Handling, and List/Delete Validation
+### gNOI-2.4.1 - Capabilities, Error Handling, and List/Delete Validation
 
 1.  **Capabilities Validation (`Capabilities` RPC)**:
     *   Connect the ports as per topology and issue
@@ -81,7 +81,7 @@ and 100g links within 1 DUT.
         verify that `0` qualification records remain so subsequent tests start
         from a clean baseline.
 
-### gNOI-2.1.2 - Concurrent Multi-Link Qualification on Singleton Interfaces
+### gNOI-2.4.2 - Concurrent Multi-Link Qualification on Singleton Interfaces
 
 This subtest validates that the gNOI `LinkQualification` service can
 concurrently qualify all 4 physical links (both 400G and 100G interfaces) as
@@ -403,7 +403,7 @@ retrieval (`Get`), or post-qualification cleanup (`Delete`).
 }
 ```
 
-### gNOI-2.1.3 - Concurrent Multi-Link Qualification on Aggregate Member Links
+### gNOI-2.4.3 - Concurrent Multi-Link Qualification on Aggregate Member Links
 
 This subtest validates that physical interfaces configured as member links of
 static IEEE 802.3ad Link Aggregation Group (LAG) bundles with dual-stack IPv4
@@ -451,7 +451,7 @@ cleanup.
         138888` and `packet_size: 8184` (or the platform's maximum supported
         generator MTU when lower); `port2` and `port4` as `FAR_END`
         `AsicLoopback` or `PmdLoopback` endpoints) with the same
-        `RPCSyncedTiming` as gNOI-2.1.2 step 2 and an explicit RPC deadline.
+        `RPCSyncedTiming` as gNOI-2.4.2 step 2 and an explicit RPC deadline.
     *   Verify that `Create` succeeds without `DEADLINE_EXCEEDED` and returns
         `status.code == 0` for all 4 member-link qualification IDs.
     *   Query `gnoi.packet_link_qualification.LinkQualification.List` during the
