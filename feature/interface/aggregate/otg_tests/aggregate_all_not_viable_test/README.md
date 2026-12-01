@@ -21,26 +21,25 @@ Ensure that when --all LAG member-- become set with forwarding-viable == FALSE
 +------------+            +-------------+ p2     .    p2   +--------------+
 |  ATE       |            |             +-------;-:--------+   ATE        |
 |            |            |             + - - - + + - - - -|              |
-|            |            |             + - - - + + - - - -|     .-------.|
-|.-------.   |            |             +-------+-+--------+    (  pfx2   )
-(  pfx1   )  |     .      |             | p6    : ;   p6   |     `-------'|
-|`-------'   | p1 ; : p1  |     DUT     |        '         |     .-------.|
+|            |            |             +-------+-+--------+     .-------.|
+|.-------.   |            |             | p3    : ;   p3   |    (  pfx2   )
+(  pfx1   )  |     .      |             |        '         |     `-------'|
+|`-------'   | p1 ; : p1  |     DUT     |                  |     .-------.|
 |            |----+-+-----|             |                  |    (  pfx3   )
-|            |    | |     |             | p7     .    p7   |     `-------'|
+|            |    | |     |             | p4     .    p4   |     `-------'|
 |            |    | |     |             +-------;-:--------+     .-------.|
 |            |    : ;     |             |       | |        |    (  pfx4   )
-|            |     '      |             |       | |        |     `-------'|
-|            |  LAG_1     |             +-------+-+--------+              |
-+------------+            +-------------+ p8    : ;   p8   +--------------+
-                                                 '
+|            |     '      |             +-------+-+--------+     `-------'|
+|            |  LAG_1     |             |                  |              |
++------------+            +-------------+                  +--------------+
                                                 LAG_3
 
 ```
 
-- Connect ATE port-1 to DUT port-1, and ATE ports 2 through 8 to DUT ports 2-8
+- Connect ATE port-1 to DUT port-1, and ATE ports 2 through 4 to DUT ports 2-4
 - Configure ATE and DUT ports 1 to be LAG_1 w/ LACP running.
-- Configure ATE and DUT ports 2-6 to be LAG_2 w/ LACP running.
-- Configure ATE and DUT ports 7-8 to be LAG_3 w/ LACP running.
+- Configure ATE and DUT ports 2-3 to be LAG_2 w/ LACP running.
+- Configure ATE and DUT ports 4 to be LAG_3 w/ LACP running.
 - Establish ISIS adjacencies on LAG_1, LAG_2, LAG_3.
   1. Advertise one network prefix (pfx1) from ATE LAG_1
   1. Advertise one network prefix (pfx2) from ATE LAG_2 and ATE LAG_3.
