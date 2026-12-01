@@ -57,9 +57,10 @@ ATE port-3 <------> DUT port-3 --+
 ATE port-4 <------> DUT port-4      (gRIBI egress)
 ```
 
-The test performs exactly 2 supervisor switchovers (`SUP-A` to `SUP-B`, then
-back to `SUP-A`), so the DUT ends with the same primary controller card it
-started with.
+The test performs 2 supervisor switchovers (`SUP-A` to `SUP-B`, then back to
+`SUP-A`), so the DUT ends with the same primary controller card it started
+with. If a failure leaves `SUP-B` as the primary controller card, the
+mandatory cleanup performs one more switchover back to `SUP-A`.
 
 * Configure the DUT as follows:
     * DUT port-1: IPv4 `192.0.2.1/30` and IPv6 `2001:db8::1/126`.
@@ -124,8 +125,9 @@ started with.
 
 * Connect a gRIBI client (referred to as `gRIBI-A`) specifying persistence
   mode `PRESERVE`, `SINGLE_PRIMARY` client redundancy and `FIB_ACK`
-  acknowledgement mode, with election ID `{high: 0, low: 1}`, and verify that
-  it becomes leader.
+  acknowledgement mode, with an election ID higher than any election ID
+  currently known to the DUT (for example `{high: 0, low: 1}` on a DUT with
+  no previous gRIBI client), and verify that it becomes leader.
 * In the default network instance, program using `gRIBI.Modify`:
     * Next hop index `1` (IP `192.0.2.10`, ATE port-4) in next-hop-group ID
       `1`, and next hop index `2` (IP `2001:db8::a`, ATE port-4) in
@@ -148,19 +150,22 @@ started with.
   switchover.
 * The set of entries programmed above is the **expected gRIBI state**. It is
   updated only by the canary changes in P4RT-1.4.1.
-* Use gNMI `Await` to verify through AFT telemetry that the expected prefix
-  counts are present in the default network instance and in `VRF-1`
+* Poll AFT telemetry with gNMI `Get` until it reports the expected prefixes
+  in the default network instance and in `VRF-1`
   (`/network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/prefix`
   and
   `/network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/prefix`),
-  that next-hop-groups `1` and `2` are present
-  (`/network-instances/network-instance/afts/next-hop-groups/next-hop-group/state/id`),
+  that at least 2 next-hop-groups are present
+  (`/network-instances/network-instance/afts/next-hop-groups/next-hop-group/state/id`;
+  AFT next-hop-group IDs are assigned by the DUT and may differ from the
+  gRIBI next-hop-group IDs, which are validated with gRIBI `Get`),
   that next hops `192.0.2.10` and `2001:db8::a` are present
   (`/network-instances/network-instance/afts/next-hops/next-hop/state/ip-address`),
   and that IPv4 and IPv6 entries reference a next-hop-group
   (`/network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/next-hop-group`
   and
   `/network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/next-hop-group`).
+  This AFT check is repeated before every gRIBI Get validation.
 
 #### P4RT programming
 
@@ -198,16 +203,20 @@ aborted, and no `PRESERVE` gRIBI state or P4RT state is left on the DUT:
 * Delete the 4 punt entries from the current primary P4RT client with
   `P4Runtime.Write` (`DELETE`), verify with `P4Runtime.Read` that no entries
   remain, and close all P4RT client sessions.
-* From the current gRIBI leader, issue `gRIBI.Flush` for the default network
-  instance and for `VRF-1`, use gNMI `Await` to verify through AFT telemetry
-  that no gRIBI programmed prefixes remain in either network instance, and
-  close all gRIBI client sessions.
+* From a gRIBI client that becomes leader, issue `gRIBI.Flush` for the
+  default network instance and for `VRF-1`, poll AFT telemetry with gNMI
+  `Get` until no gRIBI programmed prefixes remain in either network instance,
+  and close all gRIBI client sessions.
 * Delete network instance `VRF-1`, and restore the original configuration of
   DUT port-1, DUT port-2, DUT port-3, DUT port-4, `lag1`, the P4RT interface
   IDs, the integrated circuit node IDs and `/lldp/config/enabled`.
-* Use gNMI Subscribe `ON_CHANGE` to wait, up to `switchover_timeout`, until
-  the standby controller card reports
-  `/components/component/state/switchover-ready` as `true`.
+* Use gNMI Subscribe to wait, up to `switchover_timeout`, until the standby
+  controller card reports `/components/component/state/switchover-ready` as
+  `true`.
+* If `SUP-B` is the primary controller card at this point, issue gNOI
+  `System.SwitchControlProcessor` to `SUP-A`, wait until `SUP-A` reports
+  `PRIMARY`, and wait again until the standby controller card reports
+  `switchover-ready` as `true`.
 
 #### Test parameters
 
@@ -221,7 +230,9 @@ All parameters are configurable through test flags:
 * `get_deadline`: gRPC deadline applied to each gRIBI `Get` RPC. Default
   `10s`.
 * `gribi_reconnect_timeout`: maximum time to establish a gRIBI session with
-  the new primary controller card after a switchover. Default `10 minutes`.
+  the new primary controller card after a switchover, and maximum time for
+  all entries returned by gRIBI `Get` to report `fib_status` `PROGRAMMED`.
+  Default `10 minutes`.
 * `p4rt_reconnect_timeout`: maximum time to re-establish the P4RT
   `StreamChannel` after a switchover. Default `10 minutes`.
 * `gnmi_reconnect_timeout`: maximum time to complete a gNMI `Set` on the new
@@ -244,10 +255,13 @@ All parameters are configurable through test flags:
   packets.
 * From ATE port-1, send 10 IPv4 packets with TTL `1` to `198.51.100.1` and 10
   IPv6 packets with hop limit `1` to `2001:db8:2::1`, at 1 packet per second.
-* From the ATE LAG, send 16 IPv4 packets with TTL `1` to `198.51.100.1` and 16
-  IPv6 packets with hop limit `1` to `2001:db8:2::1`, each with a different
-  UDP source port from `49152` to `49167`, at 1 packet per second, so that
-  the packets are spread across the active LAG members.
+* From the ATE LAG addresses, send 16 IPv4 packets with TTL `1` to
+  `198.51.100.1` and 16 IPv6 packets with hop limit `1` to `2001:db8:2::1`,
+  destined to the MAC address of DUT `lag1`, at 1 packet per second. An ATE
+  cannot send on a LAG and on its member ports at the same time, so these
+  packets are sent from the LAG member ports: 8 IPv4 and 8 IPv6 packets from
+  ATE port-2 with UDP source ports `49152` to `49159`, and 8 IPv4 and 8 IPv6
+  packets from ATE port-3 with UDP source ports `49160` to `49167`.
 * Read the PacketIn stream until all expected messages are received or
   `packetin_timeout` expires. Pass criteria:
     * Counting only PacketIn messages whose payload carries source MAC
@@ -289,9 +303,14 @@ All parameters are configurable through test flags:
     * Each prefix, next-hop-group and next hop is returned exactly once per
       network instance. Any duplicate entry, any deleted entry, or any entry
       that was not programmed by the test, is a failure.
-    * Every returned entry reports `fib_status` as `PROGRAMMED`.
-    * The prefix counts reported through AFT telemetry match the counts
-      returned by `Get`.
+    * Every returned entry reports `fib_status` as `PROGRAMMED`. If the
+      returned entries are correct and the only errors are entries whose
+      `fib_status` is not yet `PROGRAMMED`, repeat the `Get` every 15 seconds
+      until all entries report `PROGRAMMED` or `gribi_reconnect_timeout`
+      expires.
+    * AFT telemetry and `Get` both report the expected gRIBI state, so the
+      prefix counts reported through AFT telemetry match the counts returned
+      by `Get`.
 
 #### Data plane traffic definition
 
@@ -312,7 +331,7 @@ controller card right after a switchover, and checks that both P4RT punting
 and gRIBI `Get` work on the new primary.
 
 * Step 1 - Trigger the switchover under continuous traffic
-    * Use gNMI Subscribe `ON_CHANGE` to wait until
+    * Use gNMI Subscribe to wait until
       `/components/component/state/switchover-ready` reports `true` for
       `SUP-B`.
     * Start `Flow-IPv4` and `Flow-IPv6` as continuous traffic.
@@ -320,8 +339,8 @@ and gRIBI `Get` work on the new primary.
       with `control_processor` set to `SUP-B`. The P4RT and gRIBI sessions
       are expected to be terminated by the switchover.
     * The gNMI connection is expected to drop. Retry the gNMI connection until
-      it succeeds or `switchover_timeout` expires, then use gNMI Subscribe
-      `ON_CHANGE` to wait until `SUP-B` reports
+      it succeeds or `switchover_timeout` expires, then use gNMI Subscribe to
+      wait until `SUP-B` reports
       `/components/component/state/redundant-role` as `PRIMARY` and `SUP-A`
       reports `SECONDARY`.
     * Verify that `/components/component/state/last-switchover-time` of
@@ -338,13 +357,16 @@ and gRIBI `Get` work on the new primary.
     * Without calling `P4Runtime.SetForwardingPipelineConfig` or
       `P4Runtime.Write`, issue `P4Runtime.GetForwardingPipelineConfig` and
       `P4Runtime.Read`.
-    * Pass criteria: the DUT either reports the pipeline as set and returns
-      the 4 punt entries, or clearly reports that no pipeline is set (for
-      example `FAILED_PRECONDITION`). If the pipeline and 4 entries are
-      reported as present, run the PacketIn and PacketOut validation
-      procedure on DUT port-1; reporting the entries as present while the
-      PacketIn count is `0` or lower than the number of packets sent is a
-      failure.
+    * Pass criteria: for each node, the DUT reports one of the following
+      consistent states: the pipeline is set and `Read` returns the 4 punt
+      entries; the pipeline is set and `Read` returns no punt entry (the
+      entries were cleared and are written again in Step 3); or no pipeline
+      is set (for example `FAILED_PRECONDITION`). Any other number of punt
+      entries is a failure. If the node hosting DUT port-1 reports the
+      pipeline and the 4 entries as present, run the PacketIn and PacketOut
+      validation procedure on DUT port-1; reporting the entries as present
+      while the PacketIn count is `0` or lower than the number of packets
+      sent is a failure.
 
 * Step 3 - Re-push the pipeline and punt entries and validate punting
     * Push the forwarding pipeline configuration with
@@ -363,8 +385,9 @@ and gRIBI `Get` work on the new primary.
     * Connect a new gRIBI client (referred to as `gRIBI-B`) specifying
       persistence mode `PRESERVE`, `SINGLE_PRIMARY` client redundancy and
       `FIB_ACK` acknowledgement mode, retrying until it succeeds or
-      `gribi_reconnect_timeout` expires. Send a `ModifyRequest` with election
-      ID `{high: 0, low: 2}` and verify that `gRIBI-B` becomes leader.
+      `gribi_reconnect_timeout` expires. Send a `ModifyRequest` with an
+      election ID higher than the one used by `gRIBI-A` (for example
+      `{high: 0, low: 2}`) and verify that `gRIBI-B` becomes leader.
     * From `gRIBI-B`, in the default network instance:
         * Add next-hop-group ID `3` containing next hop `1`.
         * Delete the canary routes `198.18.0.1/32` to `198.18.0.50/32`.
@@ -372,9 +395,10 @@ and gRIBI `Get` work on the new primary.
           point to next-hop-group `3`.
         * Verify that every operation is acknowledged with `FIB_PROGRAMMED`,
           and update the expected gRIBI state accordingly.
-    * Use gNMI `Await` to verify through AFT telemetry that the deleted
-      canary prefixes are absent and the modified canary prefixes reference
-      next-hop-group `3`.
+    * Poll AFT telemetry with gNMI `Get` until the deleted canary prefixes
+      are absent and the modified canary prefixes are present and reference a
+      next-hop-group. The reference to next-hop-group `3` is validated with
+      gRIBI `Get` in the next step.
     * From `gRIBI-B`, run the gRIBI Get validation and verify that it passes.
       In particular, no deleted canary route may be returned, every modified
       canary route must reference next-hop-group `3`, and no entry may be
@@ -396,8 +420,8 @@ returns the DUT to `SUP-A` as primary.
       gNMI `Await` to verify that DUT port-3 reports `oper-status` `DOWN` and
       that `lag1` stays `UP` with DUT port-2 reporting `collecting` and
       `distributing` `true`.
-    * Use gNMI Subscribe `ON_CHANGE` to wait until `switchover-ready` reports
-      `true` for `SUP-A`.
+    * Use gNMI Subscribe to wait until `switchover-ready` reports `true` for
+      `SUP-A`.
     * Start `Flow-IPv4` and `Flow-IPv6` as continuous traffic.
     * Issue gNOI `System.SwitchControlProcessor` with `control_processor` set
       to `SUP-A`, and validate the gNMI reconnection, `redundant-role`,
@@ -425,8 +449,8 @@ returns the DUT to `SUP-A` as primary.
 
 * Step 4 - Reconnect gRIBI and validate Get
     * Connect a new gRIBI client (referred to as `gRIBI-C`) as in P4RT-1.4.1
-      Step 4 with election ID `{high: 0, low: 3}` and verify that it becomes
-      leader.
+      Step 4 with an election ID higher than the one used by `gRIBI-B` (for
+      example `{high: 0, low: 3}`) and verify that it becomes leader.
     * From `gRIBI-C`, run the gRIBI Get validation and verify that it passes,
       with the expected gRIBI state including the canary changes made in
       P4RT-1.4.1.
@@ -740,7 +764,10 @@ paths:
     platform_type: ["INTEGRATED_CIRCUIT"]
   /components/component/state/parent:
     platform_type: ["PORT"]
+  /components/component/state/type:
+    platform_type: ["CONTROLLER_CARD"]
   /interfaces/interface/state/hardware-port:
+  /interfaces/interface/ethernet/state/mac-address:
   /interfaces/interface/state/id:
   /interfaces/interface/state/oper-status:
   /interfaces/interface/state/counters/in-pkts:
