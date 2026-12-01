@@ -1643,6 +1643,8 @@ message Metadata {
     bool controller_card_primary_power_disable_unsupported = 491;
 
     // Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/591011478
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/591013428
     uint64 plq_generator_capabilities_max_bps = 492;
 
     // Reserved field numbers and identifiers.

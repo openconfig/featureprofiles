@@ -168,6 +168,16 @@ func MinGeneratorPPS(dut *ondatra.DUTDevice) uint64 {
 	return DefaultGeneratorPPS
 }
 
+// MinGeneratorBps returns the minimum generator max_bps capability for dut:
+// linkBps, the speed of the fastest link under test, unless the
+// plq_generator_capabilities_max_bps deviation sets the platform maximum.
+func MinGeneratorBps(dut *ondatra.DUTDevice, linkBps uint64) uint64 {
+	if bps := deviations.PLQGeneratorCapabilitiesMaxBPS(dut); bps != 0 {
+		return bps
+	}
+	return linkBps
+}
+
 // rpcFatal fails the test for an error returned by a LinkQualification RPC and
 // calls out DEADLINE_EXCEEDED explicitly.
 func rpcFatal(t testing.TB, rpc string, rpcTimeout time.Duration, err error) {
