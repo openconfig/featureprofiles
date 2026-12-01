@@ -49,7 +49,7 @@ const (
 var (
 	dutPortNames = []string{"port1", "port2", "port3", "port4"}
 
-	// singletonInterfaces are the gNOI-2.1.2 singleton interfaces.
+	// singletonInterfaces are the gNOI-2.4.2 singleton interfaces.
 	singletonInterfaces = cfgplugins.SingletonInterfacesConfig{
 		Interfaces: []cfgplugins.SingletonInterfaceParams{
 			{
@@ -91,7 +91,7 @@ var (
 		},
 	}
 
-	// aggregates are the gNOI-2.1.3 logical aggregates lag1 through lag4. Their
+	// aggregates are the gNOI-2.4.3 logical aggregates lag1 through lag4. Their
 	// platform names are allocated when the subtest runs.
 	aggregates = []cfgplugins.StaticAggregateParams{
 		{
@@ -154,7 +154,7 @@ func requiredGeneratorBps(t *testing.T, dut *ondatra.DUTDevice) uint64 {
 	return plq.MinGeneratorBps(dut, maxBps)
 }
 
-// TestCapabilitiesResponse validates gNOI-2.1.1 Step 1: Capabilities RPC response fields.
+// TestCapabilitiesResponse validates gNOI-2.4.1 Step 1: Capabilities RPC response fields.
 func TestCapabilitiesResponse(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	plqResp := plq.Capabilities(t, dut, plqRPCTimeout)
@@ -237,7 +237,7 @@ func TestCapabilitiesResponse(t *testing.T) {
 	})
 }
 
-// TestNonexistingID validates gNOI-2.1.1 Step 2: Get and Delete RPC error handling for a non-existent ID.
+// TestNonexistingID validates gNOI-2.4.1 Step 2: Get and Delete RPC error handling for a non-existent ID.
 func TestNonexistingID(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	id := "non-existing-ID"
@@ -269,7 +269,7 @@ func TestNonexistingID(t *testing.T) {
 	})
 }
 
-// TestListDelete validates gNOI-2.1.1 Step 3: Baseline List and Delete validation on the DUT.
+// TestListDelete validates gNOI-2.4.1 Step 3: Baseline List and Delete validation on the DUT.
 func TestListDelete(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	plq.ClearAll(t, dut, plqRPCTimeout)
@@ -361,7 +361,7 @@ type qualification struct {
 	mode          plq.ReflectorMode
 }
 
-// configureSingletons implements gNOI-2.1.2 Step 1.
+// configureSingletons implements gNOI-2.4.2 Step 1.
 func (q *qualification) configureSingletons(t *testing.T) {
 	t.Log("Configuring port1..port4 as dual-stack L3 singleton interfaces")
 	sb := &gnmi.SetBatch{}
@@ -374,7 +374,7 @@ func (q *qualification) configureSingletons(t *testing.T) {
 	q.configured = true
 }
 
-// configureAggregates implements gNOI-2.1.3 Step 1.
+// configureAggregates implements gNOI-2.4.3 Step 1.
 func (q *qualification) configureAggregates(t *testing.T) {
 	names := cfgplugins.NextAggregateInterfaces(t, q.dut, len(aggregates))
 	q.env.trackLags(t, q.dut, names)
@@ -491,8 +491,8 @@ func linkPairs(t *testing.T, dut *ondatra.DUTDevice, suffix string) []plq.LinkPa
 	return []plq.LinkPair{pair("port1", "port2"), pair("port3", "port4")}
 }
 
-// TestLinkQualification validates gNOI-2.1.2 (Concurrent Multi-Link
-// Qualification on Singleton Interfaces), gNOI-2.1.3 (Concurrent Multi-Link
+// TestLinkQualification validates gNOI-2.4.2 (Concurrent Multi-Link
+// Qualification on Singleton Interfaces), gNOI-2.4.3 (Concurrent Multi-Link
 // Qualification on Aggregate Member Links), and Cleanup.
 func TestLinkQualification(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
@@ -509,7 +509,7 @@ func TestLinkQualification(t *testing.T) {
 		steps    []step
 	}{
 		{
-			name: "gNOI-2.1.2 Concurrent Multi-Link Qualification on Singleton Interfaces",
+			name: "gNOI-2.4.2 Concurrent Multi-Link Qualification on Singleton Interfaces",
 			steps: []step{
 				{name: "Step 1 - Interface Configuration and Pre-Test Baseline", phases: []phase{(*qualification).configureSingletons}},
 				{name: "Step 2 - Concurrent Multi-Link Qualification Start (Create RPC)", phases: []phase{(*qualification).create}},
@@ -519,7 +519,7 @@ func TestLinkQualification(t *testing.T) {
 			},
 		},
 		{
-			name:     "gNOI-2.1.3 Concurrent Multi-Link Qualification on Aggregate Member Links",
+			name:     "gNOI-2.4.3 Concurrent Multi-Link Qualification on Aggregate Member Links",
 			idSuffix: "-aggregate",
 			steps: []step{
 				{name: "Step 1 - Aggregate and Member-Link Configuration", phases: []phase{(*qualification).configureAggregates}},
