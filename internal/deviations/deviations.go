@@ -2589,6 +2589,7 @@ func SubintfCountersInMulticastPktsUnsupported(dut *ondatra.DUTDevice) bool {
 // in-fcs-errors counters at the subinterface state level.
 func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
+}
 
 // BgpGrHelperHoldTimerExpiryRequiresStalePolicy returns true if the device requires
 // explicit GR helper stale-route policy configuration for hold-timer-expiry to trigger
