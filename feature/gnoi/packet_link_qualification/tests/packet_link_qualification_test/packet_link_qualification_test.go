@@ -140,7 +140,8 @@ func TestMain(m *testing.M) {
 // requiredGeneratorBps returns the minimum generator max_bps capability: the
 // speed of the fastest port under test (4e11 with 400G ports), or 1e11 when
 // the port speeds are unknown. Capabilities describe the whole device, so the
-// fastest link sets the threshold.
+// fastest link sets the threshold. The plq_generator_capabilities_max_bps
+// deviation replaces it with the platform maximum.
 func requiredGeneratorBps(t *testing.T, dut *ondatra.DUTDevice) uint64 {
 	t.Helper()
 	var maxBps uint64
@@ -148,9 +149,9 @@ func requiredGeneratorBps(t *testing.T, dut *ondatra.DUTDevice) uint64 {
 		maxBps = max(maxBps, fptest.EthernetSpeedToUint64(fptest.GetIfSpeed(t, dut.Port(t, name))))
 	}
 	if maxBps == 0 {
-		return defaultMinBps
+		maxBps = defaultMinBps
 	}
-	return maxBps
+	return plq.MinGeneratorBps(dut, maxBps)
 }
 
 // TestCapabilitiesResponse validates gNOI-2.1.1 Step 1: Capabilities RPC response fields.
