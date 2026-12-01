@@ -104,9 +104,10 @@ graph LR
 
 ### RT-1.21.2: Peer-group-level PMTUD and neighbor override
 
-Each sub-step below lowers `DUT1:port1` L3 MTU by another 40 bytes (`1400`,
-`1360`, `1320`) before bringing the target `Rx` sessions up under packet capture
-so `DUT2` cannot reuse a cached PMTU from an earlier phase.
+Each PMTUD-enabled sub-step below lowers `DUT1:port1` L3 MTU by another 40 bytes
+(`1400`, `1360` for IPv6, `1320` for IPv4) before bringing the target `Rx`
+sessions up under packet capture so `DUT2` cannot reuse a cached PMTU from an
+earlier phase.
 
 *   **Peer-group inheritance (L3 MTU 1400):** Bring down the four `Rx` peers,
     set `DUT1:port1` IPv4/IPv6 L3 MTU to 1400 bytes, configure
@@ -117,11 +118,13 @@ so `DUT2` cannot reuse a cached PMTU from an earlier phase.
     *   All four `Rx` peers receive all 2000 prefixes with no extra flaps, and
         the capture shows PMTUD discovery (`1280 < maxPacket <= 1400`, zero
         fragments, `DF=1` on IPv4).
-*   **Neighbor-level override (L3 MTU 1360):** Bring down the four `Rx` peers,
-    set `DUT1:port1` IPv4/IPv6 L3 MTU to 1360 bytes, keep `mtu-discovery: true`
-    on both peer groups, and configure `transport/config/mtu-discovery: false`
-    on `192.0.2.3` and `192.0.2.4`. Start capture and bring up all four `Rx`
-    peers. Verify:
+*   **Neighbor-level override (IPv4 L3 MTU default 1500, IPv6 L3 MTU 1360):**
+    Bring down the four `Rx` peers, restore `DUT1:port1` IPv4 L3 MTU to default
+    1500 bytes (so `DUT2`'s `DF=0` packets do not depend on `DUT1` transit IPv4
+    fragmentation), set `DUT1:port1` IPv6 L3 MTU to 1360 bytes, keep
+    `mtu-discovery: true` on both peer groups, and configure
+    `transport/config/mtu-discovery: false` on `192.0.2.3` and `192.0.2.4`.
+    Start capture and bring up all four `Rx` peers. Verify:
     *   `transport/state/mtu-discovery` is `false` on `192.0.2.3` and
         `192.0.2.4`, and `true` on `2001:db8:1::3`, `2001:db8:1::4`,
         `IBGP-PEERS`, and `EBGP-PEERS`.
@@ -129,12 +132,12 @@ so `DUT2` cannot reuse a cached PMTU from an earlier phase.
     *   For `2001:db8:1::3` and `2001:db8:1::4` (inheriting `true`), the capture
         shows PMTUD discovery (`1280 < maxPacket <= 1360`, zero fragments).
     *   For `192.0.2.3` and `192.0.2.4` (overridden to `false`), the capture
-        shows IPv4 PMTUD is disabled (either `DF=0`/IPv4 fragmentation or a
-        conservative non-PMTUD packet size `<= 1280` bytes, never unfragmented
-        `DF=1` packets in `1281..1360`).
-*   **Restore peer-group inheritance (L3 MTU 1320):** Remove
+        shows IPv4 PMTUD is disabled (`DF=0` on data segments, or a conservative
+        non-PMTUD packet size `<= 1280` bytes; never `> 1280`-byte packets with
+        `DF=1`).
+*   **Restore peer-group inheritance (IPv4 L3 MTU 1320):** Remove
     `transport/config/mtu-discovery` from `192.0.2.3` and `192.0.2.4`, bring
-    down those two peers, set `DUT1:port1` IPv4/IPv6 L3 MTU to 1320 bytes, start
+    down those two peers, set `DUT1:port1` IPv4 L3 MTU to 1320 bytes, start
     capture, and bring them up. Verify:
     *   Both neighbors report `transport/state/mtu-discovery: true`.
     *   Both neighbors receive all 2000 IPv4 prefixes with no extra flaps on any

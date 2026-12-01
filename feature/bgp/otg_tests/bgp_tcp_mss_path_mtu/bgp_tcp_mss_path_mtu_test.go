@@ -72,9 +72,10 @@ const (
 	linkPlenV4  = 30
 	linkPlenV6  = 126
 
-	// Each dataplane phase steps DUT1:port1 L3 MTU down by 40 bytes (all
-	// strictly between 1280 and 1500) so DUT2 cannot reuse a cached PMTU from
-	// an earlier phase.
+	// Each PMTUD-enabled dataplane phase steps DUT1:port1 L3 MTU down by 40
+	// bytes (all strictly between 1280 and 1500) so DUT2 cannot reuse a cached
+	// PMTU from an earlier phase.
+	mtuDefault   = 1500
 	mtuNeighbor  = 1440
 	mtuPeerGroup = 1400
 	mtuOverride  = 1360
@@ -121,9 +122,18 @@ type captureStats struct {
 	v4Fragments     int
 	v6Fragments     int
 	v4MissingDF     int
+	v4LargeWithDF   int
 	tcpPayloadBytes int
 	payloadSegments int
 	synMSS          []string
+}
+
+type pmtudPhase struct {
+	bounce       []bgpNeighbor
+	v4Bottleneck uint16
+	v6Bottleneck uint16
+	wantPMTUD    map[string]bool
+	verifyState  func(*testing.T)
 }
 
 var (
@@ -211,7 +221,7 @@ func TestBGPPMTUD(t *testing.T) {
 	ate := ondatra.ATE(t, "ate")
 	o := ate.OTG()
 
-	var activeL3MTU uint16
+	var mtuModified bool
 	peerUp := make(map[string]bool, len(rxNeighbors))
 
 	outerT := t
@@ -257,8 +267,8 @@ func TestBGPPMTUD(t *testing.T) {
 		controlRoutes(t, o, gosnappi.StateProtocolRouteState.ADVERTISE)
 		awaitDUTReceivedPrefixes(t, dut2, feederNeighbors, routeCount)
 		outerT.Cleanup(func() {
-			if activeL3MTU != 0 {
-				restorePortL3MTU(outerT, dut1, dut1.Port(outerT, dut1Port1.Name), activeL3MTU)
+			if mtuModified {
+				restorePortL3MTU(outerT, dut1, dut1.Port(outerT, dut1Port1.Name))
 			}
 		})
 	}) {
@@ -267,103 +277,130 @@ func TestBGPPMTUD(t *testing.T) {
 
 	t.Run("RT-1.21.1: Neighbor-level PMTUD", func(t *testing.T) {
 		enabled := true
+		bringDownPeers(t, dut2, o, rxNeighbors, peerUp)
+		mtuModified = true
+		setPortL3MTU(t, dut1, dut1.Port(t, dut1Port1.Name), mtuNeighbor, mtuNeighbor)
+		setNeighborPMTUD(t, dut2, rxNeighbors, &enabled)
 		t.Cleanup(func() {
 			setNeighborPMTUD(t, dut2, rxNeighbors, nil)
 		})
-		bringDownPeers(t, dut2, o, rxNeighbors, peerUp)
-		setPortL3MTU(t, dut1, dut1.Port(t, dut1Port1.Name), mtuNeighbor)
-		activeL3MTU = mtuNeighbor
-		setNeighborPMTUD(t, dut2, rxNeighbors, &enabled)
 
-		bringUpAndVerifyPMTUD(t, dut2, ate, o, rxNeighbors, peerUp, mtuNeighbor, allEnabled(rxNeighbors), func(t *testing.T) {
-			for _, n := range rxNeighbors {
-				got, ok := lookupNeighborPMTUD(t, dut2, n.address)
-				if !ok || !got {
-					t.Errorf("DUT2 neighbor %q transport/state/mtu-discovery = (%t, present=%t), want (true, true)", n.address, got, ok)
+		bringUpAndVerifyPMTUD(t, dut2, ate, o, peerUp, pmtudPhase{
+			bounce:       rxNeighbors,
+			v4Bottleneck: mtuNeighbor,
+			v6Bottleneck: mtuNeighbor,
+			wantPMTUD:    allEnabled(rxNeighbors),
+			verifyState: func(t *testing.T) {
+				for _, n := range rxNeighbors {
+					got, ok := lookupNeighborPMTUD(t, dut2, n.address)
+					if !ok || !got {
+						t.Errorf("DUT2 neighbor %q transport/state/mtu-discovery = (%t, present=%t), want (true, true)", n.address, got, ok)
+					}
 				}
-			}
+			},
 		})
 	})
 
 	t.Run("RT-1.21.2: Peer-group-level PMTUD and neighbor override", func(t *testing.T) {
 		enabled := true
 		disabled := false
+		bringDownPeers(t, dut2, o, rxNeighbors, peerUp)
+		mtuModified = true
+		setPortL3MTU(t, dut1, dut1.Port(t, dut1Port1.Name), mtuPeerGroup, mtuPeerGroup)
+		setPeerGroupPMTUD(t, dut2, &enabled)
 		t.Cleanup(func() {
 			setPeerGroupPMTUD(t, dut2, nil)
 		})
-		bringDownPeers(t, dut2, o, rxNeighbors, peerUp)
-		setPortL3MTU(t, dut1, dut1.Port(t, dut1Port1.Name), mtuPeerGroup)
-		activeL3MTU = mtuPeerGroup
-		setPeerGroupPMTUD(t, dut2, &enabled)
 
-		bringUpAndVerifyPMTUD(t, dut2, ate, o, rxNeighbors, peerUp, mtuPeerGroup, allEnabled(rxNeighbors), func(t *testing.T) {
-			for _, pg := range rxPeerGroups {
-				got, ok := lookupPeerGroupPMTUD(t, dut2, pg)
-				if !ok || !got {
-					t.Errorf("DUT2 peer-group %q transport/state/mtu-discovery = (%t, present=%t), want (true, true)", pg, got, ok)
-				}
-			}
-			for _, n := range rxNeighbors {
-				got, ok := lookupNeighborPMTUD(t, dut2, n.address)
-				if !ok || !got {
-					t.Errorf("DUT2 neighbor %q inherited transport/state/mtu-discovery = (%t, present=%t), want (true, true)", n.address, got, ok)
-				}
-			}
-		})
-
-		t.Run("Neighbor-level override", func(t *testing.T) {
-			t.Cleanup(func() {
-				setNeighborPMTUD(t, dut2, overrideNeighbors, nil)
-			})
-			bringDownPeers(t, dut2, o, rxNeighbors, peerUp)
-			setPortL3MTU(t, dut1, dut1.Port(t, dut1Port1.Name), mtuOverride)
-			activeL3MTU = mtuOverride
-			setNeighborPMTUD(t, dut2, overrideNeighbors, &disabled)
-
-			wantPMTUD := map[string]bool{
-				ibgpV4.address: false,
-				ebgpV4.address: false,
-				ibgpV6.address: true,
-				ebgpV6.address: true,
-			}
-			bringUpAndVerifyPMTUD(t, dut2, ate, o, rxNeighbors, peerUp, mtuOverride, wantPMTUD, func(t *testing.T) {
-				for _, n := range overrideNeighbors {
-					got, ok := lookupNeighborPMTUD(t, dut2, n.address)
-					if !ok && !deviations.MissingValueForDefaults(dut2) {
-						t.Errorf("DUT2 overridden neighbor %q transport/state/mtu-discovery absent, want false", n.address)
-						continue
-					}
-					if ok && got {
-						t.Errorf("DUT2 overridden neighbor %q transport/state/mtu-discovery = true, want false", n.address)
-					}
-				}
-				for _, n := range inheritNeighbors {
-					got, ok := lookupNeighborPMTUD(t, dut2, n.address)
-					if !ok || !got {
-						t.Errorf("DUT2 inheriting neighbor %q transport/state/mtu-discovery = (%t, present=%t), want (true, true)", n.address, got, ok)
-					}
-				}
+		bringUpAndVerifyPMTUD(t, dut2, ate, o, peerUp, pmtudPhase{
+			bounce:       rxNeighbors,
+			v4Bottleneck: mtuPeerGroup,
+			v6Bottleneck: mtuPeerGroup,
+			wantPMTUD:    allEnabled(rxNeighbors),
+			verifyState: func(t *testing.T) {
 				for _, pg := range rxPeerGroups {
 					got, ok := lookupPeerGroupPMTUD(t, dut2, pg)
 					if !ok || !got {
 						t.Errorf("DUT2 peer-group %q transport/state/mtu-discovery = (%t, present=%t), want (true, true)", pg, got, ok)
 					}
 				}
+				for _, n := range rxNeighbors {
+					got, ok := lookupNeighborPMTUD(t, dut2, n.address)
+					if !ok || !got {
+						t.Errorf("DUT2 neighbor %q inherited transport/state/mtu-discovery = (%t, present=%t), want (true, true)", n.address, got, ok)
+					}
+				}
+			},
+		})
+
+		t.Run("Neighbor-level override", func(t *testing.T) {
+			bringDownPeers(t, dut2, o, rxNeighbors, peerUp)
+			mtuModified = true
+			// Restore DUT1:port1 IPv4 L3 MTU to default 1500B while IPv4 PMTUD
+			// is disabled so DUT2's DF=0 packets do not depend on DUT1 transit
+			// IPv4 fragmentation, while stepping IPv6 L3 MTU down to 1360B to
+			// force fresh PMTUD on the inheriting IPv6 siblings.
+			setPortL3MTU(t, dut1, dut1.Port(t, dut1Port1.Name), 0, mtuOverride)
+			setNeighborPMTUD(t, dut2, overrideNeighbors, &disabled)
+			t.Cleanup(func() {
+				setNeighborPMTUD(t, dut2, overrideNeighbors, nil)
+			})
+
+			bringUpAndVerifyPMTUD(t, dut2, ate, o, peerUp, pmtudPhase{
+				bounce:       rxNeighbors,
+				v4Bottleneck: mtuDefault,
+				v6Bottleneck: mtuOverride,
+				wantPMTUD: map[string]bool{
+					ibgpV4.address: false,
+					ebgpV4.address: false,
+					ibgpV6.address: true,
+					ebgpV6.address: true,
+				},
+				verifyState: func(t *testing.T) {
+					for _, n := range overrideNeighbors {
+						got, ok := lookupNeighborPMTUD(t, dut2, n.address)
+						if !ok && !deviations.MissingValueForDefaults(dut2) {
+							t.Errorf("DUT2 overridden neighbor %q transport/state/mtu-discovery absent, want false", n.address)
+							continue
+						}
+						if ok && got {
+							t.Errorf("DUT2 overridden neighbor %q transport/state/mtu-discovery = true, want false", n.address)
+						}
+					}
+					for _, n := range inheritNeighbors {
+						got, ok := lookupNeighborPMTUD(t, dut2, n.address)
+						if !ok || !got {
+							t.Errorf("DUT2 inheriting neighbor %q transport/state/mtu-discovery = (%t, present=%t), want (true, true)", n.address, got, ok)
+						}
+					}
+					for _, pg := range rxPeerGroups {
+						got, ok := lookupPeerGroupPMTUD(t, dut2, pg)
+						if !ok || !got {
+							t.Errorf("DUT2 peer-group %q transport/state/mtu-discovery = (%t, present=%t), want (true, true)", pg, got, ok)
+						}
+					}
+				},
 			})
 		})
 
 		t.Run("Restore peer-group inheritance after removing override", func(t *testing.T) {
 			bringDownPeers(t, dut2, o, overrideNeighbors, peerUp)
-			setPortL3MTU(t, dut1, dut1.Port(t, dut1Port1.Name), mtuRestore)
-			activeL3MTU = mtuRestore
+			mtuModified = true
+			setPortL3MTU(t, dut1, dut1.Port(t, dut1Port1.Name), mtuRestore, mtuOverride)
 
-			bringUpAndVerifyPMTUD(t, dut2, ate, o, overrideNeighbors, peerUp, mtuRestore, allEnabled(overrideNeighbors), func(t *testing.T) {
-				for _, n := range overrideNeighbors {
-					got, ok := lookupNeighborPMTUD(t, dut2, n.address)
-					if !ok || !got {
-						t.Errorf("DUT2 neighbor %q transport/state/mtu-discovery after override removal = (%t, present=%t), want (true, true)", n.address, got, ok)
+			bringUpAndVerifyPMTUD(t, dut2, ate, o, peerUp, pmtudPhase{
+				bounce:       overrideNeighbors,
+				v4Bottleneck: mtuRestore,
+				v6Bottleneck: mtuOverride,
+				wantPMTUD:    allEnabled(overrideNeighbors),
+				verifyState: func(t *testing.T) {
+					for _, n := range overrideNeighbors {
+						got, ok := lookupNeighborPMTUD(t, dut2, n.address)
+						if !ok || !got {
+							t.Errorf("DUT2 neighbor %q transport/state/mtu-discovery after override removal = (%t, present=%t), want (true, true)", n.address, got, ok)
+						}
 					}
-				}
+				},
 			})
 		})
 	})
@@ -427,32 +464,53 @@ func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice, ports []*attrs
 	}
 }
 
-func setPortL3MTU(t *testing.T, dut *ondatra.DUTDevice, port *ondatra.Port, mtu uint16) {
+// setPortL3MTU sets IPv4 and IPv6 L3 MTU on subinterface 0. A value of 0
+// deletes the L3 MTU override for that family so it returns to default (>=1500).
+func setPortL3MTU(t *testing.T, dut *ondatra.DUTDevice, port *ondatra.Port, v4MTU, v6MTU uint16) {
 	t.Helper()
 	b := &gnmi.SetBatch{}
 	sub := gnmi.OC().Interface(port.Name()).Subinterface(0)
-	gnmi.BatchReplace(b, sub.Ipv4().Mtu().Config(), mtu)
-	gnmi.BatchReplace(b, sub.Ipv6().Mtu().Config(), uint32(mtu))
+	if v4MTU == 0 {
+		gnmi.BatchDelete(b, sub.Ipv4().Mtu().Config())
+	} else {
+		gnmi.BatchReplace(b, sub.Ipv4().Mtu().Config(), v4MTU)
+	}
+	if v6MTU == 0 {
+		gnmi.BatchDelete(b, sub.Ipv6().Mtu().Config())
+	} else {
+		gnmi.BatchReplace(b, sub.Ipv6().Mtu().Config(), uint32(v6MTU))
+	}
 	b.Set(t, dut)
-	gnmi.Await(t, dut, sub.Ipv4().Mtu().State(), stateTimeout, mtu)
-	gnmi.Await(t, dut, sub.Ipv6().Mtu().State(), stateTimeout, uint32(mtu))
+
+	if v4MTU == 0 {
+		val, ok := gnmi.Watch(t, dut, sub.Ipv4().Mtu().State(), stateTimeout, func(v *ygnmi.Value[uint16]) bool {
+			m, present := v.Val()
+			return !present || m >= mtuDefault
+		}).Await(t)
+		if !ok {
+			got, present := val.Val()
+			t.Fatalf("%s:%s ipv4/state/mtu = (%d, present=%t) after delete, want absent or >= %d", dut.Name(), port.Name(), got, present, mtuDefault)
+		}
+	} else {
+		gnmi.Await(t, dut, sub.Ipv4().Mtu().State(), stateTimeout, v4MTU)
+	}
+	if v6MTU == 0 {
+		val, ok := gnmi.Watch(t, dut, sub.Ipv6().Mtu().State(), stateTimeout, func(v *ygnmi.Value[uint32]) bool {
+			m, present := v.Val()
+			return !present || m >= mtuDefault
+		}).Await(t)
+		if !ok {
+			got, present := val.Val()
+			t.Fatalf("%s:%s ipv6/state/mtu = (%d, present=%t) after delete, want absent or >= %d", dut.Name(), port.Name(), got, present, mtuDefault)
+		}
+	} else {
+		gnmi.Await(t, dut, sub.Ipv6().Mtu().State(), stateTimeout, uint32(v6MTU))
+	}
 }
 
-func restorePortL3MTU(t *testing.T, dut *ondatra.DUTDevice, port *ondatra.Port, prevMTU uint16) {
+func restorePortL3MTU(t *testing.T, dut *ondatra.DUTDevice, port *ondatra.Port) {
 	t.Helper()
-	b := &gnmi.SetBatch{}
-	sub := gnmi.OC().Interface(port.Name()).Subinterface(0)
-	gnmi.BatchDelete(b, sub.Ipv4().Mtu().Config())
-	gnmi.BatchDelete(b, sub.Ipv6().Mtu().Config())
-	b.Set(t, dut)
-	gnmi.Watch(t, dut, sub.Ipv4().Mtu().State(), stateTimeout, func(v *ygnmi.Value[uint16]) bool {
-		m, present := v.Val()
-		return !present || m != prevMTU
-	}).Await(t)
-	gnmi.Watch(t, dut, sub.Ipv6().Mtu().State(), stateTimeout, func(v *ygnmi.Value[uint32]) bool {
-		m, present := v.Val()
-		return !present || m != uint32(prevMTU)
-	}).Await(t)
+	setPortL3MTU(t, dut, port, 0, 0)
 }
 
 func configureStaticRoutes(t *testing.T, dut *ondatra.DUTDevice) {
@@ -674,20 +732,10 @@ func awaitPrefixesCleared(t *testing.T, o *otg.OTG, nbrs []bgpNeighbor) {
 	}
 }
 
-func bringUpAndVerifyPMTUD(
-	t *testing.T,
-	dut2 *ondatra.DUTDevice,
-	ate *ondatra.ATEDevice,
-	o *otg.OTG,
-	bounce []bgpNeighbor,
-	peerUp map[string]bool,
-	bottleneckMTU uint16,
-	wantPMTUD map[string]bool,
-	verifyState func(t *testing.T),
-) {
+func bringUpAndVerifyPMTUD(t *testing.T, dut2 *ondatra.DUTDevice, ate *ondatra.ATEDevice, o *otg.OTG, peerUp map[string]bool, p pmtudPhase) {
 	t.Helper()
-	bounced := make(map[string]bool, len(bounce))
-	for _, n := range bounce {
+	bounced := make(map[string]bool, len(p.bounce))
+	for _, n := range p.bounce {
 		bounced[n.address] = true
 	}
 
@@ -695,20 +743,15 @@ func bringUpAndVerifyPMTUD(
 	// bulk UPDATE transfer is caught.
 	before := establishedTransitions(t, dut2)
 	cs := otgutils.StartCapture(t, o)
-	captureStopped := false
-	defer func() {
-		if !captureStopped {
-			otgutils.StopCapture(t, o, cs)
-		}
-	}()
+	defer otgutils.StopCapture(t, o, cs)
 
-	for _, n := range bounce {
+	for _, n := range p.bounce {
 		peerUp[n.address] = true
 	}
-	setOTGBGPPeersState(t, o, bounce, gosnappi.StateProtocolBgpPeersState.UP)
-	awaitEstablished(t, dut2, o, bounce)
-	verifyState(t)
-	awaitReceivedPrefixes(t, dut2, o, bounce)
+	setOTGBGPPeersState(t, o, p.bounce, gosnappi.StateProtocolBgpPeersState.UP)
+	awaitEstablished(t, dut2, o, p.bounce)
+	p.verifyState(t)
+	awaitReceivedPrefixes(t, dut2, o, p.bounce)
 
 	after := establishedTransitions(t, dut2)
 	for _, n := range allNeighbors {
@@ -725,22 +768,25 @@ func bringUpAndVerifyPMTUD(
 	}
 
 	otgutils.StopCapture(t, o, cs)
-	captureStopped = true
 	pcap := o.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(ate.Port(t, "port1").ID()))
 	stats, err := parseCapture(pcap)
 	if err != nil {
 		t.Fatalf("parseCapture(ate:port1) returned error %v, want nil", err)
 	}
 
-	for _, n := range bounce {
+	for _, n := range p.bounce {
 		s := stats[n.address]
-		pmtud := wantPMTUD[n.address]
+		pmtud := p.wantPMTUD[n.address]
+		bottleneckMTU := p.v6Bottleneck
+		if n.isV4 {
+			bottleneckMTU = p.v4Bottleneck
+		}
 		if s == nil {
 			t.Errorf("parseCapture(%q) found 0 BGP TCP packets from DUT2, want packets carrying %d prefixes", n.address, routeCount)
 			continue
 		}
-		t.Logf("Capture DUT2 -> %s (%s, wantPMTUD=%t, bottleneck=%d): segments=%d payloadBytes=%d maxPacket=%d maxPayload=%d synMSS=[%s] v4Fragments=%d v6Fragments=%d v4MissingDF=%d",
-			n.address, n.peerGroup, pmtud, bottleneckMTU, s.payloadSegments, s.tcpPayloadBytes, s.maxPacketBytes, s.maxPayloadBytes, strings.Join(s.synMSS, ", "), s.v4Fragments, s.v6Fragments, s.v4MissingDF)
+		t.Logf("Capture DUT2 -> %s (%s, wantPMTUD=%t, bottleneck=%d): segments=%d payloadBytes=%d maxPacket=%d maxPayload=%d synMSS=[%s] v4Fragments=%d v6Fragments=%d v4MissingDF=%d v4LargeWithDF=%d",
+			n.address, n.peerGroup, pmtud, bottleneckMTU, s.payloadSegments, s.tcpPayloadBytes, s.maxPacketBytes, s.maxPayloadBytes, strings.Join(s.synMSS, ", "), s.v4Fragments, s.v6Fragments, s.v4MissingDF, s.v4LargeWithDF)
 		wantNLRI := minNLRIBytes(n.isV4)
 		if s.tcpPayloadBytes < wantNLRI {
 			t.Errorf("parseCapture(%q) tcpPayloadBytes = %d, want at least %d (NLRI for %d prefixes)", n.address, s.tcpPayloadBytes, wantNLRI, routeCount)
@@ -763,12 +809,15 @@ func bringUpAndVerifyPMTUD(
 			}
 			continue
 		}
-		// With IPv4 PMTUD disabled, DUT2 must either clear DF (allowing DUT1 to
-		// fragment) or fall back to a conservative non-PMTUD MSS (<= 1280B).
-		// Sending unfragmented DF=1 packets between 1281 and bottleneckMTU
-		// proves DUT2 still performed PMTUD despite mtu-discovery: false.
-		if s.v4Fragments == 0 && s.v4MissingDF == 0 && s.maxPacketBytes > minPMTUDPacket && s.maxPacketBytes <= int(bottleneckMTU) {
-			t.Errorf("parseCapture(%q) performed IPv4 PMTUD despite mtu-discovery=false (maxPacketBytes=%d, v4Fragments=0, v4MissingDF=0); want DF=0/fragmentation or non-PMTUD packet size <= %d", n.address, s.maxPacketBytes, minPMTUDPacket)
+		// With PMTUD disabled: IPv4 must not emit >1280B data segments with
+		// DF=1 (must clear DF or stay <= 1280B), and IPv6 must stay at the
+		// 1280B minimum MTU.
+		if n.isV4 {
+			if s.v4LargeWithDF != 0 {
+				t.Errorf("parseCapture(%q) v4LargeWithDF = %d (maxPacketBytes=%d), want 0 with mtu-discovery=false (must clear DF or use non-PMTUD packet size <= %d)", n.address, s.v4LargeWithDF, s.maxPacketBytes, minPMTUDPacket)
+			}
+		} else if s.maxPacketBytes > minPMTUDPacket {
+			t.Errorf("parseCapture(%q) maxPacketBytes = %d, want <= %d with IPv6 mtu-discovery=false", n.address, s.maxPacketBytes, minPMTUDPacket)
 		}
 	}
 }
@@ -997,47 +1046,56 @@ func parseCapture(pcap []byte) (map[string]*captureStats, error) {
 			continue
 		}
 
-		// Record any IP fragments between DUT2 and an Rx peer. gopacket stops
-		// decoding before LayerTypeTCP on all IPv4 fragments (including offset
-		// 0), so extract BGP TCP payload bytes directly from IPv4 TCP fragments.
-		s := stats[rxKey]
-		if s == nil {
-			s = &captureStats{}
-			stats[rxKey] = s
+		// Allocate stats lazily so non-BGP non-fragment packets (e.g., ICMP) do
+		// not populate an empty entry. gopacket stops decoding before
+		// LayerTypeTCP on all IPv4 fragments (including offset 0), so extract
+		// BGP TCP payload bytes directly from IPv4 TCP fragments.
+		getStats := func() *captureStats {
+			s := stats[rxKey]
+			if s == nil {
+				s = &captureStats{}
+				stats[rxKey] = s
+			}
+			return s
 		}
 		if v4Frag {
+			s := getStats()
 			s.v4Fragments++
 			if v4ProtoTCP && pktLen > ipHdrLen {
-				s.maxPacketBytes = max(s.maxPacketBytes, pktLen)
 				if v4FragOffset == 0 {
 					if len(v4Payload) >= 13 {
 						srcPort := binary.BigEndian.Uint16(v4Payload[0:2])
 						dstPort := binary.BigEndian.Uint16(v4Payload[2:4])
 						tcpHdrLen := int(v4Payload[12]>>4) * 4
 						if (srcPort == bgpPort || dstPort == bgpPort) && tcpHdrLen >= 20 {
+							s.maxPacketBytes = max(s.maxPacketBytes, pktLen)
 							if payload := pktLen - ipHdrLen - tcpHdrLen; payload > 0 {
 								s.maxPayloadBytes = max(s.maxPayloadBytes, payload)
 								s.tcpPayloadBytes += payload
 								s.payloadSegments++
 								if !v4DF {
 									s.v4MissingDF++
+								} else if pktLen > minPMTUDPacket {
+									s.v4LargeWithDF++
 								}
 							}
 						}
 					}
 				} else {
+					s.maxPacketBytes = max(s.maxPacketBytes, pktLen)
 					s.tcpPayloadBytes += pktLen - ipHdrLen
 				}
 			}
 			continue
 		}
 		if v6Frag {
-			s.v6Fragments++
+			getStats().v6Fragments++
 		}
 		tcp, ok := pkt.Layer(layers.LayerTypeTCP).(*layers.TCP)
 		if !ok || (tcp.SrcPort != bgpPort && tcp.DstPort != bgpPort) {
 			continue
 		}
+		s := getStats()
 		if tcp.SYN {
 			kind := "SYN"
 			if tcp.ACK {
@@ -1060,8 +1118,12 @@ func parseCapture(pcap []byte) (map[string]*captureStats, error) {
 			s.maxPayloadBytes = max(s.maxPayloadBytes, payload)
 			s.tcpPayloadBytes += payload
 			s.payloadSegments++
-			if isV4 && !v4DF {
-				s.v4MissingDF++
+			if isV4 {
+				if !v4DF {
+					s.v4MissingDF++
+				} else if pktLen > minPMTUDPacket {
+					s.v4LargeWithDF++
+				}
 			}
 		}
 	}
