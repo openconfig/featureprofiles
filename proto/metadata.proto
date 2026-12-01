@@ -1629,6 +1629,7 @@ message Metadata {
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
     bool subinterface_counters_in_fcs_errors_unsupported = 490;
+    
     // Device requires explicit GR helper stale-route policy configuration
     // for hold-timer-expiry to trigger GR helper mode (RFC 8538 Section 4).
     // https://issuetracker.google.com/581463773
