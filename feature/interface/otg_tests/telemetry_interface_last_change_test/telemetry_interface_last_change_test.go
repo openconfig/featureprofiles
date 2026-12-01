@@ -247,6 +247,9 @@ func TestLAGLastChangeState(t *testing.T) {
 	configureOTGLAG(t, ate, ateAggPorts, aggID)
 
 	t.Run("LAGInterfaceFlap", func(t *testing.T) {
+		t.Cleanup(func() {
+			gnmi.Update(t, dut, aggIntfPath.Enabled().Config(), true)
+		})
 		flapFunc := func(t *testing.T, enable bool) {
 			action := "Enabling"
 			if !enable {
@@ -259,6 +262,13 @@ func TestLAGLastChangeState(t *testing.T) {
 	})
 
 	t.Run("LAGMemberFlap", func(t *testing.T) {
+		t.Cleanup(func() {
+			b := &gnmi.SetBatch{}
+			for _, port := range dutAggPorts {
+				gnmi.BatchUpdate(b, gnmi.OC().Interface(port.Name()).Enabled().Config(), true)
+			}
+			b.Set(t, dut)
+		})
 		flapFunc := func(t *testing.T, enable bool) {
 			action := "Enabling"
 			if !enable {
@@ -274,6 +284,7 @@ func TestLAGLastChangeState(t *testing.T) {
 	})
 
 	t.Run("OTGLAGFlap", func(t *testing.T) {
+		defer OTGInterfaceFlap(t, ate, ate.Port(t, "port1"), gosnappi.StatePortLinkState.UP)
 		flapFunc := func(t *testing.T, enable bool) {
 			action := "Enabling"
 			state := gosnappi.StatePortLinkState.UP
@@ -425,6 +436,7 @@ func TestEthernetInterfaceLastChangeState(t *testing.T) {
 	t.Run("OTGInterfaceFlap", func(t *testing.T) {
 		// Configure OTG for this test case.
 		ate := ondatra.ATE(t, "ate")
+		defer OTGInterfaceFlap(t, ate, ate.Port(t, "port1"), gosnappi.StatePortLinkState.UP)
 		configureOTG(t, ate, ate.Port(t, "port1"), ateSrc, dutSrc)
 		flapFunc := func(t *testing.T, enabled bool) {
 			if enabled {
@@ -437,6 +449,9 @@ func TestEthernetInterfaceLastChangeState(t *testing.T) {
 	})
 
 	t.Run("OCInterfaceFlap", func(t *testing.T) {
+		t.Cleanup(func() {
+			gnmi.Update(t, dut, intfPath.Enabled().Config(), true)
+		})
 		flapFunc := func(t *testing.T, enabled bool) {
 			gnmi.Update(t, dut, intfPath.Enabled().Config(), enabled)
 		}
