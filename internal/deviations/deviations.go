@@ -2611,18 +2611,17 @@ func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 
 // TerminalDeviceEthFecUncorrectableBlocksUnsupported returns true for devices that do not report
 // /terminal-device/logical-channels/channel/ethernet/state/fec-uncorrectable-blocks.
-// Arista: https://partnerissuetracker.corp.google.com/issues/TBD_ARISTA_ETH_FEC
-// Cisco: https://partnerissuetracker.corp.google.com/issues/TBD_CISCO_ETH_FEC
-// Juniper: https://partnerissuetracker.corp.google.com/issues/TBD_JUNIPER_ETH_FEC
-// Nokia: https://partnerissuetracker.corp.google.com/issues/TBD_NOKIA_ETH_FEC
+// Cisco: https://partnerissuetracker.corp.google.com/issues/592037019
+// Juniper: https://partnerissuetracker.corp.google.com/issues/445292377
+// Nokia: https://partnerissuetracker.corp.google.com/issues/592024814
 func TerminalDeviceEthFecUncorrectableBlocksUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetTerminalDeviceEthFecUncorrectableBlocksUnsupported()
 }
 
 // OpticalChannelFecUncorrectableBlocksUnsupported returns true for devices that do not report
 // /components/component/optical-channel/state/fec-uncorrectable-blocks.
-// Juniper: https://partnerissuetracker.corp.google.com/issues/TBD_JUNIPER_OCH_FEC
-// Nokia: https://partnerissuetracker.corp.google.com/issues/TBD_NOKIA_OCH_FEC
+// Juniper: b/512319491 (tracking; not yet verified on hardware)
+// Nokia: https://partnerissuetracker.corp.google.com/issues/592020432
 func OpticalChannelFecUncorrectableBlocksUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetOpticalChannelFecUncorrectableBlocksUnsupported()
 }
@@ -2630,7 +2629,7 @@ func OpticalChannelFecUncorrectableBlocksUnsupported(dut *ondatra.DUTDevice) boo
 // InterfaceMacAddressFromHardwareRequired returns true for devices that need the interface MAC
 // address set to the port's hardware MAC address so that two ports looped back on the same device
 // do not fail IPv6 duplicate address detection.
-// Arista: https://partnerissuetracker.corp.google.com/issues/TBD_ARISTA_MAC
+// Arista: https://partnerissuetracker.corp.google.com/issues/592038080
 func InterfaceMacAddressFromHardwareRequired(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetInterfaceMacAddressFromHardwareRequired()
 }

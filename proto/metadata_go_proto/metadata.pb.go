@@ -1711,22 +1711,21 @@ type Metadata_Deviations struct {
 	// Devices that do not report
 	// /terminal-device/logical-channels/channel/ethernet/state/fec-uncorrectable-blocks
 	// for 400ZR Ethernet logical channels.
-	// Arista: https://partnerissuetracker.corp.google.com/issues/TBD_ARISTA_ETH_FEC
-	// Cisco: https://partnerissuetracker.corp.google.com/issues/TBD_CISCO_ETH_FEC
-	// Juniper: https://partnerissuetracker.corp.google.com/issues/TBD_JUNIPER_ETH_FEC
-	// Nokia: https://partnerissuetracker.corp.google.com/issues/TBD_NOKIA_ETH_FEC
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/592037019
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/445292377
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/592024814
 	TerminalDeviceEthFecUncorrectableBlocksUnsupported bool `protobuf:"varint,493,opt,name=terminal_device_eth_fec_uncorrectable_blocks_unsupported,json=terminalDeviceEthFecUncorrectableBlocksUnsupported,proto3" json:"terminal_device_eth_fec_uncorrectable_blocks_unsupported,omitempty"`
 	// Devices that do not report
 	// /components/component/optical-channel/state/fec-uncorrectable-blocks for
 	// 400ZR optical channels.
-	// Juniper: https://partnerissuetracker.corp.google.com/issues/TBD_JUNIPER_OCH_FEC
-	// Nokia: https://partnerissuetracker.corp.google.com/issues/TBD_NOKIA_OCH_FEC
+	// Juniper: b/512319491 (tracking; not yet verified on hardware)
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/592020432
 	OpticalChannelFecUncorrectableBlocksUnsupported bool `protobuf:"varint,494,opt,name=optical_channel_fec_uncorrectable_blocks_unsupported,json=opticalChannelFecUncorrectableBlocksUnsupported,proto3" json:"optical_channel_fec_uncorrectable_blocks_unsupported,omitempty"`
 	// Devices that use one system MAC address on every routed port and need
 	// /interfaces/interface/ethernet/config/mac-address set to the port's
 	// hardware MAC address so that two ports looped back on the same device
 	// do not fail IPv6 duplicate address detection.
-	// Arista: https://partnerissuetracker.corp.google.com/issues/TBD_ARISTA_MAC
+	// Arista: https://partnerissuetracker.corp.google.com/issues/592038080
 	InterfaceMacAddressFromHardwareRequired bool `protobuf:"varint,495,opt,name=interface_mac_address_from_hardware_required,json=interfaceMacAddressFromHardwareRequired,proto3" json:"interface_mac_address_from_hardware_required,omitempty"`
 	unknownFields                           protoimpl.UnknownFields
 	sizeCache                               protoimpl.SizeCache
