@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	acctzlib "github.com/openconfig/featureprofiles/internal/security/acctz"
 	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
@@ -208,7 +209,7 @@ func TestAccountingAuthnErrorMultiTransaction(t *testing.T) {
 			continue
 		}
 		matched++
-		validateAuthnFailureRecordPair(t, loginRec, operationRec, attempt, t0)
+		validateAuthnFailureRecordPair(t, dut, loginRec, operationRec, attempt, t0)
 	}
 	if matched < authAttempts {
 		t.Errorf("matched only %d/%d authentication failure records", matched, authAttempts)
@@ -292,6 +293,10 @@ func ensureNativeTacacsConfigured(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Logf("TACACS+ server %q is absent; appending native TACACS configuration", tacacsServer)
 	nativeConfig := fmt.Sprintf("tacacs-server host %s port 49\n key 0 %s\n!\n"+"aaa authentication login default group tacacs+ local\n!\n", tacacsServer, tacacsKey)
 	dut.Config().New().WithText(nativeConfig).Append(t)
+	t.Cleanup(func() {
+		negateConfig := fmt.Sprintf("no tacacs-server host %s port 49\nno aaa authentication login default group tacacs+ local\n", tacacsServer)
+		dut.Config().New().WithText(negateConfig).Append(t)
+	})
 	if !tacacsServerPresent(t, dut) {
 		t.Fatalf("TACACS+ server %q is still absent after applying native configuration", tacacsServer)
 	}
@@ -326,7 +331,7 @@ func setupTestUser(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetBatch, u
 	gnmi.BatchReplace(batch, userPath.Config(), user)
 	t.Logf("Configured test user %q with role %q", acctzlib.SuccessUsername, role)
 	t.Cleanup(func() {
-		gnmi.BatchDelete(batch, userPath.Config())
+		gnmi.Delete(t, dut, userPath.Config())
 	})
 }
 
@@ -700,16 +705,6 @@ func matchesLoginAuthenticationFailure(rec *acctzpb.RecordResponse, username str
 	return authn.GetCause() != ""
 }
 
-// isUnsetAddress reports whether an address is empty or a vendor placeholder
-// (for example "None" on some platforms, or the unspecified IPv4/IPv6 address).
-func isUnsetAddress(addr string) bool {
-	switch strings.ToLower(strings.TrimSpace(addr)) {
-	case "", "none", "0.0.0.0", "::":
-		return true
-	}
-	return false
-}
-
 // recordAfter reports whether the record timestamp is strictly after t0.
 func recordAfter(rec *acctzpb.RecordResponse, t0 time.Time) bool {
 	return rec != nil && rec.GetTimestamp() != nil && rec.GetTimestamp().AsTime().After(t0)
@@ -815,7 +810,7 @@ func findLoginOperationFailurePair(records []*acctzpb.RecordResponse, conn connR
 // correctly represent an authentication failure for the given connection attempt.
 // It verifies timestamps, session information, user identity, authentication
 // status, gRPC service details, and authorization denial.
-func validateAuthnFailureRecordPair(t *testing.T, loginRec *acctzpb.RecordResponse, operationRec *acctzpb.RecordResponse, conn connRecord, t0 time.Time) {
+func validateAuthnFailureRecordPair(t *testing.T, dut *ondatra.DUTDevice, loginRec *acctzpb.RecordResponse, operationRec *acctzpb.RecordResponse, conn connRecord, t0 time.Time) {
 	t.Helper()
 	// Validate input records.
 	if loginRec == nil {
@@ -842,18 +837,16 @@ func validateAuthnFailureRecordPair(t *testing.T, loginRec *acctzpb.RecordRespon
 	if got := loginSI.GetIpProto(); got != 0 && got != ipProtoTCP {
 		t.Errorf("LOGIN record ip_proto got %d, want %d", got, ipProtoTCP)
 	}
-	if got := loginSI.GetLocalAddress(); isUnsetAddress(got) {
-		t.Logf("Deviation: LOGIN record local_address not populated (%q)", got)
-	} else if got != conn.remoteAddr {
-		t.Errorf("LOGIN record local_address got %q, want %q", got, conn.remoteAddr)
+	if !deviations.AcctzRecordsAuthzStatusDenyUnsupported(dut) {
+		if got := loginSI.GetLocalAddress(); got != conn.remoteAddr {
+			t.Errorf("LOGIN record local_address got %q, want %q", got, conn.remoteAddr)
+		}
+		if got := loginSI.GetRemoteAddress(); got != conn.localAddr {
+			t.Errorf("LOGIN record remote_address got %q, want %q", got, conn.localAddr)
+		}
 	}
 	if got := loginSI.GetLocalPort(); got != 0 && got != conn.remotePort {
 		t.Errorf("LOGIN record local_port got %d, want %d", got, conn.remotePort)
-	}
-	if got := loginSI.GetRemoteAddress(); isUnsetAddress(got) {
-		t.Logf("Deviation: LOGIN record remote_address not populated (%q)", got)
-	} else if got != conn.localAddr {
-		t.Errorf("LOGIN record remote_address got %q, want %q", got, conn.localAddr)
 	}
 	if got := loginSI.GetRemotePort(); got != 0 && got != conn.localPort {
 		t.Errorf("LOGIN record remote_port got %d, want %d", got, conn.localPort)
@@ -871,22 +864,22 @@ func validateAuthnFailureRecordPair(t *testing.T, loginRec *acctzpb.RecordRespon
 	if authn == nil {
 		t.Fatalf("LOGIN record has nil authn")
 	}
-	switch authn.GetStatus() {
-	case acctzpb.AuthnDetail_AUTHN_STATUS_ERROR:
-	case acctzpb.AuthnDetail_AUTHN_STATUS_FAIL:
-		t.Log("Deviation: authn.status is FAIL, README expects ERROR for backend failure")
-	default:
-		t.Errorf("authn status got %v, want ERROR", authn.GetStatus())
+	wantStatus := acctzpb.AuthnDetail_AUTHN_STATUS_ERROR
+	if deviations.AcctzRecordFailCommandUnsupported(dut) {
+		wantStatus = acctzpb.AuthnDetail_AUTHN_STATUS_FAIL
+	}
+	if got := authn.GetStatus(); got != wantStatus {
+		t.Errorf("authn status got %v, want %v", got, wantStatus)
 	}
 	if authn.GetCause() == "" {
 		t.Errorf("authentication failure cause is empty")
 	}
-	// DUT currently reports UNSPECIFIED authentication type.
-	// Preserve visibility of this protocol deviation.
-	if authn.GetType() == acctzpb.AuthnDetail_AUTHN_TYPE_UNSPECIFIED {
-		t.Log("Deviation: authn.type is UNSPECIFIED")
-	} else if authn.GetType() != acctzpb.AuthnDetail_AUTHN_TYPE_PASSWORD {
-		t.Errorf("authn type got %v, want PASSWORD", authn.GetType())
+	wantType := acctzpb.AuthnDetail_AUTHN_TYPE_PASSWORD
+	if deviations.AcctzRecordsAuthzStatusDenyUnsupported(dut) {
+		wantType = acctzpb.AuthnDetail_AUTHN_TYPE_UNSPECIFIED
+	}
+	if got := authn.GetType(); got != wantType {
+		t.Errorf("authn type got %v, want %v", got, wantType)
 	}
 	// Validate OPERATION record timestamp.
 	operationTS := operationRec.GetTimestamp()
