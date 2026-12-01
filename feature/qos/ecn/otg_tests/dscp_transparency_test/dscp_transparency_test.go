@@ -947,7 +947,13 @@ func waitForAndGetTaggedMetrics(t *testing.T, ate *ondatra.ATEDevice, expectedMe
 	for _, id := range expectedMetricIDs {
 		expectedSet[id] = true
 		parts := strings.Split(id, "-")
-		dscpValue, _ := strconv.Atoi(parts[1])
+		if len(parts) < 3 {
+			t.Fatalf("invalid metric ID format: %s", id)
+		}
+		dscpValue, err := strconv.Atoi(parts[1])
+		if err != nil {
+			t.Fatalf("invalid DSCP value in metric ID %s: %v", id, err)
+		}
 		var queueName string
 		switch {
 		case dscpValue <= 3:
