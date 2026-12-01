@@ -61,6 +61,9 @@ const (
 	Metadata_TESTBED_DUT_8_LOOP_2_ATE         Metadata_Testbed = 18
 	Metadata_TESTBED_ATE_DUT1_4LINKS_DUT2_ATE Metadata_Testbed = 19
 	Metadata_TESTBED_DUT_DUT_ATE_8LINKS       Metadata_Testbed = 20
+	Metadata_TESTBED_DUT_1_LOOP_100G          Metadata_Testbed = 21
+	Metadata_TESTBED_DUT_1_LOOP_400G          Metadata_Testbed = 22
+	Metadata_TESTBED_DUT_1_LOOP_800G          Metadata_Testbed = 23
 )
 
 // Enum value maps for Metadata_Testbed.
@@ -87,6 +90,9 @@ var (
 		18: "TESTBED_DUT_8_LOOP_2_ATE",
 		19: "TESTBED_ATE_DUT1_4LINKS_DUT2_ATE",
 		20: "TESTBED_DUT_DUT_ATE_8LINKS",
+		21: "TESTBED_DUT_1_LOOP_100G",
+		22: "TESTBED_DUT_1_LOOP_400G",
+		23: "TESTBED_DUT_1_LOOP_800G",
 	}
 	Metadata_Testbed_value = map[string]int32{
 		"TESTBED_UNSPECIFIED":              0,
@@ -110,6 +116,9 @@ var (
 		"TESTBED_DUT_8_LOOP_2_ATE":         18,
 		"TESTBED_ATE_DUT1_4LINKS_DUT2_ATE": 19,
 		"TESTBED_DUT_DUT_ATE_8LINKS":       20,
+		"TESTBED_DUT_1_LOOP_100G":          21,
+		"TESTBED_DUT_1_LOOP_400G":          22,
+		"TESTBED_DUT_1_LOOP_800G":          23,
 	}
 )
 
@@ -1696,10 +1705,12 @@ type Metadata_Deviations struct {
 	// Arista: https://issuetracker.google.com/issues/582304398
 	// Cisco: https://issuetracker.google.com/issues/372605838
 	ControllerCardPrimaryPowerDisableUnsupported bool `protobuf:"varint,491,opt,name=controller_card_primary_power_disable_unsupported,json=controllerCardPrimaryPowerDisableUnsupported,proto3" json:"controller_card_primary_power_disable_unsupported,omitempty"`
+	// Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
+	PlqGeneratorCapabilitiesMaxBps uint64 `protobuf:"varint,492,opt,name=plq_generator_capabilities_max_bps,json=plqGeneratorCapabilitiesMaxBps,proto3" json:"plq_generator_capabilities_max_bps,omitempty"`
 	// Arista: Profile 8 MPLS-over-UDP NHG supports a maximum of 50 next hops
 	// instead of the required 1024 next hops per NHG.
 	// https://partnerissuetracker.corp.google.com/issues/590913230
-	MplsOverUdpNhg_1024NextHopsUnsupported bool `protobuf:"varint,492,opt,name=mpls_over_udp_nhg_1024_next_hops_unsupported,json=mplsOverUdpNhg1024NextHopsUnsupported,proto3" json:"mpls_over_udp_nhg_1024_next_hops_unsupported,omitempty"`
+	MplsOverUdpNhg_1024NextHopsUnsupported bool `protobuf:"varint,493,opt,name=mpls_over_udp_nhg_1024_next_hops_unsupported,json=mplsOverUdpNhg1024NextHopsUnsupported,proto3" json:"mpls_over_udp_nhg_1024_next_hops_unsupported,omitempty"`
 	unknownFields                          protoimpl.UnknownFields
 	sizeCache                              protoimpl.SizeCache
 }
@@ -4898,6 +4909,13 @@ func (x *Metadata_Deviations) GetControllerCardPrimaryPowerDisableUnsupported() 
 	return false
 }
 
+func (x *Metadata_Deviations) GetPlqGeneratorCapabilitiesMaxBps() uint64 {
+	if x != nil {
+		return x.PlqGeneratorCapabilitiesMaxBps
+	}
+	return 0
+}
+
 func (x *Metadata_Deviations) GetMplsOverUdpNhg_1024NextHopsUnsupported() bool {
 	if x != nil {
 		return x.MplsOverUdpNhg_1024NextHopsUnsupported
@@ -4961,7 +4979,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"Ɩ\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xea\x97\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -4973,7 +4991,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xae\x8b\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xfb\x8b\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5431,14 +5449,15 @@ const file_metadata_proto_rawDesc = "" +
 	")mount_point_storage_component_unsupported\x18\xe8\x03 \x01(\bR%mountPointStorageComponentUnsupported\x12m\n" +
 	"5bgp_gr_helper_hold_timer_expiry_requires_stale_policy\x18\xe9\x03 \x01(\bR-bgpGrHelperHoldTimerExpiryRequiresStalePolicy\x12T\n" +
 	"'decap_nh_without_nexthop_ni_unsupported\x18\xea\x03 \x01(\bR\"decapNhWithoutNexthopNiUnsupported\x12h\n" +
-	"1controller_card_primary_power_disable_unsupported\x18\xeb\x03 \x01(\bR,controllerCardPrimaryPowerDisableUnsupported\x12\\\n" +
-	",mpls_over_udp_nhg_1024_next_hops_unsupported\x18\xec\x03 \x01(\bR%mplsOverUdpNhg1024NextHopsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"1controller_card_primary_power_disable_unsupported\x18\xeb\x03 \x01(\bR,controllerCardPrimaryPowerDisableUnsupported\x12K\n" +
+	"\"plq_generator_capabilities_max_bps\x18\xec\x03 \x01(\x04R\x1eplqGeneratorCapabilitiesMaxBps\x12\\\n" +
+	",mpls_over_udp_nhg_1024_next_hops_unsupported\x18\xed\x03 \x01(\bR%mplsOverUdpNhg1024NextHopsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
 	"\n" +
 	"deviations\x18\x02 \x01(\v2'.openconfig.testing.Metadata.DeviationsR\n" +
-	"deviations\"\xe4\x04\n" +
+	"deviations\"\xbb\x05\n" +
 	"\aTestbed\x12\x17\n" +
 	"\x13TESTBED_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vTESTBED_DUT\x10\x01\x12\x1a\n" +
@@ -5461,7 +5480,10 @@ const file_metadata_proto_rawDesc = "" +
 	"\x1aTESTBED_DUT_ATE_8LINKS_LAG\x10\x11\x12\x1c\n" +
 	"\x18TESTBED_DUT_8_LOOP_2_ATE\x10\x12\x12$\n" +
 	" TESTBED_ATE_DUT1_4LINKS_DUT2_ATE\x10\x13\x12\x1e\n" +
-	"\x1aTESTBED_DUT_DUT_ATE_8LINKS\x10\x14\"m\n" +
+	"\x1aTESTBED_DUT_DUT_ATE_8LINKS\x10\x14\x12\x1b\n" +
+	"\x17TESTBED_DUT_1_LOOP_100G\x10\x15\x12\x1b\n" +
+	"\x17TESTBED_DUT_1_LOOP_400G\x10\x16\x12\x1b\n" +
+	"\x17TESTBED_DUT_1_LOOP_800G\x10\x17\"m\n" +
 	"\x04Tags\x12\x14\n" +
 	"\x10TAGS_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10TAGS_AGGREGATION\x10\x01\x12\x18\n" +
