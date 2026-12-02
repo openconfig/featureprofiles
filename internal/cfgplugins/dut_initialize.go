@@ -1735,7 +1735,7 @@ func NewDUTHardwareInit(t *testing.T, dut *ondatra.DUTDevice, feature FeatureTyp
 		if strings.ToLower(dut.Model()) == "ceos" {
 			return ""
 		}
-		if feature == FeatureACLCounters && strings.Contains(dut.Model(), "DCS-7050") {
+		if feature == FeatureACLCounters && helpers.AristaPlatform(t, dut) == "strata" {
 			return ""
 		}
 		return aristaTcamProfileMap[feature]

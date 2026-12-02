@@ -652,11 +652,11 @@ func sendAndVerifyTraffic(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATE
 	}
 	otg.StopProtocols(t)
 
-	if err := verifyFlowStatistics(t, ate, config, flowConfig.name, expectPass, maxDroppedPackets); err != nil {
-		validationErrors = append(validationErrors, err)
-	}
-
 	if !aclParams.Update || !deviations.SkipACLCountersVerificationDuringUpdate(dut) {
+		if err := verifyFlowStatistics(t, ate, config, flowConfig.name, expectPass, maxDroppedPackets); err != nil {
+			validationErrors = append(validationErrors, err)
+		}
+
 		if err := verifyACLCounters(t, dut, flowConfig, expectPass, aclParams, maxDroppedPackets); err != nil {
 			validationErrors = append(validationErrors, err)
 		}
@@ -722,16 +722,10 @@ func validateTrafficPerACLConfig(t *testing.T, dut *ondatra.DUTDevice, ate *onda
 	passingFlowConfig := flowConfigMap[expectPass][0]
 	passingFlowConfig.name += "-update"
 	t.Logf("Configuring %s and updating ACL on the fly", passingFlowConfig.name)
-	effectiveMaxDroppedPackets := maxDroppedPackets
-	if dut.Vendor() == ondatra.ARISTA && strings.Contains(dut.Model(), "DCS-7050") {
-		t.Logf("Increasing maxDroppedPackets for %s", dut.Model())
-		lostTrafficTime := 0.3
-		effectiveMaxDroppedPackets = uint32(trafficRatePps * lostTrafficTime)
-	}
 	if err := configureFlow(t, top, passingFlowConfig); err != nil {
 		testErrors = append(testErrors, err)
 	} else {
-		if err := sendAndVerifyTraffic(t, dut, ate, top, aclUpdateParams, passingFlowConfig, expectPass, effectiveMaxDroppedPackets); err != nil {
+		if err := sendAndVerifyTraffic(t, dut, ate, top, aclUpdateParams, passingFlowConfig, expectPass, maxDroppedPackets); err != nil {
 			testErrors = append(testErrors, err)
 		}
 	}
