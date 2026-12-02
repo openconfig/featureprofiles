@@ -946,13 +946,16 @@ func waitForAndGetTaggedMetrics(t *testing.T, ate *ondatra.ATEDevice, expectedMe
 	flowNames := make(map[string]bool)
 	for _, id := range expectedMetricIDs {
 		expectedSet[id] = true
-		parts := strings.Split(id, "-")
+		parts := strings.SplitN(id, "-", 3)
 		if len(parts) < 3 {
 			t.Fatalf("invalid metric ID format: %s", id)
 		}
 		dscpValue, err := strconv.Atoi(parts[1])
 		if err != nil {
 			t.Fatalf("invalid DSCP value in metric ID %s: %v", id, err)
+		}
+		if dscpValue < 0 || dscpValue > 63 {
+			t.Fatalf("DSCP value %d in metric ID %s is out of range [0, 63]", dscpValue, id)
 		}
 		var queueName string
 		switch {
@@ -990,8 +993,10 @@ func waitForAndGetTaggedMetrics(t *testing.T, ate *ondatra.ATEDevice, expectedMe
 						tagName := tag.GetTagName()
 						if strings.Contains(tagName, "dst-dscp-") {
 							dscp = tag.GetTagValue().GetValueAsHex()
-							parts := strings.Split(tagName, "-")
-							port = parts[len(parts)-1]
+							parts := strings.SplitN(tagName, "-", 4)
+							if len(parts) == 4 {
+								port = parts[3]
+							}
 						}
 					}
 					if dscp != "" && port != "" {
