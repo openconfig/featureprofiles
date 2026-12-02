@@ -291,6 +291,17 @@ func (tc *testCase) configureDUT(t *testing.T) {
 		t.Fatalf("Testbed requires at least 3 ports, got %d", len(tc.dutPorts))
 	}
 
+	t.Cleanup(func() {
+		tc.clearAggregateMembers(t)
+		if deviations.ExplicitInterfaceInDefaultVRF(tc.dut) {
+			gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(tc.aggID+".0").Config())
+		}
+		gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Config())
+		if tc.lagType == lagTypeLACP {
+			gnmi.Delete(t, tc.dut, gnmi.OC().Lacp().Interface(tc.aggID).Config())
+		}
+	})
+
 	d := gnmi.OC()
 
 	if deviations.AggregateAtomicUpdate(tc.dut) {
