@@ -293,12 +293,15 @@ func (tc *testCase) configureDUT(t *testing.T) {
 
 	t.Cleanup(func() {
 		tc.clearAggregateMembers(t)
+		srcp := tc.dutPorts[0]
 		if deviations.AggregateAtomicUpdate(tc.dut) {
 			resetBatch := &gnmi.SetBatch{}
 			if deviations.ExplicitInterfaceInDefaultVRF(tc.dut) {
 				gnmi.BatchDelete(resetBatch, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(tc.aggID+".0").Config())
+				gnmi.BatchDelete(resetBatch, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(srcp.Name()+".0").Config())
 			}
 			gnmi.BatchDelete(resetBatch, gnmi.OC().Interface(tc.aggID).Config())
+			gnmi.BatchDelete(resetBatch, gnmi.OC().Interface(srcp.Name()).Subinterface(0).Config())
 			if tc.lagType == lagTypeLACP {
 				gnmi.BatchDelete(resetBatch, gnmi.OC().Lacp().Interface(tc.aggID).Config())
 			}
@@ -307,8 +310,10 @@ func (tc *testCase) configureDUT(t *testing.T) {
 		}
 		if deviations.ExplicitInterfaceInDefaultVRF(tc.dut) {
 			gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(tc.aggID+".0").Config())
+			gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(srcp.Name()+".0").Config())
 		}
 		gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Config())
+		gnmi.Delete(t, tc.dut, gnmi.OC().Interface(srcp.Name()).Subinterface(0).Config())
 		if tc.lagType == lagTypeLACP {
 			gnmi.Delete(t, tc.dut, gnmi.OC().Lacp().Interface(tc.aggID).Config())
 		}

@@ -204,6 +204,12 @@ func (tc *testCase) clearAggregate(t *testing.T) {
 		gnmi.Delete(t, tc.dut, gnmi.OC().Interface(port.Name()).Ethernet().AggregateId().Config())
 	}
 
+	srcp := tc.dutPorts[0]
+	if deviations.ExplicitInterfaceInDefaultVRF(tc.dut) {
+		gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(tc.aggID+".0").Config())
+		gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(srcp.Name()+".0").Config())
+	}
+
 	// Clear the aggregate minlink.
 	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().MinLinks().Config())
 	// Clear the aggregate lag type.
@@ -213,6 +219,9 @@ func (tc *testCase) clearAggregate(t *testing.T) {
 	if tc.lagType == lagTypeLACP {
 		gnmi.Delete(t, tc.dut, gnmi.OC().Lacp().Interface(tc.aggID).Config())
 	}
+
+	// Clear the source port subinterface.
+	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(srcp.Name()).Subinterface(0).Config())
 }
 
 func (tc *testCase) configureDUT(t *testing.T) {
