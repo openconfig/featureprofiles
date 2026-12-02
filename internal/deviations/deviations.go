@@ -2620,7 +2620,7 @@ func TerminalDeviceEthFecUncorrectableBlocksUnsupported(dut *ondatra.DUTDevice) 
 
 // OpticalChannelFecUncorrectableBlocksUnsupported returns true for devices that do not report
 // /components/component/optical-channel/state/fec-uncorrectable-blocks.
-// Juniper: b/512319491 (tracking; not yet verified on hardware)
+// Juniper: https://partnerissuetracker.corp.google.com/issues/592442476
 // Nokia: https://partnerissuetracker.corp.google.com/issues/592020432
 func OpticalChannelFecUncorrectableBlocksUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetOpticalChannelFecUncorrectableBlocksUnsupported()

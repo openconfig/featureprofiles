@@ -1718,7 +1718,7 @@ type Metadata_Deviations struct {
 	// Devices that do not report
 	// /components/component/optical-channel/state/fec-uncorrectable-blocks for
 	// 400ZR optical channels.
-	// Juniper: b/512319491 (tracking; not yet verified on hardware)
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/592442476
 	// Nokia: https://partnerissuetracker.corp.google.com/issues/592020432
 	OpticalChannelFecUncorrectableBlocksUnsupported bool `protobuf:"varint,494,opt,name=optical_channel_fec_uncorrectable_blocks_unsupported,json=opticalChannelFecUncorrectableBlocksUnsupported,proto3" json:"optical_channel_fec_uncorrectable_blocks_unsupported,omitempty"`
 	// Devices that use one system MAC address on every routed port and need

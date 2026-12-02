@@ -1656,7 +1656,7 @@ message Metadata {
     // Devices that do not report
     // /components/component/optical-channel/state/fec-uncorrectable-blocks for
     // 400ZR optical channels.
-    // Juniper: b/512319491 (tracking; not yet verified on hardware)
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/592442476
     // Nokia: https://partnerissuetracker.corp.google.com/issues/592020432
     bool optical_channel_fec_uncorrectable_blocks_unsupported = 494;
 
