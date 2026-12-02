@@ -293,6 +293,18 @@ func (tc *testCase) configureDUT(t *testing.T) {
 
 	t.Cleanup(func() {
 		tc.clearAggregateMembers(t)
+		if deviations.AggregateAtomicUpdate(tc.dut) {
+			resetBatch := &gnmi.SetBatch{}
+			if deviations.ExplicitInterfaceInDefaultVRF(tc.dut) {
+				gnmi.BatchDelete(resetBatch, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(tc.aggID+".0").Config())
+			}
+			gnmi.BatchDelete(resetBatch, gnmi.OC().Interface(tc.aggID).Config())
+			if tc.lagType == lagTypeLACP {
+				gnmi.BatchDelete(resetBatch, gnmi.OC().Lacp().Interface(tc.aggID).Config())
+			}
+			resetBatch.Set(t, tc.dut)
+			return
+		}
 		if deviations.ExplicitInterfaceInDefaultVRF(tc.dut) {
 			gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(tc.aggID+".0").Config())
 		}
