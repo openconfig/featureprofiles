@@ -1081,6 +1081,10 @@ rpcs:
     gRIBI.Flush:
     gRIBI.Get:
     gRIBI.Modify:
+  # p4runtime:
+  #   P4Runtime.SetForwardingPipelineConfig:
+  #   P4Runtime.Write:
+  #   P4Runtime.StreamChannel:
 ```
 
 ## Required DUT platform
