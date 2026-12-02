@@ -375,6 +375,16 @@ that packet-based Link Qualification on a 400ZR link succeeds without
 false-positive uncorrectable FEC block counts, and that the link and its
 dual-stack interface addresses are healthy after the qualification.
 
+Unlike TRANSCEIVER-10.1.1, which only requires the FEC uncorrectable blocks
+leaves to keep streaming a valid value, this subtest requires the OTN
+`fec-uncorrectable-blocks` value to be `0` once one PM interval has passed
+after the qualification starts and after it is deleted. Link Qualification
+traffic on a healthy link does not produce uncorrectable blocks, so a non-zero
+value at that point is either a real FEC failure or a stale count that the
+device did not clear after Link Qualification (for example, a count of `4` that
+is still reported in every later PM interval). Detecting that stale count is
+the purpose of this subtest.
+
 1.  **Configuration and gNOI Packet Link Qualification Capabilities**:
     *   Apply the configuration from TRANSCEIVER-10.1.1 step 1. Verify that
         `/interfaces/interface/state/oper-status` is `UP` and that the IPv4 and
