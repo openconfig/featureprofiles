@@ -1284,8 +1284,8 @@ test: {
 test: {
   id: "RT-5.13"
   description: "Flow control test"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/otg_tests/flow_control/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/otg_tests/flow_control/flow_control_test.go"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/tests/flow_control/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/tests/flow_control/flow_control_test.go"
 }
 test: {
   id: "RT-5.14"
