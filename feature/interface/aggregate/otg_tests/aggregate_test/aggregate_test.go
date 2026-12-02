@@ -629,8 +629,11 @@ func (tc *testCase) verifyMinLinks(t *testing.T) {
 			}).Await(t)
 			if !statusCheckResult {
 				if opStatus != nil {
-					val, _ := opStatus.Val()
-					t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: %s", tc.aggID, tf.want, val.String())
+					if val, ok := opStatus.Val(); ok {
+						t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: %s", tc.aggID, tf.want, val.String())
+					} else {
+						t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: <value not present>", tc.aggID, tf.want)
+					}
 				} else {
 					t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: <no telemetry received>", tc.aggID, tf.want)
 				}
@@ -663,11 +666,11 @@ func TestNegotiation(t *testing.T) {
 		}
 		t.Run(fmt.Sprintf("LagType=%s", lagType), func(t *testing.T) {
 			var aggregateCleared bool
-			defer func() {
+			t.Cleanup(func() {
 				if !aggregateCleared {
 					tc.clearAggregate(t)
 				}
-			}()
+			})
 			tc.configureDUT(t)
 			t.Run("VerifyDUT", tc.verifyDUT)
 
