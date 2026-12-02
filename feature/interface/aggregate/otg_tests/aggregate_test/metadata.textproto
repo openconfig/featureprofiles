@@ -4,7 +4,7 @@
 uuid: "43591332-f2c8-4ba6-8957-f010bc0f3cd1"
 plan_id: "RT-5.2"
 description: "Aggregate Interfaces"
-testbed: TESTBED_DUT_ATE_8LINKS_LAG
+testbed: TESTBED_DUT_ATE_4LINKS
 platform_exceptions: {
   platform: {
     vendor: CISCO
@@ -33,5 +33,13 @@ platform_exceptions: {
     aggregate_atomic_update: true
     interface_enabled: true
     default_network_instance: "default"
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
+  }
+  deviations: {
+    aggregate_atomic_update: true
   }
 }

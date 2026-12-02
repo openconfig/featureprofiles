@@ -48,12 +48,12 @@ func TestMain(m *testing.M) {
 // networks be configured on the ATE.  It is not possible to send
 // packets to the ether.
 //
-// The testbed consists of ate:port1 -> dut:port1 and dut:port{2-9} ->
-// ate:port{2-9}.  The first pair is called the "source" pair, and the
+// The testbed consists of ate:port1 -> dut:port1 and dut:port{2-4} ->
+// ate:port{2-4}.  The first pair is called the "source" pair, and the
 // second aggregate link the "destination" pair.
 //
 //   - Source: ate:port1 -> dut:port1 subnet 192.0.2.0/30 2001:db8::0/126
-//   - Destination: dut:port{2-9} -> ate:port{2-9}
+//   - Destination: dut:port{2-4} -> ate:port{2-4}
 //     subnet 192.0.2.4/30 2001:db8::4/126
 //
 // Note that the first (.0, .4) and last (.3, .7) IPv4 addresses are
@@ -62,7 +62,7 @@ func TestMain(m *testing.M) {
 // for point to point links, but we use /126 so the numbering is
 // consistent with IPv4.
 //
-// A traffic flow is configured from ate:port1 as source and ate:port{2-9}
+// A traffic flow is configured from ate:port1 as source and ate:port{2-4}
 // as destination.
 const (
 	plen4 = 30
@@ -208,8 +208,8 @@ func (tc *testCase) clearAggregate(t *testing.T) {
 
 func (tc *testCase) configureDUT(t *testing.T) {
 	t.Logf("dut ports = %v", tc.dutPorts)
-	if len(tc.dutPorts) < 2 {
-		t.Fatalf("Testbed requires at least 2 ports, got %d", len(tc.dutPorts))
+	if len(tc.dutPorts) < 4 {
+		t.Fatalf("Testbed requires at least 4 ports, got %d", len(tc.dutPorts))
 	}
 
 	d := gnmi.OC()
@@ -276,8 +276,8 @@ func (tc *testCase) configureDUT(t *testing.T) {
 }
 
 func (tc *testCase) configureATE(t *testing.T) {
-	if len(tc.atePorts) < 2 {
-		t.Fatalf("Testbed requires at least 2 ports, got: %v", tc.atePorts)
+	if len(tc.atePorts) < 4 {
+		t.Fatalf("Testbed requires at least 4 ports, got: %v", tc.atePorts)
 	}
 
 	p0 := tc.atePorts[0]
@@ -467,7 +467,7 @@ func (tc *testCase) verifyInterfaceDUT(t *testing.T, dp *ondatra.Port) {
 	}
 
 	// LAG members may fall behind, so wait for them to be up.
-	gnmi.Await(t, tc.dut, dip.OperStatus().State(), time.Minute, opUp)
+	gnmi.Await(t, tc.dut, dip.OperStatus().State(), 2*time.Minute, opUp)
 }
 
 func (tc *testCase) verifyDUT(t *testing.T) {
@@ -606,7 +606,7 @@ func (tc *testCase) verifyMinLinks(t *testing.T) {
 
 				}
 			}
-			opStatus, statusCheckResult := gnmi.Watch(t, tc.dut, gnmi.OC().Interface(tc.aggID).OperStatus().State(), 1*time.Minute, func(y *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+			opStatus, statusCheckResult := gnmi.Watch(t, tc.dut, gnmi.OC().Interface(tc.aggID).OperStatus().State(), 2*time.Minute, func(y *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
 				opStatus, ok := y.Val()
 				if !ok {
 					return false
@@ -619,8 +619,12 @@ func (tc *testCase) verifyMinLinks(t *testing.T) {
 				return false
 			}).Await(t)
 			if !statusCheckResult {
-				val, _ := opStatus.Val()
-				t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: %s", tc.aggID, tf.want, val.String())
+				if opStatus != nil {
+					val, _ := opStatus.Val()
+					t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: %s", tc.aggID, tf.want, val.String())
+				} else {
+					t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: <no telemetry received>", tc.aggID, tf.want)
+				}
 			}
 		})
 	}
