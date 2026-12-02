@@ -1646,6 +1646,14 @@ message Metadata {
     // Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
     uint64 plq_generator_capabilities_max_bps = 492;
 
+    // Device manages QoS output configuration at the physical interface level.
+    // Output queues, scheduler policy and queue management profile bindings are
+    // configured on the physical interface entry under /qos/interfaces rather
+    // than on a logical subinterface, and a queue management profile binding is
+    // removed by deleting that /qos/interfaces/interface entry.
+    // Juniper: b/486890469
+    bool qos_output_interface_requires_ifd = 493;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
