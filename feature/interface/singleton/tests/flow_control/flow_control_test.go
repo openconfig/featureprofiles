@@ -83,6 +83,26 @@ func verifyFlowControl(t *testing.T, dut *ondatra.DUTDevice, flowControlMode boo
 
 func TestFlowControl(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
+	p1 := dut.Port(t, "port1")
+
+	flowControlPath := gnmi.OC().Interface(p1.Name()).Ethernet().EnableFlowControl().Config()
+	subintfPath := gnmi.OC().Interface(p1.Name()).Subinterface(0).Config()
+	origFlowControl, flowControlPresent := gnmi.Lookup(t, dut, flowControlPath).Val()
+	origSubintf, subintfPresent := gnmi.Lookup(t, dut, subintfPath).Val()
+
+	t.Cleanup(func() {
+		if flowControlPresent {
+			gnmi.Replace(t, dut, flowControlPath, origFlowControl)
+		} else {
+			gnmi.Delete(t, dut, flowControlPath)
+		}
+		if subintfPresent {
+			gnmi.Replace(t, dut, subintfPath, origSubintf)
+		} else {
+			gnmi.Delete(t, dut, subintfPath)
+		}
+	})
+
 	flowControlEnabled := []bool{true, false}
 	for _, mode := range flowControlEnabled {
 		t.Run(fmt.Sprintf("FlowControl with mode: %v", mode), func(t *testing.T) {

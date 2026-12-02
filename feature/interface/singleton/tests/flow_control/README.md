@@ -13,13 +13,10 @@ Validate state of flow control for a interface
 *   Disable flow control on the interface and check the state of the
   flow-control for the port. it should return false
 
-## Cleanup
-
-*   Revert any interface configuration changes made during the test to restore the DUT to its baseline operational state.
-
 ### Cleanup
 
-*   Restore the DUT interface to its original state by deleting the configured subinterface and flow control configuration.
+*   Restore the DUT interface to its original state by deleting or reverting the
+  configured subinterface and flow control configuration.
 
 #### Canonical OC
 
