@@ -18,5 +18,6 @@ platform_exceptions: {
     policy_rule_counters_oc_unsupported: true
     policy_forwarding_policer_oc_unsupported: true
     policy_forwarding_policer_counters_ft: "arista-traffic-policy-policers-ft"
+    vendor_pre_config_required: true
   }
 }

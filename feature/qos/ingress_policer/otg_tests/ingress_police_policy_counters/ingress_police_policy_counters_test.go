@@ -30,6 +30,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
+	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/functional-translators/registrar"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
@@ -130,7 +131,7 @@ const (
 )
 
 var (
-	dutPort1 = attrs.Attributes{Desc: "dutPort1", IPv4: "192.0.2.1", IPv6: "2001:db8:0:1::1", IPv4Len: ipv4PrefixLen, IPv6Len: ipv6PrefixLen}
+	dutPort1 = attrs.Attributes{Desc: "dutPort1", Subinterface: vlanID, IPv4: "192.0.2.1", IPv6: "2001:db8:0:1::1", IPv4Len: ipv4PrefixLen, IPv6Len: ipv6PrefixLen}
 	atePort1 = attrs.Attributes{Name: "atePort1", MAC: "02:00:01:01:01:01", IPv4: "192.0.2.2", IPv6: "2001:db8:0:1::2", IPv4Len: ipv4PrefixLen, IPv6Len: ipv6PrefixLen}
 	dutPort2 = attrs.Attributes{Desc: "dutPort2", IPv4: "192.0.2.5", IPv6: "2001:db8:0:2::1", IPv4Len: ipv4PrefixLen, IPv6Len: ipv6PrefixLen}
 	atePort2 = attrs.Attributes{Name: "atePort2", MAC: "02:00:02:01:01:01", IPv4: "192.0.2.6", IPv6: "2001:db8:0:2::2", IPv4Len: ipv4PrefixLen, IPv6Len: ipv6PrefixLen}
@@ -704,88 +705,41 @@ func onceCounters(t *testing.T, dut *ondatra.DUTDevice) counterSnapshot {
 }
 
 // configureDUTInterfaces configures the subinterface of DUT port1 and DUT
-// port2. The subinterfaces are replaced. The port interfaces are updated, so
-// that the settings which the links of the testbed require are kept.
+// port2. The port interfaces are updated, so that the settings which the links
+// of the testbed require are kept.
 func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	p1 := dut.Port(t, "port1")
 	p2 := dut.Port(t, "port2")
 	batch := &gnmi.SetBatch{}
 
-	// routedSubinterface returns a subinterface with the addresses of a.
-	routedSubinterface := func(index uint32, a *attrs.Attributes) *oc.Interface_Subinterface {
-		s := &oc.Interface_Subinterface{Index: ygot.Uint32(index)}
-		s4 := s.GetOrCreateIpv4()
-		s6 := s.GetOrCreateIpv6()
-		if a != nil {
-			s4.GetOrCreateAddress(a.IPv4).PrefixLength = ygot.Uint8(a.IPv4Len)
-			s6.GetOrCreateAddress(a.IPv6).PrefixLength = ygot.Uint8(a.IPv6Len)
-		}
-		if deviations.InterfaceEnabled(dut) {
-			s4.Enabled = ygot.Bool(true)
-			s6.Enabled = ygot.Bool(true)
-		}
-		return s
-	}
-	for _, port := range []struct {
-		p    *ondatra.Port
-		desc string
-	}{{p1, dutPort1.Desc}, {p2, dutPort2.Desc}} {
-		i := &oc.Interface{Name: ygot.String(port.p.Name()), Type: oc.IETFInterfaces_InterfaceType_ethernetCsmacd, Description: ygot.String(port.desc)}
-		if deviations.InterfaceEnabled(dut) {
-			i.Enabled = ygot.Bool(true)
-		}
-		gnmi.BatchUpdate(batch, gnmi.OC().Interface(port.p.Name()).Config(), i)
-	}
-
+	p1Intf := dutPort1.ConfigOCInterface(&oc.Interface{Name: ygot.String(p1.Name())}, dut)
+	cfgplugins.ConfigureVLAN(p1Intf.GetOrCreateSubinterface(vlanID), dut, vlanID)
 	// Subinterface 0 without addresses makes port1 a routed port on platforms
 	// which require it for VLAN subinterfaces.
-	gnmi.BatchReplace(batch, gnmi.OC().Interface(p1.Name()).Subinterface(0).Config(), routedSubinterface(0, nil))
-	s := routedSubinterface(vlanID, &dutPort1)
-	if deviations.DeprecatedVlanID(dut) {
-		s.GetOrCreateVlan().VlanId = oc.UnionUint16(vlanID)
-	} else {
-		s.GetOrCreateVlan().GetOrCreateMatch().GetOrCreateSingleTagged().VlanId = ygot.Uint16(vlanID)
+	s0 := p1Intf.GetOrCreateSubinterface(0)
+	s0.GetOrCreateIpv4()
+	s0.GetOrCreateIpv6()
+	if deviations.InterfaceEnabled(dut) {
+		if !deviations.IPv4MissingEnabled(dut) {
+			s0.GetOrCreateIpv4().Enabled = ygot.Bool(true)
+		}
+		s0.GetOrCreateIpv6().Enabled = ygot.Bool(true)
 	}
-	gnmi.BatchReplace(batch, gnmi.OC().Interface(p1.Name()).Subinterface(vlanID).Config(), s)
-	gnmi.BatchReplace(batch, gnmi.OC().Interface(p2.Name()).Subinterface(0).Config(), routedSubinterface(0, &dutPort2))
+	gnmi.BatchUpdate(batch, gnmi.OC().Interface(p1.Name()).Config(), p1Intf)
+
+	p2Intf := dutPort2.ConfigOCInterface(&oc.Interface{Name: ygot.String(p2.Name())}, dut)
+	gnmi.BatchUpdate(batch, gnmi.OC().Interface(p2.Name()).Config(), p2Intf)
 	batch.Set(t, dut)
 
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-		fptest.AssignToNetworkInstance(t, dut, p1.Name(), deviations.DefaultNetworkInstance(dut), vlanID)
-		fptest.AssignToNetworkInstance(t, dut, p2.Name(), deviations.DefaultNetworkInstance(dut), 0)
-	}
-}
-
-// removeDUTInterfaces deletes the subinterfaces and the settings which
-// configureDUTInterfaces configured on DUT port1 and port2.
-func removeDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice) {
-	t.Helper()
-	p1 := gnmi.OC().Interface(dut.Port(t, "port1").Name())
-	p2 := gnmi.OC().Interface(dut.Port(t, "port2").Name())
-	batch := &gnmi.SetBatch{}
-	gnmi.BatchDelete(batch, p1.Subinterface(vlanID).Config())
-	gnmi.BatchDelete(batch, p1.Subinterface(0).Config())
-	gnmi.BatchDelete(batch, p2.Subinterface(0).Config())
-	gnmi.BatchDelete(batch, p1.Description().Config())
-	gnmi.BatchDelete(batch, p2.Description().Config())
-	batch.Set(t, dut)
-}
-
-// awaitPortsUp waits until DUT port1 and port2 are operationally up.
-func awaitPortsUp(t *testing.T, dut *ondatra.DUTDevice, timeout time.Duration) {
-	t.Helper()
-	for _, id := range []string{"port1", "port2"} {
-		name := dut.Port(t, id).Name()
-		last, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(name).OperStatus().State(), timeout, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
-			status, present := val.Val()
-			return present && status == oc.Interface_OperStatus_UP
-		}).Await(t)
-		if !ok {
-			cfgplugins.LogInterfaceDebug(t, dut, name)
-			t.Fatalf("DUT %s (%s) is not operationally up after %v, last oper-status: %v", id, name, timeout, last)
-		}
+		ni := deviations.DefaultNetworkInstance(dut)
+		t.Cleanup(func() {
+			gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(ni).Interface(fmt.Sprintf("%s.%d", p1.Name(), vlanID)).Config())
+		})
+		fptest.AssignToNetworkInstance(t, dut, p1.Name(), ni, vlanID)
+		fptest.AssignToNetworkInstance(t, dut, p2.Name(), ni, 0)
 	}
 }
 
@@ -913,10 +867,18 @@ func policerConfig(t *testing.T, dut *ondatra.DUTDevice) cfgplugins.PolicyForwar
 // configureDUT pushes the configuration of the test environment setup to the
 // DUT. The configuration is removed when the test t completes.
 func configureDUT(t *testing.T, dut *ondatra.DUTDevice, cfg cfgplugins.PolicyForwardingPolicerConfig) {
-	t.Cleanup(func() { removeDUTInterfaces(t, dut) })
+	dutPorts := []string{dut.Port(t, "port1").Name(), dut.Port(t, "port2").Name()}
+	snapshot := cfgplugins.SnapshotInterfacesConfig(t, dut, dutPorts)
+	t.Cleanup(func() {
+		batch := &gnmi.SetBatch{}
+		cfgplugins.RestoreInterfacesConfig(t, dut, batch, snapshot)
+		batch.Set(t, dut)
+	})
 	configureDUTInterfaces(t, dut)
-	awaitPortsUp(t, dut, portUpTimeout)
-	configureHardwareInit(t, dut)
+	helpers.ValidateOperStatusUPIntfs(t, dut, dutPorts, portUpTimeout)
+	if deviations.VendorPreConfigRequired(dut) {
+		configureHardwareInit(t, dut)
+	}
 
 	t.Cleanup(func() {
 		batch := &gnmi.SetBatch{}
@@ -935,21 +897,9 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, cfg cfgplugins.PolicyFor
 func configureATE(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 	t.Helper()
 	topo := gosnappi.NewConfig()
-	port1 := topo.Ports().Add().SetName(ate.Port(t, "port1").ID())
-	port2 := topo.Ports().Add().SetName(ate.Port(t, "port2").ID())
-
-	dev1 := topo.Devices().Add().SetName(atePort1.Name + ".dev")
-	eth1 := dev1.Ethernets().Add().SetName(atePort1.Name + ".Eth").SetMac(atePort1.MAC)
-	eth1.Connection().SetPortName(port1.Name())
-	eth1.Vlans().Add().SetName(atePort1.Name + ".Vlan").SetId(vlanID)
-	eth1.Ipv4Addresses().Add().SetName(atePort1.Name + ".IPv4").SetAddress(atePort1.IPv4).SetGateway(dutPort1.IPv4).SetPrefix(ipv4PrefixLen)
-	eth1.Ipv6Addresses().Add().SetName(atePort1.Name + ".IPv6").SetAddress(atePort1.IPv6).SetGateway(dutPort1.IPv6).SetPrefix(ipv6PrefixLen)
-
-	dev2 := topo.Devices().Add().SetName(atePort2.Name + ".dev")
-	eth2 := dev2.Ethernets().Add().SetName(atePort2.Name + ".Eth").SetMac(atePort2.MAC)
-	eth2.Connection().SetPortName(port2.Name())
-	eth2.Ipv4Addresses().Add().SetName(atePort2.Name + ".IPv4").SetAddress(atePort2.IPv4).SetGateway(dutPort2.IPv4).SetPrefix(ipv4PrefixLen)
-	eth2.Ipv6Addresses().Add().SetName(atePort2.Name + ".IPv6").SetAddress(atePort2.IPv6).SetGateway(dutPort2.IPv6).SetPrefix(ipv6PrefixLen)
+	dev1 := atePort1.AddToOTG(topo, ate.Port(t, "port1"), &dutPort1)
+	dev1.Ethernets().Items()[0].Vlans().Add().SetName(atePort1.Name + ".Vlan").SetId(vlanID)
+	atePort2.AddToOTG(topo, ate.Port(t, "port2"), &dutPort2)
 	return topo
 }
 

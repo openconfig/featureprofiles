@@ -622,21 +622,3 @@ func PolicyForwardingRuleCountersConfigured(t *testing.T, dut *ondatra.DUTDevice
 		return true
 	}
 }
-
-// LogInterfaceDebug logs the state of an interface of the DUT, to debug an
-// interface which does not come up.
-func LogInterfaceDebug(t *testing.T, dut *ondatra.DUTDevice, intf string) {
-	t.Helper()
-	switch dut.Vendor() {
-	case ondatra.ARISTA:
-		for _, cmd := range []string{
-			fmt.Sprintf("show interfaces %s status", intf),
-			fmt.Sprintf("show running-config interfaces %s", intf),
-			"show hardware tcam profile",
-		} {
-			t.Logf("%s: %q output:\n%s", dut.Name(), cmd, helpers.RunCliCommand(t, dut, cmd))
-		}
-	default:
-		t.Logf("%s: no debug commands known for vendor %s", dut.Name(), dut.Vendor())
-	}
-}

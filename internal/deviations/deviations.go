@@ -2623,6 +2623,7 @@ func PolicyForwardingPolicerOCUnsupported(dut *ondatra.DUTDevice) bool {
 // translator which provides the policer counters of policy-forwarding
 // policy-counters. It returns an empty string if the device reports the
 // counters natively.
+// https://github.com/openconfig/public/pull/1612
 func PolicyForwardingPolicerCountersFt(dut *ondatra.DUTDevice) string {
 	return lookupDUTDeviations(dut).GetPolicyForwardingPolicerCountersFt()
 }
