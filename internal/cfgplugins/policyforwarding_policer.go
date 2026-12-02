@@ -41,14 +41,15 @@ const (
 	// aristaTCAMProfilePolicyForwardingPolicer.
 	aristaPolicerTCAMProfileName = "tcam-policy-forwarding-policer"
 
-	// aristaTCAMProfilePolicyForwardingPolicer enables the counters of the
-	// traffic-policy rules, including the separate counters of the packets which
-	// a policer forwards and drops (two-color), and configures a TCAM profile
-	// whose traffic-policy features support the policer action (set-policer) and
-	// rules which match on a next-hop-group (dst-port).
+	// aristaTCAMProfilePolicyForwardingPolicer disables single-color ingress
+	// traffic-policy counters (which conflict with two-color counters on EOS),
+	// enables two-color ingress traffic-policy counters for conforming/exceeding
+	// packets, and configures a TCAM profile whose traffic-policy features
+	// support the policer action (set-policer) and rules which match on a
+	// next-hop-group (dst-port).
 	aristaTCAMProfilePolicyForwardingPolicer = `
+no hardware counter feature traffic-policy in
 hardware counter feature traffic-policy two-color in
-hardware counter feature traffic-policy in
 hardware tcam
    profile ` + aristaPolicerTCAMProfileName + `
       system-rule overriding-action redirect
@@ -570,11 +571,12 @@ func PolicyForwardingPolicerHardwareInit(t *testing.T, dut *ondatra.DUTDevice) (
 // aristaPolicerHardwareRestoreCLI returns the EOS configurations which undo
 // pushed, the hardware configuration of FeaturePolicyForwardingPolicer, on a
 // DUT whose hardware configuration was before. The first configuration removes
-// the hardware counter features which pushed adds and restores the TCAM system
-// profile. The second configuration removes the profile
-// aristaPolicerTCAMProfileName, which EOS rejects while the profile is active.
-// It returns nil if the profile is already the system profile and the hardware
-// counter features are already configured.
+// the hardware counter features which pushed adds, restores any hardware
+// counter features which pushed removes if they were originally configured,
+// and restores the TCAM system profile. The second configuration removes the
+// profile aristaPolicerTCAMProfileName, which EOS rejects while the profile is
+// active. It returns nil if the profile is already the system profile and the
+// hardware counter features already match before.
 func aristaPolicerHardwareRestoreCLI(before, pushed string) []string {
 	var b strings.Builder
 	configured := make(map[string]bool)
@@ -582,8 +584,11 @@ func aristaPolicerHardwareRestoreCLI(before, pushed string) []string {
 		configured[strings.TrimSpace(line)] = true
 	}
 	for _, line := range strings.Split(pushed, "\n") {
-		if line = strings.TrimSpace(line); strings.HasPrefix(line, "hardware counter feature ") && !configured[line] {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "hardware counter feature ") && !configured[line] {
 			fmt.Fprintf(&b, "no %s\n", line)
+		} else if orig, ok := strings.CutPrefix(line, "no "); ok && strings.HasPrefix(orig, "hardware counter feature ") && configured[orig] {
+			fmt.Fprintf(&b, "%s\n", orig)
 		}
 	}
 
