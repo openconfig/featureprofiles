@@ -2608,3 +2608,9 @@ func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
 func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
 }
+
+// SflowIPv4CollectorUnsupported returns true if the device does not support
+// IPv4 sFlow collector or source addresses.
+func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
+}
