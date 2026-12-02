@@ -258,6 +258,7 @@ func Ipv6DiscardedPktsUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // LinkQualWaitAfterDeleteRequired returns whether the device requires additional time to complete post delete link qualification cleanup.
+// Juniper: https://issuetracker.google.com/587248907
 func LinkQualWaitAfterDeleteRequired(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetLinkQualWaitAfterDeleteRequired()
 }
@@ -2583,6 +2584,29 @@ func MountPointStorageComponentUnsupported(dut *ondatra.DUTDevice) bool {
 // https://issuetracker.google.com/581463773
 func BgpGrHelperHoldTimerExpiryRequiresStalePolicy(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpGrHelperHoldTimerExpiryRequiresStalePolicy()
+}
+
+// DecapNHWithoutNextHopNIUnsupported returns true if Decap NH without NextHopNetworkInstance is not supported
+// Nokia: https://partnerissuetracker.corp.google.com/issues/529388485
+func DecapNHWithoutNextHopNIUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetDecapNhWithoutNexthopNiUnsupported()
+}
+
+// ControllerCardPrimaryPowerDisableUnsupported returns true if the device
+// rejects setting controller-card power-admin-state to POWER_DISABLED on the
+// PRIMARY controller card and only accepts it on the SECONDARY. Rule 1 of
+// https://github.com/openconfig/public/blob/master/doc/controller-card_poweroff.md
+// instead requires the configuration to be accepted on the PRIMARY and the
+// power-off to be deferred until the card is SECONDARY or reboots.
+// Arista: https://issuetracker.google.com/issues/582304398
+// Cisco: https://issuetracker.google.com/issues/372605838
+func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetControllerCardPrimaryPowerDisableUnsupported()
+}
+
+// PLQGeneratorCapabilitiesMaxBPS returns supported max_bps for devices that do not support packet link qualification(PLQ) Generator max_bps at the port line rate (https://issuetracker.google.com/issues/508691244).
+func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
+	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
 }
 
 // GNMIExpandWildcardPathsInGetResponsesRequired returns true if the device requires
