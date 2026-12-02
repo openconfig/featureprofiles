@@ -197,12 +197,21 @@ func (tc *testCase) setupAggregateAtomically(t *testing.T) {
 }
 
 func (tc *testCase) clearAggregate(t *testing.T) {
-	// Clear the aggregate minlink.
-	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().MinLinks().Config())
+	t.Helper()
 
-	// Clear the members of the aggregate.
+	// Clear the members of the aggregate before deleting lag-type or lacp config.
 	for _, port := range tc.dutPorts[1:] {
 		gnmi.Delete(t, tc.dut, gnmi.OC().Interface(port.Name()).Ethernet().AggregateId().Config())
+	}
+
+	// Clear the aggregate minlink.
+	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().MinLinks().Config())
+	// Clear the aggregate lag type.
+	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().LagType().Config())
+
+	// Clear the aggregate LACP configuration.
+	if tc.lagType == lagTypeLACP {
+		gnmi.Delete(t, tc.dut, gnmi.OC().Lacp().Interface(tc.aggID).Config())
 	}
 }
 
@@ -653,6 +662,12 @@ func TestNegotiation(t *testing.T) {
 			aggID:    aggID,
 		}
 		t.Run(fmt.Sprintf("LagType=%s", lagType), func(t *testing.T) {
+			var aggregateCleared bool
+			defer func() {
+				if !aggregateCleared {
+					tc.clearAggregate(t)
+				}
+			}()
 			tc.configureDUT(t)
 			t.Run("VerifyDUT", tc.verifyDUT)
 
@@ -662,7 +677,8 @@ func TestNegotiation(t *testing.T) {
 			t.Run("VerifyLACPTelemetry", tc.verifyLACPTelemetry)
 
 			t.Run("MinLinks", tc.verifyMinLinks)
-
+			tc.clearAggregate(t)
+			aggregateCleared = true
 		})
 	}
 }
