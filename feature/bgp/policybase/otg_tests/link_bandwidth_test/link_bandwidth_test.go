@@ -137,6 +137,12 @@ var (
 		"linkbw_any": "^lbw:.*:.*$",
 	}
 
+	extCommunitySetNokia = map[string]string{
+		"linkbw_1M":  "link-bandwidth:23456:1M",
+		"linkbw_2G":  "link-bandwidth:23456:2G",
+		"linkbw_any": "^ext:.*:.*$",
+	}
+
 	communitySet = map[string]string{
 		"regex_match_comm100": "^100:.*$",
 	}
@@ -856,6 +862,8 @@ func configureExtCommunityRoutingPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 		extCommunitySet = extCommunitySetJuniper
 	case ondatra.ARISTA:
 		extCommunitySet = extCommunitySetArista
+	case ondatra.NOKIA:
+		extCommunitySet = extCommunitySetNokia
 	}
 
 	if deviations.BgpExtendedCommunitySetUnsupported(dut) {
@@ -1248,12 +1256,12 @@ func (td *testData) advertiseRoutesWithEBGP(t *testing.T) {
 	// Configure routes with Link bandwidth community.
 	netv43 := bgp4Peer1.V4Routes().Add().SetName("v4-bgpNet-dev3")
 	netv43.Addresses().Add().SetAddress(advertisedIPv43.address).SetPrefix(advertisedIPv43.prefix)
-	extcommv4 := netv43.ExtendedCommunities().Add().Transitive2OctetAsType().LinkBandwidthSubtype()
+	extcommv4 := netv43.ExtendedCommunities().Add().NonTransitive2OctetAsType().LinkBandwidthSubtype()
 	extcommv4.SetGlobal2ByteAs(23456)
 	extcommv4.SetBandwidth(1000)
 	netv63 := bgp6Peer1.V6Routes().Add().SetName("v6-bgpNet-dev3")
 	netv63.Addresses().Add().SetAddress(advertisedIPv63.address).SetPrefix(advertisedIPv63.prefix)
-	extcommv6 := netv63.ExtendedCommunities().Add().Transitive2OctetAsType().LinkBandwidthSubtype()
+	extcommv6 := netv63.ExtendedCommunities().Add().NonTransitive2OctetAsType().LinkBandwidthSubtype()
 	extcommv6.SetGlobal2ByteAs(23456)
 	extcommv6.SetBandwidth(1000)
 
