@@ -149,6 +149,77 @@ Ensure that when --all LAG member-- become set with forwarding-viable == FALSE
 -   Ensure that traffic from ATE port1 to pfx4 are transmitted out through NH pointing to LAG3
 
 
+## Canonical OC
+
+```json
+{
+  "interfaces": {
+    "interface": [
+      {
+        "name": "Port-Channel2",
+        "config": {
+          "name": "Port-Channel2",
+          "type": "iana-if-type:ieee8023adLag",
+          "enabled": true
+        },
+        "aggregation": {
+          "config": {
+            "lag-type": "LACP"
+          }
+        }
+      },
+      {
+        "name": "Port-2",
+        "config": {
+          "name": "Port-2",
+          "type": "iana-if-type:ethernetCsmacd",
+          "enabled": true,
+          "forwarding-viable": true
+        },
+        "ethernet": {
+          "config": {
+            "aggregate-id": "Port-Channel2"
+          }
+        }
+      },
+      {
+        "name": "Port-3",
+        "config": {
+          "name": "Port-3",
+          "type": "iana-if-type:ethernetCsmacd",
+          "enabled": true,
+          "forwarding-viable": false
+        },
+        "ethernet": {
+          "config": {
+            "aggregate-id": "Port-Channel2"
+          }
+        }
+      }
+    ]
+  },
+  "lacp": {
+    "config": {
+      "system-priority": 1
+    },
+    "interfaces": {
+      "interface": [
+        {
+          "name": "Port-Channel2",
+          "config": {
+            "name": "Port-Channel2",
+            "lacp-mode": "ACTIVE",
+            "interval": "FAST",
+            "system-id-mac": "00:00:00:00:00:02",
+            "system-priority": 1
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
 ## OpenConfig Path and RPC Coverage
 
 The below yaml defines the OC paths and RPC intended to be covered by this test.
