@@ -97,7 +97,9 @@ func TestManagementHA1(t *testing.T) {
 		true,
 	)
 	if deviations.BgpAfiSafiInDefaultNiBeforeOtherNi(dut) {
-		g := bs.DUTConf.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut)).GetOrCreateProtocol(cfgplugins.PTBGP, "BGP").GetOrCreateBgp().GetOrCreateGlobal()
+		defaultNI := bs.DUTConf.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut))
+		defaultNI.Type = oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_DEFAULT_INSTANCE
+		g := defaultNI.GetOrCreateProtocol(cfgplugins.PTBGP, "BGP").GetOrCreateBgp().GetOrCreateGlobal()
 		g.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_L3VPN_IPV6_UNICAST).Enabled = ygot.Bool(true)
 	}
 	bgp := bs.DUTConf.GetOrCreateNetworkInstance(mgmtVRFName).GetOrCreateProtocol(cfgplugins.PTBGP, "BGP").GetOrCreateBgp()
@@ -115,7 +117,9 @@ func TestManagementHA1(t *testing.T) {
 	configureEmulatedNetworks(bs)
 
 	if deviations.ExplicitEnableBGPOnDefaultVRF(dut) {
-		bs.DUTConf.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut)).GetOrCreateProtocol(cfgplugins.PTBGP, "BGP").GetOrCreateBgp().GetOrCreateGlobal().SetAs(cfgplugins.DutAS)
+		defaultNI := bs.DUTConf.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut))
+		defaultNI.Type = oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_DEFAULT_INSTANCE
+		defaultNI.GetOrCreateProtocol(cfgplugins.PTBGP, "BGP").GetOrCreateBgp().GetOrCreateGlobal().SetAs(cfgplugins.DutAS)
 	}
 	if dut.Vendor() != ondatra.NOKIA && dut.Vendor() != ondatra.JUNIPER {
 		bs.DUTConf.GetOrCreateNetworkInstance(mgmtVRFName).SetRouteDistinguisher(fmt.Sprintf("%d:%d", cfgplugins.DutAS, 100))
