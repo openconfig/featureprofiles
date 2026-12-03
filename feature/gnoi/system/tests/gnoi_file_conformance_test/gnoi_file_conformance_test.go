@@ -281,6 +281,17 @@ func allTestFilePaths(scratchDir string) []string {
 	return paths
 }
 
+// negativeCaseFilePaths returns the 2 test file paths that a conformant DUT
+// never commits (gNOI-5.4.2 and gNOI-5.4.3). They are not removed by the final
+// gNOI-5.4.5 File.Remove step, so the deferred cleanup always removes them in
+// case a non-conformant DUT left them on disk.
+func negativeCaseFilePaths(scratchDir string) []string {
+	return []string{
+		dutFilePath(scratchDir, fileNameIncompleteNoHash),
+		dutFilePath(scratchDir, fileNameHashMismatch),
+	}
+}
+
 // resolveTestLoopback returns a non-management loopback interface name and
 // subinterface index on the DUT, and whether a test loopback should be
 // configured. When cli_takes_precedence_over_oc is enabled (e.g. Juniper, where
@@ -455,11 +466,15 @@ func setupEnvironment(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice,
 	// Register deferred Cleanup BEFORE pushing any gNMI config so cleanup runs
 	// even if setup fails mid-way.
 	t.Cleanup(func() {
-		if !*filesRemoved {
-			t.Log("Cleanup - Step 1: Removing all 15 gNOI conformance test files via gnoi.file.File.Remove")
-			for _, p := range cleanupPaths {
-				_ = removeFile(ctx, fc, p)
-			}
+		// The 13 committed files are skipped only if gNOI-5.4.5 already removed
+		// them; the 2 negative-case paths are always removed.
+		removePaths := cleanupPaths
+		if *filesRemoved {
+			removePaths = negativeCaseFilePaths(scratchDir)
+		}
+		t.Logf("Cleanup - Step 1: Removing %d gNOI conformance test files via gnoi.file.File.Remove", len(removePaths))
+		for _, p := range removePaths {
+			_ = removeFile(ctx, fc, p)
 		}
 
 		t.Log("Cleanup - Step 2: Reverting DUT loopback interface and hostname configuration to pre-test baseline")
@@ -812,21 +827,43 @@ func verifyDirectoryStat(ctx context.Context, t *testing.T, fc fpb.FileClient, s
 	}
 }
 
+// unpaddedHex re-renders a lowercase hex digest with each byte formatted as %x
+// instead of %02x, which is how a DUT that drops the leading zero of bytes
+// < 0x10 renders the digest. It returns "" if hexStr is not valid hex.
+func unpaddedHex(hexStr string) string {
+	raw, err := hex.DecodeString(hexStr)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, c := range raw {
+		fmt.Fprintf(&b, "%x", c)
+	}
+	return b.String()
+}
+
 // verifyErrorDigestHex asserts that every hex digest in a File.Put
 // hash-mismatch error message uses the fixed-length, zero-padded unsigned %02x
 // encoding (64 chars for SHA256, 32 chars for MD5), and that any digest other
 // than the all-zero digest sent by the client equals the expected digest of the
 // transmitted payload. Only standalone hex tokens (16+ chars) that are likely
-// to be a digest are checked: tokens with the expected digest length, and
-// tokens that are a suffix of the expected or all-zero digest (omitted leading
-// zeros). Unrelated hex tokens such as connection or trace IDs are ignored.
-// Signed-char sign-extension is checked separately by signExtensionHexPattern.
+// to be a digest are checked: tokens with the expected digest length, tokens
+// that are a suffix of the expected or all-zero digest (omitted leading zeros),
+// and the expected digest rendered without per-byte zero padding (dropped
+// leading zero on bytes < 0x10). Unrelated hex tokens such as connection or
+// trace IDs are ignored. Signed-char sign-extension is checked separately by
+// signExtensionHexPattern.
 func verifyErrorDigestHex(t *testing.T, errMsg, wantHex string) {
 	t.Helper()
 	zeroHex := strings.Repeat("0", len(wantHex))
+	unpaddedWant := unpaddedHex(wantHex)
 	for _, m := range errorDigestHexPattern.FindAllStringSubmatch(errMsg, -1) {
 		gotHex := strings.ToLower(m[1])
-		if len(gotHex) != len(wantHex) && !strings.HasSuffix(wantHex, gotHex) && !strings.HasSuffix(zeroHex, gotHex) {
+		isDigest := len(gotHex) == len(wantHex) ||
+			strings.HasSuffix(wantHex, gotHex) ||
+			strings.HasSuffix(zeroHex, gotHex) ||
+			(unpaddedWant != "" && strings.HasSuffix(unpaddedWant, gotHex))
+		if !isDigest {
 			continue
 		}
 		switch {
@@ -836,6 +873,18 @@ func verifyErrorDigestHex(t *testing.T, errMsg, wantHex string) {
 			t.Errorf("gNOI-5.4.3 Defect: error message %q contains digest %q, want the all-zero client digest or the payload digest %q", errMsg, m[1], wantHex)
 		}
 	}
+}
+
+// isStatServerFailure reports whether a gnoi.file.File.Stat error is a server
+// or session failure (UNAVAILABLE, UNIMPLEMENTED, PERMISSION_DENIED, or
+// UNAUTHENTICATED), which is never accepted as a valid file-absent result or
+// as a valid rejection of an invalid path.
+func isStatServerFailure(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
+		return true
+	}
+	return false
 }
 
 // verifyFileStatNotFound asserts that gnoi.file.File.Stat returns a non-OK
@@ -852,9 +901,9 @@ func verifyFileStatNotFound(ctx context.Context, t *testing.T, fc fpb.FileClient
 		t.Errorf("gnoi.file.File.Stat(%q) did not complete within %v: %v, want gRPC NOT_FOUND error", path, rpcTimeout, err)
 		return
 	}
-	switch code := status.Code(err); code {
-	case codes.NotFound:
-	case codes.Unavailable, codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
+	switch code := status.Code(err); {
+	case code == codes.NotFound:
+	case isStatServerFailure(err):
 		t.Errorf("gnoi.file.File.Stat(%q) returned %v (%v): server or session failure, not a valid file-absent result", path, code, err)
 	default:
 		t.Logf("gnoi.file.File.Stat(%q) returned non-OK code %v (%v)", path, code, err)
@@ -903,8 +952,14 @@ func verifyFileGet(ctx context.Context, t *testing.T, fc fpb.FileClient, spec fi
 	gotBytes := trailingHash.GetHash()
 	gotHex := hex.EncodeToString(gotBytes)
 
-	// Verify the returned HashType matches the expected digest for its reported
-	// HashMethod (or the spec's HashMethod).
+	// The trailing digest must use SHA256 or MD5; it is then compared with the
+	// expected digest of the payload for the returned HashMethod.
+	switch method := trailingHash.GetMethod(); method {
+	case tpb.HashType_SHA256, tpb.HashType_MD5:
+	default:
+		t.Errorf("gnoi.file.File.Get(%q) trailing GetResponse{hash} method = %v (hash %q), want SHA256 or MD5", spec.path, method, gotHex)
+		return
+	}
 	wantMethodDigest, wantMethodHex := computeDigest(t, spec.payload, trailingHash.GetMethod())
 	wantHexLen := len(wantMethodDigest) * 2
 	if len(gotHex) != wantHexLen {
@@ -1255,6 +1310,8 @@ func TestGNOIFileConformance(t *testing.T) {
 				t.Errorf("gnoi.file.File.Stat(%q) returned StatusCode.OK (%+v), want non-OK gRPC error (INVALID_ARGUMENT or NOT_FOUND)", badStatPath, statResp)
 			} else if isRPCTimeout(statErr) {
 				t.Errorf("gnoi.file.File.Stat(%q) did not complete within %v: %v, want non-OK gRPC error (INVALID_ARGUMENT or NOT_FOUND)", badStatPath, rpcTimeout, statErr)
+			} else if isStatServerFailure(statErr) {
+				t.Errorf("gnoi.file.File.Stat(%q) returned %v (%v): server or session failure, want INVALID_ARGUMENT or NOT_FOUND", badStatPath, status.Code(statErr), statErr)
 			} else {
 				t.Logf("gnoi.file.File.Stat(%q) properly rejected with code=%v: %v", badStatPath, status.Code(statErr), statErr)
 			}
@@ -1283,9 +1340,12 @@ func TestGNOIFileConformance(t *testing.T) {
 			t.Errorf("gnoi.file.File.Stat(%q) failed after File.Remove on the directory path: %v, want scratch directory to remain intact", scratchDir, err)
 		}
 
+		// local_path names a committed baseline file (still present until Step 4)
+		// so the rejection is attributable to the missing remote_download rather
+		// than to a missing local file.
 		transferReqs := []*fpb.TransferToRemoteRequest{
 			{},
-			{LocalPath: nonExistentPath},
+			{LocalPath: baselineSpecs[0].path},
 		}
 		for _, trReq := range transferReqs {
 			if trErr := transferToRemote(ctx, fc, trReq); trErr == nil || status.Code(trErr) == codes.OK {
