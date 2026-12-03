@@ -2608,3 +2608,11 @@ func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
 func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
 }
+
+// GNMIExpandWildcardPathsInGetResponsesRequired returns true if the device requires
+// expand-wildcard-paths-in-get-responses on the gRPC server via the native model
+// so gNMI Get responses expand wildcard paths.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/579492243
+func GNMIExpandWildcardPathsInGetResponsesRequired(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGnmiExpandWildcardPathsInGetResponsesRequired()
+}
