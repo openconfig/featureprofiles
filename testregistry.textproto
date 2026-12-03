@@ -614,6 +614,11 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/traceroute_packetin_with_vrf_selection_test/packetin_test.go"
 }
 test: {
+  id: "P4RT-5.4"
+  description: "Traceroute: PacketIn Egress Port Validation over ECMP and LAG"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/traceroute_packetin_ecmp_lag_test/README.md"
+}
+test: {
   id: "P4RT-6.1"
   description: "Required Packet I/O rate: Performance"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/performance_test/README.md"
