@@ -1289,8 +1289,8 @@ test: {
 test: {
   id: "RT-5.13"
   description: "Flow control test"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/otg_tests/flow_control/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/otg_tests/flow_control/flow_control_test.go"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/tests/flow_control/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/tests/flow_control/flow_control_test.go"
 }
 test: {
   id: "RT-5.14"
@@ -1577,6 +1577,11 @@ test: {
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/strict_fib_precedence_blackhole_test/README.md"
 }
 test: {
+  id: "TE-1.23"
+  description: "gRIBI Tunnel Programming over Active BGP"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gribi_tunnel_over_active_bgp_test/README.md"
+}
+test: {
   id: "TE-1.3"
   description: "P4RT ACL Interaction with gRIBI Forwarding"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/p4rt_acl_gribi_interaction_test/README.md"
@@ -1762,6 +1767,11 @@ test: {
   id: "TE-3.10"
   description: "gRIBI WCMP Group Resizing and Weight Changes"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/dynamic_wcmp_group_resizing_test/README.md"
+}
+test: {
+  id: "TE-3.11"
+  description: "gRIBI Next-Hop Weight Adjustment and Soft Drain"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gribi_nh_soft_drain_test/README.md"
 }
 test: {
   id: "TE-3.2"
