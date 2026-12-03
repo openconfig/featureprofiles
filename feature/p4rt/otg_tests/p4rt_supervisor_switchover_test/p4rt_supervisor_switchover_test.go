@@ -71,7 +71,7 @@ var (
 	switchoverTimeout      = flag.Duration("switchover_timeout", 30*time.Minute, "Maximum time to re-establish gNMI and observe the new controller card roles after a switchover, and to wait for switchover-ready.")
 	gribiScale             = flag.Int("gribi_scale", 10000, "Number of IPv4 scale routes programmed in the default network instance.")
 	getDeadline            = flag.Duration("get_deadline", 10*time.Second, "gRPC deadline applied to each gRIBI Get RPC.")
-	gribiReconnectTimeout  = flag.Duration("gribi_reconnect_timeout", 10*time.Minute, "Maximum time to establish a gRIBI session with the new primary controller card.")
+	gribiReconnectTimeout  = flag.Duration("gribi_reconnect_timeout", 10*time.Minute, "Maximum time to establish a gRIBI session with the new primary controller card, and for all entries returned by gRIBI Get to report fib_status PROGRAMMED.")
 	p4rtReconnectTimeout   = flag.Duration("p4rt_reconnect_timeout", 10*time.Minute, "Maximum time to re-establish the P4RT StreamChannel after a switchover.")
 	gnmiReconnectTimeout   = flag.Duration("gnmi_reconnect_timeout", 10*time.Minute, "Maximum time to complete a gNMI Set on the new primary controller card after a switchover.")
 	packetinTimeout        = flag.Duration("packetin_timeout", 60*time.Second, "Maximum time to receive all expected PacketIn messages.")
@@ -130,7 +130,8 @@ const (
 	p4rtCleanupSecondaryEID = uint64(35)
 	p4rtCookie              = uint64(159)
 
-	// PacketIn metadata IDs in the WBB P4Info.
+	// PacketIn metadata IDs in the WBB P4Info: ingress_port and
+	// target_egress_port.
 	metadataIngressPort = uint32(1)
 	metadataEgressPort  = uint32(2)
 
@@ -1732,7 +1733,7 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 
 	// LLDP and GDP from each ATE port under test, traceroute from ATE port-1 and
 	// (when the LAG members are under test) from the ATE LAG members. Each flow
-	// maps to its PacketIn key (kind/ingress_singleton_port, or kind/lag for
+	// maps to its PacketIn key (kind/ingress_port, or kind/lag for
 	// traceroute from the ATE LAG) and to the DUT port it is sent to.
 	type flowInfo struct {
 		key, dutPort string
@@ -1801,20 +1802,20 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 			gotCount[string(pi.kind)+"/"+pi.ingress]++
 		}
 		if (pi.kind == kindTR4 || pi.kind == kindTR6) && pi.egress != fmt.Sprint(port4ID) {
-			t.Errorf("Traceroute PacketIn egress_singleton_port = %q, want %q", pi.egress, fmt.Sprint(port4ID))
+			t.Errorf("Traceroute PacketIn target_egress_port = %q, want %q", pi.egress, fmt.Sprint(port4ID))
 		}
 		if pi.ingress == "" {
-			t.Errorf("PacketIn %v has no ingress_singleton_port metadata", pi.kind)
+			t.Errorf("PacketIn %v has no ingress_port metadata", pi.kind)
 		}
 	}
 	for k, n := range want {
 		if gotCount[k] != n {
-			t.Errorf("PacketIn count for %s (kind/ingress_singleton_port): got %d, want %d", k, gotCount[k], n)
+			t.Errorf("PacketIn count for %s (kind/ingress_port): got %d, want %d", k, gotCount[k], n)
 		}
 	}
 	for k, n := range gotCount {
 		if _, ok := want[k]; !ok {
-			t.Errorf("Unexpected PacketIn %s (kind/ingress_singleton_port): %d message(s)", k, n)
+			t.Errorf("Unexpected PacketIn %s (kind/ingress_port): %d message(s)", k, n)
 		}
 	}
 	for k, n := range lagTR {
@@ -2006,15 +2007,17 @@ func findRoles(t testing.TB, dut *ondatra.DUTDevice, controllers []string) (prim
 	return primary, secondary
 }
 
-// awaitSwitchoverReady waits up to switchover_timeout for a controller card to
-// report switchover-ready = true, tolerating gNMI reconnections.
-func awaitSwitchoverReady(t *testing.T, s *testState, controller string) {
+// awaitSwitchoverReady waits up to switchover_timeout for the primary
+// controller card to report switchover-ready = true, which indicates that the
+// standby controller card is ready to take over (as in
+// components.AwaitSwitchoverReady), tolerating gNMI reconnections.
+func awaitSwitchoverReady(t *testing.T, s *testState, primary string) {
 	t.Helper()
 	timeout := *switchoverTimeout + s.extraWait
 	start := time.Now()
-	retryUntil(t, timeout, "switchover-ready on "+controller, func(tb testing.TB) {
+	retryUntil(t, timeout, "switchover-ready on "+primary, func(tb testing.TB) {
 		remaining := min(max(timeout-time.Since(start), 30*time.Second), awaitAttemptTimeout)
-		gnmi.Await(tb, s.dut, gnmi.OC().Component(controller).SwitchoverReady().State(), remaining, true)
+		gnmi.Await(tb, s.dut, gnmi.OC().Component(primary).SwitchoverReady().State(), remaining, true)
 	})
 }
 
@@ -2227,15 +2230,16 @@ func registerCleanup(t *testing.T, s *testState) {
 		t.Logf("Cleanup: %s is primary; switching back to the original primary controller card %s", primary, s.supA)
 		issueSwitchControlProcessor(t, s, s.supA)
 		awaitControllerRoles(t, s, s.supA, s.supB)
-		awaitSwitchoverReady(t, s, s.supB)
+		awaitSwitchoverReady(t, s, s.supA)
 	})
 
-	// 4. Wait for the standby controller card to report switchover-ready.
+	// 4. Wait for the primary controller card to report switchover-ready (the
+	// standby controller card is ready to take over).
 	t.Cleanup(func() {
-		t.Log("Cleanup: waiting for the standby controller card to be switchover-ready")
+		t.Log("Cleanup: waiting for the primary controller card to report switchover-ready")
 		controllers := cmp.FindComponentsByType(t, dut, controllerCardType)
-		_, standby := findRoles(t, dut, controllers)
-		awaitSwitchoverReady(t, s, standby)
+		primary, _ := findRoles(t, dut, controllers)
+		awaitSwitchoverReady(t, s, primary)
 	})
 
 	// 3. Restore the DUT configuration.
@@ -2478,8 +2482,8 @@ func TestP4RTSupervisorSwitchover(t *testing.T) {
 
 	if !t.Run("P4RT-1.4.1 Switchover 1 (SUP-A to SUP-B) with all ports and lag1 up", func(t *testing.T) {
 		// Step 1 - Trigger the switchover under continuous traffic.
-		t.Log("P4RT-1.4.1 Step 1: waiting for SUP-B switchover-ready and starting continuous traffic")
-		awaitSwitchoverReady(t, s, s.supB)
+		t.Log("P4RT-1.4.1 Step 1: waiting for SUP-A (primary) to report switchover-ready and starting continuous traffic")
+		awaitSwitchoverReady(t, s, s.supA)
 		startDataPlane(t, s)
 		t.Cleanup(func() { stopDataPlane(t, s) })
 		triggerSwitchover(t, s, s.supB, s.supA)
@@ -2523,7 +2527,7 @@ func TestP4RTSupervisorSwitchover(t *testing.T) {
 		gnmi.Await(t, dut, gnmi.OC().Interface(port3).OperStatus().State(), 5*time.Minute, oc.Interface_OperStatus_DOWN)
 		gnmi.Await(t, dut, gnmi.OC().Interface(s.aggID).OperStatus().State(), 5*time.Minute, oc.Interface_OperStatus_UP)
 		awaitLAGMember(t, s, dut.Port(t, "port2").Name(), 5*time.Minute)
-		awaitSwitchoverReady(t, s, s.supA)
+		awaitSwitchoverReady(t, s, s.supB)
 		startDataPlane(t, s)
 		t.Cleanup(func() { stopDataPlane(t, s) })
 		triggerSwitchover(t, s, s.supA, s.supB)
