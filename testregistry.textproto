@@ -1577,6 +1577,11 @@ test: {
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gribi_tunnel_over_active_bgp_test/README.md"
 }
 test: {
+  id: "TE-1.24"
+  description: "gNOI Operations During gRIBI and P4RT Programming"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gnoi_concurrency_during_gribi_p4rt_test/README.md"
+}
+test: {
   id: "TE-1.25"
   description: "gNSI Operations During gRIBI/P4RT Programming and gNMI Streaming"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gnsi_concurrency_during_gribi_p4rt_gnmi_test/README.md"
