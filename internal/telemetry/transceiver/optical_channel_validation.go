@@ -377,7 +377,6 @@ func isOpticalChannelStreamReady(val *oc.Component, operStatus oc.E_Interface_Op
 			val.GetOpticalChannel().GetOutputPower().GetMax() <= inactivePower &&
 			val.GetOpticalChannel().GetOutputPower().GetMin() <= inactivePower &&
 			val.GetOpticalChannel().GetOutputPower().GetAvg() <= inactivePower &&
-			val.GetOpticalChannel().GetOutputPower().GetInstant() <= inactivePower &&
-			val.GetOpticalChannel().GetOutputPower().GetInstant() <= inactiveOutputPower
+			val.GetOpticalChannel().GetOutputPower().GetInstant() <= (inactiveOutputPower+powerReadingError)
 	}
 }

@@ -2,6 +2,7 @@
 package transceiver
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -372,6 +373,32 @@ func setupTunableParams(t *testing.T, tp *TunableParams) (*ondatra.DUTDevice, *c
 	}
 	batch := &gnmi.SetBatch{}
 	cfgplugins.NewInterfaceConfigAll(t, dut, batch, params)
+
+	// Restore the original configuration, captured before the first subtest
+	// changed anything, when this (sub)test finishes.
+	base := tunableParamsBaseline(t, dut, params)
+	snap, ochSnap := base.interfaces, base.opticalChannels
+	t.Cleanup(func() {
+		restoreBatch := &gnmi.SetBatch{}
+		cfgplugins.RestoreInterfacesConfig(t, dut, restoreBatch, snap)
+		for _, p := range dut.Ports() {
+			gnmi.BatchDelete(restoreBatch, gnmi.OC().TerminalDevice().Channel(params.OTNIndexes[p.Name()]).Config())
+			gnmi.BatchDelete(restoreBatch, gnmi.OC().TerminalDevice().Channel(params.ETHIndexes[p.Name()]).Config())
+			ochName := params.OpticalChannelNames[p.Name()]
+			// Restore the original optical-channel config. Deleting it is rejected by
+			// Nokia (mandatory frequency/operational-mode), so when there was no prior
+			// config it is only deleted on other vendors.
+			if och, ok := ochSnap[ochName]; ok {
+				gnmi.BatchReplace(restoreBatch, gnmi.OC().Component(ochName).OpticalChannel().Config(), och)
+			} else if dut.Vendor() != ondatra.NOKIA {
+				gnmi.BatchDelete(restoreBatch, gnmi.OC().Component(ochName).OpticalChannel().Config())
+			} else {
+				t.Logf("Cleanup: %s had no optical-channel config before the test and Nokia cannot delete it; leaving the test config in place", ochName)
+			}
+		}
+		restoreBatch.Set(t, dut)
+	})
+
 	batch.Set(t, dut)
 
 	ochStreams := make(map[string]*samplestream.SampleStream[*oc.Component])
@@ -381,6 +408,52 @@ func setupTunableParams(t *testing.T, tp *TunableParams) (*ondatra.DUTDevice, *c
 		interfaceStreams[p.Name()] = samplestream.New(t, dut, gnmi.OC().Interface(p.Name()).State(), samplingInterval)
 	}
 	return dut, params, ochStreams, interfaceStreams
+}
+
+// tunableBaseline is the DUT configuration that setupTunableParams overwrites.
+type tunableBaseline struct {
+	interfaces      cfgplugins.InterfaceConfigSnapshot
+	opticalChannels map[string]*oc.Component_OpticalChannel
+}
+
+var (
+	tunableBaselineMu sync.Mutex
+	tunableBaselines  = map[string]*tunableBaseline{}
+)
+
+// tunableParamsBaseline returns the DUT config captured on the first call, so
+// later subtests restore the original rather than a previous subtest's config.
+// params must already be resolved by NewInterfaceConfigAll.
+func tunableParamsBaseline(t *testing.T, dut *ondatra.DUTDevice, params *cfgplugins.ConfigParameters) *tunableBaseline {
+	t.Helper()
+	tunableBaselineMu.Lock()
+	defer tunableBaselineMu.Unlock()
+	if b, ok := tunableBaselines[dut.ID()]; ok {
+		return b
+	}
+	var names []string
+	for _, p := range dut.Ports() {
+		names = append(names, p.Name())
+	}
+	b := &tunableBaseline{
+		interfaces:      cfgplugins.SnapshotInterfacesConfig(t, dut, names),
+		opticalChannels: snapshotOpticalChannelConfigs(t, dut, params),
+	}
+	tunableBaselines[dut.ID()] = b
+	return b
+}
+
+func snapshotOpticalChannelConfigs(t *testing.T, dut *ondatra.DUTDevice, params *cfgplugins.ConfigParameters) map[string]*oc.Component_OpticalChannel {
+	t.Helper()
+	snap := make(map[string]*oc.Component_OpticalChannel)
+	for _, p := range dut.Ports() {
+		ochName := params.OpticalChannelNames[p.Name()]
+		// Lookup, not Get: the optical channel may have no config yet, which is not an error.
+		if och, present := gnmi.Lookup(t, dut, gnmi.OC().Component(ochName).OpticalChannel().Config()).Val(); present {
+			snap[ochName] = och
+		}
+	}
+	return snap
 }
 
 func closeTunableParamsStreams(ochStreams map[string]*samplestream.SampleStream[*oc.Component], interfaceStreams map[string]*samplestream.SampleStream[*oc.Interface]) {
