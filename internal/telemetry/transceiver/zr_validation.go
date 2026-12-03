@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
+	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/samplestream"
 	"github.com/openconfig/ondatra"
@@ -385,15 +386,14 @@ func setupTunableParams(t *testing.T, tp *TunableParams) (*ondatra.DUTDevice, *c
 			gnmi.BatchDelete(restoreBatch, gnmi.OC().TerminalDevice().Channel(params.OTNIndexes[p.Name()]).Config())
 			gnmi.BatchDelete(restoreBatch, gnmi.OC().TerminalDevice().Channel(params.ETHIndexes[p.Name()]).Config())
 			ochName := params.OpticalChannelNames[p.Name()]
-			// Restore the original optical-channel config. Deleting it is rejected by
-			// Nokia (mandatory frequency/operational-mode), so when there was no prior
-			// config it is only deleted on other vendors.
+			// With explicit DCO config, the optical channel cannot be deleted while
+			// the transceiver exists, so keep the test config when there was no prior one.
 			if och, ok := ochSnap[ochName]; ok {
 				gnmi.BatchReplace(restoreBatch, gnmi.OC().Component(ochName).OpticalChannel().Config(), och)
-			} else if dut.Vendor() != ondatra.NOKIA {
+			} else if !deviations.ExplicitDcoConfig(dut) {
 				gnmi.BatchDelete(restoreBatch, gnmi.OC().Component(ochName).OpticalChannel().Config())
 			} else {
-				t.Logf("Cleanup: %s had no optical-channel config before the test and Nokia cannot delete it; leaving the test config in place", ochName)
+				t.Logf("Cleanup: %s had no optical-channel config before the test and the device requires DCO config while the transceiver exists; leaving the test config in place", ochName)
 			}
 		}
 		restoreBatch.Set(t, dut)
