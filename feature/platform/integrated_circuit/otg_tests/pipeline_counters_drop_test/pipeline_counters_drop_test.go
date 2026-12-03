@@ -1036,32 +1036,44 @@ func readControlPlaneDrops(t *testing.T, dut *ondatra.DUTDevice, ics []string) u
 // readControlPlanePunted returns the sum of
 // /components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/queued-aggregate
 // and .../dropped-aggregate over ics when non-empty (falling back to all
-// integrated circuits if ics is empty or none of them report the leaf): every
-// packet punted to the control plane is either enqueued to the CPU or dropped
-// by control plane policing.
+// integrated circuits only if ics is empty or none of them report either leaf,
+// keeping both leaves on the same integrated-circuit scope): every packet
+// punted to the control plane is either enqueued to the CPU or dropped by
+// control plane policing.
 func readControlPlanePunted(t *testing.T, dut *ondatra.DUTDevice, ics []string) uint64 {
 	t.Helper()
-	var queued uint64
-	reported := 0
+	var queued, dropped uint64
+	queuedReported, droppedReported := 0, 0
 	for _, ic := range ics {
-		if q, ok := gnmi.Lookup(t, dut, gnmi.OC().Component(ic).IntegratedCircuit().PipelineCounters().ControlPlaneTraffic().QueuedAggregate().State()).Val(); ok {
+		cp := gnmi.OC().Component(ic).IntegratedCircuit().PipelineCounters().ControlPlaneTraffic()
+		if q, ok := gnmi.Lookup(t, dut, cp.QueuedAggregate().State()).Val(); ok {
 			queued += q
-			reported++
+			queuedReported++
+		}
+		if d, ok := gnmi.Lookup(t, dut, cp.DroppedAggregate().State()).Val(); ok {
+			dropped += d
+			droppedReported++
 		}
 	}
-	if reported > 0 {
-		t.Logf("Control plane queued-aggregate: %d (summed over %d ingress integrated circuit(s): %v).", queued, reported, ics)
-		return queued + readControlPlaneDrops(t, dut, ics)
+	if queuedReported > 0 || droppedReported > 0 {
+		t.Logf("Control plane queued-aggregate: %d (%d ingress IC(s)), dropped-aggregate: %d (%d ingress IC(s)) over %v.", queued, queuedReported, dropped, droppedReported, ics)
+		return queued + dropped
 	}
 	cp := gnmi.OC().ComponentAny().IntegratedCircuit().PipelineCounters().ControlPlaneTraffic()
 	for _, v := range gnmi.LookupAll(t, dut, cp.QueuedAggregate().State()) {
 		if q, ok := v.Val(); ok {
 			queued += q
-			reported++
+			queuedReported++
 		}
 	}
-	t.Logf("Control plane queued-aggregate: %d (summed over %d integrated circuits).", queued, reported)
-	return queued + readControlPlaneDrops(t, dut, nil)
+	for _, v := range gnmi.LookupAll(t, dut, cp.DroppedAggregate().State()) {
+		if d, ok := v.Val(); ok {
+			dropped += d
+			droppedReported++
+		}
+	}
+	t.Logf("Control plane queued-aggregate: %d (%d IC(s)), dropped-aggregate: %d (%d IC(s)) over all integrated circuits.", queued, queuedReported, dropped, droppedReported)
+	return queued + dropped
 }
 
 // validateDropsOpt implements validateDrops. If cpFallback is true, P4 also
@@ -1890,19 +1902,15 @@ func testTTLExpiry(t *testing.T, env *testEnv) {
 		{name: "v6-ttl", ingress: 0, egress: 3, dsts: []string{controlDstV6}, ipv6: true, ttl: 1, dropped: true},
 	} {
 		t.Run(f.name, func(t *testing.T) {
-			var cpQuietStart uint64
-			var tQuietStart time.Time
-			if punted {
-				tQuietStart = time.Now()
-				cpQuietStart = readControlPlanePunted(t, env.dut, cpICs)
-			}
 			base := env.stream.AwaitQuietBaseline(t, quietRetries, roundTimeout)
-			aggBase := pipelinecounters.AggregatesFrom(base, env.ics)
 			var cpBase uint64
 			var tBase time.Time
 			var bgRate float64
 			if punted {
-				t.Log("Deviation pipeline_drop_ttl_expired_punted: record the control plane queued-aggregate + dropped-aggregate baseline and quiet background rate.")
+				t.Log("Deviation pipeline_drop_ttl_expired_punted: measure the control plane queued-aggregate + dropped-aggregate quiet background rate over one sample round.")
+				tQuietStart := time.Now()
+				cpQuietStart := readControlPlanePunted(t, env.dut, cpICs)
+				base = env.stream.AwaitRounds(t, 1, roundTimeout)
 				tBase = time.Now()
 				cpBase = readControlPlanePunted(t, env.dut, cpICs)
 				var quietDelta uint64
@@ -1914,6 +1922,7 @@ func testTTLExpiry(t *testing.T, env *testEnv) {
 				}
 				t.Logf("Control plane quiet window: %v, delta=%d, background rate=%.2f pps.", tBase.Sub(tQuietStart).Round(time.Millisecond), quietDelta, bgRate)
 			}
+			aggBase := pipelinecounters.AggregatesFrom(base, env.ics)
 			counts := runFlows(t, env, []flowSpec{f})
 			if counts[f.name][0] != pktCount {
 				t.Fatalf("P0: traffic generator error: flow %s transmitted %d, want %d", f.name, counts[f.name][0], pktCount)
@@ -1921,7 +1930,7 @@ func testTTLExpiry(t *testing.T, env *testEnv) {
 			var final pipelinecounters.Snapshot
 			if punted {
 				t.Logf("Deviation pipeline_drop_ttl_expired_punted: TTL expired packets are punted to the CPU; verify the control plane queued-aggregate + dropped-aggregate rose by at least %d above the background rate.", pktCount)
-				final = env.stream.AwaitRounds(t, 1, roundTimeout)
+				final = env.stream.AwaitRounds(t, 2, roundTimeout)
 				tEnd := time.Now()
 				cpEnd := readControlPlanePunted(t, env.dut, cpICs)
 				expectedBg := bgRate * tEnd.Sub(tBase).Seconds()

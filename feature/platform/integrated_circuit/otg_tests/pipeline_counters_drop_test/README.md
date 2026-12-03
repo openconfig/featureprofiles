@@ -172,10 +172,9 @@ the initial state of a keyed path and no later updates:
   at the latest) and kept open until the end of the test.
 * **Sample**: a sample (round) is complete when every known drop leaf has been
   updated once more or, for devices that resend only counters whose value
-  changed, when 1.5 sample intervals have passed and at least one new
-  notification with drop counters arrived (leaves that were not resent keep
-  their last value). A sample that does not complete within 60 seconds fails
-  the subtest.
+  changed, when 1.5 sample intervals have passed on an active stream (leaves
+  that were not resent keep their last value). A sample that does not complete
+  within 60 seconds fails the subtest.
 * **Quiet baseline**: before each traffic step, wait for two consecutive
   samples in which no leaf of any integrated circuit changes (increases,
   decreases, appears or disappears; vendor leaves, OC aggregates and lookup
@@ -258,9 +257,11 @@ leaf is matched by a case-insensitive name prefix below
 | gNMI-1.29.2 L3 null adjacency | `L3_NULL_ADJ` (for example `L3_NULL_ADJ(D*)`) | `l3_null_adj` |
 | gNMI-1.29.3 MPLS label miss | `MPLS_TE_MIDPOINT_LDP_LABELS_MISS` (for example `MPLS_TE_MIDPOINT_LDP_LABELS_MISS(D*)`) | `mpls_te_midpoint_ldp_labels_miss` |
 
-The subtests run when the functional translator deviation is set or when the
-drop subscription streams at least one leaf named in the table. On other
-platforms they are skipped and the reason is logged.
+On non-Cisco platforms the subtests are skipped before opening the drop
+subscription and the reason is logged. On Cisco platforms they run when the
+functional translator deviation is set or when the drop subscription streams at
+least one leaf named in the table; otherwise they are skipped and the reason is
+logged.
 
 * Verify via telemetry that the L3 route lookup failed leaf (see the table) is present and is streamed at the subscribed sample interval (at least 2 samples, no gap longer than twice the sample interval).
 
@@ -1053,13 +1054,20 @@ forwarded traffic never increments drop counters (gNMI-1.29.5 and flow
 * A platform that punts TTL expired packets to the control plane instead of
   counting them as pipeline drops must document this in a deviation
   (`pipeline_drop_ttl_expired_punted`). On such a platform, instead of the
-  vendor leaf lower bound, verify that the delta of
+  vendor leaf lower bound, read the sum of
   `/components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/queued-aggregate`
-  plus
-  `/components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/dropped-aggregate`,
-  summed over all integrated circuits, is at least 1,000 (every punted packet
-  is either enqueued to the CPU or dropped by control plane policing). The ATE
-  port 4 check and P5 still apply.
+  and
+  `/components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/dropped-aggregate`
+  on the integrated circuits that host the ingress port (falling back to all
+  integrated circuits for both leaves together only if neither leaf reports on
+  the ingress integrated circuits): every punted packet is either enqueued to
+  the CPU or dropped by control plane policing. After the quiet baseline,
+  measure the quiet background control plane rate over 1 sample round, send
+  the flow, wait 2 sample rounds after the flow stops, and verify that the
+  control plane counter delta is at least 1,000 and that the net increase above
+  the expected background count over the active window is at least 800 (or at
+  least 1,000 when the expected background count is 0). The ATE port 4 check
+  and P5 still apply.
 * Verify P5: the `adverse` counters do not increment.
 
 #### gNMI-1.29.9.6 - Subscription To A Non-Existent Vendor Container
@@ -1070,8 +1078,8 @@ forwarded traffic never increments drop counters (gNMI-1.29.5 and flow
   `sync_response` or an `EOF` after zero updates), or returns the gRPC status
   `NOT_FOUND` or `INVALID_ARGUMENT`.
 * Verify that `/components/component/state/oper-status` is `ACTIVE` for every
-  integrated circuit that reports oper-status (readiness gate), and that the
-  drop subscription is still streaming.
+  integrated circuit that reports oper-status (readiness gate) and, if the
+  drop subscription was opened, that it is still streaming.
 
 #### Pass/Fail criteria
 
