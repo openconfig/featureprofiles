@@ -1061,13 +1061,15 @@ forwarded traffic never increments drop counters (gNMI-1.29.5 and flow
   on the integrated circuits that host the ingress port (falling back to all
   integrated circuits for both leaves together only if neither leaf reports on
   the ingress integrated circuits): every punted packet is either enqueued to
-  the CPU or dropped by control plane policing. After the quiet baseline,
-  measure the quiet background control plane rate over 1 sample round, send
-  the flow, wait 2 sample rounds after the flow stops, and verify that the
+  the CPU or dropped by control plane policing. Prepare the OTG flow before
+  the quiet baseline, measure the pre-traffic quiet background rate over 2
+  sample rounds after the quiet baseline, start the flow, wait 2 sample rounds
+  after the flow stops (reading the active control plane end count after round
+  1 and using round 2 as a post-traffic quiet sample), and verify that the
   control plane counter delta is at least 1,000 and that the net increase above
-  the expected background count over the active window is at least 800 (or at
-  least 1,000 when the expected background count is 0). The ATE port 4 check
-  and P5 still apply.
+  the expected background count (using the combined pre- and post-traffic quiet
+  rate) is at least 800 (or at least 1,000 when the expected background count
+  is 0). The ATE port 4 check and P5 still apply.
 * Verify P5: the `adverse` counters do not increment.
 
 #### gNMI-1.29.9.6 - Subscription To A Non-Existent Vendor Container

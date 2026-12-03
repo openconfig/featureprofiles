@@ -674,14 +674,15 @@ func integratedCircuitMap(t *testing.T, dut *ondatra.DUTDevice, ports []*ondatra
 	return m, complete
 }
 
-// runFlows replaces the OTG flows with specs, starts them and waits until all
-// fixed-count flows have stopped. It returns tx/rx per flow.
+// prepareFlows replaces the OTG flows with specs, pushes the configuration,
+// starts protocols and awaits ARP/ND resolution on the interfaces needed by
+// specs. It returns the flow names ready to be started by startPreparedFlows.
 //
 // ARP/ND is awaited only on the ATE interfaces that the flows depend on: the
 // ingress interface of every flow and the egress interface of every forwarded
 // flow. The egress interface of a dropped flow may be down on purpose (for
 // example dut:port4 during the gNMI-1.29.8 edge link cut).
-func runFlows(t *testing.T, env *testEnv, specs []flowSpec) map[string][2]uint64 {
+func prepareFlows(t *testing.T, env *testEnv, specs []flowSpec) []string {
 	t.Helper()
 	env.top.Flows().Clear()
 	var names []string
@@ -709,6 +710,14 @@ func runFlows(t *testing.T, env *testEnv, specs []flowSpec) map[string][2]uint64
 	}
 	sort.Strings(ifNames)
 	awaitOTGNeighbors(t, env, ifNames)
+	return names
+}
+
+// startPreparedFlows starts the flows configured by prepareFlows, waits until
+// all fixed-count flows have stopped, and returns tx/rx per flow.
+func startPreparedFlows(t *testing.T, env *testEnv, specs []flowSpec, names []string) map[string][2]uint64 {
+	t.Helper()
+	otg := env.ate.OTG()
 	t.Logf("Start traffic and await the stopped transmit state of %v.", names)
 	otg.StartTraffic(t)
 	deadline := time.Now().Add(awaitTimeout)
@@ -740,6 +749,14 @@ func runFlows(t *testing.T, env *testEnv, specs []flowSpec) map[string][2]uint64
 		res[f.name] = [2]uint64{tx, rx}
 	}
 	return res
+}
+
+// runFlows replaces the OTG flows with specs, starts them and waits until all
+// fixed-count flows have stopped. It returns tx/rx per flow.
+func runFlows(t *testing.T, env *testEnv, specs []flowSpec) map[string][2]uint64 {
+	t.Helper()
+	names := prepareFlows(t, env, specs)
+	return startPreparedFlows(t, env, specs, names)
 }
 
 // flowRx re-reads the received packet count of an OTG flow. It is used for
@@ -1902,44 +1919,78 @@ func testTTLExpiry(t *testing.T, env *testEnv) {
 		{name: "v6-ttl", ingress: 0, egress: 3, dsts: []string{controlDstV6}, ipv6: true, ttl: 1, dropped: true},
 	} {
 		t.Run(f.name, func(t *testing.T) {
+			var prepared []string
+			if punted {
+				// Push the OTG flow config and start protocols before the quiet
+				// baseline so OTG setup time and ARP/ND exchanges do not expand
+				// or skew the control-plane active window.
+				prepared = prepareFlows(t, env, []flowSpec{f})
+			}
 			base := env.stream.AwaitQuietBaseline(t, quietRetries, roundTimeout)
 			var cpBase uint64
 			var tBase time.Time
-			var bgRate float64
+			var preQuietDelta uint64
+			var preQuietDur time.Duration
 			if punted {
-				t.Log("Deviation pipeline_drop_ttl_expired_punted: measure the control plane queued-aggregate + dropped-aggregate quiet background rate over one sample round.")
+				t.Log("Deviation pipeline_drop_ttl_expired_punted: measure the pre-traffic control plane quiet background rate over two sample rounds.")
 				tQuietStart := time.Now()
 				cpQuietStart := readControlPlanePunted(t, env.dut, cpICs)
-				base = env.stream.AwaitRounds(t, 1, roundTimeout)
+				base = env.stream.AwaitRounds(t, 2, roundTimeout)
 				tBase = time.Now()
 				cpBase = readControlPlanePunted(t, env.dut, cpICs)
-				var quietDelta uint64
+				preQuietDur = tBase.Sub(tQuietStart)
 				if cpBase >= cpQuietStart {
-					quietDelta = cpBase - cpQuietStart
+					preQuietDelta = cpBase - cpQuietStart
 				}
-				if quietSec := tBase.Sub(tQuietStart).Seconds(); quietSec > 0 {
-					bgRate = float64(quietDelta) / quietSec
+				var preRate float64
+				if sec := preQuietDur.Seconds(); sec > 0 {
+					preRate = float64(preQuietDelta) / sec
 				}
-				t.Logf("Control plane quiet window: %v, delta=%d, background rate=%.2f pps.", tBase.Sub(tQuietStart).Round(time.Millisecond), quietDelta, bgRate)
+				t.Logf("Control plane pre-traffic quiet window: %v, delta=%d, rate=%.2f pps.", preQuietDur.Round(time.Millisecond), preQuietDelta, preRate)
 			}
 			aggBase := pipelinecounters.AggregatesFrom(base, env.ics)
-			counts := runFlows(t, env, []flowSpec{f})
+			var counts map[string][2]uint64
+			if punted {
+				counts = startPreparedFlows(t, env, []flowSpec{f}, prepared)
+			} else {
+				counts = runFlows(t, env, []flowSpec{f})
+			}
 			if counts[f.name][0] != pktCount {
 				t.Fatalf("P0: traffic generator error: flow %s transmitted %d, want %d", f.name, counts[f.name][0], pktCount)
 			}
 			var final pipelinecounters.Snapshot
 			if punted {
 				t.Logf("Deviation pipeline_drop_ttl_expired_punted: TTL expired packets are punted to the CPU; verify the control plane queued-aggregate + dropped-aggregate rose by at least %d above the background rate.", pktCount)
-				final = env.stream.AwaitRounds(t, 2, roundTimeout)
+				// Wait two full sample rounds after traffic stops so final (for P5)
+				// is fully settled. Read cpEnd after round 1 to keep the active CP
+				// window tight, and use round 2 as a post-traffic quiet sample.
+				env.stream.AwaitRounds(t, 1, roundTimeout)
 				tEnd := time.Now()
 				cpEnd := readControlPlanePunted(t, env.dut, cpICs)
+				final = env.stream.AwaitRounds(t, 1, roundTimeout)
+				tPost := time.Now()
+				cpPost := readControlPlanePunted(t, env.dut, cpICs)
+				postQuietDur := tPost.Sub(tEnd)
+				var postQuietDelta uint64
+				if cpPost >= cpEnd {
+					postQuietDelta = cpPost - cpEnd
+				}
+				var postRate float64
+				if sec := postQuietDur.Seconds(); sec > 0 {
+					postRate = float64(postQuietDelta) / sec
+				}
+				t.Logf("Control plane post-traffic quiet window: %v, delta=%d, rate=%.2f pps.", postQuietDur.Round(time.Millisecond), postQuietDelta, postRate)
+				var bgRate float64
+				if totalQuietSec := (preQuietDur + postQuietDur).Seconds(); totalQuietSec > 0 {
+					bgRate = float64(preQuietDelta+postQuietDelta) / totalQuietSec
+				}
 				expectedBg := bgRate * tEnd.Sub(tBase).Seconds()
 				if cpEnd < cpBase {
 					t.Errorf("Control plane queued-aggregate + dropped-aggregate decreased from %d to %d", cpBase, cpEnd)
 				} else {
 					cpDelta := cpEnd - cpBase
 					netAboveBg := float64(cpDelta) - expectedBg
-					t.Logf("Control plane active window: %v, delta=%d, expected background=%.1f, net above background=%.1f.", tEnd.Sub(tBase).Round(time.Millisecond), cpDelta, expectedBg, netAboveBg)
+					t.Logf("Control plane active window: %v, delta=%d, combined quiet rate=%.2f pps, expected background=%.1f, net above background=%.1f.", tEnd.Sub(tBase).Round(time.Millisecond), cpDelta, bgRate, expectedBg, netAboveBg)
 					wantNet := float64(pktCount)
 					if expectedBg > 0 {
 						// Allow 20% headroom for background CP rate jitter while
