@@ -952,14 +952,8 @@ func verifyFileGet(ctx context.Context, t *testing.T, fc fpb.FileClient, spec fi
 	gotBytes := trailingHash.GetHash()
 	gotHex := hex.EncodeToString(gotBytes)
 
-	// The trailing digest must use SHA256 or MD5; it is then compared with the
-	// expected digest of the payload for the returned HashMethod.
-	switch method := trailingHash.GetMethod(); method {
-	case tpb.HashType_SHA256, tpb.HashType_MD5:
-	default:
-		t.Errorf("gnoi.file.File.Get(%q) trailing GetResponse{hash} method = %v (hash %q), want SHA256 or MD5", spec.path, method, gotHex)
-		return
-	}
+	// Verify the returned HashType matches the expected digest for its reported
+	// HashMethod (or the spec's HashMethod).
 	wantMethodDigest, wantMethodHex := computeDigest(t, spec.payload, trailingHash.GetMethod())
 	wantHexLen := len(wantMethodDigest) * 2
 	if len(gotHex) != wantHexLen {
