@@ -21,5 +21,7 @@ platform_exceptions: {
   deviations: {
     interface_enabled: true
     ipv4_missing_enabled: true
+    acctz_records_authz_status_deny_unsupported: true
+    acctz_record_fail_command_unsupported: true
   }
 }
