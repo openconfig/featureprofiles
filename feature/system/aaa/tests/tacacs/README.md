@@ -303,6 +303,10 @@ user must succeed, and the SSH server process on the DUT must remain stable
         files using the same per-vendor directory and file name pattern used
         by the featureprofiles core file validator. The baseline ensures that
         pre-existing core files are not attributed to this test.
+    *   Record the EOF server's current accepted connection count as the
+        baseline. The EOF server is persistent across the IPv4 and IPv6 cases
+        (and may serve other tests), so its count is cumulative; the baseline
+        ensures each case is validated only on the connections it generates.
 *   Step 3 - Trigger the TACACS+ EOF condition
     *   Confirm the EOF server is listening on `192.0.2.10` at the configured
         port.
@@ -314,9 +318,17 @@ user must succeed, and the SSH server process on the DUT must remain stable
         server, which closes the connection without a REPLY. The DUT is
         expected to treat this as a TACACS+ failure and fall back to LOCAL.
 *   Step 4 - Validate behavior
+    *   The core dump check at the end of this step (settle window and
+        comparison against the Step 2 baseline) is always executed, even if
+        one or more SSH logins fail or an earlier validation in this step
+        fails, so that a crash which causes a login failure is still reported
+        as a core dump.
     *   Each of the 5 SSH logins completes successfully within 30 seconds.
-    *   The EOF server reports at least 5 accepted connections from the DUT,
-        confirming the TACACS+ EOF path was exercised and not bypassed.
+    *   The EOF server's accepted connection count has increased by at least 5
+        relative to the Step 2 baseline, confirming the TACACS+ EOF path was
+        exercised in this case and not bypassed. Connections counted in a
+        previous case (for example IPv4) must not be credited to the current
+        case.
     *   Where supported (skip when the `ssh_server_counters_unsupported`
         deviation is set), use `gnmi.Watch` on
         `/system/ssh-server/state/counters/access-accepts` until it increases
@@ -336,9 +348,19 @@ user must succeed, and the SSH server process on the DUT must remain stable
     *   Allow core file generation to settle before taking the post-test core
         snapshot, because some platforms write and compress core files (for
         example into `.tar.gz` or `.core.gz` archives) asynchronously after
-        the process terminates. Repeat the recursive `gnoi.file.File.Stat`
-        listing until two consecutive listings are identical, bounded by a
-        maximum settle time of 60 seconds.
+        the process terminates:
+        *   Wait an initial 15 seconds after the last SSH session closes
+            before the first listing, so that back-to-back listings cannot
+            complete before core generation or archiving starts.
+        *   Then take the recursive `gnoi.file.File.Stat` listing every 5
+            seconds, recording `(path, size, last_modified)` for each matching
+            file.
+        *   Accept the listing as settled only when two consecutive listings
+            taken 5 seconds apart are identical in all three fields.
+        *   The total settle window, including the initial wait, is capped at
+            60 seconds. If the listings have not stabilized by then, use the
+            last listing for the comparison and log that the settle window
+            expired.
     *   Compare the settled recursive `gnoi.file.File.Stat` listing of the
         platform-specific core dump directory against the Step 2 baseline. No
         new core dump file may be present. An abnormal termination of the SSH
@@ -366,9 +388,12 @@ user must succeed, and the SSH server process on the DUT must remain stable
     `tacacs_eof_group`.
 *   Confirm the EOF server is listening on `2001:db8::10` at the configured
     port.
-*   Repeat Steps 2 through 4. The SSH sessions still use the standard Ondatra
-    SSH target for the DUT; only the TACACS+ server address family changes.
-    All pass criteria are identical to the IPv4 case.
+*   Repeat Steps 2 through 4, re-recording every baseline in Step 2
+    (including the EOF server's accepted connection count and the core dump
+    listing) so that the IPv6 case cannot pass on connections or state from
+    the IPv4 case. The SSH sessions still use the standard Ondatra SSH target
+    for the DUT; only the TACACS+ server address family changes. All pass
+    criteria are identical to the IPv4 case.
 
 #### Cleanup
 
@@ -391,7 +416,8 @@ never references a deleted server-group:
 *   **Pass**: All SSH logins for both the IPv4 and IPv6 (when available)
     TACACS+ server cases succeed via LOCAL fallback; where supported,
     `access-accepts` increases by at least 5 per case with no increase in
-    `access-rejects`; the EOF server observes the DUT connections;
+    `access-rejects`; the EOF server's accepted connection count increases by
+    at least 5 per case relative to that case's baseline;
     `boot-time` is unchanged; no SSH server process restart or crash is
     observed; and the settled recursive `gnoi.file.File.Stat` listing shows
     no new core dump files relative to the baseline.
@@ -399,8 +425,8 @@ never references a deleted server-group:
     process crashes, aborts, or restarts; the recursive
     `gnoi.file.File.Stat` listing reports any new core dump file in the
     platform core dump directory; the DUT reboots or stops responding to
-    gNMI; or the EOF server observes no connection from the DUT (TACACS+ path
-    not exercised).
+    gNMI; or the EOF server observes fewer than 5 new connections from the DUT
+    relative to that case's baseline (TACACS+ path not exercised).
 
 ## OpenConfig Path and RPC Coverage
 
