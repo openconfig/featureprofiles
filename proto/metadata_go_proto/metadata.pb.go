@@ -1713,7 +1713,7 @@ type Metadata_Deviations struct {
 	// configured on the physical interface entry under /qos/interfaces rather
 	// than on a logical subinterface, and a queue management profile binding is
 	// removed by deleting that /qos/interfaces/interface entry.
-	// Juniper: b/486890469
+	// Juniper: https://issuetracker.google.com/486890469
 	QosOutputInterfaceRequiresIfd bool `protobuf:"varint,493,opt,name=qos_output_interface_requires_ifd,json=qosOutputInterfaceRequiresIfd,proto3" json:"qos_output_interface_requires_ifd,omitempty"`
 	unknownFields                 protoimpl.UnknownFields
 	sizeCache                     protoimpl.SizeCache

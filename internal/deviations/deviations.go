@@ -655,7 +655,7 @@ func InterfaceRefInterfaceIDFormat(dut *ondatra.DUTDevice) bool {
 // policy and queue management profile bindings are configured on the physical
 // interface entry under qos/interfaces rather than on a logical subinterface,
 // and a queue management profile binding is removed by deleting that entry.
-// Juniper: b/486890469
+// Juniper: https://issuetracker.google.com/486890469
 func QosOutputInterfaceRequiresIFD(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetQosOutputInterfaceRequiresIfd()
 }
