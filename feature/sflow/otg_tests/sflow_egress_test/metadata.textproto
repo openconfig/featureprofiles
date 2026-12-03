@@ -21,6 +21,7 @@ platform_exceptions: {
     interface_enabled: true
     static_protocol_name: "static"
     sflow_egress_sampling_rate_unsupported: true
+    sflow_ipv4_collector_unsupported: true
   }
 }
 platform_exceptions: {

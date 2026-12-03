@@ -273,6 +273,9 @@ func TestSFlowEgressTraffic(t *testing.T) {
 
 	t.Run("SFLOW-2.2_TestFlowEgress", func(t *testing.T) {
 		t.Run("SFLOW-2.2.1_IPv4", func(t *testing.T) {
+			if deviations.SflowIPv4CollectorUnsupported(dut) {
+				t.Skip("Skipping SFLOW-2.2.1_IPv4: IPv4 sFlow collector is not supported on this device")
+			}
 			configSflowEgress(t, dut, loopbackIntfName, IPv4)
 			enableCapture(t, ate, config, IPv4)
 			testFlowEgress(t, ate, config, IPv4, dut, port2IfIndex)
