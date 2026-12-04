@@ -2608,3 +2608,11 @@ func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
 func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
 }
+
+// MPLSOverUDPNHG1024NextHopsUnsupported returns true if the DUT does not
+// support the required 1024 next hops per MPLS-over-UDP Next-Hop Group (NHG)
+// and is limited to a maximum of 50 next hops per NHG.
+// Arista: https://partnerissuetracker.corp.google.com/issues/590913230.
+func MPLSOverUDPNHG1024NextHopsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMplsOverUdpNhg_1024NextHopsUnsupported()
+}

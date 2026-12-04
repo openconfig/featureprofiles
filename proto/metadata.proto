@@ -1645,6 +1645,11 @@ message Metadata {
     // Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
     uint64 plq_generator_capabilities_max_bps = 492;
 
+    // Arista: Profile 8 MPLS-over-UDP NHG supports a maximum of 50 next hops
+    // instead of the required 1024 next hops per NHG.
+    // https://partnerissuetracker.corp.google.com/issues/590913230
+    bool mpls_over_udp_nhg_1024_next_hops_unsupported = 493;
+    
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
