@@ -131,6 +131,7 @@ const (
 	// Chassis reboot variables
 	oneSecondInNanoSecond = 1e9
 	rebootDelay           = 120
+	rebootDelayMargin     = 10 * time.Second
 	// Maximum reboot time is 900 seconds (15 minutes).
 	maxRebootTime = 900
 	// Maximum wait time for all components to be in responsive state
@@ -717,21 +718,17 @@ func startCapture(t *testing.T, args *testArgs, capturePortList []string) gosnap
 	time.Sleep(30 * time.Second)
 	args.otg.StartProtocols(t)
 	time.Sleep(30 * time.Second)
-	cs := gosnappi.NewControlState()
-	cs.Port().Capture().SetState(gosnappi.StatePortCaptureState.START)
-	args.otg.SetControlState(t, cs)
-	return cs
+	return otgutils.StartCapture(t, args.otg)
 }
 
 func sendTraffic(t *testing.T, args *testArgs, capturePortList []string, cs gosnappi.ControlState) {
 	t.Helper()
+	defer otgutils.StopCapture(t, args.otg, cs)
 	t.Logf("Starting traffic")
 	args.otg.StartTraffic(t)
 	time.Sleep(15 * time.Second)
 	t.Logf("Stop traffic")
 	args.otg.StopTraffic(t)
-	cs.Port().Capture().SetState(gosnappi.StatePortCaptureState.STOP)
-	args.otg.SetControlState(t, cs)
 }
 
 func verifyTraffic(t *testing.T, args *testArgs, capturePortList []string, loadBalancePercent []float64, wantLoss, checkEncap bool, headerDstIP map[string][]string) {
@@ -1040,12 +1037,16 @@ func ChassisReboot(t *testing.T) {
 			}
 
 			if tc.rebootRequest.GetDelay() > 1 {
-				t.Logf("Validating DUT remains reachable for at least %d seconds", rebootDelay)
+				rebootDelayDuration := time.Duration(rebootDelay) * time.Second
+				t.Logf("Validating DUT remains reachable for at least %v", rebootDelayDuration)
 				for {
 					time.Sleep(10 * time.Second)
-					t.Logf("Time elapsed %.2f seconds since reboot was requested.", time.Since(start).Seconds())
-					if time.Since(start).Seconds() > rebootDelay {
-						t.Logf("Time elapsed %.2f seconds > %d reboot delay", time.Since(start).Seconds(), rebootDelay)
+					elapsed := time.Since(start)
+					t.Logf("Time elapsed %v since reboot was requested.", elapsed)
+					// Exit with a safety margin before rebootDelay to avoid issuing an
+					// unbounded gnmi.Get right as the chassis halts.
+					if elapsed+rebootDelayMargin > rebootDelayDuration {
+						t.Logf("Time elapsed %v approaching %v reboot delay; exiting reachability loop", elapsed, rebootDelayDuration)
 						break
 					}
 					latestTime, err := time.Parse(time.RFC3339, gnmi.Get(t, dut, gnmi.OC().System().CurrentDatetime().State()))
@@ -1074,8 +1075,8 @@ func ChassisReboot(t *testing.T) {
 					break
 				}
 
-				if uint64(time.Since(startReboot).Seconds()) > maxRebootTime {
-					t.Errorf("Check boot time: got %v, want < %v", time.Since(startReboot), maxRebootTime)
+				if elapsed, maxWait := time.Since(startReboot), time.Duration(maxRebootTime)*time.Second; elapsed > maxWait {
+					t.Fatalf("Check boot time: got %v, want < %v", elapsed, maxWait)
 				}
 			}
 			t.Logf("Device boot time: %.2f seconds", time.Since(startReboot).Seconds())
@@ -1228,6 +1229,7 @@ func TestEncapFrr(t *testing.T) {
 			configureGribiRoute(ctx, t, dut, client)
 			createFlow(t, otgConfig, otg, ipv4InnerDst)
 			captureState := startCapture(t, args, baseCapturePortList)
+			defer otgutils.StopCapture(t, args.otg, captureState)
 			sendTraffic(t, args, baseCapturePortList, captureState)
 			baseHeaderDstIP := map[string][]string{"outerIP": {gribiIPv4EntryVRF1111, gribiIPv4EntryVRF1112}, "innerIP": {ipv4InnerDst, ipv4InnerDst}}
 			baseLoadBalancePercent := []float64{0.0156, 0.0468, 0.1875, 0, 0.75, 0, 0}
@@ -1274,6 +1276,7 @@ func TestEncapFrr(t *testing.T) {
 			}
 
 			captureState = startCapture(t, args, tc.CapturePortList)
+			defer otgutils.StopCapture(t, args.otg, captureState)
 			if len(tc.DownPortList) > 0 {
 				t.Logf("Bring down ports %s", tc.DownPortList)
 				portState(t, args, tc.DownPortList, false)
