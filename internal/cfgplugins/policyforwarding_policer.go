@@ -578,7 +578,7 @@ func PolicyForwardingPolicerHardwareInit(t *testing.T, dut *ondatra.DUTDevice) (
 // active. It returns nil if the profile is already the system profile and the
 // hardware counter features already match before.
 func aristaPolicerHardwareRestoreCLI(before, pushed string) []string {
-	var b strings.Builder
+	var b, removals, restores strings.Builder
 	configured := make(map[string]bool)
 	for _, line := range strings.Split(before, "\n") {
 		configured[strings.TrimSpace(line)] = true
@@ -586,11 +586,13 @@ func aristaPolicerHardwareRestoreCLI(before, pushed string) []string {
 	for _, line := range strings.Split(pushed, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "hardware counter feature ") && !configured[line] {
-			fmt.Fprintf(&b, "no %s\n", line)
+			fmt.Fprintf(&removals, "no %s\n", line)
 		} else if orig, ok := strings.CutPrefix(line, "no "); ok && strings.HasPrefix(orig, "hardware counter feature ") && configured[orig] {
-			fmt.Fprintf(&b, "%s\n", orig)
+			fmt.Fprintf(&restores, "%s\n", orig)
 		}
 	}
+	b.WriteString(removals.String())
+	b.WriteString(restores.String())
 
 	systemProfile := "no system profile"
 	if m := aristaTCAMSystemProfileRE.FindStringSubmatch(before); m != nil {
