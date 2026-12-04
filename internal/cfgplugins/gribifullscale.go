@@ -950,16 +950,14 @@ func ConfigureTcam(t *testing.T, dut *ondatra.DUTDevice) bool {
 }
 
 // EnableSecondaryDefaultLookup pushes Nokia specific hardware configuration to enable secondary
-// default lookup. It is required for decap flows due to the fact that decapsulated packets
-// are forwarded to the default VRF by the static route 0.0.0.0/0 from the encap VRF.
+// default lookup, using the MDB profile id for the DUT's chassis type. It is required for
+// decap flows due to the fact that decapsulated packets are forwarded to the default VRF by the
+// static route 0.0.0.0/0 from the encap VRF. It returns true if a chassis reboot is required.
 func EnableSecondaryDefaultLookup(t *testing.T, dut *ondatra.DUTDevice) bool {
 	t.Helper()
-	cliConfig := NewDUTHardwareInit(t, dut, FeatureSecondaryDefaultLookup)
-	if cliConfig != "" {
-		PushDUTHardwareInitConfig(t, dut, cliConfig)
-		return true
-	}
-	return false
+	cliConfig, rebootRequired := NokiaSecondaryDefaultLookupConfig(t, dut)
+	PushDUTHardwareInitConfig(t, dut, cliConfig)
+	return rebootRequired
 }
 
 // CreateGRIBIScaleVRFs creates all non-default VRF network-instances plus the DEFAULT instance.  Uses deviations.DefaultNetworkInstance for the correct name.
@@ -1599,7 +1597,7 @@ func BuildDecapVRF(t *testing.T, dut *ondatra.DUTDevice, ctx context.Context, de
 		nhIdx := NHBaseDecap + uint64(i)
 		nhgIdx := NHGBaseDecap + uint64(i)
 		var opts []*gribi.NHOptions
-		if !deviations.DecapNHWithNextHopNIUnsupported(dut) {
+		if deviations.DecapNHWithoutNextHopNIUnsupported(dut) {
 			opts = append(opts, &gribi.NHOptions{VrfName: defaultVRF})
 		}
 		decapNH, _ := gribi.NHEntry(nhIdx, "Decap", defaultVRF, fluent.InstalledInFIB, opts...)
