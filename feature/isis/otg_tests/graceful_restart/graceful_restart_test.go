@@ -503,7 +503,7 @@ func testISISWithControllerCardSwitchOver(t *testing.T, dut *ondatra.DUTDevice, 
 	port2isis.GracefulRestart().SetHelperMode(true)
 	otg.PushConfig(t, otgConfig)
 	otg.StartProtocols(t)
-	time.Sleep(20 * time.Second)
+	otgutils.WaitForARP(t, otg, otgConfig, "IPv4")
 	verifyISISTelemetry(t, dut, []string{dut.Port(t, "port1").Name(), dut.Port(t, "port2").Name()})
 
 	otg.StartTraffic(t)
