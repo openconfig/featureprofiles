@@ -70,12 +70,18 @@ func TestMain(m *testing.M) {
 func configureIntertfaceIngressPolicerCLI(t *testing.T, dut *ondatra.DUTDevice) {
 	switch dut.Vendor() {
 	case ondatra.ARISTA:
+		t.Cleanup(func() {
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interface %s \n no policer profile dp24 input \n!\npolicing \n no profile dp24 \n", dut.Port(t, "port1").Name()))
+		})
 		var defaultPolicyCLI string
 		defaultPolicyCLI = fmt.Sprintf("policing \n profile %s rate %d mbps burst-size %d kbytes \n", "dp24", 1000, 1000)
 		helpers.GnmiCLIConfig(t, dut, defaultPolicyCLI)
 		defaultPolicyCLI = fmt.Sprintf("interface %s \n policer profile dp24 input \n", dut.Port(t, "port1").Name())
 		helpers.GnmiCLIConfig(t, dut, defaultPolicyCLI)
 	case ondatra.CISCO:
+		t.Cleanup(func() {
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interface %s \n no service-policy input dp24 \n!\nno policy-map dp24 \n", dut.Port(t, "port1").Name()))
+		})
 		var defaultPolicyCLI string
 		helpers.GnmiCLIConfig(t, dut, "policy-map dp24 \n class class-default \n police 1 gbps \n")
 		defaultPolicyCLI = fmt.Sprintf("interface %s \n service-policy input dp24 \n", dut.Port(t, "port1").Name())
