@@ -53,6 +53,7 @@ message Metadata {
     TESTBED_DUT_1_LOOP_100G = 21;
     TESTBED_DUT_1_LOOP_400G = 22;
     TESTBED_DUT_1_LOOP_800G = 23;
+    TESTBED_DUT_DUT_2LINKS = 24;
   }
   // Testbed on which the test is intended to run.
   Testbed testbed = 4;
