@@ -1645,6 +1645,11 @@ message Metadata {
     // Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
     uint64 plq_generator_capabilities_max_bps = 492;
 
+    // Device does not support a P4RT interface ID
+    // (/interfaces/interface/config/id) on an aggregate (LAG) interface and
+    // only accepts P4RT interface IDs on physical interfaces.
+    bool p4rt_interface_id_on_aggregate_unsupported = 493;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }

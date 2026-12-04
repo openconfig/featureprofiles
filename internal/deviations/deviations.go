@@ -2608,3 +2608,10 @@ func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
 func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
 }
+
+// P4RTInterfaceIDOnAggregateUnsupported returns true if the device does not
+// support a P4RT interface ID on an aggregate (LAG) interface and only accepts
+// P4RT interface IDs on physical interfaces.
+func P4RTInterfaceIDOnAggregateUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetP4RtInterfaceIdOnAggregateUnsupported()
+}
