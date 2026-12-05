@@ -292,54 +292,75 @@ func negativeCaseFilePaths(scratchDir string) []string {
 	}
 }
 
-// resolveTestLoopback returns a non-management loopback interface name and
-// subinterface index on the DUT, and whether a test loopback should be
-// configured. When cli_takes_precedence_over_oc is enabled (e.g. Juniper, where
-// entity-naming only supports loopback index 0 and only one loopback unit is
-// permitted per routing instance), it reuses an active non-zero subinterface on
-// lo0 via gnmi.Update without replacing the subinterface; if no such
-// subinterface exists, the test loopback configuration is skipped, since the
-// gNOI File checks do not depend on it. Otherwise it selects a dedicated
-// non-zero loopback interface (index 10, e.g. Loopback10 / lo10) so
-// Loopback0 / lo0 in-band management is never modified.
-func resolveTestLoopback(t *testing.T, dut *ondatra.DUTDevice) (string, uint32, bool) {
+// testLoopback describes the loopback that carries the dual-stack test
+// addresses.
+type testLoopback struct {
+	name   string
+	subIdx uint32
+	// configured reports whether a test loopback is configured at all.
+	configured bool
+	// reused reports whether an existing loopback subinterface is reused, in
+	// which case only the 2 test addresses are added to it and removed again.
+	reused bool
+}
+
+// loopbackRevertState records the loopback changes that setup actually
+// applied, so each cleanup step reverts only what was changed.
+type loopbackRevertState struct {
+	origIntf   *ygnmi.Value[*oc.Interface]
+	origNIIntf *ygnmi.Value[*oc.NetworkInstance_Interface]
+	intfPushed bool
+	niAssigned bool
+}
+
+// resolveTestLoopback selects the loopback that carries the dual-stack test
+// addresses. It uses a dedicated non-zero loopback (index 10, e.g. Loopback10 /
+// lo10) so Loopback0 / lo0 in-band management is never modified. Platforms
+// whose loopback naming only supports index 0 (e.g. Juniper, where
+// entity-naming rejects any other loopback index and only one loopback unit is
+// permitted per routing instance) are identified once here, and an active
+// non-zero lo0 subinterface is reused instead (reused=true); if none exists,
+// the test loopback is skipped, since the gNOI File checks do not depend on
+// it. All later loopback handling uses the returned reused flag.
+func resolveTestLoopback(t *testing.T, dut *ondatra.DUTDevice) testLoopback {
 	t.Helper()
 	if !deviations.CLITakesPrecedenceOverOC(dut) {
-		return netutil.LoopbackInterface(t, dut, testLoopbackIndex), loopbackSubintf, true
+		return testLoopback{name: netutil.LoopbackInterface(t, dut, testLoopbackIndex), subIdx: loopbackSubintf, configured: true}
 	}
 	lbIntfName := netutil.LoopbackInterface(t, dut, defaultLoopbackIndex)
 	for _, subVal := range gnmi.LookupAll(t, dut, gnmi.OC().Interface(lbIntfName).SubinterfaceAny().Index().State()) {
 		if idx, ok := subVal.Val(); ok && idx > 0 {
 			t.Logf("Resolved active master loopback subinterface on %s: index=%d", lbIntfName, idx)
-			return lbIntfName, idx, true
+			return testLoopback{name: lbIntfName, subIdx: idx, configured: true, reused: true}
 		}
 	}
 	t.Logf("No active non-zero subinterface on %s; skipping test loopback configuration (an additional loopback unit cannot be created on this platform)", lbIntfName)
-	return lbIntfName, 0, false
+	return testLoopback{name: lbIntfName}
 }
 
 // configureLoopbackInterface pushes the dual-stack loopback configuration on
-// lbIntfName at subinterface lbSubIdx using gnmi.Update (never gnmi.Replace on
-// Loopback0) so in-band management interfaces are never disrupted. The
-// interface type (softwareLoopback) is always sent because some platforms
-// reject an interface update without the mandatory type leaf; re-asserting it
-// on an existing loopback is a no-op. The description and enabled leaves are
-// set only on the dedicated test loopback; when an existing loopback is reused
-// (cli_takes_precedence_over_oc), only the test addresses are added so cleanup
-// fully restores the baseline.
-func configureLoopbackInterface(t *testing.T, dut *ondatra.DUTDevice, lbIntfName string, lbSubIdx uint32) {
+// lb.name at subinterface lb.subIdx using gnmi.Update (never gnmi.Replace on
+// Loopback0) so in-band management interfaces are never disrupted, and records
+// in st what was changed. The interface type (softwareLoopback) is always sent
+// because some platforms reject an interface update without the mandatory type
+// leaf; re-asserting it on an existing loopback is a no-op. The description
+// and enabled leaves are set only on the dedicated test loopback; when an
+// existing loopback is reused, only the test addresses are added so cleanup
+// fully restores the baseline. The default network-instance binding is
+// snapshotted before it is assigned so cleanup can restore it exactly.
+func configureLoopbackInterface(t *testing.T, dut *ondatra.DUTDevice, lb testLoopback, st *loopbackRevertState) {
 	t.Helper()
 	loIntf := &oc.Interface{
-		Name: ygot.String(lbIntfName),
+		Name: ygot.String(lb.name),
 		Type: oc.IETFInterfaces_InterfaceType_softwareLoopback,
 	}
-	if !deviations.CLITakesPrecedenceOverOC(dut) {
+	if !lb.reused {
 		loIntf.Description = ygot.String(loopbackDesc)
 		if deviations.InterfaceEnabled(dut) {
 			loIntf.Enabled = ygot.Bool(true)
 		}
 	}
-	sub := loIntf.GetOrCreateSubinterface(lbSubIdx)
+	sub := loIntf.GetOrCreateSubinterface(lb.subIdx)
 	v4 := sub.GetOrCreateIpv4()
 	if deviations.InterfaceEnabled(dut) && !deviations.IPv4MissingEnabled(dut) {
 		v4.Enabled = ygot.Bool(true)
@@ -352,11 +373,22 @@ func configureLoopbackInterface(t *testing.T, dut *ondatra.DUTDevice, lbIntfName
 	}
 	v6.GetOrCreateAddress(loopbackIPv6).PrefixLength = ygot.Uint8(loopbackIPv6PLen)
 
-	fptest.LogQuery(t, "DUT loopback interface config", gnmi.OC().Interface(lbIntfName).Config(), loIntf)
-	gnmi.Update(t, dut, gnmi.OC().Interface(lbIntfName).Config(), loIntf)
+	fptest.LogQuery(t, "DUT loopback interface config", gnmi.OC().Interface(lb.name).Config(), loIntf)
+	gnmi.Update(t, dut, gnmi.OC().Interface(lb.name).Config(), loIntf)
+	st.intfPushed = true
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-		fptest.AssignToNetworkInstance(t, dut, lbIntfName, deviations.DefaultNetworkInstance(dut), lbSubIdx)
+		niName := deviations.DefaultNetworkInstance(dut)
+		st.origNIIntf = gnmi.LookupConfig(t, dut, loopbackNIIntfQuery(niName, lb))
+		fptest.AssignToNetworkInstance(t, dut, lb.name, niName, lb.subIdx)
+		st.niAssigned = true
 	}
+}
+
+// loopbackNIIntfQuery returns the config query for the test loopback
+// subinterface binding in network instance ni (id "<name>.<subIdx>", as
+// created by fptest.AssignToNetworkInstance).
+func loopbackNIIntfQuery(ni string, lb testLoopback) ygnmi.ConfigQuery[*oc.NetworkInstance_Interface] {
+	return gnmi.OC().NetworkInstance(ni).Interface(fmt.Sprintf("%s.%d", lb.name, lb.subIdx)).Config()
 }
 
 // resolveTargetHostname returns the DUT's existing operational or configured
@@ -374,31 +406,122 @@ func resolveTargetHostname(t *testing.T, dut *ondatra.DUTDevice) string {
 	return dutHostname
 }
 
-// revertLoopback restores the pre-test loopback configuration on the DUT
-// without ever replacing or deleting Loopback0 / lo0. The dedicated test
-// loopback interface is restored to its original configuration if it existed
-// before the test, and deleted only if it was created by the test.
-func revertLoopback(t *testing.T, dut *ondatra.DUTDevice, lbIntfName string, lbSubIdx uint32, origLoIntf *ygnmi.Value[*oc.Interface], origLoSub *ygnmi.Value[*oc.Interface_Subinterface]) {
+// newConfigClient returns a ygnmi client for the DUT, used by cleanup steps so
+// a failed gNMI.Set is reported without aborting the remaining cleanup.
+func newConfigClient(t *testing.T, dut *ondatra.DUTDevice) (*ygnmi.Client, error) {
 	t.Helper()
-	prevSub, subExisted := origLoSub.Val()
-	subExisted = subExisted && prevSub != nil
-	if deviations.CLITakesPrecedenceOverOC(dut) {
-		if subExisted {
-			gnmi.Replace(t, dut, gnmi.OC().Interface(lbIntfName).Subinterface(lbSubIdx).Config(), prevSub)
-		} else {
-			gnmi.Delete(t, dut, gnmi.OC().Interface(lbIntfName).Subinterface(lbSubIdx).Ipv4().Address(loopbackIPv4).Config())
-			gnmi.Delete(t, dut, gnmi.OC().Interface(lbIntfName).Subinterface(lbSubIdx).Ipv6().Address(loopbackIPv6).Config())
-		}
+	return ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.Name()))
+}
+
+// cleanupDelete deletes q as a non-fatal cleanup step.
+func cleanupDelete[T any](ctx context.Context, t *testing.T, c *ygnmi.Client, desc string, q ygnmi.ConfigQuery[T]) {
+	t.Helper()
+	if _, err := ygnmi.Delete(ctx, c, q); err != nil {
+		t.Errorf("Cleanup: deleting %s failed: %v", desc, err)
+	}
+}
+
+// cleanupReplace replaces q with val as a non-fatal cleanup step.
+func cleanupReplace[T any](ctx context.Context, t *testing.T, c *ygnmi.Client, desc string, q ygnmi.ConfigQuery[T], val T) {
+	t.Helper()
+	if _, err := ygnmi.Replace(ctx, c, q, val); err != nil {
+		t.Errorf("Cleanup: restoring %s failed: %v", desc, err)
+	}
+}
+
+// revertLoopbackInterface reverts the loopback interface change recorded in st,
+// without ever replacing or deleting Loopback0 / lo0. On a reused loopback
+// subinterface only the 2 test addresses are deleted. The dedicated test
+// loopback is restored to its original configuration if it existed before the
+// test, and deleted only if the test created it.
+func revertLoopbackInterface(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, lb testLoopback, st *loopbackRevertState) {
+	t.Helper()
+	if !st.intfPushed {
 		return
 	}
-	if deviations.ExplicitInterfaceInDefaultVRF(dut) && !subExisted {
-		gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Interface(fmt.Sprintf("%s.%d", lbIntfName, lbSubIdx)).Config())
+	c, err := newConfigClient(t, dut)
+	if err != nil {
+		t.Errorf("Cleanup: creating gNMI client to revert loopback %s failed: %v", lb.name, err)
+		return
 	}
-	if prevIntf, ok := origLoIntf.Val(); ok && prevIntf != nil {
-		gnmi.Replace(t, dut, gnmi.OC().Interface(lbIntfName).Config(), prevIntf)
-	} else {
-		gnmi.Delete(t, dut, gnmi.OC().Interface(lbIntfName).Config())
+	if lb.reused {
+		sub := gnmi.OC().Interface(lb.name).Subinterface(lb.subIdx)
+		cleanupDelete(ctx, t, c, "test IPv4 address on "+lb.name, sub.Ipv4().Address(loopbackIPv4).Config())
+		cleanupDelete(ctx, t, c, "test IPv6 address on "+lb.name, sub.Ipv6().Address(loopbackIPv6).Config())
+		return
 	}
+	if st.origIntf != nil {
+		if prevIntf, ok := st.origIntf.Val(); ok && prevIntf != nil {
+			cleanupReplace(ctx, t, c, "pre-test loopback "+lb.name, gnmi.OC().Interface(lb.name).Config(), prevIntf)
+			return
+		}
+	}
+	cleanupDelete(ctx, t, c, "test loopback "+lb.name, gnmi.OC().Interface(lb.name).Config())
+}
+
+// revertLoopbackNIBinding restores the default network-instance binding of the
+// test loopback to its pre-test snapshot, or deletes it if the test created it.
+func revertLoopbackNIBinding(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, lb testLoopback, st *loopbackRevertState) {
+	t.Helper()
+	if !st.niAssigned {
+		return
+	}
+	c, err := newConfigClient(t, dut)
+	if err != nil {
+		t.Errorf("Cleanup: creating gNMI client to revert the network-instance binding of %s failed: %v", lb.name, err)
+		return
+	}
+	q := loopbackNIIntfQuery(deviations.DefaultNetworkInstance(dut), lb)
+	if prev, ok := st.origNIIntf.Val(); ok && prev != nil {
+		cleanupReplace(ctx, t, c, "pre-test network-instance binding of "+lb.name, q, prev)
+		return
+	}
+	cleanupDelete(ctx, t, c, "test network-instance binding of "+lb.name, q)
+}
+
+// restoreHostname re-applies the DUT's original hostname as a non-fatal cleanup
+// step.
+func restoreHostname(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, hostname string) {
+	t.Helper()
+	if hostname == "" {
+		return
+	}
+	c, err := newConfigClient(t, dut)
+	if err != nil {
+		t.Errorf("Cleanup: creating gNMI client to restore hostname failed: %v", err)
+		return
+	}
+	cleanupReplace(ctx, t, c, "hostname", gnmi.OC().System().Hostname().Config(), hostname)
+}
+
+// removeTestFiles removes the gNOI conformance test files. The 13 committed
+// files are skipped only if gNOI-5.4.5 already removed them; the 2
+// negative-case paths are always removed. Errors (for example NOT_FOUND) are
+// ignored.
+func removeTestFiles(ctx context.Context, t *testing.T, fc fpb.FileClient, scratchDir string, allPaths []string, filesRemoved bool) {
+	t.Helper()
+	removePaths := allPaths
+	if filesRemoved {
+		removePaths = negativeCaseFilePaths(scratchDir)
+	}
+	t.Logf("Cleanup - Step 1: Removing %d gNOI conformance test files via gnoi.file.File.Remove", len(removePaths))
+	for _, p := range removePaths {
+		_ = removeFile(ctx, fc, p)
+	}
+}
+
+// verifyPostTestHealth confirms the DUT management plane and storage mount
+// points remain healthy after the test.
+func verifyPostTestHealth(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	t.Log("Cleanup - Step 3: Verifying DUT management plane and storage mount points remain healthy")
+	if _, ok := gnmi.Watch(t, dut, gnmi.OC().System().CurrentDatetime().State(), watchTimeout, func(val *ygnmi.Value[string]) bool {
+		v, present := val.Val()
+		return present && v != ""
+	}).Await(t); !ok {
+		t.Errorf("Cleanup: /system/state/current-datetime did not report a valid timestamp")
+	}
+	verifyMountPointsTelemetry(t, dut)
 }
 
 // awaitEnvironmentConvergence verifies hostname and current-datetime state
@@ -453,58 +576,41 @@ func setupEnvironment(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice,
 	t.Log("Test environment setup - Step 1: Configure baseline DUT hostname and dual-stack loopback interface via gNMI.Set")
 
 	targetHostname := resolveTargetHostname(t, dut)
-	lbIntfName, lbSubIdx, lbConfigured := resolveTestLoopback(t, dut)
-	var origLoIntf *ygnmi.Value[*oc.Interface]
-	var origLoSub *ygnmi.Value[*oc.Interface_Subinterface]
-	if lbConfigured {
-		origLoIntf = gnmi.LookupConfig(t, dut, gnmi.OC().Interface(lbIntfName).Config())
-		origLoSub = gnmi.LookupConfig(t, dut, gnmi.OC().Interface(lbIntfName).Subinterface(lbSubIdx).Config())
+	lb := resolveTestLoopback(t, dut)
+	lbState := &loopbackRevertState{}
+	if lb.configured && !lb.reused {
+		lbState.origIntf = gnmi.LookupConfig(t, dut, gnmi.OC().Interface(lb.name).Config())
 	}
 	scratchDir := resolveScratchDir(ctx, t, fc)
 	cleanupPaths := allTestFilePaths(scratchDir)
 
-	// Register deferred Cleanup BEFORE pushing any gNMI config so cleanup runs
-	// even if setup fails mid-way.
+	// Register each cleanup step separately BEFORE pushing any gNMI config, so
+	// cleanup runs even if setup fails mid-way. t.Cleanup runs the steps
+	// last-registered-first and keeps running the remaining steps even if one
+	// fails, and each revert step only undoes changes that setup recorded, so a
+	// failed or skipped revert never prevents the hostname restore or the final
+	// health check.
+	t.Cleanup(func() { verifyPostTestHealth(t, dut) })
+	t.Cleanup(func() { restoreHostname(ctx, t, dut, targetHostname) })
+	if lb.configured {
+		t.Cleanup(func() { revertLoopbackInterface(ctx, t, dut, lb, lbState) })
+		t.Cleanup(func() { revertLoopbackNIBinding(ctx, t, dut, lb, lbState) })
+	}
 	t.Cleanup(func() {
-		// The 13 committed files are skipped only if gNOI-5.4.5 already removed
-		// them; the 2 negative-case paths are always removed.
-		removePaths := cleanupPaths
-		if *filesRemoved {
-			removePaths = negativeCaseFilePaths(scratchDir)
-		}
-		t.Logf("Cleanup - Step 1: Removing %d gNOI conformance test files via gnoi.file.File.Remove", len(removePaths))
-		for _, p := range removePaths {
-			_ = removeFile(ctx, fc, p)
-		}
-
 		t.Log("Cleanup - Step 2: Reverting DUT loopback interface and hostname configuration to pre-test baseline")
-		if lbConfigured {
-			revertLoopback(t, dut, lbIntfName, lbSubIdx, origLoIntf, origLoSub)
-		}
-		if targetHostname != "" {
-			gnmi.Replace(t, dut, gnmi.OC().System().Hostname().Config(), targetHostname)
-		}
-
-		t.Log("Cleanup - Step 3: Verifying DUT management plane and storage mount points remain healthy")
-		if _, ok := gnmi.Watch(t, dut, gnmi.OC().System().CurrentDatetime().State(), watchTimeout, func(val *ygnmi.Value[string]) bool {
-			v, present := val.Val()
-			return present && v != ""
-		}).Await(t); !ok {
-			t.Errorf("Cleanup: /system/state/current-datetime did not report a valid timestamp")
-		}
-		verifyMountPointsTelemetry(t, dut)
 	})
+	t.Cleanup(func() { removeTestFiles(ctx, t, fc, scratchDir, cleanupPaths, *filesRemoved) })
 
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
 	gnmi.Replace(t, dut, gnmi.OC().System().Hostname().Config(), targetHostname)
-	if lbConfigured {
-		configureLoopbackInterface(t, dut, lbIntfName, lbSubIdx)
+	if lb.configured {
+		configureLoopbackInterface(t, dut, lb, lbState)
 	}
 
 	t.Log("Test environment setup - Step 2: Event-driven state convergence via gnmi.Watch (gNMI.Subscribe ON_CHANGE)")
 	awaitEnvironmentConvergence(t, dut, targetHostname)
-	if lbConfigured {
-		awaitLoopbackConvergence(t, dut, lbIntfName, lbSubIdx)
+	if lb.configured {
+		awaitLoopbackConvergence(t, dut, lb.name, lb.subIdx)
 	}
 	verifyMountPointsTelemetry(t, dut)
 
@@ -887,6 +993,19 @@ func isStatServerFailure(err error) bool {
 	return false
 }
 
+// isServerFailure reports whether a negative-case gnoi.file.File Put, Get,
+// Remove, or TransferToRemote error is a server or session failure
+// (UNAVAILABLE, UNAUTHENTICATED, or UNIMPLEMENTED) rather than a rejection of
+// the invalid request, so a crashed or unreachable gNOI server never passes a
+// negative case. TransferToRemote callers accept UNIMPLEMENTED separately.
+func isServerFailure(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Unauthenticated, codes.Unimplemented:
+		return true
+	}
+	return false
+}
+
 // verifyFileStatNotFound asserts that gnoi.file.File.Stat returns a non-OK
 // gRPC error (for example NOT_FOUND) for a removed or uncommitted file path.
 // Server or session failures (UNAVAILABLE, UNIMPLEMENTED, PERMISSION_DENIED,
@@ -1107,6 +1226,8 @@ func TestGNOIFileConformance(t *testing.T) {
 			t.Errorf("gNOI-5.4.2 Defect: gnoi.file.File.Put(%q) closed without trailing PutRequest{hash} returned StatusCode.OK (resp=%+v), want non-OK gRPC error (INVALID_ARGUMENT, ABORTED, or FAILED_PRECONDITION)", incompletePath, putResp)
 		case isRPCTimeout(putErr):
 			t.Errorf("gNOI-5.4.2 Defect: DUT did not terminate gnoi.file.File.Put(%q) within %v after the client half-closed the stream without trailing PutRequest{hash}: %v, want non-OK gRPC error (INVALID_ARGUMENT, ABORTED, or FAILED_PRECONDITION)", incompletePath, rpcTimeout, putErr)
+		case isServerFailure(putErr):
+			t.Errorf("gnoi.file.File.Put(%q) without trailing hash returned %v (%v): server or session failure, want INVALID_ARGUMENT, ABORTED, or FAILED_PRECONDITION", incompletePath, status.Code(putErr), putErr)
 		default:
 			t.Logf("gnoi.file.File.Put(%q) without trailing hash properly rejected with status=%v: %v", incompletePath, status.Code(putErr), putErr)
 		}
@@ -1122,9 +1243,13 @@ func TestGNOIFileConformance(t *testing.T) {
 				t.Errorf("gnoi.file.File.Get(%q) succeeded on incomplete file closed without hash, want NOT_FOUND error", incompletePath)
 			case isRPCTimeout(recvErr):
 				t.Errorf("gnoi.file.File.Get(%q) did not complete within %v: %v, want NOT_FOUND error", incompletePath, rpcTimeout, recvErr)
+			case isServerFailure(recvErr):
+				t.Errorf("gnoi.file.File.Get(%q) returned %v (%v): server or session failure, want NOT_FOUND error", incompletePath, status.Code(recvErr), recvErr)
 			}
 		} else if isRPCTimeout(getErr) {
 			t.Errorf("gnoi.file.File.Get(%q) did not complete within %v: %v, want NOT_FOUND error", incompletePath, rpcTimeout, getErr)
+		} else if isServerFailure(getErr) {
+			t.Errorf("gnoi.file.File.Get(%q) returned %v (%v): server or session failure, want NOT_FOUND error", incompletePath, status.Code(getErr), getErr)
 		}
 
 		t.Log("gNOI-5.4.2 - Step 3: Verify existing committed baseline files from gNOI-5.4.1 remain intact")
@@ -1216,6 +1341,8 @@ func TestGNOIFileConformance(t *testing.T) {
 					t.Errorf("gnoi.file.File.Put(%q) with mismatched %v digest returned StatusCode.OK, want non-OK gRPC error", mismatchPath, tc.method)
 				case isRPCTimeout(putErr):
 					t.Errorf("gNOI-5.4.3 Defect: DUT did not complete gnoi.file.File.Put(%q) with mismatched %v digest within %v: %v, want non-OK gRPC error", mismatchPath, tc.method, rpcTimeout, putErr)
+				case isServerFailure(putErr):
+					t.Errorf("gnoi.file.File.Put(%q) with mismatched %v digest returned %v (%v): server or session failure, want a rejection of the mismatched digest", mismatchPath, tc.method, status.Code(putErr), putErr)
 				default:
 					errMsg := status.Convert(putErr).Message()
 					t.Logf("gnoi.file.File.Put(%q) with mismatched %v digest rejected with code=%v message=%q", mismatchPath, tc.method, status.Code(putErr), errMsg)
@@ -1278,6 +1405,8 @@ func TestGNOIFileConformance(t *testing.T) {
 			t.Errorf("gnoi.file.File.Put with PutRequest{contents} sent before PutRequest{open} returned StatusCode.OK, want non-OK gRPC error")
 		} else if isRPCTimeout(seqErr) {
 			t.Errorf("gnoi.file.File.Put with PutRequest{contents} sent before PutRequest{open} did not complete within %v: %v, want non-OK gRPC error", rpcTimeout, seqErr)
+		} else if isServerFailure(seqErr) {
+			t.Errorf("gnoi.file.File.Put with PutRequest{contents} sent before PutRequest{open} returned %v (%v): server or session failure, want INVALID_ARGUMENT or FAILED_PRECONDITION", status.Code(seqErr), seqErr)
 		} else {
 			t.Logf("PutRequest{contents} before PutRequest{open} properly rejected with code=%v: %v", status.Code(seqErr), seqErr)
 		}
@@ -1288,6 +1417,8 @@ func TestGNOIFileConformance(t *testing.T) {
 				t.Errorf("gnoi.file.File.Put(remote_file=%q) returned StatusCode.OK, want non-OK gRPC error (remote_file must be an absolute file path)", badPutPath)
 			} else if isRPCTimeout(putErr) {
 				t.Errorf("gnoi.file.File.Put(remote_file=%q) did not complete within %v: %v, want non-OK gRPC error (remote_file must be an absolute file path)", badPutPath, rpcTimeout, putErr)
+			} else if isServerFailure(putErr) {
+				t.Errorf("gnoi.file.File.Put(remote_file=%q) returned %v (%v): server or session failure, want INVALID_ARGUMENT or FAILED_PRECONDITION", badPutPath, status.Code(putErr), putErr)
 			} else {
 				t.Logf("gnoi.file.File.Put(remote_file=%q) properly rejected with code=%v: %v", badPutPath, status.Code(putErr), putErr)
 			}
@@ -1316,6 +1447,8 @@ func TestGNOIFileConformance(t *testing.T) {
 				t.Errorf("gnoi.file.File.Get(%q) succeeded, want non-OK gRPC error", badGetPath)
 			} else if isRPCTimeout(getErr) {
 				t.Errorf("gnoi.file.File.Get(%q) did not complete within %v: %v, want non-OK gRPC error", badGetPath, rpcTimeout, getErr)
+			} else if isServerFailure(getErr) {
+				t.Errorf("gnoi.file.File.Get(%q) returned %v (%v): server or session failure, want NOT_FOUND or INVALID_ARGUMENT", badGetPath, status.Code(getErr), getErr)
 			} else {
 				t.Logf("gnoi.file.File.Get(%q) properly rejected with code=%v: %v", badGetPath, status.Code(getErr), getErr)
 			}
@@ -1326,6 +1459,8 @@ func TestGNOIFileConformance(t *testing.T) {
 				t.Errorf("gnoi.file.File.Remove(%q) returned StatusCode.OK, want non-OK gRPC error", badRmPath)
 			} else if isRPCTimeout(rmErr) {
 				t.Errorf("gnoi.file.File.Remove(%q) did not complete within %v: %v, want non-OK gRPC error", badRmPath, rpcTimeout, rmErr)
+			} else if isServerFailure(rmErr) {
+				t.Errorf("gnoi.file.File.Remove(%q) returned %v (%v): server or session failure, want a rejection of the invalid path", badRmPath, status.Code(rmErr), rmErr)
 			} else {
 				t.Logf("gnoi.file.File.Remove(%q) properly rejected with code=%v: %v", badRmPath, status.Code(rmErr), rmErr)
 			}
@@ -1346,6 +1481,8 @@ func TestGNOIFileConformance(t *testing.T) {
 				t.Errorf("gnoi.file.File.TransferToRemote(%+v) returned StatusCode.OK, want non-OK gRPC error (INVALID_ARGUMENT, NOT_FOUND, or UNIMPLEMENTED)", trReq)
 			} else if isRPCTimeout(trErr) {
 				t.Errorf("gnoi.file.File.TransferToRemote(%+v) did not complete within %v: %v, want non-OK gRPC error (INVALID_ARGUMENT, NOT_FOUND, or UNIMPLEMENTED)", trReq, rpcTimeout, trErr)
+			} else if status.Code(trErr) != codes.Unimplemented && isServerFailure(trErr) {
+				t.Errorf("gnoi.file.File.TransferToRemote(%+v) returned %v (%v): server or session failure, want INVALID_ARGUMENT, NOT_FOUND, or UNIMPLEMENTED", trReq, status.Code(trErr), trErr)
 			} else {
 				t.Logf("gnoi.file.File.TransferToRemote(%+v) properly rejected with code=%v: %v", trReq, status.Code(trErr), trErr)
 			}
