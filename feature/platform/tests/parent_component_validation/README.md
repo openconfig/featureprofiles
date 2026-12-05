@@ -217,6 +217,9 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
     DUT port1. If there is none, log it and skip this step.
 *   If the DUT cannot set `/components/component/transceiver/config/enabled`,
     log it and skip this step.
+*   If `/components/component/transceiver/state/enabled` of the transceiver
+    was `false` in the PLT-1.2.2 baseline, log it and skip this step, so that
+    the transceiver is left in its original state.
 *   Set `/components/component/transceiver/config/enabled` of the transceiver
     to `false` with gNMI `Set` `UPDATE`, together with
     `/components/component/config/name`.
@@ -245,10 +248,14 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
 
 #### Cleanup
 
-*   Register a cleanup action that runs regardless of the result and sets
-    `/interfaces/interface/config/enabled` of DUT port1 and
-    `/components/component/transceiver/config/enabled` of its transceiver to
-    `true`.
+*   Register a cleanup action that runs regardless of the result and restores
+    the baseline configuration of DUT port1 and its transceiver only if the
+    test modified it: if Step 1 or Step 2 set
+    `/interfaces/interface/config/enabled` or
+    `/components/component/transceiver/config/enabled` to `false` and the
+    test ended before setting it back, set it to `true`, its baseline value.
+    Steps 1 and 2 run only when the baseline value is `true`, so nothing is
+    changed when a step is skipped.
 
 ### PLT-1.2.4 - Validate that a reboot request for a non-existent component is rejected
 
@@ -410,6 +417,8 @@ paths:
     platform_type: ["CONTROLLER_CARD"]
   /components/component/integrated-circuit/state/node-id:
     platform_type: ["INTEGRATED_CIRCUIT"]
+  /components/component/transceiver/state/enabled:
+    platform_type: ["TRANSCEIVER"]
   /interfaces/interface/state/hardware-port:
   /interfaces/interface/state/admin-status:
   /interfaces/interface/state/oper-status:
