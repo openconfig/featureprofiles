@@ -1,0 +1,23 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid:  "5fee14a8-d77a-4181-82d0-c1617859b528"
+plan_id:  "DP-2.7"
+description:  "Policer counters for policy-forwarding rules"
+testbed:  TESTBED_DUT_ATE_2LINKS
+
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    interface_enabled: true
+    default_network_instance: "default"
+    static_protocol_name: "STATIC"
+    next_hop_group_config_unsupported: true
+    policy_rule_counters_oc_unsupported: true
+    policy_forwarding_policer_oc_unsupported: true
+    policy_forwarding_policer_counters_ft: "arista-traffic-policy-policers-ft"
+    vendor_pre_config_required: true
+  }
+}
