@@ -5,7 +5,46 @@
 Validate that the parent components of an entity is correct before and after reboot
 
 - Verify parent component of an interface is a Switch Chip
+- Verify that the DUT streams the `parent` leaf of every `PORT` component over
+  gNMI `ON_CHANGE` in steady state, across interface and transceiver state
+  changes, and after a full chassis reboot (PLT-1.2.2 to PLT-1.2.5).
 - [TODO]: Add parent component verification for other hardware entities
+
+### Why PORT parent telemetry matters
+
+A network controller maps each interface to a forwarding chip by following this
+chain, which it learns through a gNMI `ON_CHANGE` subscription:
+
+```text
+/interfaces/interface[name=<interface>]/state/hardware-port       -> <PORT>
+/components/component[name=<PORT>]/state/parent                   -> <INTEGRATED_CIRCUIT>
+/components/component[name=<INTEGRATED_CIRCUIT>]/integrated-circuit/state/node-id
+```
+
+*   If the DUT does not stream the `parent` leaf of a `PORT` component, the
+    controller cannot map the interface to a chip and treats the port as not
+    present, even though the link is operationally up on the DUT.
+*   One known cause is a DUT that generates `PORT` component `ON_CHANGE`
+    notifications from transceiver insertion events. During boot, a transceiver
+    event can be processed before the `PORT` component is fully initialized,
+    and the `PORT` update is never sent.
+*   The issue can affect an arbitrary subset of ports, including ports on the
+    same integrated circuit as ports that are reported correctly. For this
+    reason PLT-1.2.2 to PLT-1.2.5 validate every `PORT` component in the
+    chassis, not only the ports in the testbed binding.
+
+### Subtest overview
+
+| Subtest | Action on the DUT | What is validated | Disruptive |
+|---|---|---|---|
+| PLT-1.2.1 | None | The parent of DUT port1 and DUT port2 is a switch chip | No |
+| PLT-1.2.2 | None | Baseline recorded; every `PORT` parent is streamed in steady state | No |
+| PLT-1.2.3 | DUT port1 admin flap and transceiver power cycle | `PORT` parents are never deleted or changed | DUT port1 only |
+| PLT-1.2.4 | gNOI reboot of a non-existent component | Request is rejected; nothing reboots; telemetry is intact | No |
+| PLT-1.2.5 | gNOI COLD reboot of the whole chassis | Every `PORT` parent is streamed again on a new subscription | Yes |
+
+PLT-1.2.2 to PLT-1.2.5 run in order and share the baseline and subscription
+created in PLT-1.2.2.
 
 ## Testbed type
 
@@ -21,17 +60,372 @@ Validate that the parent components of an entity is correct before and after reb
 * Reboot the DUT and verify the DUT finished rebooting by checking the uptime
 * Re-validate that the correct parent component "SwitchChip" is reported for DUT port1 and port2
 
+### Setup for PLT-1.2.2 to PLT-1.2.5
+
+#### Ports and configuration
+
+*   Use DUT `port1` and DUT `port2` from the testbed binding, referred to below
+    as DUT port1 and DUT port2. The ATE is not used by these subtests.
+*   Interface names are resolved at runtime from the binding, for example
+    `et-0/0/0`, `Ethernet1/1` or `HundredGigE0/0/0/0`, depending on the
+    platform.
+*   No DUT configuration is required before PLT-1.2.2 starts. Only PLT-1.2.3
+    changes configuration, and it restores the original values in its cleanup.
+*   Every wait watches a named telemetry leaf (gNMI `Subscribe` or
+    `gnmi.Watch`) up to the timeout given in the step, and stops as soon as
+    the expected value is observed. No fixed sleep is used.
+
+#### Definitions
+
+*   **Baseline `PORT` list:** every `PORT` component that reports a non-empty
+    `/components/component/state/parent` in PLT-1.2.2 Step 1, with that
+    parent value.
+*   **PLT-1.2 subscription:** the `ON_CHANGE` subscription opened in PLT-1.2.2
+    Step 3. PLT-1.2.3 and PLT-1.2.4 observe it, and it is closed in PLT-1.2.5
+    Step 2.
+*   **Post-reboot subscription:** a new subscription with the same request,
+    opened in PLT-1.2.5 Step 3.
+*   **Full path:** the notification `prefix` joined with the update `path`.
+    All comparisons use the full path, so the prefix format chosen by the DUT
+    does not matter.
+
+#### Common checks
+
+The subtests refer to these checks by name.
+
+**PORT parent check:** applies to every `PORT` component in the baseline `PORT`
+list.
+
+| Leaf | Pass condition |
+|---|---|
+| `/components/component/state/parent` | Every received value equals the baseline value, and no `delete` is received for the leaf or for any of its ancestors (for example the whole `PORT` component) |
+
+**Bound port chain check:** applies to DUT port1 and DUT port2. Values are
+compared with the PLT-1.2.2 Step 1 baseline.
+
+| Leaf | Expected value | Checked when |
+|---|---|---|
+| `/interfaces/interface/state/hardware-port` | Baseline `PORT` component | Always |
+| `/components/component/state/parent` of that `PORT` | Baseline `INTEGRATED_CIRCUIT` component | Always |
+| `/components/component/integrated-circuit/state/node-id` of that `INTEGRATED_CIRCUIT` | Baseline `node-id` | A `node-id` was recorded |
+| `/interfaces/interface/state/oper-status` | `UP` | The baseline value was `UP` |
+
+### PLT-1.2.2 - Validate ON_CHANGE PORT parent telemetry in steady state
+
+Record the baseline and prove that the DUT streams `PORT` component telemetry
+before any disruption. If this subtest fails, a failure in PLT-1.2.5 cannot be
+attributed to the reboot.
+
+#### Step 1 - Record the baseline
+
+*   For DUT port1 and DUT port2, use gNMI `Get` to record:
+    *   `/interfaces/interface/state/hardware-port`, which is the `PORT`
+        component name, for example `Ethernet-1/1-Port`.
+    *   `/components/component/state/parent` of that `PORT` component, which is
+        the `INTEGRATED_CIRCUIT` component name, for example `SwitchChip1/0`.
+    *   `/components/component/integrated-circuit/state/node-id` of that
+        `INTEGRATED_CIRCUIT` component, if present.
+    *   `/interfaces/interface/state/admin-status` and
+        `/interfaces/interface/state/oper-status`.
+*   Use one wildcard gNMI `Get` on `/components/component/state` and one on
+    `/interfaces/interface/state` to record the chassis-wide baseline. Do not
+    issue one `Get` per component.
+    *   Build the baseline `PORT` list from `/components/component/state/type`
+        and `/components/component/state/parent`.
+    *   For each `CONTROLLER_CARD` component, record
+        `/components/component/state/redundant-role`,
+        `/components/component/state/oper-status` and
+        `/components/component/state/last-reboot-time`.
+    *   Record `/system/state/boot-time`.
+
+#### Step 2 - Log scale information
+
+Log the following values. They are warnings only and do not fail the test.
+
+| Value | Warn if |
+|---|---|
+| Number of `LINECARD` components | Less than 2 |
+| Number of baseline `PORT` components with a populated transceiver, which is a `TRANSCEIVER` component whose `/components/component/state/parent` is the `PORT` and whose `/components/component/state/empty` is `false` | Less than 16 |
+| Highest number of baseline `PORT` components that share one `INTEGRATED_CIRCUIT` parent | Less than 2 |
+
+#### Step 3 - Open the PLT-1.2 subscription
+
+*   Send one gNMI `SubscribeRequest` with these values:
+    *   `subscribe.mode`: `STREAM`
+    *   `subscribe.encoding`: `PROTO`
+    *   `subscribe.updates_only`: `false`
+    *   `subscribe.prefix.origin`: `openconfig`
+    *   One `subscription` entry with `mode`: `ON_CHANGE` for each of these
+        paths, with wildcards for all list keys:
+        *   `/components/component/state/type`
+        *   `/components/component/state/parent`
+        *   `/components/component/state/oper-status`
+        *   `/components/component/state/redundant-role`
+        *   `/components/component/integrated-circuit/state/node-id`
+        *   `/interfaces/interface/state/hardware-port`
+        *   `/interfaces/interface/state/oper-status`
+*   Wait up to 5 minutes for the `sync_response`.
+
+#### Step 4 - Validate the steady-state telemetry
+
+Using only the notifications received before the `sync_response`:
+
+*   Every `PORT` component in the baseline `PORT` list has a
+    `/components/component/state/parent` value.
+*   The PORT parent check passes.
+*   The bound port chain check passes.
+
+#### Pass/Fail criteria
+
+*   **Pass:** All Step 4 validations pass.
+*   **Fail:** The baseline `PORT` list is empty, no `sync_response` is received
+    within 5 minutes, or any Step 4 validation fails.
+
+#### Cleanup
+
+*   No configuration is changed.
+*   Keep the PLT-1.2 subscription open for PLT-1.2.3 to PLT-1.2.5.
+
+### PLT-1.2.3 - Validate PORT parent is preserved across interface and transceiver state changes
+
+A `PORT` component and its `parent` do not depend on the operational state of
+the interface or the transceiver. Change both on DUT port1 while observing the
+PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
+
+#### Step 1 - Flap the interface admin state
+
+*   If the baseline `admin-status` of DUT port1 is not `UP`, log it and skip
+    this step, so that the port is left in its original state.
+*   Set `/interfaces/interface/config/enabled` of DUT port1 to `false` with
+    gNMI `Set` `UPDATE`. Include `/interfaces/interface/config/name` and
+    `/interfaces/interface/config/type` (`ethernetCsmacd`) in the same update,
+    because some devices reject an interface config without its mandatory
+    `type`.
+*   Wait up to 2 minutes for `/interfaces/interface/state/oper-status` of DUT
+    port1 to be `DOWN`.
+*   Set `/interfaces/interface/config/enabled` of DUT port1 to `true`.
+*   If the baseline `oper-status` of DUT port1 was `UP`, wait up to 2 minutes
+    for it to be `UP`.
+
+#### Step 2 - Power cycle the transceiver
+
+*   Find the transceiver of DUT port1: the `TRANSCEIVER` component whose
+    `/components/component/state/parent` is the baseline `PORT` component of
+    DUT port1. If there is none, log it and skip this step.
+*   If the DUT cannot set `/components/component/transceiver/config/enabled`,
+    log it and skip this step.
+*   Set `/components/component/transceiver/config/enabled` of the transceiver
+    to `false` with gNMI `Set` `UPDATE`, together with
+    `/components/component/config/name`.
+*   Wait up to 2 minutes for `/interfaces/interface/state/oper-status` of DUT
+    port1 to be any value other than `UP`, for example `DOWN` or
+    `LOWER_LAYER_DOWN`.
+*   Set `/components/component/transceiver/config/enabled` of the transceiver
+    to `true`.
+*   If the baseline `oper-status` of DUT port1 was `UP`, wait up to 2 minutes
+    for it to be `UP`.
+
+#### Step 3 - Validate the PORT parent telemetry
+
+*   The PORT parent check passes on the PLT-1.2 subscription for all
+    notifications received during Steps 1 and 2.
+*   A gNMI `Get` of `/interfaces/interface/state/hardware-port` of DUT port1
+    and of `/components/component/state/parent` of its `PORT` component returns
+    the baseline values.
+
+#### Pass/Fail criteria
+
+*   **Pass:** All Step 3 validations pass.
+*   **Fail:** A `PORT` parent is deleted or changes value, the `Get` in Step 3
+    returns a different or missing value, or DUT port1 does not reach the
+    expected `oper-status` within 2 minutes.
+
+#### Cleanup
+
+*   Register a cleanup action that runs regardless of the result and sets
+    `/interfaces/interface/config/enabled` of DUT port1 and
+    `/components/component/transceiver/config/enabled` of its transceiver to
+    `true`.
+
+### PLT-1.2.4 - Validate that a reboot request for a non-existent component is rejected
+
+Verify that an invalid reboot request is rejected without restarting any
+component or disrupting the `PORT` component telemetry.
+
+#### Step 1 - Send an invalid reboot request
+
+*   Issue a gNOI `System.Reboot` RPC with these values:
+    *   `method`: `COLD`
+    *   `delay`: `0`
+    *   `message`: `PLT-1.2.4 invalid subcomponent reboot`
+    *   `subcomponents`: one path with `origin` `openconfig` and elements
+        `components`, `component[name=PLT-1.2.4-NONEXISTENT-COMPONENT]`
+
+#### Step 2 - Validate the result
+
+*   The RPC returns gRPC status code `INVALID_ARGUMENT` or `NOT_FOUND`.
+*   gNMI `Get` of `/system/state/boot-time` and of
+    `/components/component/state/last-reboot-time` of every `CONTROLLER_CARD`
+    component returns the PLT-1.2.2 baseline values.
+*   The PLT-1.2 subscription is still open, and the PORT parent check passes.
+
+#### Pass/Fail criteria
+
+*   **Pass:** All Step 2 validations pass.
+*   **Fail:** The RPC succeeds or returns another status code, any boot time
+    changes, or the PLT-1.2 subscription closes or fails the PORT parent check.
+
+#### Cleanup
+
+*   No configuration is changed.
+
+### PLT-1.2.5 - Validate ON_CHANGE PORT parent telemetry after a full chassis reboot
+
+Reboot the whole chassis and verify that every `PORT` parent in the baseline
+`PORT` list is streamed again on a new subscription. A full chassis reboot
+re-initializes every controller card, linecard, transceiver and `PORT`
+component, so the boot-time ordering of transceiver and `PORT` events is
+exercised on every platform, including fixed form factor devices.
+
+Only leaves present in the PLT-1.2.2 baseline are required after the reboot,
+which keeps the validation vendor-neutral. For example, a management `PORT`
+without a `parent`, or an `INTEGRATED_CIRCUIT` without a `node-id`, is not
+expected to report it after the reboot either.
+
+#### Step 1 - Reboot the whole chassis
+
+*   Issue a gNOI `System.Reboot` RPC with these values:
+    *   `method`: `COLD`
+    *   `delay`: `0`
+    *   `message`: `PLT-1.2.5 full chassis reboot`
+    *   `subcomponents`: not set (the whole chassis)
+    *   `force`: `true`, because some devices reject a `COLD` chassis reboot
+        over gNOI without it
+*   The device may reset the gNOI connection, or stop responding, before it
+    replies. A response with gRPC status code `UNAVAILABLE` or
+    `DEADLINE_EXCEEDED` (after 2 minutes) is therefore accepted; Step 2
+    verifies that the reboot occurred.
+
+#### Step 2 - Confirm the restart
+
+All waits in this step share one 20 minute budget that starts when the reboot
+RPC is sent. The waits must tolerate gNMI disconnects while the device reboots.
+
+*   Wait for the DUT to accept gNMI requests by watching
+    `/system/state/current-datetime`.
+*   Verify the reboot: wait for `/system/state/boot-time` to be newer than its
+    baseline value. This is the authoritative signal that the chassis
+    rebooted.
+*   Close the PLT-1.2 subscription and ignore any notification it received
+    after the reboot RPC. Log whether it reported termination. This is
+    diagnostic only and not a pass criterion: the subscription only receives
+    data, so without gRPC keepalives a client may not detect that the device
+    rebooted.
+
+#### Step 3 - Open the post-reboot subscription
+
+*   Open a new gNMI connection to the DUT, because cached connections from
+    before the reboot are no longer valid.
+*   Send a new `SubscribeRequest` identical to the PLT-1.2 subscription on that
+    connection.
+*   Wait up to 5 minutes for the `sync_response`.
+*   Collect notifications from the initial synchronization and later updates
+    for up to 15 minutes from the time the request was sent. Stop early when
+    all of these have been received:
+    *   A `/components/component/state/parent` value for every `PORT`
+        component in the baseline `PORT` list.
+    *   All leaves needed for the bound port chain check.
+    *   Controller card recovery, as defined in Cleanup.
+
+#### Step 4 - Validate the PORT parent telemetry
+
+*   Every `PORT` component in the baseline `PORT` list has a
+    `/components/component/state/parent` value on the post-reboot
+    subscription.
+*   The PORT parent check passes on the post-reboot subscription.
+*   For each `PORT` component without a `parent` after 15 minutes, use gNMI
+    `Get` on `/components/component/state/parent` to classify the failure:
+
+    | gNMI `Get` result | Reported failure |
+    |---|---|
+    | Returns a value | Parent present in the data tree, but the `ON_CHANGE` update was not streamed |
+    | Returns no value | Parent missing after reboot |
+
+*   Log all failing `PORT` components, grouped by their baseline
+    `INTEGRATED_CIRCUIT` parent.
+
+#### Step 5 - Validate the bound port chain
+
+*   The bound port chain check passes on the post-reboot subscription.
+
+#### Pass/Fail criteria
+
+*   **Pass:** `/system/state/boot-time` advances within 20 minutes of the
+    reboot RPC, and all Step 4 and Step 5 validations pass.
+*   **Fail:** Any of the following:
+    *   The DUT does not accept gNMI requests, or `/system/state/boot-time`
+        does not advance, within 20 minutes of the reboot RPC.
+    *   No `sync_response` is received on the post-reboot subscription within
+        5 minutes.
+    *   Any baseline `PORT` component does not stream a `parent`, even if gNMI
+        `Get` returns it.
+    *   The PORT parent check or the bound port chain check fails.
+
+#### Cleanup
+
+*   No configuration is changed.
+*   Controller card recovery is observed on the post-reboot subscription in
+    parallel with Steps 3 to 5. Recovery means every `CONTROLLER_CARD`
+    component that was `ACTIVE` in the baseline reports
+    `/components/component/state/oper-status` as `ACTIVE`, and, if a
+    `CONTROLLER_CARD` reported `/components/component/state/redundant-role`
+    `PRIMARY` in the baseline, exactly one `CONTROLLER_CARD` reports `PRIMARY`.
+    Devices without `CONTROLLER_CARD` components skip this check.
+*   If recovery is not observed when Step 5 completes, keep watching the
+    post-reboot subscription for up to 5 more minutes, regardless of the
+    result.
+*   Close the post-reboot subscription.
+
 ## OpenConfig Path and RPC Coverage
 
 The below yaml defines the OC paths and RPC intended to be covered by this test.
 
 ```yaml
 paths:
+  ## State paths
   /components/component/state/parent:
+    platform_type: ["INTEGRATED_CIRCUIT", "PORT", "TRANSCEIVER"]
+  /components/component/state/type:
+    platform_type: ["CONTROLLER_CARD", "INTEGRATED_CIRCUIT", "LINECARD", "PORT", "TRANSCEIVER"]
+  /components/component/state/empty:
+    platform_type: ["TRANSCEIVER"]
+  /components/component/state/oper-status:
+    platform_type: ["CONTROLLER_CARD"]
+  /components/component/state/redundant-role:
+    platform_type: ["CONTROLLER_CARD"]
+  /components/component/state/last-reboot-time:
+    platform_type: ["CONTROLLER_CARD"]
+  /components/component/integrated-circuit/state/node-id:
     platform_type: ["INTEGRATED_CIRCUIT"]
+  /interfaces/interface/state/hardware-port:
+  /interfaces/interface/state/admin-status:
+  /interfaces/interface/state/oper-status:
+  /system/state/boot-time:
+  /system/state/current-datetime:
+  ## Config paths
+  /components/component/transceiver/config/enabled:
+    platform_type: ["TRANSCEIVER"]
+  /interfaces/interface/config/enabled:
+  /interfaces/interface/config/name:
+  /interfaces/interface/config/type:
 rpcs:
   gnmi:
     gNMI.Get:
+    gNMI.Set:
+    gNMI.Subscribe:
+      on_change: true
+  gnoi:
+    system.System.Reboot:
 ```
 
 #### Canonical OC
@@ -75,3 +469,5 @@ rpcs:
 ## Minimum DUT Platform Requirement
 
 - FFF
+- PLT-1.2.5 runs on all form factors; on modular devices the full chassis
+  reboot takes the longest, up to the 20 minute budget in Step 2.
