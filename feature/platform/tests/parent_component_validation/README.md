@@ -48,11 +48,11 @@ created in PLT-1.2.2.
 
 ## Testbed type
 
-*   https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_2.testbed
+*   https://github.com/openconfig/featureprofiles/blob/main/topologies/dut_2links.testbed
 
 ## Procedure
 
-* Connect ATE port-1 to DUT port-1, and ATE port-2 to DUT port-2
+* Use DUT port-1 and DUT port-2 on cabled, transceiver-backed links. No ATE is used.
 
 ### PLT-1.2.1 - Validate parent component of an interface:
 
@@ -65,7 +65,10 @@ created in PLT-1.2.2.
 #### Ports and configuration
 
 *   Use DUT `port1` and DUT `port2` from the testbed binding, referred to below
-    as DUT port1 and DUT port2. The ATE is not used by these subtests.
+    as DUT port1 and DUT port2. The ATE is not used by these subtests. The
+    `dut_2links.testbed` topology provides cabled, transceiver-backed ports, so
+    the interface and transceiver state changes in PLT-1.2.3 produce real link
+    transitions.
 *   Interface names are resolved at runtime from the binding, for example
     `et-0/0/0`, `Ethernet1/1` or `HundredGigE0/0/0/0`, depending on the
     platform.
