@@ -741,8 +741,8 @@ func ConfigureQoS(t *testing.T, dut *ondatra.DUTDevice) {
 	for _, tc := range schedulerIntfs {
 		qoscfg.BuildOutputQueueManagementProfile(dut, q, dp2.Name(), tc.queueName, queueMgmtProfileName)
 		q.GetOrCreateInterface(outIntfID).GetOrCreateOutput().GetOrCreateSchedulerPolicy().SetName(tc.scheduler)
-		gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), q)
 	}
+	gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), q)
 }
 
 func ConfigureCiscoQos(t *testing.T, dut *ondatra.DUTDevice) {
