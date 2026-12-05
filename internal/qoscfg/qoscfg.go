@@ -92,6 +92,16 @@ func QosInterfaceID(dut *ondatra.DUTDevice, intfID string) string {
 	return intfID
 }
 
+// QosOutputInterfaceID returns the qos/interfaces list key for output queues
+// and scheduler policy. Some DUTs require these to be bound to the physical
+// interface even when other QoS configuration uses a logical subinterface.
+func QosOutputInterfaceID(dut *ondatra.DUTDevice, intfID string) string {
+	if deviations.QosOutputInterfaceRequiresIFD(dut) {
+		return intfID
+	}
+	return QosInterfaceID(dut, intfID)
+}
+
 // QosClassifierInterfaceID returns the qos/interfaces list key that
 // SetInputClassifier uses for intfID. It matches QosInterfaceID, except that
 // DUTs with deviations.QOSBufferAllocationConfigRequired also use "<intfID>.0",
@@ -117,11 +127,11 @@ func QosClassifierInterfaceID(dut *ondatra.DUTDevice, intfID string) string {
 //     policy "scheduler" (queue "7" strict priority, queueName weight 1) and
 //     attaches the policy to the interface output.
 func BuildOutputQueueManagementProfile(dut *ondatra.DUTDevice, qos *oc.Qos, intfID, queueName, profileName string) {
-	qosIntfID := QosInterfaceID(dut, intfID)
+	qosIntfID := QosOutputInterfaceID(dut, intfID)
 	intf := qos.GetOrCreateInterface(qosIntfID)
 	intf.SetInterfaceId(qosIntfID)
 	intf.GetOrCreateInterfaceRef().SetInterface(intfID)
-	if deviations.InterfaceRefInterfaceIDFormat(dut) {
+	if deviations.InterfaceRefInterfaceIDFormat(dut) && !deviations.QosOutputInterfaceRequiresIFD(dut) {
 		intf.GetOrCreateInterfaceRef().SetSubinterface(0)
 	}
 	if deviations.InterfaceRefConfigUnsupported(dut) {
@@ -196,7 +206,7 @@ func BuildOutputQueueManagementProfile(dut *ondatra.DUTDevice, qos *oc.Qos, intf
 // test fails if qos does not contain the profile or the output queue.
 func ReplaceQueueManagementProfile(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetBatch, qos *oc.Qos, intfID, queueName, profileName string) {
 	t.Helper()
-	qosIntfID := QosInterfaceID(dut, intfID)
+	qosIntfID := QosOutputInterfaceID(dut, intfID)
 
 	// Fail on missing subtrees: replacing a path with an empty value would
 	// delete the existing device config at that path.
@@ -245,17 +255,28 @@ func ReplaceQueueManagementProfile(t *testing.T, dut *ondatra.DUTDevice, batch *
 }
 
 // DetachOutputQueueManagementProfile detaches the queue management profile from
-// output queue queueName on interface intfID. On DUTs with
-// deviations.QosSchedulerConfigRequired it also removes the interface output
-// and scheduler policy added by BuildOutputQueueManagementProfile.
+// output queue queueName on interface intfID by deleting the queue's
+// queue-management-profile leaf.
+//
+// On some DUTs the binding is removed at a higher level of the QoS tree:
+//   - deviations.QosSchedulerConfigRequired: deletes the interface output and
+//     the scheduler policy "scheduler" added by BuildOutputQueueManagementProfile.
+//   - deviations.QosOutputInterfaceRequiresIFD: deletes the complete
+//     qos/interfaces entry returned by QosOutputInterfaceID, including any
+//     other input or output config under it. Call this only when the test owns
+//     that entry.
 func DetachOutputQueueManagementProfile(t testing.TB, dut *ondatra.DUTDevice, intfID, queueName string) {
 	t.Helper()
-	qosIntfID := QosInterfaceID(dut, intfID)
+	qosIntfID := QosOutputInterfaceID(dut, intfID)
 	if deviations.QosSchedulerConfigRequired(dut) {
 		batch := &gnmi.SetBatch{}
 		gnmi.BatchDelete(batch, gnmi.OC().Qos().Interface(qosIntfID).Output().Config())
 		gnmi.BatchDelete(batch, gnmi.OC().Qos().SchedulerPolicy("scheduler").Config())
 		batch.Set(t, dut)
+		return
+	}
+	if deviations.QosOutputInterfaceRequiresIFD(dut) {
+		gnmi.Delete(t, dut, gnmi.OC().Qos().Interface(qosIntfID).Config())
 		return
 	}
 	gnmi.Delete(t, dut, gnmi.OC().Qos().Interface(qosIntfID).Output().Queue(queueName).QueueManagementProfile().Config())
@@ -496,6 +517,12 @@ func CleanupQosSetup(t testing.TB, dut *ondatra.DUTDevice, ports []*ondatra.Port
 		if qosIntfID != clfIntfID {
 			bestEffort("delete QoS interface "+qosIntfID, func(t testing.TB) {
 				gnmi.Delete(t, dut, gnmi.OC().Qos().Interface(qosIntfID).Config())
+			})
+		}
+		outIntfID := QosOutputInterfaceID(dut, dp.Name())
+		if outIntfID != clfIntfID && outIntfID != qosIntfID {
+			bestEffort("delete QoS output interface "+outIntfID, func(t testing.TB) {
+				gnmi.Delete(t, dut, gnmi.OC().Qos().Interface(outIntfID).Config())
 			})
 		}
 	}
