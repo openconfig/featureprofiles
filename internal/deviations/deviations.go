@@ -2608,3 +2608,28 @@ func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
 func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
 }
+
+// TerminalDeviceEthFecUncorrectableBlocksUnsupported returns true for devices that do not report
+// /terminal-device/logical-channels/channel/ethernet/state/fec-uncorrectable-blocks.
+// Cisco: https://partnerissuetracker.corp.google.com/issues/592037019
+// Juniper: https://partnerissuetracker.corp.google.com/issues/445292377
+// Nokia: https://partnerissuetracker.corp.google.com/issues/592024814
+func TerminalDeviceEthFecUncorrectableBlocksUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetTerminalDeviceEthFecUncorrectableBlocksUnsupported()
+}
+
+// OpticalChannelFecUncorrectableBlocksUnsupported returns true for devices that do not report
+// /components/component/optical-channel/state/fec-uncorrectable-blocks.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/592442476
+// Nokia: https://partnerissuetracker.corp.google.com/issues/592020432
+func OpticalChannelFecUncorrectableBlocksUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetOpticalChannelFecUncorrectableBlocksUnsupported()
+}
+
+// InterfaceMacAddressFromHardwareRequired returns true for devices that need the interface MAC
+// address set to the port's hardware MAC address so that two ports looped back on the same device
+// do not fail IPv6 duplicate address detection.
+// Arista: https://partnerissuetracker.corp.google.com/issues/592038080
+func InterfaceMacAddressFromHardwareRequired(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetInterfaceMacAddressFromHardwareRequired()
+}
