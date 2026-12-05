@@ -58,13 +58,16 @@ type ATEData struct {
 	TrafficFlowsMap map[*AteEmulatedRouterData][]*AteEmulatedRouterData
 	TrafficFlows    []gosnappi.Flow
 	ConfigureISIS   bool
+	// FlowRatePps, when non-zero, sets a fixed packets-per-second rate on appended flows.
+	// When zero, flows use the default line-rate percentage (0.1%). Callers set this before AppendTrafficFlows.
+	FlowRatePps uint32
 }
 
 // AppendTrafficFlows appends the traffic flows to the ATE topology.
 func (a *ATEData) AppendTrafficFlows(t *testing.T, top gosnappi.Config) {
 	for s, ds := range a.TrafficFlowsMap {
 		for _, d := range ds {
-			a.TrafficFlows = append(a.TrafficFlows, createAllTrafficFlows(t, a.ATE, top, s, d, d.ISISBlocks)...)
+			a.TrafficFlows = append(a.TrafficFlows, createAllTrafficFlows(t, a.ATE, top, s, d, d.ISISBlocks, a.FlowRatePps)...)
 		}
 	}
 }
@@ -90,7 +93,7 @@ type ISISOTGBlock struct {
 	LinkMultiplier  int
 }
 
-func createAllTrafficFlows(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config, srcEmulatedRouter *AteEmulatedRouterData, dstEmulatedRouter *AteEmulatedRouterData, dstBlocks []*ISISOTGBlock) []gosnappi.Flow {
+func createAllTrafficFlows(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config, srcEmulatedRouter *AteEmulatedRouterData, dstEmulatedRouter *AteEmulatedRouterData, dstBlocks []*ISISOTGBlock, flowRatePps uint32) []gosnappi.Flow {
 	t.Helper()
 	var tfs []gosnappi.Flow
 	for _, b := range dstBlocks {
@@ -100,14 +103,14 @@ func createAllTrafficFlows(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Co
 		tf := createAppendIPV4Flow(t, ate, top, srcEmulatedRouter.Name+"_to_"+b.Name+"_Flow",
 			srcEmulatedRouter.ATEIPv4, 1, strconv.Itoa(b.LinkIP4FirstOct)+".0.0.0", linkCount,
 			srcEmulatedRouter.Name+".Eth1", dstEmulatedRouter.Name+".Eth1",
-			uint32(srcEmulatedRouter.VlanID))
+			uint32(srcEmulatedRouter.VlanID), flowRatePps)
 		tfs = append(tfs, tf)
 	}
 
 	return tfs
 }
 
-func createAppendIPV4Flow(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config, flowName string, srcIP string, srcCount int, dstIP string, dstCount int, srcEmulatedRouter, dstEmulatedRouter string, srcVlanID uint32) gosnappi.Flow {
+func createAppendIPV4Flow(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config, flowName string, srcIP string, srcCount int, dstIP string, dstCount int, srcEmulatedRouter, dstEmulatedRouter string, srcVlanID uint32, flowRatePps uint32) gosnappi.Flow {
 	t.Helper()
 	appendTop := gosnappi.NewConfigAppend()
 	flow := appendTop.ConfigAppendList().Add().Flows().Add()
@@ -115,7 +118,11 @@ func createAppendIPV4Flow(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Con
 	flow.TxRx().Device().SetTxNames([]string{srcEmulatedRouter + ".IPv4"}).SetRxNames([]string{dstEmulatedRouter + ".IPv4"})
 	flow.Size().SetFixed(1400)
 	flow.Metrics().SetEnable(true)
-	flow.Rate().SetPercentage(0.1)
+	if flowRatePps != 0 {
+		flow.Rate().SetPps(uint64(flowRatePps))
+	} else {
+		flow.Rate().SetPercentage(0.1)
+	}
 	flow.Packet().Add().Ethernet()
 	if srcVlanID != 0 {
 		flow.Packet().Add().Vlan().SetId(gosnappi.NewPatternFlowVlanId().SetValue(srcVlanID))

@@ -12,12 +12,15 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	isisscalehelpers "github.com/openconfig/featureprofiles/internal/isisscale"
+	"github.com/openconfig/featureprofiles/internal/kneutil"
 	otgconfighelpers "github.com/openconfig/featureprofiles/internal/otg_helpers/otg_config_helpers"
+	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi/oc"
 )
 
 const (
-	isisAuthKey = "google_isis_key"
+	isisAuthKey         = "google_isis_key"
+	isisScaleKNEFlowPps = 100
 )
 
 type descriptor struct {
@@ -182,6 +185,9 @@ func TestISISScale(t *testing.T) {
 	} {
 		testInfo := f(t)
 		t.Run(testInfo.Name, func(t *testing.T) {
+			if kneutil.IsKNEBinding(ondatra.DUT(t, "dut")) {
+				testInfo.ATEData.FlowRatePps = isisScaleKNEFlowPps
+			}
 			dut := isisscalehelpers.SetupTest(t, testInfo)
 			var count int
 			var ok bool
