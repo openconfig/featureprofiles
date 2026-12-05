@@ -1735,6 +1735,9 @@ func NewDUTHardwareInit(t *testing.T, dut *ondatra.DUTDevice, feature FeatureTyp
 		if strings.ToLower(dut.Model()) == "ceos" {
 			return ""
 		}
+		if feature == FeatureACLCounters && helpers.AristaPlatform(t, dut) == "strata" {
+			return ""
+		}
 		return aristaTcamProfileMap[feature]
 	case ondatra.NOKIA:
 		return nokiaHardwareInitMap[feature]
