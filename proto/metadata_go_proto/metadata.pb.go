@@ -21,13 +21,12 @@
 package metadata_go_proto
 
 import (
-	reflect "reflect"
-	sync "sync"
-	unsafe "unsafe"
-
 	proto "github.com/openconfig/ondatra/proto"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	reflect "reflect"
+	sync "sync"
+	unsafe "unsafe"
 )
 
 const (
@@ -1211,8 +1210,8 @@ type Metadata_Deviations struct {
 	// Device does not support sid_per_interface_counter_unsupported
 	// Cisco b/447350490
 	SidPerInterfaceCounterUnsupported bool `protobuf:"varint,340,opt,name=sid_per_interface_counter_unsupported,json=sidPerInterfaceCounterUnsupported,proto3" json:"sid_per_interface_counter_unsupported,omitempty"`
-	//  Juniper does not support localhost yet
-	//  b/448173472
+	// Juniper does not support localhost yet
+	// b/448173472
 	LocalhostForContainerz bool `protobuf:"varint,341,opt,name=localhost_for_containerz,json=localhostForContainerz,proto3" json:"localhost_for_containerz,omitempty"`
 	// Juniper: b/434633267
 	// Devices that do not support oc path for aggregate bandwidth policy
@@ -1711,8 +1710,15 @@ type Metadata_Deviations struct {
 	ControllerCardPrimaryPowerDisableUnsupported bool `protobuf:"varint,491,opt,name=controller_card_primary_power_disable_unsupported,json=controllerCardPrimaryPowerDisableUnsupported,proto3" json:"controller_card_primary_power_disable_unsupported,omitempty"`
 	// Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
 	PlqGeneratorCapabilitiesMaxBps uint64 `protobuf:"varint,492,opt,name=plq_generator_capabilities_max_bps,json=plqGeneratorCapabilitiesMaxBps,proto3" json:"plq_generator_capabilities_max_bps,omitempty"`
-	unknownFields                  protoimpl.UnknownFields
-	sizeCache                      protoimpl.SizeCache
+	// Device manages QoS output configuration at the physical interface level.
+	// Output queues, scheduler policy and queue management profile bindings are
+	// configured on the physical interface entry under /qos/interfaces rather
+	// than on a logical subinterface, and a queue management profile binding is
+	// removed by deleting that /qos/interfaces/interface entry.
+	// Juniper: https://issuetracker.google.com/486890469
+	QosOutputInterfaceRequiresIfd bool `protobuf:"varint,493,opt,name=qos_output_interface_requires_ifd,json=qosOutputInterfaceRequiresIfd,proto3" json:"qos_output_interface_requires_ifd,omitempty"`
+	unknownFields                 protoimpl.UnknownFields
+	sizeCache                     protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -4916,6 +4922,13 @@ func (x *Metadata_Deviations) GetPlqGeneratorCapabilitiesMaxBps() uint64 {
 	return 0
 }
 
+func (x *Metadata_Deviations) GetQosOutputInterfaceRequiresIfd() bool {
+	if x != nil {
+		return x.QosOutputInterfaceRequiresIfd
+	}
+	return false
+}
+
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -4972,7 +4985,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xa8\x97\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xf3\x97\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -4984,7 +4997,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\x9d\x8b\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xe8\x8b\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5443,7 +5456,8 @@ const file_metadata_proto_rawDesc = "" +
 	"5bgp_gr_helper_hold_timer_expiry_requires_stale_policy\x18\xe9\x03 \x01(\bR-bgpGrHelperHoldTimerExpiryRequiresStalePolicy\x12T\n" +
 	"'decap_nh_without_nexthop_ni_unsupported\x18\xea\x03 \x01(\bR\"decapNhWithoutNexthopNiUnsupported\x12h\n" +
 	"1controller_card_primary_power_disable_unsupported\x18\xeb\x03 \x01(\bR,controllerCardPrimaryPowerDisableUnsupported\x12K\n" +
-	"\"plq_generator_capabilities_max_bps\x18\xec\x03 \x01(\x04R\x1eplqGeneratorCapabilitiesMaxBpsJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"\"plq_generator_capabilities_max_bps\x18\xec\x03 \x01(\x04R\x1eplqGeneratorCapabilitiesMaxBps\x12I\n" +
+	"!qos_output_interface_requires_ifd\x18\xed\x03 \x01(\bR\x1dqosOutputInterfaceRequiresIfdJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +

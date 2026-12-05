@@ -187,7 +187,7 @@ func TestQosEcnConfig(t *testing.T) {
 		}
 
 		// DP-1.3.1 Step 4 - Validate ECN profile application
-		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
+		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosOutputInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.Name().State(), outQueuePath.Name().Config(), queueName, time.Minute)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.QueueManagementProfile().State(), outQueuePath.QueueManagementProfile().Config(), profileName, time.Minute)
 
@@ -288,7 +288,7 @@ func TestQosEcnConfig(t *testing.T) {
 		}
 
 		// DP-1.3.2 Step 4 - Validate ECN profile application
-		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
+		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosOutputInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.Name().State(), outQueuePath.Name().Config(), queueName, time.Minute)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.QueueManagementProfile().State(), outQueuePath.QueueManagementProfile().Config(), profileName, time.Minute)
 	})
@@ -334,14 +334,14 @@ func TestQosEcnConfig(t *testing.T) {
 		}
 
 		// DP-1.3.3 Step 4 - Validate ECN profile application
-		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
+		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosOutputInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.Name().State(), outQueuePath.Name().Config(), queueName, time.Minute)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.QueueManagementProfile().State(), outQueuePath.QueueManagementProfile().Config(), profileName, time.Minute)
 	})
 
 	t.Run("DP-1.3.4 - Teardown and Cleanup Verification", func(t *testing.T) {
 		// DP-1.3.4 Step 1: Detach profile from interface
-		qosIntfID := qoscfg.QosInterfaceID(dut, dp1.Name())
+		qosIntfID := qoscfg.QosOutputInterfaceID(dut, dp1.Name())
 		qoscfg.DetachOutputQueueManagementProfile(t, dut, dp1.Name(), queueName)
 
 		// DP-1.3.4 Step 2: Validate profile is detached
