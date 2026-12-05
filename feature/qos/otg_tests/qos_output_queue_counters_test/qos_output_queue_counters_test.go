@@ -82,6 +82,7 @@ func TestQoSCounters(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	dp1 := dut.Port(t, "port1")
 	dp2 := dut.Port(t, "port2")
+	outIntfID := qoscfg.QosOutputInterfaceID(dut, dp2.Name())
 
 	// Configure DUT interfaces and QoS.
 	ConfigureDUTIntf(t, dut)
@@ -198,25 +199,25 @@ func TestQoSCounters(t *testing.T) {
 	const timeout = time.Minute
 	isPresent := func(val *ygnmi.Value[uint64]) bool { return val.IsPresent() }
 	for _, data := range trafficFlows {
-		count, ok := gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).TransmitPkts().State(), timeout, isPresent).Await(t)
+		count, ok := gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(outIntfID).Output().Queue(data.queue).TransmitPkts().State(), timeout, isPresent).Await(t)
 		if !ok {
 			t.Errorf("TransmitPkts count for queue %q on interface %q not available within %v", dp2.Name(), data.queue, timeout)
 		}
 		counters["dutQosPktsBeforeTraffic"][data.queue], _ = count.Val()
 
-		count, ok = gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).TransmitOctets().State(), timeout, isPresent).Await(t)
+		count, ok = gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(outIntfID).Output().Queue(data.queue).TransmitOctets().State(), timeout, isPresent).Await(t)
 		if !ok {
 			t.Errorf("TransmitOctets count for queue %q on interface %q not available within %v", dp2.Name(), data.queue, timeout)
 		}
 		counters["dutQosOctetsBeforeTraffic"][data.queue], _ = count.Val()
 
-		count, ok = gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).DroppedPkts().State(), timeout, isPresent).Await(t)
+		count, ok = gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(outIntfID).Output().Queue(data.queue).DroppedPkts().State(), timeout, isPresent).Await(t)
 		if !ok {
 			t.Errorf("DroppedPkts count for queue %q on interface %q not available within %v", dp2.Name(), data.queue, timeout)
 		}
 		counters["dutQosDroppedPktsBeforeTraffic"][data.queue], _ = count.Val()
 
-		count, ok = gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).DroppedOctets().State(), timeout, isPresent).Await(t)
+		count, ok = gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(outIntfID).Output().Queue(data.queue).DroppedOctets().State(), timeout, isPresent).Await(t)
 		if !ok {
 			t.Errorf("DroppedOctets count for queue %q on interface %q not available within %v", dp2.Name(), data.queue, timeout)
 		}
@@ -244,10 +245,10 @@ func TestQoSCounters(t *testing.T) {
 		counters["ateOutPkts"][data.queue] += gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(trafficID).Counters().OutPkts().State())
 		counters["ateInPkts"][data.queue] += gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(trafficID).Counters().InPkts().State())
 
-		counters["dutQosPktsAfterTraffic"][data.queue] = gnmi.Get(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).TransmitPkts().State())
-		counters["dutQosOctetsAfterTraffic"][data.queue] = gnmi.Get(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).TransmitOctets().State())
-		counters["dutQosDroppedPktsAfterTraffic"][data.queue] = gnmi.Get(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).DroppedPkts().State())
-		counters["dutQosDroppedOctetsAfterTraffic"][data.queue] = gnmi.Get(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).DroppedOctets().State())
+		counters["dutQosPktsAfterTraffic"][data.queue] = gnmi.Get(t, dut, gnmi.OC().Qos().Interface(outIntfID).Output().Queue(data.queue).TransmitPkts().State())
+		counters["dutQosOctetsAfterTraffic"][data.queue] = gnmi.Get(t, dut, gnmi.OC().Qos().Interface(outIntfID).Output().Queue(data.queue).TransmitOctets().State())
+		counters["dutQosDroppedPktsAfterTraffic"][data.queue] = gnmi.Get(t, dut, gnmi.OC().Qos().Interface(outIntfID).Output().Queue(data.queue).DroppedPkts().State())
+		counters["dutQosDroppedOctetsAfterTraffic"][data.queue] = gnmi.Get(t, dut, gnmi.OC().Qos().Interface(outIntfID).Output().Queue(data.queue).DroppedOctets().State())
 
 		t.Logf("ateInPkts: %v, txPkts %v, Queue: %v", counters["ateInPkts"][data.queue], counters["dutQosPktsAfterTraffic"][data.queue], data.queue)
 
@@ -349,7 +350,7 @@ func ConfigureDUTIntf(t *testing.T, dut *ondatra.DUTDevice) {
 // validateOutputQosPerSecondCounter verifies the qos counters are updated between
 // 45-second samples over a 450-second observation window.
 func validateOutputQosPerSecondCounter(t *testing.T, dut *ondatra.DUTDevice, dp1, dp2 *ondatra.Port, trafficFlows map[string]*trafficData) bool {
-	i2 := gnmi.OC().Qos().Interface(dp2.Name())
+	i2 := gnmi.OC().Qos().Interface(qoscfg.QosOutputInterfaceID(dut, dp2.Name()))
 	trafficData, ok := trafficFlows["flow-af2"]
 	if !ok {
 		t.Fatalf("Traffic flow 'flow-af2' not found in provided map")
@@ -683,6 +684,23 @@ func ConfigureQoS(t *testing.T, dut *ondatra.DUTDevice) {
 		gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), q)
 	}
 
+	// Some DUTs reject an interface output queue that has no queue management
+	// profile, so define one and attach it to every output queue below. The
+	// name stays empty on other DUTs, which leaves the queues without a profile.
+	var queueMgmtProfileName string
+	if deviations.ECNProfileRequiredDefinition(dut) {
+		t.Logf("Create qos queue management profile config")
+		queueMgmtProfileName = "ECNProfile"
+		qoscfg.BuildECNQueueManagementProfile(dut, q, qoscfg.ECNProfileConfig{
+			Name:                      queueMgmtProfileName,
+			MinThreshold:              3276800,
+			MaxThreshold:              6553600,
+			EnableECN:                 true,
+			Drop:                      false,
+			MaxDropProbabilityPercent: 100,
+		})
+	}
+
 	t.Logf("Create qos output interface config")
 	schedulerIntfs := []struct {
 		desc      string
@@ -719,18 +737,10 @@ func ConfigureQoS(t *testing.T, dut *ondatra.DUTDevice) {
 	}}
 
 	t.Logf("qos output interface config: %v", schedulerIntfs)
+	outIntfID := qoscfg.QosOutputInterfaceID(dut, dp2.Name())
 	for _, tc := range schedulerIntfs {
-		i := q.GetOrCreateInterface(dp2.Name())
-		i.SetInterfaceId(dp2.Name())
-		i.GetOrCreateInterfaceRef().Interface = ygot.String(dp2.Name())
-		if deviations.InterfaceRefConfigUnsupported(dut) {
-			i.InterfaceRef = nil
-		}
-		output := i.GetOrCreateOutput()
-		schedulerPolicy := output.GetOrCreateSchedulerPolicy()
-		schedulerPolicy.SetName(tc.scheduler)
-		queue := output.GetOrCreateQueue(tc.queueName)
-		queue.SetName(tc.queueName)
+		qoscfg.BuildOutputQueueManagementProfile(dut, q, dp2.Name(), tc.queueName, queueMgmtProfileName)
+		q.GetOrCreateInterface(outIntfID).GetOrCreateOutput().GetOrCreateSchedulerPolicy().SetName(tc.scheduler)
 		gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), q)
 	}
 }
