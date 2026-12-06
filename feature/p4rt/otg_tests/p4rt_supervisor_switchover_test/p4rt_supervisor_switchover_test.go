@@ -163,10 +163,11 @@ const (
 	// P4RT-1.4.2 Steps 3 and 6; one spare flow set is configured).
 	noPuntFlowSet  = "np"
 	maxValidations = 6
-	// packetInQueueSize is the PacketIn queue size of each P4RT stream. The
-	// p4rt_client default (100) is smaller than the number of PacketIns of one
-	// validation procedure (112) when all bound ports share one integrated
-	// circuit, and PacketIns are read only after all flows have been sent.
+	// packetInQueueSize is the PacketIn queue size of each primary P4RT
+	// stream. The p4rt_client default (100) is smaller than the number of
+	// PacketIns of one validation procedure (112) when all bound ports share
+	// one integrated circuit, and PacketIns are read only after all flows have
+	// been sent.
 	packetInQueueSize = 10000
 	// staleRole names the streams of the stale P4RT client in P4RT-1.4.2 Step 6.
 	staleRole        = "stale"
@@ -1509,7 +1510,8 @@ func connectP4RT(t *testing.T, s *testState, primaryEID, secondaryEID uint64, ti
 			if err := p4rtutils.CheckRPCErrorCode(err, codes.AlreadyExists); err != nil {
 				tb.Fatalf("Secondary client on node %s should not become primary: %v", n.name, err)
 			}
-			setPacketInQueueSize(tb, secondary, sName)
+			// The secondary stream expects no PacketIn, and some servers close it
+			// after ALREADY_EXISTS, so its queue size is left at the default.
 		}
 		success = true
 		sess.primary, sess.secondary = primary, secondary
