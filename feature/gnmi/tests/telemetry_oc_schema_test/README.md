@@ -296,3 +296,6 @@ rpcs:
   gnmi:
     gNMI.Subscribe:
 ```
+## Cleanup
+
+No cleanup is required as this test is strictly read-only and does not modify any device configuration or state.
