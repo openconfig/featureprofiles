@@ -268,15 +268,19 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
 
 #### Cleanup
 
-*   Register a cleanup action that runs regardless of the result and restores
-    the baseline configuration of DUT port1 and its transceiver only if the
-    test modified it: if a gNMI `Set` of
-    `/interfaces/interface/config/enabled` or
-    `/components/component/transceiver/config/enabled` to `false` succeeded in
-    Step 1 or Step 2 and the test ended before setting it back, set it to
-    `true`, its baseline value. Steps 1 and 2 run only when the baseline value
-    is `true`, so nothing is changed when a step is skipped or when the `Set`
-    to `false` fails.
+*   Before Step 1 or Step 2 changes it, record the baseline configuration of
+    `/interfaces/interface/config/enabled` of DUT port1 or
+    `/components/component/transceiver/config/enabled` of its transceiver.
+*   Restore that leaf to its baseline configuration at the end of the step,
+    and in a cleanup action that runs regardless of the result if the test
+    ends while the leaf is still `false`: set the baseline value if the leaf
+    was configured, otherwise delete the leaf so that its default (`true`)
+    applies. If the delete fails, or the DUT does not report the interface or
+    transceiver enabled again within 2 minutes, set the leaf to `true`.
+*   The cleanup runs only if a gNMI `Set` to `false` succeeded. Steps 1 and 2
+    run only when the interface or transceiver is enabled in the baseline, so
+    nothing is changed when a step is skipped or when the `Set` to `false`
+    fails.
 
 ### PLT-1.2.4 - Validate that a reboot request for a non-existent component is rejected
 
@@ -301,7 +305,8 @@ component or disrupting the `PORT` component telemetry.
     `/components/component/state/boot-time` (or `last-reboot-time`) recorded
     for every `CONTROLLER_CARD` component, returns the PLT-1.2.2 baseline
     values.
-*   The PLT-1.2 subscription is still open, and the PORT parent check passes.
+*   The PLT-1.2 subscription is still open, and the PORT parent check passes
+    for the notifications received since Step 1.
 
 #### Pass/Fail criteria
 
@@ -421,7 +426,10 @@ disconnects while the device reboots.
     and, if one reported `SECONDARY` in the baseline, exactly one reports
     `SECONDARY`. Devices without `CONTROLLER_CARD` components skip this check.
 *   If recovery is not observed when Step 5 completes, keep watching the
-    post-reboot subscription for up to 5 more minutes, regardless of the
+    post-reboot subscription for up to 5 more minutes. If that subscription
+    has ended, or the test ends before Step 5 completes once
+    `/system/state/boot-time` has advanced, watch the same leaves with gNMI
+    within the same 5 minutes instead. This cleanup runs regardless of the
     result.
 *   If a `CONTROLLER_CARD` reported `/components/component/state/switchover-ready`
     `true` in the baseline, wait up to 5 minutes for it to report `true`
