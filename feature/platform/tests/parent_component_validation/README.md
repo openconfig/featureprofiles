@@ -137,7 +137,9 @@ attributed to the reboot.
         port1 and whose `/components/component/state/empty` is `false`. An
         absent `empty` leaf is treated as its default value, `false`.
     *   `/components/component/transceiver/state/enabled` of that transceiver,
-        fetched with an explicit gNMI `Get`, if present.
+        fetched with an explicit gNMI `Get`, unless the DUT cannot set
+        `/components/component/transceiver/config/enabled` (PLT-1.2.3 Step 2
+        is then skipped), and if present.
 *   Use one wildcard gNMI `Get` on `/components/component` (the whole
     component subtree) and one on `/interfaces/interface/state` to record the
     chassis-wide baseline. Do not issue one `Get` per component.
