@@ -2183,8 +2183,9 @@ func checkTimestamp(timestampNS int64, recvTime time.Time, maxSkew time.Duration
 	}
 	if maxSkew > 0 {
 		maxAllowed := recvTime.Add(maxSkew).UnixNano()
-		if timestampNS > maxAllowed {
-			return fmt.Sprintf("notification timestamp exceeds local receive time by more than %s", maxSkew)
+		minAllowed := recvTime.Add(-maxSkew).UnixNano()
+		if timestampNS > maxAllowed || timestampNS < minAllowed {
+			return fmt.Sprintf("notification timestamp skew exceeds local receive time by more than %s", maxSkew)
 		}
 	}
 	return ""
