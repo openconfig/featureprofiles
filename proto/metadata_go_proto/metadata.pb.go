@@ -1710,6 +1710,8 @@ type Metadata_Deviations struct {
 	// Cisco: https://issuetracker.google.com/issues/372605838
 	ControllerCardPrimaryPowerDisableUnsupported bool `protobuf:"varint,491,opt,name=controller_card_primary_power_disable_unsupported,json=controllerCardPrimaryPowerDisableUnsupported,proto3" json:"controller_card_primary_power_disable_unsupported,omitempty"`
 	// Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/591011478
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/591013428
 	PlqGeneratorCapabilitiesMaxBps uint64 `protobuf:"varint,492,opt,name=plq_generator_capabilities_max_bps,json=plqGeneratorCapabilitiesMaxBps,proto3" json:"plq_generator_capabilities_max_bps,omitempty"`
 	// Device does not return NOT_FOUND for P4RT MasterArbitrationUpdate,
 	// SetForwardingPipelineConfig, Write and Read RPCs targeting a device_id
