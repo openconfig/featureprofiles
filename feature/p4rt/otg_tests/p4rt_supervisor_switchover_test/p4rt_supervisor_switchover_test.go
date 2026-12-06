@@ -176,6 +176,17 @@ const (
 	clockSkewTolerance = time.Minute
 	// switchoverRPCTimeout bounds the gNOI SwitchControlProcessor RPC.
 	switchoverRPCTimeout = 5 * time.Minute
+	// switchoverVerifyWindow is how long the previous primary controller card
+	// must keep reporting PRIMARY on an available gNMI connection, after a
+	// SwitchControlProcessor RPC failed without a response, before the request
+	// is considered not processed by the DUT and is issued again.
+	switchoverVerifyWindow = 5 * time.Minute
+	// switchoverVerifyInterval paces the role checks during
+	// switchoverVerifyWindow.
+	switchoverVerifyInterval = 15 * time.Second
+	// switchoverVerifyAwait bounds each role check during
+	// switchoverVerifyWindow.
+	switchoverVerifyAwait = 30 * time.Second
 	// switchoverInfoTimeout bounds the wait for last-switchover-time and
 	// last-switchover-reason to reflect a switchover once the new controller
 	// card roles are reported.
@@ -2021,11 +2032,11 @@ func awaitSwitchoverReady(t *testing.T, s *testState, primary string) {
 	})
 }
 
-// issueSwitchControlProcessor issues gNOI SwitchControlProcessor to target. The
-// DUT may drop the gNOI connection before it replies (UNAVAILABLE, CANCELED,
-// DEADLINE_EXCEEDED or UNKNOWN); the switchover is then validated from the
-// controller card roles. Any other error is fatal.
-func issueSwitchControlProcessor(t *testing.T, s *testState, target string) {
+// issueSwitchControlProcessor issues gNOI SwitchControlProcessor to target and
+// returns true if the DUT dropped the gNOI connection before it replied
+// (UNAVAILABLE, CANCELED, DEADLINE_EXCEEDED or UNKNOWN); the switchover is then
+// validated from the controller card roles. Any other error is fatal.
+func issueSwitchControlProcessor(t *testing.T, s *testState, target string) bool {
 	t.Helper()
 	t.Logf("Issuing gNOI SwitchControlProcessor to %s", target)
 	ctx, cancel := context.WithTimeout(context.Background(), switchoverRPCTimeout)
@@ -2038,9 +2049,43 @@ func issueSwitchControlProcessor(t *testing.T, s *testState, target string) {
 		t.Logf("SwitchControlProcessor response: %v", resp)
 	case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded, codes.Unknown:
 		t.Logf("SwitchControlProcessor connection dropped (%v); validating the switchover from the controller card roles", err)
+		return true
 	default:
 		t.Fatalf("SwitchControlProcessor to %s failed: %v", target, err)
 	}
+	return false
+}
+
+// switchoverNotProcessed reports whether a SwitchControlProcessor request that
+// failed without a response was not processed by the DUT: for
+// switchoverVerifyWindow, gNMI stays available and previous keeps reporting
+// PRIMARY. Any gNMI failure or role change means that the switchover is in
+// progress, and false is returned.
+func switchoverNotProcessed(t *testing.T, s *testState, previous string) bool {
+	t.Helper()
+	window := switchoverVerifyWindow + s.extraWait
+	for start := time.Now(); time.Since(start) < window; time.Sleep(switchoverVerifyInterval) {
+		if errMsg := testt.CaptureFatal(t, func(tb testing.TB) {
+			gnmi.Await(tb, s.dut, gnmi.OC().Component(previous).RedundantRole().State(), switchoverVerifyAwait, oc.Platform_ComponentRedundantRole_PRIMARY)
+		}); errMsg != nil {
+			t.Logf("%s no longer reports PRIMARY or gNMI is unavailable (%s); the switchover is in progress", previous, *errMsg)
+			return false
+		}
+	}
+	return true
+}
+
+// switchControlProcessorTo issues gNOI SwitchControlProcessor to target and
+// waits for target to report PRIMARY and previous to report SECONDARY. If the
+// RPC failed without a response and the DUT did not process the request (see
+// switchoverNotProcessed), the request is issued once more.
+func switchControlProcessorTo(t *testing.T, s *testState, target, previous string) {
+	t.Helper()
+	if issueSwitchControlProcessor(t, s, target) && switchoverNotProcessed(t, s, previous) {
+		t.Logf("%s still reports PRIMARY %v after the SwitchControlProcessor request failed without a response; the DUT did not process the request, issuing it again", previous, switchoverVerifyWindow+s.extraWait)
+		issueSwitchControlProcessor(t, s, target)
+	}
+	awaitControllerRoles(t, s, target, previous)
 }
 
 // awaitControllerRoles waits up to switchover_timeout for target to report
@@ -2063,8 +2108,7 @@ func triggerSwitchover(t *testing.T, s *testState, target, previous string) {
 	comp := gnmi.OC().Component(target)
 	prevTime, hadPrev := gnmi.Lookup(t, s.dut, comp.LastSwitchoverTime().State()).Val()
 	requested := time.Now()
-	issueSwitchControlProcessor(t, s, target)
-	awaitControllerRoles(t, s, target, previous)
+	switchControlProcessorTo(t, s, target, previous)
 
 	// last-switchover-time must be later than the switchover request. A clock
 	// skew tolerance between the test host and the DUT is allowed, and the value
@@ -2228,8 +2272,7 @@ func registerCleanup(t *testing.T, s *testState) {
 			return
 		}
 		t.Logf("Cleanup: %s is primary; switching back to the original primary controller card %s", primary, s.supA)
-		issueSwitchControlProcessor(t, s, s.supA)
-		awaitControllerRoles(t, s, s.supA, s.supB)
+		switchControlProcessorTo(t, s, s.supA, s.supB)
 		awaitSwitchoverReady(t, s, s.supA)
 	})
 
