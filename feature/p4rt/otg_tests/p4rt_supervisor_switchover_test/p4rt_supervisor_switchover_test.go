@@ -168,7 +168,9 @@ const (
 	// validation procedure (112) when all bound ports share one integrated
 	// circuit, and PacketIns are read only after all flows have been sent.
 	packetInQueueSize = 10000
-	reconnectBackoff  = 5 * time.Second
+	// staleRole names the streams of the stale P4RT client in P4RT-1.4.2 Step 6.
+	staleRole        = "stale"
+	reconnectBackoff = 5 * time.Second
 	// awaitAttemptTimeout bounds each gNMI Await attempt while the controller
 	// cards switch over, so that a gNMI stream that went stale during the
 	// switchover is re-established on the next attempt.
@@ -186,10 +188,7 @@ const (
 	// SwitchControlProcessor RPC failed without a response, before the request
 	// is considered not processed by the DUT and is issued again.
 	switchoverVerifyWindow = 5 * time.Minute
-	// switchoverVerifyInterval paces the role checks during
-	// switchoverVerifyWindow.
-	switchoverVerifyInterval = 15 * time.Second
-	// switchoverVerifyAwait bounds each role check during
+	// switchoverVerifyAwait bounds each role watch during
 	// switchoverVerifyWindow.
 	switchoverVerifyAwait = 30 * time.Second
 	// switchoverInfoTimeout bounds the wait for last-switchover-time and
@@ -883,26 +882,37 @@ func sendFixedFlows(t *testing.T, s *testState, flows map[string]uint64) map[str
 		}
 	}
 	if s.dataRunning {
-		after := dataPlaneCounters(t, s)
-		// Without a reset the data plane tx counter grows by about dataPPS per
-		// second during the burst. A reset is detected if a counter read right
-		// after START or after STOP is below the value read before START, or if
-		// the counter grew by less than half of the expected packets.
-		minGrowth := uint64(time.Since(burstStart).Seconds() * dataPPS / 2)
-		for _, f := range []string{flowIPv4, flowIPv6} {
-			if dataStarted[f].tx < dataBefore[f].tx || after[f].tx < dataBefore[f].tx || after[f].tx < dataBefore[f].tx+minGrowth {
-				seg := s.dataSeg[f]
-				if dataBefore[f].tx < seg.tx || dataBefore[f].rx < seg.rx {
-					// The counters were reset when the data plane flows were started.
-					seg = flowCounters{}
-				}
-				t.Logf("Data plane flow %s counters were reset when the control flows started; preserving %d tx / %d rx packets", f, dataBefore[f].tx-seg.tx, dataBefore[f].rx-seg.rx)
-				s.dataAcc[f] = flowCounters{tx: s.dataAcc[f].tx + dataBefore[f].tx - seg.tx, rx: s.dataAcc[f].rx + dataBefore[f].rx - seg.rx}
-				s.dataSeg[f] = flowCounters{}
-			}
-		}
+		reconcileDataPlaneCounters(t, s, dataBefore, dataStarted, dataPlaneCounters(t, s), time.Since(burstStart))
 	}
 	return sent
+}
+
+// reconcileDataPlaneCounters preserves the data plane counters accumulated
+// before a control flow burst if the OTG reset them when the burst started. A
+// reset is detected only from a counter decrease: a counter read right after
+// START or after STOP below the value read before START. A counter that did
+// not decrease but grew less than expected is reported as a slow or stalled
+// data plane and the counters are left unchanged; the loss check at the end of
+// the step evaluates it.
+func reconcileDataPlaneCounters(t *testing.T, s *testState, before, started, after map[string]flowCounters, burst time.Duration) {
+	t.Helper()
+	minGrowth := uint64(burst.Seconds() * dataPPS / 2)
+	for _, f := range []string{flowIPv4, flowIPv6} {
+		if started[f].tx >= before[f].tx && after[f].tx >= before[f].tx {
+			if after[f].tx < before[f].tx+minGrowth {
+				t.Logf("Data plane flow %s transmitted %d packets during a %v control flow burst, want at least %d; the data plane is slow or stalled", f, after[f].tx-before[f].tx, burst.Round(time.Second), minGrowth)
+			}
+			continue
+		}
+		seg := s.dataSeg[f]
+		if before[f].tx < seg.tx || before[f].rx < seg.rx {
+			// The counters were reset when the data plane flows were started.
+			seg = flowCounters{}
+		}
+		t.Logf("Data plane flow %s counters were reset when the control flows started; preserving %d tx / %d rx packets", f, before[f].tx-seg.tx, before[f].rx-seg.rx)
+		s.dataAcc[f] = flowCounters{tx: s.dataAcc[f].tx + before[f].tx - seg.tx, rx: s.dataAcc[f].rx + before[f].rx - seg.rx}
+		s.dataSeg[f] = flowCounters{}
+	}
 }
 
 // flowsSent returns the number of packets each flow transmitted since the
@@ -986,20 +996,32 @@ func newGRIBIState(nis ...string) *gribiState {
 // retrying until the gRIBI server accepts the connection, and makes it leader.
 func startGRIBIClient(t *testing.T, s *testState, timeout time.Duration) *gribi.Client {
 	t.Helper()
-	c := &gribi.Client{DUT: s.dut, FIBACK: true, Persistence: true}
+	var c *gribi.Client
+	var eid gribi.Uint128
+	// Each attempt uses a new client, which is closed if the attempt fails, and
+	// becoming leader is part of the attempt, so that a gRIBI disconnect while
+	// the new primary controller card converges is retried within timeout.
 	retryUntil(t, timeout, "gRIBI client connection", func(tb testing.TB) {
-		if err := c.Start(tb); err != nil {
+		attempt := &gribi.Client{DUT: s.dut, FIBACK: true, Persistence: true}
+		ok := false
+		defer func() {
+			if !ok {
+				attempt.Close(tb)
+			}
+		}()
+		if err := attempt.Start(tb); err != nil {
 			tb.Fatalf("gRIBI Start failed: %v", err)
 		}
+		e := attempt.BecomeLeader(tb)
+		// If the new primary controller card lost the gRIBI election state, the
+		// learned election ID may not exceed the previous leader's. Use a
+		// strictly higher election ID so that an older client is always stale.
+		if !eidGreater(e, s.gribiMaxEID) {
+			e = s.gribiMaxEID.Increment()
+			attempt.UpdateElectionID(tb, e)
+		}
+		c, eid, ok = attempt, e, true
 	})
-	eid := c.BecomeLeader(t)
-	// If the new primary controller card lost the gRIBI election state, the
-	// learned election ID may not exceed the previous leader's. Use a strictly
-	// higher election ID so that an older client is always stale.
-	if !eidGreater(eid, s.gribiMaxEID) {
-		eid = s.gribiMaxEID.Increment()
-		c.UpdateElectionID(t, eid)
-	}
 	s.gribiMaxEID = eid
 	t.Logf("gRIBI client is leader with election ID {high: %d, low: %d}", eid.High, eid.Low)
 	return c
@@ -1680,13 +1702,16 @@ func classify(pkt *p4pb.PacketIn) (packetIn, bool) {
 // deadline is reached (or for a timeout of 0), the PacketIns already buffered
 // on the streams are drained without waiting (minimum sequence number 0), which
 // avoids blocking on a stream that receives no PacketIn. Streams that report an
-// error (for example a terminated stream) are not polled again.
-func collectPacketIns(c *p4rt_client.P4RTClient, role string, nodes []p4rtNode, want int, timeout time.Duration) []packetIn {
+// error (for example a terminated stream) are not polled again, and the first
+// such error is returned so that callers do not treat a terminated stream as a
+// stream that received no PacketIn.
+func collectPacketIns(c *p4rt_client.P4RTClient, role string, nodes []p4rtNode, want int, timeout time.Duration) ([]packetIn, error) {
 	const (
 		pollWindow = 2 * time.Second
 		minWait    = 50 * time.Millisecond
 	)
 	var got []packetIn
+	var streamErr error
 	dead := map[uint64]bool{}
 	deadline := time.Now().Add(timeout)
 	for {
@@ -1708,6 +1733,9 @@ func collectPacketIns(c *p4rt_client.P4RTClient, role string, nodes []p4rtNode, 
 			// error means that the stream is no longer usable.
 			if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) && len(pkts) == 0 {
 				dead[n.deviceID] = true
+				if streamErr == nil {
+					streamErr = fmt.Errorf("P4RT stream %s on node %s: %w", name, n.name, err)
+				}
 			}
 			for _, pkt := range pkts {
 				if pkt == nil {
@@ -1719,7 +1747,7 @@ func collectPacketIns(c *p4rt_client.P4RTClient, role string, nodes []p4rtNode, 
 			}
 		}
 		if (want > 0 && len(got) >= want) || remaining <= 0 || len(dead) == len(nodes) {
-			return got
+			return got, streamErr
 		}
 	}
 }
@@ -1734,7 +1762,11 @@ func noPuntCheck(t *testing.T, s *testState) {
 		l2FlowName(kindLLDP, p1, noPuntFlowSet): controlPktCount,
 		l2FlowName(kindGDP, p1, noPuntFlowSet):  controlPktCount,
 	})
-	if got := collectPacketIns(s.p4.primary, "primary", s.nodes, 0, *packetinNegativeWindow); len(got) != 0 {
+	got, err := collectPacketIns(s.p4.primary, "primary", s.nodes, 0, *packetinNegativeWindow)
+	if err != nil {
+		t.Fatalf("No-punt check: the primary P4RT stream terminated, so the absence of PacketIn messages cannot be verified: %v", err)
+	}
+	if len(got) != 0 {
 		t.Fatalf("No-punt check: received %d matching PacketIn messages before any punt entry was installed, want 0", len(got))
 	}
 }
@@ -1815,10 +1847,17 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 		sentToPort[fi.dutPort] += n
 		total += int(n)
 	}
-	got := collectPacketIns(s.p4.primary, "primary", s.nodes, total, *packetinTimeout)
+	got, err := collectPacketIns(s.p4.primary, "primary", s.nodes, total, *packetinTimeout)
+	if err != nil {
+		t.Errorf("Primary P4RT stream terminated during the PacketIn validation: %v", err)
+	}
 	// Collect any PacketIn for packets counted after the first read, then
 	// drain so that extra PacketIn messages are reported.
-	got = append(got, collectPacketIns(s.p4.primary, "primary", s.nodes, 0, 0)...)
+	extra, err := collectPacketIns(s.p4.primary, "primary", s.nodes, 0, 0)
+	if err != nil {
+		t.Errorf("Primary P4RT stream terminated during the PacketIn validation: %v", err)
+	}
+	got = append(got, extra...)
 
 	// PacketIn counts and metadata.
 	gotCount := map[string]int{}
@@ -1855,11 +1894,21 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 
 	// The secondary client (and any additional client, e.g. a stale client)
 	// receives no matching PacketIn.
-	if n := len(collectPacketIns(s.p4.secondary, "secondary", s.nodes, 0, 0)); n != 0 {
+	// A terminated secondary or stale stream cannot receive PacketIn messages,
+	// so a stream error is only logged.
+	secGot, err := collectPacketIns(s.p4.secondary, "secondary", s.nodes, 0, 0)
+	if err != nil {
+		t.Logf("Secondary P4RT stream: %v", err)
+	}
+	if n := len(secGot); n != 0 {
 		t.Errorf("Secondary P4RT client received %d matching PacketIn messages, want 0", n)
 	}
 	for _, c := range extraNoPacketIn {
-		if n := len(collectPacketIns(c, "stale", s.nodes, 0, 0)); n != 0 {
+		staleGot, err := collectPacketIns(c, staleRole, s.nodes, 0, 0)
+		if err != nil {
+			t.Logf("Stale P4RT stream: %v", err)
+		}
+		if n := len(staleGot); n != 0 {
 			t.Errorf("Stale P4RT client received %d matching PacketIn messages, want 0", n)
 		}
 	}
@@ -1877,25 +1926,44 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 		}
 	}
 
-	packetOutValidation(t, s)
+	var outPorts []string
+	for _, pid := range ports {
+		if pid == "port1" || pid == "port2" {
+			outPorts = append(outPorts, pid)
+		}
+	}
+	packetOutValidation(t, s, outPorts)
 }
 
-// packetOutValidation sends 10 LLDP and 10 GDP PacketOut messages to DUT port-1
-// and DUT port-2 and verifies that ATE port-1 and ATE port-2 receive exactly 20
-// packets each.
-func packetOutValidation(t *testing.T, s *testState) {
+// packetOutValidation sends 10 LLDP and 10 GDP PacketOut messages to each of the
+// given DUT ports (DUT port-1 and/or DUT port-2), each through the primary
+// stream of the node hosting the port, and verifies that the corresponding ATE
+// port captures exactly 20 PacketOut frames.
+func packetOutValidation(t *testing.T, s *testState, ports []string) {
 	t.Helper()
+	if len(ports) == 0 {
+		return
+	}
 	otg := s.ate.OTG()
 	inFrames := func(pid string) *ygnmi.Value[uint64] {
 		return gnmi.Lookup(t, otg, gnmi.OTG().Port(s.ate.Port(t, pid).ID()).Counters().InFrames().State())
 	}
+	cs := otgutils.StartCapture(t, otg)
+	captureStopped := false
+	defer func() {
+		if !captureStopped {
+			otgutils.StopCapture(t, otg, cs)
+		}
+	}()
+	// The in-frames baseline is read after the capture starts, right before the
+	// PacketOuts are sent, so that frames received before the capture (for
+	// example LACPDUs on a LAG member) cannot end the wait below early.
 	before := map[string]uint64{}
-	for _, pid := range []string{"port1", "port2"} {
+	for _, pid := range ports {
 		v, _ := inFrames(pid).Val()
 		before[pid] = v
 	}
-	cs := otgutils.StartCapture(t, otg)
-	for _, pid := range []string{"port1", "port2"} {
+	for _, pid := range ports {
 		node := s.nodeOfPort[pid]
 		name := streamName("primary", node.deviceID)
 		for _, f := range []struct {
@@ -1910,9 +1978,9 @@ func packetOutValidation(t *testing.T, s *testState) {
 			}
 		}
 	}
-	// Wait until ATE port-1 and ATE port-2 have received at least the PacketOut
-	// frames before the capture is stopped.
-	for _, pid := range []string{"port1", "port2"} {
+	// Wait until each ATE port has received at least the PacketOut frames before
+	// the capture is stopped.
+	for _, pid := range ports {
 		want := before[pid] + 2*controlPktCount
 		if _, ok := gnmi.Watch(t, otg, gnmi.OTG().Port(s.ate.Port(t, pid).ID()).Counters().InFrames().State(), 30*time.Second, func(v *ygnmi.Value[uint64]) bool {
 			c, present := v.Val()
@@ -1922,7 +1990,8 @@ func packetOutValidation(t *testing.T, s *testState) {
 		}
 	}
 	otgutils.StopCapture(t, otg, cs)
-	for _, pid := range []string{"port1", "port2"} {
+	captureStopped = true
+	for _, pid := range ports {
 		if got := countCapturedPacketOuts(t, s, s.ate.Port(t, pid).ID()); got != 2*controlPktCount {
 			t.Errorf("ATE %s received %d PacketOut frames, want %d", pid, got, 2*controlPktCount)
 		}
@@ -2036,6 +2105,17 @@ func findRoles(t testing.TB, dut *ondatra.DUTDevice, controllers []string) (prim
 	return primary, secondary
 }
 
+// findRolesWithRetry returns the primary and secondary controller cards,
+// retrying up to switchover_timeout while gNMI reconnects or the controller
+// card roles converge (for example after a failure during a switchover).
+func findRolesWithRetry(t *testing.T, s *testState, controllers []string) (primary, secondary string) {
+	t.Helper()
+	retryUntil(t, *switchoverTimeout+s.extraWait, "controller card roles", func(tb testing.TB) {
+		primary, secondary = findRoles(tb, s.dut, controllers)
+	})
+	return primary, secondary
+}
+
 // awaitSwitchoverReady waits up to switchover_timeout for the primary
 // controller card to report switchover-ready = true, which indicates that the
 // standby controller card is ready to take over (as in
@@ -2082,11 +2162,25 @@ func issueSwitchControlProcessor(t *testing.T, s *testState, target string) bool
 func switchoverNotProcessed(t *testing.T, s *testState, previous string) bool {
 	t.Helper()
 	window := switchoverVerifyWindow + s.extraWait
-	for start := time.Now(); time.Since(start) < window; time.Sleep(switchoverVerifyInterval) {
+	for start := time.Now(); time.Since(start) < window; {
+		// Each slice watches the role for switchoverVerifyAwait. The slice ends
+		// early if previous reports a role other than PRIMARY. A slice without
+		// any PRIMARY update, or a gNMI error, means that gNMI is not available.
+		sawPrimary, changed := false, false
 		if errMsg := testt.CaptureFatal(t, func(tb testing.TB) {
-			gnmi.Await(tb, s.dut, gnmi.OC().Component(previous).RedundantRole().State(), switchoverVerifyAwait, oc.Platform_ComponentRedundantRole_PRIMARY)
+			_, changed = gnmi.Watch(tb, s.dut, gnmi.OC().Component(previous).RedundantRole().State(), min(switchoverVerifyAwait, window-time.Since(start)+time.Second), func(v *ygnmi.Value[oc.E_Platform_ComponentRedundantRole]) bool {
+				if role, present := v.Val(); present && role == oc.Platform_ComponentRedundantRole_PRIMARY {
+					sawPrimary = true
+					return false
+				}
+				return true
+			}).Await(tb)
 		}); errMsg != nil {
-			t.Logf("%s no longer reports PRIMARY or gNMI is unavailable (%s); the switchover is in progress", previous, *errMsg)
+			t.Logf("gNMI is unavailable after the SwitchControlProcessor request (%s); the switchover is in progress", *errMsg)
+			return false
+		}
+		if changed || !sawPrimary {
+			t.Logf("%s no longer reports PRIMARY or gNMI is unavailable; the switchover is in progress", previous)
 			return false
 		}
 	}
@@ -2175,7 +2269,7 @@ func staleP4RTCheck(t *testing.T, s *testState) {
 		t.Fatalf("Could not initialize stale P4RT client: %v", err)
 	}
 	for _, n := range s.nodes {
-		name := streamName("stale", n.deviceID)
+		name := streamName(staleRole, n.deviceID)
 		defer stale.StreamChannelDestroy(&name)
 		err := p4rtutils.StreamArbitrate(stale, &p4rt_client.P4RTStreamParameters{Name: name, DeviceId: n.deviceID, ElectionIdL: p4rtStaleEID}, time.Minute)
 		if err := p4rtutils.CheckRPCErrorCode(err, codes.AlreadyExists); err != nil {
@@ -2279,13 +2373,7 @@ func registerCleanup(t *testing.T, s *testState) {
 		if s.supA == "" || s.supB == "" {
 			return
 		}
-		var primary string
-		if errMsg := testt.CaptureFatal(t, func(tb testing.TB) {
-			primary, _ = findRoles(tb, dut, []string{s.supA, s.supB})
-		}); errMsg != nil {
-			t.Errorf("Cleanup: could not read the controller card roles to restore the original primary %s: %s", s.supA, *errMsg)
-			return
-		}
+		primary, _ := findRolesWithRetry(t, s, []string{s.supA, s.supB})
 		if primary == s.supA {
 			return
 		}
@@ -2299,7 +2387,7 @@ func registerCleanup(t *testing.T, s *testState) {
 	t.Cleanup(func() {
 		t.Log("Cleanup: waiting for the primary controller card to report switchover-ready")
 		controllers := cmp.FindComponentsByType(t, dut, controllerCardType)
-		primary, _ := findRoles(t, dut, controllers)
+		primary, _ := findRolesWithRetry(t, s, controllers)
 		awaitSwitchoverReady(t, s, primary)
 	})
 
@@ -2395,12 +2483,19 @@ func registerCleanup(t *testing.T, s *testState) {
 		defer c.Close(t)
 		// VRF-1 routes reference NHG 1 in the default network instance, so VRF-1
 		// is flushed first.
+		// Each flush reports its failure and the cleanup continues, so that the
+		// default network instance is flushed even if the VRF-1 flush fails.
+		flush := func(ni string) {
+			if errMsg := testt.CaptureFatal(t, func(tb testing.TB) { c.Flush(tb, c.ElectionID(), ni) }); errMsg != nil {
+				t.Errorf("Cleanup: gRIBI Flush of %s failed: %s", ni, *errMsg)
+			}
+		}
 		nis := []string{s.defaultNI}
 		if s.vrf1Created {
-			c.Flush(t, c.ElectionID(), vrf1)
+			flush(vrf1)
 			nis = append(nis, vrf1)
 		}
-		c.Flush(t, c.ElectionID(), s.defaultNI)
+		flush(s.defaultNI)
 		retryUntil(t, aftAwaitTimeout, "AFT cleanup", func(tb testing.TB) {
 			for _, ni := range nis {
 				for p := range aftIPv4Entries(tb, dut, ni) {
@@ -2419,6 +2514,9 @@ func registerCleanup(t *testing.T, s *testState) {
 	// election IDs first. NOT_FOUND and FAILED_PRECONDITION (no pipeline) are
 	// accepted.
 	t.Cleanup(func() {
+		// The P4RT streams are closed on every exit path, also if no punt entry
+		// was written or the deletion fails.
+		defer destroyP4RTStreams(s)
 		if !s.puntWritten {
 			return
 		}
@@ -2438,7 +2536,6 @@ func registerCleanup(t *testing.T, s *testState) {
 			del(t)
 		}
 		verifyPuntEntries(t, s, false)
-		destroyP4RTStreams(s)
 	})
 }
 
