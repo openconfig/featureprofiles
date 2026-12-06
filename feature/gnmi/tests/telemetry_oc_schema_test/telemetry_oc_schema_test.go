@@ -50,11 +50,12 @@ import (
 // --- Test entrypoint and flags ---
 
 var (
-	originOverride  = flag.String("gnmi_origin", "", "Optional gNMI path origin override (defaults to empty for PALOALTO and openconfig for other vendors).")
-	batchTimeout    = flag.Duration("gnmi_batch_timeout", 45*time.Second, "Per-batch gNMI Subscribe ONCE RPC timeout.")
-	interBatchDelay = flag.Duration("gnmi_inter_batch_delay", 2*time.Second, "Pause between consecutive gNMI Subscribe ONCE batches.")
-	truncationCap   = flag.Int("gnmi_truncation_cap", 5, "Maximum sample violations logged per failed path or invariant.")
-	checkTimestamps = flag.Bool("gnmi_check_timestamps", true, "Enforce nanosecond Unix epoch notification timestamps.")
+	originOverride     = flag.String("gnmi_origin", "", "Optional gNMI path origin override (defaults to empty for PALOALTO and openconfig for other vendors).")
+	batchTimeout       = flag.Duration("gnmi_batch_timeout", 45*time.Second, "Per-batch gNMI Subscribe ONCE RPC timeout.")
+	interBatchDelay    = flag.Duration("gnmi_inter_batch_delay", 2*time.Second, "Pause between consecutive gNMI Subscribe ONCE batches.")
+	truncationCap      = flag.Int("gnmi_truncation_cap", 5, "Maximum sample violations logged per failed path or invariant.")
+	checkTimestamps    = flag.Bool("gnmi_check_timestamps", true, "Enforce nanosecond Unix epoch notification timestamps.")
+	bgpLocalAddrIPOnly = flag.Bool("gnmi_bgp_local_addr_ip_only", false, "Require BGP transport local-address to be an IP address (reject interface names).")
 )
 
 const flushSafetyMargin = 30 * time.Second
@@ -112,10 +113,11 @@ func TestTelemetryOCSchema(t *testing.T) {
 	config.InterBatchDelay = *interBatchDelay
 	config.TruncationCap = *truncationCap
 	config.CheckTimestamps = *checkTimestamps
+	config.BGPLocalAddrIPOnly = *bgpLocalAddrIPOnly
 
 	specs := StandardOCPaths()
-	t.Logf("Starting gNMI-1.31 OpenConfig schema and datatype validation: vendor=%s model=%q version=%q origin=%q paths=%d batch_timeout=%s inter_batch_delay=%s truncation_cap=%d",
-		dut.Vendor(), dut.Model(), dut.Version(), config.Origin, len(specs), config.BatchTimeout, config.InterBatchDelay, config.TruncationCap)
+	t.Logf("Starting gNMI-1.31 OpenConfig schema and datatype validation: vendor=%s model=%q version=%q origin=%q paths=%d batch_timeout=%s inter_batch_delay=%s truncation_cap=%d bgp_local_addr_ip_only=%t",
+		dut.Vendor(), dut.Model(), dut.Version(), config.Origin, len(specs), config.BatchTimeout, config.InterBatchDelay, config.TruncationCap, config.BGPLocalAddrIPOnly)
 
 	ctx := context.Background()
 	if deadline, hasDeadline := t.Deadline(); hasDeadline {
@@ -261,6 +263,7 @@ type Config struct {
 	TruncationCap      int
 	CheckTimestamps    bool
 	ClockSkewTolerance time.Duration
+	BGPLocalAddrIPOnly bool
 }
 
 // DefaultConfig returns the default Subscribe ONCE execution configuration.
@@ -346,9 +349,18 @@ func (report *Report) Passed() bool {
 // sensitiveKeyNames lists list-key names redacted in formatted log paths.
 var sensitiveKeyNames = map[string]bool{
 	"ip":               true,
+	"ip-address":       true,
 	"neighbor-address": true,
 	"address":          true,
 	"prefix":           true,
+}
+
+// ipCandidateKeyNames lists list-key names checked against OpenConfig YANG IP typedefs.
+var ipCandidateKeyNames = map[string]bool{
+	"ip":               true,
+	"ip-address":       true,
+	"neighbor-address": true,
+	"address":          true,
 }
 
 // ParsePath converts a gNMI path string into *gpb.Path while preserving '/' inside keys.
@@ -788,6 +800,9 @@ func ValidateContainerLeaf(canonicalPath string, val *gpb.TypedValue, leafIndex 
 	if schemaEntry.Type == nil {
 		return "", "", ClassPublic
 	}
+	if isIPLeaf, failClass, reason := validateYANGIPValue(canonicalPath, schemaEntry, val); isIPLeaf {
+		return failClass, reason, ClassSensitiveIP
+	}
 	expectedWire := wireTypeFromYANG(schemaEntry.Type.Kind)
 	if expectedWire != WireAnyContainer {
 		if failClass, reason := CheckWireType(val, expectedWire); failClass != "" {
@@ -871,12 +886,149 @@ func validateIPAddress(val *gpb.TypedValue) string {
 	text := val.GetStringVal()
 	addr, err := netip.ParseAddr(text)
 	if err != nil || addr.Zone() != "" {
-		return "invalid oc-inet:ip-address"
+		return fmt.Sprintf("invalid oc-inet:ip-address (len=%d)", len(text))
 	}
 	return ""
 }
 
-// validateBGPLocalAddress checks a BGP local-address union (IP address or interface name).
+// validateIPv4Address checks an unzoned IPv4 oc-inet:ipv4-address value.
+func validateIPv4Address(val *gpb.TypedValue) string {
+	text := val.GetStringVal()
+	addr, err := netip.ParseAddr(text)
+	if err != nil || addr.Zone() != "" || !addr.Is4() {
+		return fmt.Sprintf("invalid oc-inet:ipv4-address (len=%d)", len(text))
+	}
+	return ""
+}
+
+// validateIPv6Address checks an unzoned IPv6 oc-inet:ipv6-address value.
+func validateIPv6Address(val *gpb.TypedValue) string {
+	text := val.GetStringVal()
+	addr, err := netip.ParseAddr(text)
+	if err != nil || addr.Zone() != "" || !addr.Is6() {
+		return fmt.Sprintf("invalid oc-inet:ipv6-address (len=%d)", len(text))
+	}
+	return ""
+}
+
+// resolveLeafType follows local ../state or ../config leafrefs to the target YANG type.
+func resolveLeafType(entry *yang.Entry) *yang.YangType {
+	if entry == nil || entry.Type == nil {
+		return nil
+	}
+	if entry.Type.Kind == yang.Yleafref && entry.Parent != nil {
+		for _, prefix := range []string{"../state/", "../config/"} {
+			if targetLeaf, ok := strings.CutPrefix(entry.Type.Path, prefix); ok {
+				containerName := strings.Trim(strings.TrimPrefix(prefix, "../"), "/")
+				if container := entry.Parent.Dir[containerName]; container != nil {
+					if target := container.Dir[targetLeaf]; target != nil && target.Type != nil {
+						return target.Type
+					}
+				}
+			}
+		}
+	}
+	return entry.Type
+}
+
+// ipValidatorForYANGType returns the strict IP validator matching a YANG typedef name, if any.
+func ipValidatorForYANGType(typeName string) ValueValidator {
+	switch typeName {
+	case "ip-address":
+		return validateIPAddress
+	case "ipv4-address", "ipv4-address-no-zone":
+		return validateIPv4Address
+	case "ipv6-address", "ipv6-address-no-zone":
+		return validateIPv6Address
+	default:
+		return nil
+	}
+}
+
+// validateYANGIPValue validates string or leaf-list values whose YANG type is an oc-inet IP address.
+func validateYANGIPValue(canonicalPath string, schemaEntry *yang.Entry, val *gpb.TypedValue) (bool, FailureClass, string) {
+	resolvedType := resolveLeafType(schemaEntry)
+	if resolvedType == nil {
+		return false, "", ""
+	}
+	ipValidator := ipValidatorForYANGType(resolvedType.Name)
+	if ipValidator == nil {
+		return false, "", ""
+	}
+	if schemaEntry.IsLeafList() {
+		leafList, ok := val.Value.(*gpb.TypedValue_LeaflistVal)
+		if !ok {
+			return true, FailWrongTypedValue, fmt.Sprintf("child leaf-list %s: got %s, want leaflist_val", canonicalPath, DescribeWireType(val))
+		}
+		for elemIdx, elemVal := range leafList.LeaflistVal.GetElement() {
+			if failClass, reason := CheckWireType(elemVal, WireString); failClass != "" {
+				return true, failClass, fmt.Sprintf("child leaf-list %s[%d]: %s", canonicalPath, elemIdx, reason)
+			}
+			if errMsg := ipValidator(elemVal); errMsg != "" {
+				return true, FailSchemaDomain, fmt.Sprintf("child leaf-list %s[%d]: %s", canonicalPath, elemIdx, errMsg)
+			}
+		}
+		return true, "", ""
+	}
+	if failClass, reason := CheckWireType(val, WireString); failClass != "" {
+		return true, failClass, fmt.Sprintf("child leaf %s: %s", canonicalPath, reason)
+	}
+	if errMsg := ipValidator(val); errMsg != "" {
+		return true, FailSchemaDomain, fmt.Sprintf("child leaf %s: %s", canonicalPath, errMsg)
+	}
+	return true, "", ""
+}
+
+// validatePathIPKeys verifies list keys whose OpenConfig YANG type is an oc-inet IP address.
+func validatePathIPKeys(elems []*gpb.PathElem) string {
+	var pathBuilder strings.Builder
+	for _, elem := range elems {
+		elemName := elem.GetName()
+		if elemName == "" {
+			continue
+		}
+		pathBuilder.WriteByte('/')
+		pathBuilder.WriteString(elemName)
+		keyMap := elem.GetKey()
+		if len(keyMap) == 0 {
+			continue
+		}
+		keyNames := make([]string, 0, len(keyMap))
+		for keyName := range keyMap {
+			if ipCandidateKeyNames[keyName] {
+				keyNames = append(keyNames, keyName)
+			}
+		}
+		if len(keyNames) == 0 {
+			continue
+		}
+		sort.Strings(keyNames)
+		prefixPath := pathBuilder.String()
+		for _, keyName := range keyNames {
+			keyEntry, found := ResolveOCSchemaEntry(prefixPath + "/" + keyName)
+			if !found {
+				continue
+			}
+			resolvedType := resolveLeafType(keyEntry)
+			if resolvedType == nil {
+				continue
+			}
+			ipValidator := ipValidatorForYANGType(resolvedType.Name)
+			if ipValidator == nil {
+				continue
+			}
+			keyVal := &gpb.TypedValue{Value: &gpb.TypedValue_StringVal{StringVal: keyMap[keyName]}}
+			if errMsg := ipValidator(keyVal); errMsg != "" {
+				return fmt.Sprintf("list key %s[%s]: %s", elemName, keyName, errMsg)
+			}
+		}
+	}
+	return ""
+}
+
+const bgpLocalAddressCanonicalPath = "/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/transport/state/local-address"
+
+// validateBGPLocalAddress performs syntactic pre-checks before contextual IP/interface verification.
 func validateBGPLocalAddress(val *gpb.TypedValue) string {
 	text := val.GetStringVal()
 	if addr, err := netip.ParseAddr(text); err == nil && addr.Zone() == "" {
@@ -886,6 +1038,42 @@ func validateBGPLocalAddress(val *gpb.TypedValue) string {
 		return ""
 	}
 	return "invalid bgp local-address (expected IP address or interface name)"
+}
+
+// ipFamilyName returns IPv4 or IPv6 for a parsed netip.Addr.
+func ipFamilyName(addr netip.Addr) string {
+	if addr.Is4() {
+		return "IPv4"
+	}
+	return "IPv6"
+}
+
+// validateBGPLocalAddressContext verifies IP family match, observed DUT interface membership, or IP-only mode.
+func validateBGPLocalAddressContext(elems []*gpb.PathElem, val *gpb.TypedValue, seenInterfaces map[string]bool, ipOnly bool) string {
+	text := val.GetStringVal()
+	if addr, err := netip.ParseAddr(text); err == nil {
+		if addr.Zone() != "" {
+			return "invalid oc-inet:ip-address (zone identifier not allowed)"
+		}
+		if peerKey, hasPeer := KeyValue(elems, "neighbor", "neighbor-address"); hasPeer {
+			if peerAddr, peerErr := netip.ParseAddr(peerKey); peerErr == nil && peerAddr.Zone() == "" {
+				if addr.Is4() != peerAddr.Is4() {
+					return fmt.Sprintf("bgp local-address family (%s) does not match neighbor-address family (%s)", ipFamilyName(addr), ipFamilyName(peerAddr))
+				}
+			}
+		}
+		return ""
+	}
+	if ipOnly {
+		return fmt.Sprintf("invalid oc-inet:ip-address (len=%d; IP-only mode enabled)", len(text))
+	}
+	if seenInterfaces[text] {
+		return ""
+	}
+	if len(seenInterfaces) == 0 {
+		return fmt.Sprintf("invalid bgp local-address (len=%d): neither a valid IP address nor a verifiable DUT interface (no interfaces collected)", len(text))
+	}
+	return fmt.Sprintf("invalid bgp local-address (len=%d): neither a valid IP address nor an observed DUT interface", len(text))
 }
 
 // validateDomainName checks an RFC 1123 oc-inet:domain-name hostname value.
@@ -935,14 +1123,26 @@ func validateFiniteRange(minVal, maxVal float64, label string) ValueValidator {
 	}
 }
 
+// bgpLocalAddrObservation defers contextual BGP local-address checks until all interfaces are collected.
+type bgpLocalAddrObservation struct {
+	pathResult   *PathResult
+	redactedPath string
+	elems        []*gpb.PathElem
+	val          *gpb.TypedValue
+	wantWire     string
+	sensitivity  ValueClass
+}
+
 // invariantTracker collects values across updates for post-run cross-leaf checks.
 type invariantTracker struct {
-	seenCompTypes map[string]bool
-	mountSize     map[string]uint64
-	mountUtil     map[string]uint64
-	memAvail      map[string]uint64
-	memUtil       map[string]uint64
-	rxThresholds  map[string]*transceiverThreshold
+	seenCompTypes  map[string]bool
+	seenInterfaces map[string]bool
+	bgpLocalAddrs  []bgpLocalAddrObservation
+	mountSize      map[string]uint64
+	mountUtil      map[string]uint64
+	memAvail       map[string]uint64
+	memUtil        map[string]uint64
+	rxThresholds   map[string]*transceiverThreshold
 }
 
 // transceiverThreshold stores lower and upper optical input-power thresholds per component.
@@ -960,12 +1160,35 @@ type transceiverThreshold struct {
 // newInvariantTracker initializes an empty invariantTracker.
 func newInvariantTracker() *invariantTracker {
 	return &invariantTracker{
-		seenCompTypes: make(map[string]bool),
-		mountSize:     make(map[string]uint64),
-		mountUtil:     make(map[string]uint64),
-		memAvail:      make(map[string]uint64),
-		memUtil:       make(map[string]uint64),
-		rxThresholds:  make(map[string]*transceiverThreshold),
+		seenCompTypes:  make(map[string]bool),
+		seenInterfaces: make(map[string]bool),
+		mountSize:      make(map[string]uint64),
+		mountUtil:      make(map[string]uint64),
+		memAvail:       make(map[string]uint64),
+		memUtil:        make(map[string]uint64),
+		rxThresholds:   make(map[string]*transceiverThreshold),
+	}
+}
+
+// recordBGPLocalAddr queues a syntactically valid BGP local-address update for post-collection validation.
+func (tracker *invariantTracker) recordBGPLocalAddr(observation bgpLocalAddrObservation) {
+	tracker.bgpLocalAddrs = append(tracker.bgpLocalAddrs, observation)
+}
+
+// validateBGPLocalAddresses evaluates queued BGP local-address updates against all observed interfaces.
+func (tracker *invariantTracker) validateBGPLocalAddresses(config Config) {
+	for _, observation := range tracker.bgpLocalAddrs {
+		if reason := validateBGPLocalAddressContext(observation.elems, observation.val, tracker.seenInterfaces, config.BGPLocalAddrIPOnly); reason != "" {
+			observation.pathResult.FailedUpdates++
+			addPathViolation(observation.pathResult, config.TruncationCap, Violation{
+				Class:     FailSchemaDomain,
+				Path:      observation.redactedPath,
+				Reason:    reason,
+				GotWire:   DescribeWireType(observation.val),
+				WantWire:  observation.wantWire,
+				RawSample: RedactTypedValue(observation.sensitivity, observation.val),
+			})
+		}
 	}
 }
 
@@ -973,6 +1196,11 @@ func newInvariantTracker() *invariantTracker {
 func (tracker *invariantTracker) record(canonicalPath string, elems []*gpb.PathElem, val *gpb.TypedValue) {
 	if val == nil || val.Value == nil {
 		return
+	}
+	if strings.HasPrefix(canonicalPath, "/interfaces/interface/") {
+		if interfaceName, found := KeyValue(elems, "interface", "name"); found && interfaceName != "" {
+			tracker.seenInterfaces[interfaceName] = true
+		}
 	}
 	switch canonicalPath {
 	case "/components/component/state/type":
@@ -1985,6 +2213,8 @@ func Run(ctx context.Context, client gpb.GNMIClient, vendor string, specs []Path
 		return report.PathResults[leftIdx].Spec.ID < report.PathResults[rightIdx].Spec.ID
 	})
 
+	tracker.validateBGPLocalAddresses(config)
+
 	for _, pathResult := range report.PathResults {
 		if pathResult.Passed() {
 			report.PassedPaths++
@@ -2127,6 +2357,14 @@ func evaluateGroup(
 				failClass, reason, sensitivity = ValidateContainerLeaf(update.canonical, update.val, leafIndex)
 			} else {
 				failClass, reason = ValidateLeafUpdate(entry.spec, update.val)
+				if failClass == "" && entry.spec.Validate == nil && !entry.spec.SkipOCSchemaCheck {
+					if schemaEntry, found := ResolveOCSchemaEntry(update.canonical); found {
+						if isIPLeaf, ipFailClass, ipReason := validateYANGIPValue(update.canonical, schemaEntry, update.val); isIPLeaf {
+							sensitivity = ClassSensitiveIP
+							failClass, reason = ipFailClass, ipReason
+						}
+					}
+				}
 			}
 			if failClass != "" {
 				pathResult.FailedUpdates++
@@ -2137,6 +2375,22 @@ func evaluateGroup(
 					GotWire:   DescribeWireType(update.val),
 					WantWire:  entry.spec.ExpectedWire.String(),
 					RawSample: RedactTypedValue(sensitivity, update.val),
+				})
+			} else if keyErr := validatePathIPKeys(update.elems); keyErr != "" {
+				pathResult.FailedUpdates++
+				addPathViolation(pathResult, config.TruncationCap, Violation{
+					Class:  FailSchemaDomain,
+					Path:   redactedPath,
+					Reason: keyErr,
+				})
+			} else if update.canonical == bgpLocalAddressCanonicalPath {
+				tracker.recordBGPLocalAddr(bgpLocalAddrObservation{
+					pathResult:   pathResult,
+					redactedPath: redactedPath,
+					elems:        update.elems,
+					val:          update.val,
+					wantWire:     entry.spec.ExpectedWire.String(),
+					sensitivity:  sensitivity,
 				})
 			}
 		}

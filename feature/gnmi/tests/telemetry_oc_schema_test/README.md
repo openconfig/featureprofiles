@@ -105,6 +105,8 @@ Optional test flags:
 * `-gnmi_truncation_cap` — max sample violations printed per path (default `5`).
 * `-gnmi_check_timestamps` — enforce Unix nanosecond notification timestamps
   (default `true`).
+* `-gnmi_bgp_local_addr_ip_only` — require BGP `transport/state/local-address`
+  to be an `oc-inet:ip-address` and reject interface names (default `false`).
 
 > **Note on startup log noise:** During Ondatra `Reserve()`, `internal/rundata`
 > and `internal/core` may log non-fatal warnings when probing optional
@@ -135,9 +137,15 @@ For each returned update across the 9 domains (`system`, `platform`,
   `port-description`, `system-description`); fail strictly on empty
   `identityref`, enum, key-name, or identifier leaves.
 * Enforce strict `oc-yang:mac-address` (`^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$`),
-  non-empty `oc-yang:phys-address`, `oc-inet:ip-address`, BGP `local-address`
-  union, integer sub-widths (`percentage` `0..100`, IPv4 `prefix-length`
-  `0..32`, IPv6 `prefix-length` `0..128`, `uint16`, `uint32`), and compiled
+  non-empty `oc-yang:phys-address`, `oc-inet:ip-address` / `ipv4-address` /
+  `ipv6-address` (across direct leaves, container child leaves and leaf-lists,
+  local leafrefs, and IP-typed list keys, with no zone identifier and automatic
+  redaction), BGP `local-address` union (when an IP address, must match the
+  `neighbor-address` IPv4/IPv6 family with no zone identifier; otherwise must
+  match an observed DUT interface under `/interfaces/interface[name=...]`, or
+  fail unconditionally when `-gnmi_bgp_local_addr_ip_only=true`), integer
+  sub-widths (`percentage` `0..100`, IPv4 `prefix-length` `0..32`, IPv6
+  `prefix-length` `0..128`, `uint16`, `uint32`), and compiled
   `ondatra/gnmi/oc` enum/identity sets with module-qualified prefixes.
 * Also execute 6 container subscriptions (`/system/state`,
   `/components/component/storage`, `/components/component[name=chassis]/state`,
