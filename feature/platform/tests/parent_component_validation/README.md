@@ -237,10 +237,11 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
     to `false` with gNMI `Set` `UPDATE`, together with
     `/components/component/config/name`.
 *   If `/components/component/transceiver/state/enabled` was recorded in the
-    baseline, wait up to 2 minutes for it to be `false`. If the baseline
-    `oper-status` of DUT port1 was `UP`, also wait up to 2 minutes for
-    `/interfaces/interface/state/oper-status` to be any value other than `UP`,
-    for example `DOWN` or `LOWER_LAYER_DOWN`.
+    baseline, wait up to 2 minutes for it to be `false` or no longer reported,
+    because some devices remove the transceiver state while the transceiver is
+    disabled. If the baseline `oper-status` of DUT port1 was `UP`, also wait
+    up to 2 minutes for `/interfaces/interface/state/oper-status` to be any
+    value other than `UP`, for example `DOWN` or `LOWER_LAYER_DOWN`.
 *   Set `/components/component/transceiver/config/enabled` of the transceiver
     to `true`.
 *   If `/components/component/transceiver/state/enabled` was recorded in the
