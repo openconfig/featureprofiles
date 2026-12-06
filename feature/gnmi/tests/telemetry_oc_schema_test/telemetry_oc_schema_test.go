@@ -118,9 +118,9 @@ func TestTelemetryOCSchema(t *testing.T) {
 		dut.Vendor(), dut.Model(), dut.Version(), config.Origin, len(specs), config.BatchTimeout, config.InterBatchDelay, config.TruncationCap)
 
 	ctx := context.Background()
-	var cancel context.CancelFunc
 	if deadline, hasDeadline := t.Deadline(); hasDeadline {
 		if budget := time.Until(deadline) - flushSafetyMargin; budget > 0 {
+			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, budget)
 			defer cancel()
 		}
