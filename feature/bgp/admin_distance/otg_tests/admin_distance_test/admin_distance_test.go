@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -515,7 +516,7 @@ func bgpInstanceName(dut *ondatra.DUTDevice) string {
 // cliBGPRouter returns the CLI command that enters the DUT BGP instance
 // configuration, for devices that need CLI for BGP route-distance.
 func cliBGPRouter(dut *ondatra.DUTDevice) string {
-	if name := bgpInstanceName(dut); name != "default" {
+	if name := bgpInstanceName(dut); !strings.EqualFold(name, "DEFAULT") {
 		return fmt.Sprintf("router bgp %d instance %s", dutAS, name)
 	}
 	return fmt.Sprintf("router bgp %d", dutAS)
