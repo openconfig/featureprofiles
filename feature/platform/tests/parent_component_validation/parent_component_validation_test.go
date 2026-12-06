@@ -70,10 +70,10 @@ func checkParentComponent(t *testing.T, dut *ondatra.DUTDevice, entity string) s
 // TestInterfaceParentComponent tests that the parent component of any given interface is a Switch Chip.
 //
 // PLT-1.2.1 - Validate parent component of an interface. The regular
-// expression below is the vendor-neutral form of the README's "SwitchChip":
-// it accepts the switch chip naming used by each supported platform. The
-// README's post-reboot re-validation of DUT port1 and DUT port2 is performed
-// by the bound port chain check in PLT-1.2.5 (TestPortParentTelemetry).
+// expression below (unchanged from the original test) accepts the switch chip
+// component names reported by the platforms this test runs on. The README's
+// post-reboot re-validation of DUT port1 and DUT port2 is performed by the
+// bound port chain check in PLT-1.2.5 (TestPortParentTelemetry).
 func TestInterfaceParentComponent(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	parentComponentRegex := regexp.MustCompile("^(SwitchChip(?:[0-9]+|[0-9]/[0-9])?|NPU[0-9]|[0-9]/(?:[0-9]|RP[0-9])/CPU[0-9]-NPU[0-9]|FPC[0-9]+:PIC[0-9]:NPU[0-9]+|CHASSIS0:FPC[0-9]+:PIC[0-9]:NPU[0-9]+)$")
@@ -190,9 +190,21 @@ type portParentState struct {
 	xcvr           string
 	xcvrEnabled    bool
 	hasXcvrEnabled bool
+	yc             *ygnmi.Client       // For gNMI calls whose errors are not fatal.
 	sub            *onchange.Collector // PLT-1.2 subscription.
+	synced         bool                // The PLT-1.2 subscription reached sync_response.
 	post           *onchange.Collector // Post-reboot subscription.
 }
+
+// Enumeration values compared with leaves received on the ON_CHANGE
+// subscriptions, taken from the ygot-generated constants.
+var (
+	operStatusUp   = oc.Interface_OperStatus_UP.String()
+	operStatusDown = oc.Interface_OperStatus_DOWN.String()
+	compActive     = oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE.String()
+	rolePrimary    = oc.Platform_ComponentRedundantRole_PRIMARY.String()
+	roleSecondary  = oc.Platform_ComponentRedundantRole_SECONDARY.String()
+)
 
 // componentLeaf returns the full path string of a leaf of component name, as
 // produced by onchange.FullPath.
@@ -324,7 +336,7 @@ func boundPortChainErrors(values map[string]*gpb.TypedValue, bound []boundPortBa
 			}
 		}
 		if b.operUp {
-			if got, ok := leafEnum(values[interfaceLeaf(b.intf, "oper-status")]); !ok || got != "UP" {
+			if got, ok := leafEnum(values[interfaceLeaf(b.intf, "oper-status")]); !ok || got != operStatusUp {
 				errs = append(errs, fmt.Sprintf("interface %s oper-status = %q (received %v), want UP", b.intf, got, ok))
 			}
 		}
@@ -332,24 +344,46 @@ func boundPortChainErrors(values map[string]*gpb.TypedValue, bound []boundPortBa
 	return errs
 }
 
+// cardRecovery is the controller card state checked by PLT-1.2.5 Cleanup.
+type cardRecovery struct {
+	notActive              []string // Baseline-ACTIVE cards not reporting ACTIVE.
+	primaries, secondaries int      // Cards reporting redundant-role PRIMARY / SECONDARY.
+}
+
+// ok reports whether every baseline-ACTIVE card is ACTIVE and the
+// redundant-role counts are as required by rolesOK.
+func (r cardRecovery) ok(cards map[string]cardBaseline) bool {
+	return len(r.notActive) == 0 && rolesOK(r.primaries, r.secondaries, cards)
+}
+
+func (r cardRecovery) String() string {
+	return fmt.Sprintf("not ACTIVE: %v, PRIMARY count: %d, SECONDARY count: %d", r.notActive, r.primaries, r.secondaries)
+}
+
+// cardRecoveryFromValues returns the controller card state in values, which
+// holds leaves received on an ON_CHANGE subscription.
+func cardRecoveryFromValues(values map[string]*gpb.TypedValue, cards map[string]cardBaseline) cardRecovery {
+	var r cardRecovery
+	for _, name := range slices.Sorted(maps.Keys(cards)) {
+		if s, ok := leafEnum(values[componentLeaf(name, "state", "oper-status")]); cards[name].active && (!ok || s != compActive) {
+			r.notActive = append(r.notActive, name)
+		}
+		switch role, _ := leafEnum(values[componentLeaf(name, "state", "redundant-role")]); role {
+		case rolePrimary:
+			r.primaries++
+		case roleSecondary:
+			r.secondaries++
+		}
+	}
+	return r
+}
+
 // cardsRecovered reports whether every CONTROLLER_CARD that was ACTIVE in the
 // baseline reports oper-status ACTIVE and the redundant-role counts are as
 // required by rolesOK, in values (PLT-1.2.5 Cleanup). It is true for a device
 // without CONTROLLER_CARD components.
 func cardsRecovered(values map[string]*gpb.TypedValue, cards map[string]cardBaseline) bool {
-	primaries, secondaries := 0, 0
-	for name, c := range cards {
-		if s, ok := leafEnum(values[componentLeaf(name, "state", "oper-status")]); c.active && (!ok || s != "ACTIVE") {
-			return false
-		}
-		switch r, _ := leafEnum(values[componentLeaf(name, "state", "redundant-role")]); r {
-		case "PRIMARY":
-			primaries++
-		case "SECONDARY":
-			secondaries++
-		}
-	}
-	return rolesOK(primaries, secondaries, cards)
+	return cardRecoveryFromValues(values, cards).ok(cards)
 }
 
 // rolesOK reports whether primaries and secondaries, the number of
@@ -386,25 +420,84 @@ func warnDropped(t *testing.T, step string, c *onchange.Collector) {
 	}
 }
 
-// toggleRestoringOnSuccess wraps set, which applies an enabled value with a
-// gNMI Set and fails the test if the Set fails, and registers a t.Cleanup
-// handler that calls set(true) only if a set(false) succeeded and was not
-// followed by a successful set(true) (PLT-1.2.3 Cleanup).
-func toggleRestoringOnSuccess(t *testing.T, set func(enabled bool)) func(enabled bool) {
+// enabledToggle disables one config/enabled leaf with a gNMI Set and restores
+// that leaf to its baseline configuration (PLT-1.2.3 Steps 1 and 2, Cleanup).
+type enabledToggle struct {
+	t    *testing.T
+	step string
+	what string // For example "interface et-0/0/0".
+	// set applies an enabled value with a gNMI Set UPDATE and fails the test
+	// (runtime.Goexit) if the Set fails.
+	set func(enabled bool)
+	cfg ygnmi.ConfigQuery[bool] // The config/enabled leaf.
+	yc  *ygnmi.Client
+	// confirmEnabled waits until the device reports the leaf enabled again,
+	// or is nil if there is nothing to wait on.
+	confirmEnabled func() bool
+	// The baseline configuration of the leaf: known reports whether it could
+	// be read, configured whether it was set, and value its value.
+	known, configured, value bool
+	disabled                 bool // A Set to false succeeded and was not restored.
+}
+
+// newEnabledToggle records the baseline configuration of cfg and registers a
+// t.Cleanup handler that restores it if the subtest ends while disabled.
+func newEnabledToggle(t *testing.T, step, what string, yc *ygnmi.Client, cfg ygnmi.ConfigQuery[bool], set func(bool), confirmEnabled func() bool) *enabledToggle {
 	t.Helper()
-	disabled := false
+	e := &enabledToggle{t: t, step: step, what: what, set: set, cfg: cfg, yc: yc, confirmEnabled: confirmEnabled}
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+	v, err := ygnmi.Lookup(ctx, yc, cfg)
+	cancel()
+	if err != nil {
+		t.Logf("%s: %s config/enabled baseline could not be read (%v); it is restored to true", step, what, err)
+	} else {
+		e.known = true
+		e.value, e.configured = v.Val()
+		t.Logf("%s: %s config/enabled baseline: configured %v, value %v", step, what, e.configured, e.value)
+	}
 	t.Cleanup(func() {
-		if disabled {
-			set(true)
+		if e.disabled {
+			t.Logf("PLT-1.2.3 Cleanup: %s was left disabled; restoring its baseline configuration", what)
+			e.restore()
 		}
 	})
-	return func(enabled bool) {
-		t.Helper()
-		set(enabled)
-		// set fails the test (runtime.Goexit) if the Set fails, so this is
-		// reached only after a successful Set.
-		disabled = !enabled
+	return e
+}
+
+// disable sets the leaf to false.
+func (e *enabledToggle) disable() {
+	e.t.Helper()
+	e.set(false)
+	e.disabled = true // Reached only after a successful Set.
+}
+
+// restore returns the leaf to its baseline configuration: its baseline value
+// if it was configured, otherwise it deletes the leaf so that the YANG default
+// (true) applies. If the delete fails or the device does not report the leaf
+// enabled again, enabled is set to true instead.
+func (e *enabledToggle) restore() {
+	t := e.t
+	t.Helper()
+	switch {
+	case e.known && e.configured:
+		e.set(e.value)
+	case e.known:
+		t.Logf("%s: deleting %s config/enabled, which was not configured in the baseline", e.step, e.what)
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		_, err := ygnmi.Delete(ctx, e.yc, e.cfg)
+		cancel()
+		switch {
+		case err != nil:
+			t.Logf("%s: WARNING: deleting %s config/enabled failed (%v); setting enabled=true instead", e.step, e.what, err)
+			e.set(true)
+		case e.confirmEnabled != nil && !e.confirmEnabled():
+			t.Logf("%s: WARNING: %s was not reported enabled after the delete; setting enabled=true instead", e.step, e.what)
+			e.set(true)
+		}
+	default:
+		e.set(true)
 	}
+	e.disabled = false
 }
 
 // TestPortParentTelemetry implements PLT-1.2.2 to PLT-1.2.5. The subtests run
@@ -425,25 +518,26 @@ func TestPortParentTelemetry(t *testing.T) {
 		testSteadyState(t, dut, st)
 	})
 	t.Run("PLT-1.2.3 - Validate PORT parent is preserved across interface and transceiver state changes", func(t *testing.T) {
-		requireSubscription(t, st)
+		requireSubscription(t, st, "PLT-1.2.3")
 		testStateChanges(t, dut, st)
 	})
 	t.Run("PLT-1.2.4 - Validate that a reboot request for a non-existent component is rejected", func(t *testing.T) {
-		requireSubscription(t, st)
+		requireSubscription(t, st, "PLT-1.2.4")
 		testInvalidReboot(t, dut, st)
 	})
 	t.Run("PLT-1.2.5 - Validate ON_CHANGE PORT parent telemetry after a full chassis reboot", func(t *testing.T) {
-		requireSubscription(t, st)
+		requireSubscription(t, st, "PLT-1.2.5")
 		testChassisReboot(t, dut, st)
 	})
 }
 
-// requireSubscription fails t if PLT-1.2.2 did not record the baseline and
-// open the PLT-1.2 subscription, which PLT-1.2.3 to PLT-1.2.5 build on.
-func requireSubscription(t *testing.T, st *portParentState) {
+// requireSubscription fails t, a subtest named by step, if PLT-1.2.2 did not
+// record the baseline and receive the sync_response of the PLT-1.2
+// subscription, which PLT-1.2.3 to PLT-1.2.5 build on.
+func requireSubscription(t *testing.T, st *portParentState, step string) {
 	t.Helper()
-	if st.sub == nil || len(st.portParents) == 0 {
-		t.Fatal("PLT-1.2.2 did not record the baseline and open the PLT-1.2 subscription")
+	if st.sub == nil || !st.synced || len(st.portParents) == 0 {
+		t.Fatalf("%s: not run: PLT-1.2.2 did not record the baseline and synchronize the PLT-1.2 subscription", step)
 	}
 }
 
@@ -469,6 +563,13 @@ func testSteadyState(t *testing.T, dut *ondatra.DUTDevice, st *portParentState) 
 	for port := range st.portParents {
 		st.parentKeys[port] = componentLeaf(port, "state", "parent")
 	}
+	// st.yc is used for gNMI calls whose errors are logged instead of failing
+	// the test, because the leaf may not be supported by every device.
+	yc, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.Name()))
+	if err != nil {
+		t.Fatalf("PLT-1.2.2 Step 1: creating ygnmi client: %v", err)
+	}
+	st.yc = yc
 
 	// DUT port1 and DUT port2: hardware-port, parent INTEGRATED_CIRCUIT,
 	// node-id (if present) and oper-status.
@@ -521,12 +622,8 @@ func testSteadyState(t *testing.T, dut *ondatra.DUTDevice, st *portParentState) 
 	default:
 		// A device may still not return transceiver/state/enabled, so an
 		// error is treated as "not reported" and logged instead of failing.
-		yc, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.Name()))
-		if err != nil {
-			t.Fatalf("PLT-1.2.2 Step 1: creating ygnmi client: %v", err)
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
-		v, err := ygnmi.Lookup(ctx, yc, gnmi.OC().Component(st.xcvr).Transceiver().Enabled().State())
+		v, err := ygnmi.Lookup(ctx, st.yc, gnmi.OC().Component(st.xcvr).Transceiver().Enabled().State())
 		cancel()
 		if err != nil {
 			t.Logf("PLT-1.2.2 Step 1: port1: WARNING: transceiver/state/enabled of %s is not available: %v", st.xcvr, err)
@@ -601,6 +698,7 @@ func testSteadyState(t *testing.T, dut *ondatra.DUTDevice, st *portParentState) 
 	if err := sub.AwaitSync(syncTimeout); err != nil {
 		t.Fatalf("PLT-1.2.2 Step 3: %v", err)
 	}
+	st.synced = true
 	t.Logf("PLT-1.2.2 Step 3: sync_response received with %d leaves", len(sub.ValuesBeforeSync()))
 
 	// PLT-1.2.2 Step 4: Validate the steady-state telemetry using only the
@@ -611,7 +709,7 @@ func testSteadyState(t *testing.T, dut *ondatra.DUTDevice, st *portParentState) 
 	if len(missing) > 0 {
 		t.Errorf("PLT-1.2.2 Step 4: %d baseline PORT components have no parent in the initial synchronization: %v", len(missing), missing)
 	}
-	parentErrs := portParentCheckErrors(sub.HistoryBeforeSync, sub.Snapshot().Deletes, st)
+	parentErrs := portParentCheckErrors(sub.HistoryBeforeSync, sub.DeletesBeforeSync(), st)
 	reportErrors(t, "PLT-1.2.2 Step 4: PORT parent check", parentErrs)
 	chainErrs := boundPortChainErrors(before, st.bound)
 	reportErrors(t, "PLT-1.2.2 Step 4: bound port chain check", chainErrs)
@@ -626,6 +724,8 @@ func testSteadyState(t *testing.T, dut *ondatra.DUTDevice, st *portParentState) 
 // testStateChanges implements PLT-1.2.3.
 func testStateChanges(t *testing.T, dut *ondatra.DUTDevice, st *portParentState) {
 	p1 := st.bound[0]
+	// Step 3 validates only the notifications received from here on.
+	mark := st.sub.Mark()
 	operKey := interfaceLeaf(p1.intf, "oper-status")
 	awaitOper := func(step string, want func(string) bool, desc string) {
 		t.Helper()
@@ -643,9 +743,9 @@ func testStateChanges(t *testing.T, dut *ondatra.DUTDevice, st *portParentState)
 		}
 		t.Errorf("%s: interface %s oper-status = %q, want %s within %v", step, p1.intf, got, desc, stateChangeTimeout)
 	}
-	isDown := func(v string) bool { return v == "DOWN" }
-	isNotUp := func(v string) bool { return v != "UP" }
-	isUp := func(v string) bool { return v == "UP" }
+	isDown := func(v string) bool { return v == operStatusDown }
+	isNotUp := func(v string) bool { return v != operStatusUp }
+	isUp := func(v string) bool { return v == operStatusUp }
 	// awaitAdmin waits for /interfaces/interface/state/admin-status of DUT
 	// port1, so that the wait is meaningful even if the port is
 	// operationally down.
@@ -689,27 +789,39 @@ func testStateChanges(t *testing.T, dut *ondatra.DUTDevice, st *portParentState)
 	// the baseline, so that the port is always left in its original state. The
 	// update carries name and type with enabled, because some devices reject an
 	// interface config without its mandatory type. admin-status is always
-	// awaited; oper-status only if it was UP in the baseline. The cleanup
-	// registered by toggleRestoringOnSuccess sets enabled back to true only if
-	// a Set to false succeeded and the subtest ended before setting it back.
+	// awaited; oper-status only if it was UP in the baseline. enabledToggle
+	// records the baseline configuration of config/enabled, restores it
+	// (deleting the leaf if it was not configured), and registers a cleanup
+	// that does the same if the subtest ends while the interface is disabled.
 	t.Log("PLT-1.2.3 Step 1: Flap the interface admin state")
 	if !p1.adminUp {
 		t.Logf("PLT-1.2.3 Step 1: skipped: interface %s was administratively down in the baseline", p1.intf)
 	} else {
-		setEnabled := toggleRestoringOnSuccess(t, func(enabled bool) {
-			t.Logf("PLT-1.2.3 Step 1: gNMI Set UPDATE interface %s enabled=%v", p1.intf, enabled)
-			gnmi.Update(t, dut, gnmi.OC().Interface(p1.intf).Config(), &oc.Interface{
-				Name:    ygot.String(p1.intf),
-				Type:    oc.IETFInterfaces_InterfaceType_ethernetCsmacd,
-				Enabled: ygot.Bool(enabled),
+		intfEnabled := newEnabledToggle(t, "PLT-1.2.3 Step 1", "interface "+p1.intf, st.yc,
+			gnmi.OC().Interface(p1.intf).Enabled().Config(),
+			func(enabled bool) {
+				t.Logf("PLT-1.2.3 Step 1: gNMI Set UPDATE interface %s enabled=%v", p1.intf, enabled)
+				gnmi.Update(t, dut, gnmi.OC().Interface(p1.intf).Config(), &oc.Interface{
+					Name:    ygot.String(p1.intf),
+					Type:    oc.IETFInterfaces_InterfaceType_ethernetCsmacd,
+					Enabled: ygot.Bool(enabled),
+				})
+			},
+			func() bool {
+				_, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(p1.intf).AdminStatus().State(), stateChangeTimeout, func(v *ygnmi.Value[oc.E_Interface_AdminStatus]) bool {
+					got, present := v.Val()
+					return present && got == oc.Interface_AdminStatus_UP
+				}).Await(t)
+				return ok
 			})
-		})
-		setEnabled(false)
+		intfEnabled.disable()
 		awaitAdmin("PLT-1.2.3 Step 1", oc.Interface_AdminStatus_DOWN)
 		if p1.operUp {
 			awaitOper("PLT-1.2.3 Step 1", isDown, "DOWN")
+		} else {
+			t.Logf("PLT-1.2.3 Step 1: oper-status wait skipped: interface %s was not UP in the baseline", p1.intf)
 		}
-		setEnabled(true)
+		intfEnabled.restore()
 		awaitAdmin("PLT-1.2.3 Step 1", oc.Interface_AdminStatus_UP)
 		if p1.operUp {
 			awaitOper("PLT-1.2.3 Step 1", isUp, "UP")
@@ -731,21 +843,38 @@ func testStateChanges(t *testing.T, dut *ondatra.DUTDevice, st *portParentState)
 	case st.hasXcvrEnabled && !st.xcvrEnabled:
 		t.Logf("PLT-1.2.3 Step 2: skipped: transceiver %s was disabled in the baseline", st.xcvr)
 	default:
-		setXcvr := toggleRestoringOnSuccess(t, func(enabled bool) {
-			t.Logf("PLT-1.2.3 Step 2: gNMI Set UPDATE transceiver %s enabled=%v", st.xcvr, enabled)
-			gnmi.Update(t, dut, gnmi.OC().Component(st.xcvr).Config(), &oc.Component{
-				Name:        ygot.String(st.xcvr),
-				Transceiver: &oc.Component_Transceiver{Enabled: ygot.Bool(enabled)},
-			})
-		})
-		setXcvr(false)
+		var confirmXcvr func() bool
+		if st.hasXcvrEnabled {
+			confirmXcvr = func() bool {
+				_, ok := gnmi.Watch(t, dut, gnmi.OC().Component(st.xcvr).Transceiver().Enabled().State(), stateChangeTimeout, func(v *ygnmi.Value[bool]) bool {
+					got, present := v.Val()
+					return present && got
+				}).Await(t)
+				return ok
+			}
+		}
+		xcvrEnabled := newEnabledToggle(t, "PLT-1.2.3 Step 2", "transceiver "+st.xcvr, st.yc,
+			gnmi.OC().Component(st.xcvr).Transceiver().Enabled().Config(),
+			func(enabled bool) {
+				t.Logf("PLT-1.2.3 Step 2: gNMI Set UPDATE transceiver %s enabled=%v", st.xcvr, enabled)
+				gnmi.Update(t, dut, gnmi.OC().Component(st.xcvr).Config(), &oc.Component{
+					Name:        ygot.String(st.xcvr),
+					Transceiver: &oc.Component_Transceiver{Enabled: ygot.Bool(enabled)},
+				})
+			},
+			confirmXcvr)
+		xcvrEnabled.disable()
 		if st.hasXcvrEnabled {
 			awaitXcvr("PLT-1.2.3 Step 2", false)
+		} else {
+			t.Logf("PLT-1.2.3 Step 2: transceiver/state/enabled wait skipped: not reported for %s in the baseline", st.xcvr)
 		}
 		if p1.operUp {
 			awaitOper("PLT-1.2.3 Step 2", isNotUp, "not UP")
+		} else {
+			t.Logf("PLT-1.2.3 Step 2: oper-status wait skipped: interface %s was not UP in the baseline", p1.intf)
 		}
-		setXcvr(true)
+		xcvrEnabled.restore()
 		if st.hasXcvrEnabled {
 			awaitXcvr("PLT-1.2.3 Step 2", true)
 		}
@@ -754,13 +883,15 @@ func testStateChanges(t *testing.T, dut *ondatra.DUTDevice, st *portParentState)
 		}
 	}
 
-	// PLT-1.2.3 Step 3: Validate the PORT parent telemetry.
+	// PLT-1.2.3 Step 3: Validate the PORT parent telemetry received during
+	// Steps 1 and 2.
 	t.Log("PLT-1.2.3 Step 3: Validate the PORT parent telemetry")
 	snap := st.sub.Snapshot()
 	if snap.Ended {
 		t.Errorf("PLT-1.2.3 Step 3: the PLT-1.2 subscription ended: %v", st.sub.Err())
 	}
-	parentErrs := portParentCheckErrors(st.sub.History, snap.Deletes, st)
+	stepDeletes := st.sub.DeletesSince(mark)
+	parentErrs := portParentCheckErrors(func(key string) []*gpb.TypedValue { return st.sub.HistorySince(mark, key) }, stepDeletes, st)
 	reportErrors(t, "PLT-1.2.3 Step 3: PORT parent check", parentErrs)
 	hwPort := gnmi.Get(t, dut, gnmi.OC().Interface(p1.intf).HardwarePort().State())
 	if hwPort != p1.port {
@@ -770,61 +901,70 @@ func testStateChanges(t *testing.T, dut *ondatra.DUTDevice, st *portParentState)
 	if parent != p1.ic {
 		t.Errorf("PLT-1.2.3 Step 3: PORT %s parent = %q, want %q", p1.port, parent, p1.ic)
 	}
-	t.Logf("PLT-1.2.3 Step 3: PORT parent check over %d baseline PORTs: %d errors (%d deletes received); gNMI Get: interface %s -> PORT %s -> parent %s",
-		len(st.portParents), len(parentErrs), len(snap.Deletes), p1.intf, hwPort, parent)
+	t.Logf("PLT-1.2.3 Step 3: PORT parent check over %d baseline PORTs: %d errors (%d deletes received during Steps 1 and 2); gNMI Get: interface %s -> PORT %s -> parent %s",
+		len(st.portParents), len(parentErrs), len(stepDeletes), p1.intf, hwPort, parent)
 	warnDropped(t, "PLT-1.2.3 Step 3", st.sub)
 
-	// PLT-1.2.3 Cleanup: the toggleRestoringOnSuccess handlers set enabled
-	// back to true, the baseline value, only if a Set to false succeeded in
-	// Step 1 or Step 2 and the subtest ended before setting it back. Skipped
-	// steps and failed Sets change nothing.
+	// PLT-1.2.3 Cleanup: each enabledToggle restores the baseline
+	// configuration of its config/enabled leaf if the subtest ended while it
+	// was disabled. Skipped steps and failed Sets change nothing.
 }
 
 // testInvalidReboot implements PLT-1.2.4.
 func testInvalidReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState) {
+	mark := st.sub.Mark()
 	// PLT-1.2.4 Step 1: Send an invalid reboot request.
 	t.Log("PLT-1.2.4 Step 1: Send an invalid reboot request")
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
 	defer cancel()
 	err := gnoi.RebootSubcomponent(ctx, dut.RawAPIs().GNOI(t).System(), invalidComponent, "PLT-1.2.4 invalid subcomponent reboot", deviations.GNOISubcomponentPath(dut))
 
-	// PLT-1.2.4 Step 2: Validate the result.
+	// PLT-1.2.4 Step 2: Validate the result. A successful RPC is reported as
+	// an error, and the impact checks below still run.
 	t.Log("PLT-1.2.4 Step 2: Validate the result")
-	if err == nil {
-		t.Fatalf("PLT-1.2.4 Step 2: Reboot of %q succeeded, want INVALID_ARGUMENT or NOT_FOUND", invalidComponent)
-	}
-	if c := status.Code(err); c != codes.InvalidArgument && c != codes.NotFound {
+	switch c := status.Code(err); {
+	case err == nil:
+		t.Errorf("PLT-1.2.4 Step 2: Reboot of %q succeeded, want INVALID_ARGUMENT or NOT_FOUND", invalidComponent)
+	case c != codes.InvalidArgument && c != codes.NotFound:
 		t.Errorf("PLT-1.2.4 Step 2: Reboot of %q returned %v, want INVALID_ARGUMENT or NOT_FOUND", invalidComponent, err)
-	} else {
+	default:
 		t.Logf("PLT-1.2.4 Step 2: Reboot of %q rejected with %v: %v", invalidComponent, c, status.Convert(err).Message())
 	}
 	bootTime := gnmi.Get(t, dut, gnmi.OC().System().BootTime().State())
 	if bootTime != st.bootTime {
 		t.Errorf("PLT-1.2.4 Step 2: /system/state/boot-time = %d, want baseline %d", bootTime, st.bootTime)
 	}
-	for name, want := range st.cards {
-		if !want.hasReboot {
-			continue
+	// One wildcard Get for all CONTROLLER_CARD reboot times.
+	checked := 0
+	if len(st.cards) > 0 {
+		now := map[string]*oc.Component{}
+		for _, c := range gnmi.GetAll(t, dut, gnmi.OC().ComponentAny().State()) {
+			now[c.GetName()] = c
 		}
-		leaf, got := "boot-time", uint64(0)
-		if want.useBootTime {
-			got = gnmi.Get(t, dut, gnmi.OC().Component(name).BootTime().State())
-		} else {
-			leaf, got = "last-reboot-time", gnmi.Get(t, dut, gnmi.OC().Component(name).LastRebootTime().State())
-		}
-		if got != want.rebootTime {
-			t.Errorf("PLT-1.2.4 Step 2: CONTROLLER_CARD %s %s = %d, want baseline %d", name, leaf, got, want.rebootTime)
+		for _, name := range slices.Sorted(maps.Keys(st.cards)) {
+			want := st.cards[name]
+			if !want.hasReboot {
+				continue
+			}
+			checked++
+			leaf, got := "boot-time", now[name].GetBootTime()
+			if !want.useBootTime {
+				leaf, got = "last-reboot-time", now[name].GetLastRebootTime()
+			}
+			if got != want.rebootTime {
+				t.Errorf("PLT-1.2.4 Step 2: CONTROLLER_CARD %s %s = %d, want baseline %d", name, leaf, got, want.rebootTime)
+			}
 		}
 	}
 	ended, subErr := st.sub.AwaitTermination(0)
 	if ended {
 		t.Errorf("PLT-1.2.4 Step 2: the PLT-1.2 subscription ended: %v", subErr)
 	}
-	snap := st.sub.Snapshot()
-	parentErrs := portParentCheckErrors(st.sub.History, snap.Deletes, st)
+	stepDeletes := st.sub.DeletesSince(mark)
+	parentErrs := portParentCheckErrors(func(key string) []*gpb.TypedValue { return st.sub.HistorySince(mark, key) }, stepDeletes, st)
 	reportErrors(t, "PLT-1.2.4 Step 2: PORT parent check", parentErrs)
-	t.Logf("PLT-1.2.4 Step 2: boot-time unchanged %v; %d CONTROLLER_CARD reboot times checked; PLT-1.2 subscription open %v; PORT parent check errors: %d",
-		bootTime == st.bootTime, len(st.cards), !ended, len(parentErrs))
+	t.Logf("PLT-1.2.4 Step 2: boot-time unchanged %v; %d CONTROLLER_CARD reboot times checked; PLT-1.2 subscription open %v; PORT parent check errors: %d (%d deletes received)",
+		bootTime == st.bootTime, checked, !ended, len(parentErrs), len(stepDeletes))
 
 	// PLT-1.2.4 Cleanup: no configuration is changed.
 }
@@ -842,9 +982,11 @@ func testChassisReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 	defer cancel()
 	if err := gnoi.RebootChassis(ctx, dut.RawAPIs().GNOI(t).System(), "PLT-1.2.5 full chassis reboot"); err != nil {
 		if c := status.Code(err); c != codes.Unavailable && c != codes.DeadlineExceeded {
-			t.Fatalf("PLT-1.2.5 Step 1: chassis Reboot failed: %v", err)
+			t.Fatalf("PLT-1.2.5 Step 1: chassis Reboot returned %v, want OK, UNAVAILABLE or DEADLINE_EXCEEDED", err)
 		}
 		t.Logf("PLT-1.2.5 Step 1: no response while rebooting the chassis: %v", err)
+	} else {
+		t.Log("PLT-1.2.5 Step 1: chassis Reboot RPC accepted")
 	}
 
 	// PLT-1.2.5 Step 2: Confirm the restart within rebootTimeout of the reboot
@@ -855,6 +997,7 @@ func testChassisReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 	if !components.AwaitGNMIReachable(t, dut, remaining()) {
 		t.Fatalf("PLT-1.2.5 Step 2: the DUT did not accept gNMI requests within %v of the reboot RPC", rebootTimeout)
 	}
+	t.Logf("PLT-1.2.5 Step 2: the DUT accepts gNMI requests (%v of the %v budget left)", remaining().Round(time.Second), rebootTimeout)
 	newBoot, ok := components.WatchWithRetry(t, dut, gnmi.OC().System().BootTime().State(), remaining(), rebootWatchRetry,
 		func(v *ygnmi.Value[uint64]) bool {
 			got, present := v.Val()
@@ -866,6 +1009,17 @@ func testChassisReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 	if bt, present := newBoot.Val(); present {
 		t.Logf("PLT-1.2.5 Step 2: /system/state/boot-time advanced from %v to %v", time.Unix(0, int64(st.bootTime)).UTC(), time.Unix(0, int64(bt)).UTC())
 	}
+	// PLT-1.2.5 Cleanup runs regardless of the result once the chassis has
+	// rebooted: if a later step ends the subtest early, confirm controller
+	// card recovery with gNMI so that the next test starts on a recovered
+	// system.
+	recoveryChecked := false
+	t.Cleanup(func() {
+		if !recoveryChecked {
+			t.Log("PLT-1.2.5 Cleanup: the subtest ended before Step 5 completed; confirming recovery with gNMI")
+			confirmRecovery(t, dut, st, nil)
+		}
+	})
 	// The PLT-1.2 subscription is a receive-only stream without gRPC keepalives,
 	// so a client may not detect that the device rebooted. Its state is logged
 	// for diagnosis only and the stream is closed; it is not a pass criterion.
@@ -881,9 +1035,13 @@ func testChassisReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 	// every baseline PORT parent, the bound port chain leaves and controller
 	// card recovery have been received.
 	t.Log("PLT-1.2.5 Step 3: Open the post-reboot subscription")
-	client, err := dut.RawAPIs().BindingDUT().DialGNMI(context.Background())
+	// The dial context only bounds connection setup; the subscription has its
+	// own lifetime (onchange.Start) and its own sync and collection timeouts.
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), rpcTimeout)
+	defer dialCancel()
+	client, err := dut.RawAPIs().BindingDUT().DialGNMI(dialCtx)
 	if err != nil {
-		t.Fatalf("PLT-1.2.5 Step 3: dialing gNMI: %v", err)
+		t.Fatalf("PLT-1.2.5 Step 3: dialing gNMI within %v: %v", rpcTimeout, err)
 	}
 	sent := time.Now()
 	post, err := onchange.Start(client, subscriptionPaths)
@@ -941,69 +1099,91 @@ func testChassisReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 	reportErrors(t, "PLT-1.2.5 Step 5: bound port chain check", chainErrs)
 	t.Logf("PLT-1.2.5 Step 5: bound port chain check of %d bound ports: %d errors", len(st.bound), len(chainErrs))
 
-	// PLT-1.2.5 Cleanup: if controller card recovery was not observed on the
-	// post-reboot subscription, keep watching it for up to recoveryTimeout.
-	// If that subscription has ended, watch the same leaves with gNMI instead.
-	// Devices without CONTROLLER_CARD components have nothing to recover.
+	// PLT-1.2.5 Cleanup: confirm controller card recovery on the post-reboot
+	// subscription (or with gNMI if it has ended) and switchover-ready.
+	recoveryChecked = true
+	confirmRecovery(t, dut, st, post)
+	post.Close()
+}
+
+// confirmRecovery implements PLT-1.2.5 Cleanup. It waits up to
+// recoveryTimeout for controller card recovery on post, or with gNMI if post
+// is nil or has ended, and then up to recoveryTimeout for switchover-ready on
+// every CONTROLLER_CARD that reported it true in the baseline. Devices
+// without CONTROLLER_CARD components have nothing to recover.
+func confirmRecovery(t *testing.T, dut *ondatra.DUTDevice, st *portParentState, post *onchange.Collector) {
+	t.Helper()
 	t.Log("PLT-1.2.5 Cleanup: Confirm controller card recovery")
-	if !cardsRecovered(snap.Values, st.cards) {
-		recovered := false
-		ended := snap.Ended
-		if !ended {
-			var last onchange.Snapshot
-			last, recovered = post.AwaitCondition(recoveryTimeout, func(s onchange.Snapshot) bool {
-				return cardsRecovered(s.Values, st.cards)
-			})
-			ended = !recovered && last.Ended
-		}
-		if ended {
-			var wantActive []string
-			for name, c := range st.cards {
-				if c.active {
-					wantActive = append(wantActive, name)
-				}
-			}
-			slices.Sort(wantActive)
-			notActive, ok := components.AwaitComponentsOperStatus(t, dut, wantActive, recoveryTimeout, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE)
-			primaries, secondaries := 0, 0
-			for _, name := range slices.Sorted(maps.Keys(st.cards)) {
-				switch role, _ := gnmi.Lookup(t, dut, gnmi.OC().Component(name).RedundantRole().State()).Val(); role {
-				case oc.Platform_ComponentRedundantRole_PRIMARY:
-					primaries++
-				case oc.Platform_ComponentRedundantRole_SECONDARY:
-					secondaries++
-				}
-			}
-			recovered = ok && rolesOK(primaries, secondaries, st.cards)
-			if !recovered {
-				t.Logf("PLT-1.2.5 Cleanup: not ACTIVE: %v, PRIMARY count: %d, SECONDARY count: %d", notActive, primaries, secondaries)
-			}
-		}
-		if !recovered {
-			t.Errorf("PLT-1.2.5 Cleanup: CONTROLLER_CARD components did not recover (baseline-ACTIVE cards ACTIVE and exactly one PRIMARY and one SECONDARY where present in the baseline) within %v", recoveryTimeout)
-		} else {
-			t.Logf("PLT-1.2.5 Cleanup: %d CONTROLLER_CARD components recovered", len(st.cards))
-		}
+	if len(st.cards) == 0 {
+		t.Log("PLT-1.2.5 Cleanup: skipped: no CONTROLLER_CARD components in the baseline")
+		return
+	}
+	deadline := time.Now().Add(recoveryTimeout)
+	var r cardRecovery
+	src, useGNMI := "the post-reboot subscription", post == nil
+	if post != nil {
+		last, ok := post.AwaitCondition(time.Until(deadline), func(s onchange.Snapshot) bool {
+			return cardsRecovered(s.Values, st.cards)
+		})
+		r = cardRecoveryFromValues(last.Values, st.cards)
+		useGNMI = !ok && last.Ended
+	}
+	if useGNMI {
+		src = "gNMI"
+		r = gnmiCardRecovery(t, dut, st.cards, deadline)
+	}
+	if !r.ok(st.cards) {
+		t.Errorf("PLT-1.2.5 Cleanup: CONTROLLER_CARD components did not recover within %v (checked on %s): %v; want every baseline-ACTIVE card ACTIVE and exactly one PRIMARY and one SECONDARY where present in the baseline",
+			recoveryTimeout, src, r)
 	} else {
-		t.Logf("PLT-1.2.5 Cleanup: %d CONTROLLER_CARD components recovered", len(st.cards))
+		t.Logf("PLT-1.2.5 Cleanup: %d CONTROLLER_CARD components recovered (checked on %s): %v", len(st.cards), src, r)
 	}
 
-	// PLT-1.2.5 Cleanup: wait for switchover-ready on CONTROLLER_CARD
-	// components that reported it true in the baseline, so that the next test
-	// starts with a redundant system that is ready for switchover.
+	// Wait for switchover-ready on CONTROLLER_CARD components that reported
+	// it true in the baseline, so that the next test starts with a redundant
+	// system that is ready for switchover.
 	var wantReady []string
-	for name, c := range st.cards {
-		if c.switchoverReady {
+	for _, name := range slices.Sorted(maps.Keys(st.cards)) {
+		if st.cards[name].switchoverReady {
 			wantReady = append(wantReady, name)
 		}
 	}
-	slices.Sort(wantReady)
-	if len(wantReady) > 0 {
-		if notReady, ok := components.AwaitComponentsSwitchoverReady(t, dut, wantReady, recoveryTimeout); !ok {
-			t.Errorf("PLT-1.2.5 Cleanup: CONTROLLER_CARD components %v did not report switchover-ready true within %v", notReady, recoveryTimeout)
-		} else {
-			t.Logf("PLT-1.2.5 Cleanup: CONTROLLER_CARD components %v report switchover-ready true", wantReady)
+	if len(wantReady) == 0 {
+		t.Log("PLT-1.2.5 Cleanup: switchover-ready wait skipped: no CONTROLLER_CARD reported switchover-ready true in the baseline")
+		return
+	}
+	if notReady, ok := components.AwaitComponentsSwitchoverReady(t, dut, wantReady, recoveryTimeout); !ok {
+		t.Errorf("PLT-1.2.5 Cleanup: CONTROLLER_CARD components %v did not report switchover-ready true within %v", notReady, recoveryTimeout)
+	} else {
+		t.Logf("PLT-1.2.5 Cleanup: CONTROLLER_CARD components %v report switchover-ready true", wantReady)
+	}
+}
+
+// gnmiCardRecovery waits until deadline for every baseline-ACTIVE
+// CONTROLLER_CARD to report oper-status ACTIVE with gNMI, tolerating
+// disconnects, and then counts the redundant roles with one wildcard Get.
+func gnmiCardRecovery(t *testing.T, dut *ondatra.DUTDevice, cards map[string]cardBaseline, deadline time.Time) cardRecovery {
+	t.Helper()
+	var r cardRecovery
+	var wantActive []string
+	for _, name := range slices.Sorted(maps.Keys(cards)) {
+		if cards[name].active {
+			wantActive = append(wantActive, name)
 		}
 	}
-	post.Close()
+	if len(wantActive) > 0 {
+		r.notActive, _ = components.AwaitComponentsOperStatus(t, dut, wantActive, max(time.Until(deadline), 0), oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE)
+	}
+	for _, c := range gnmi.GetAll(t, dut, gnmi.OC().ComponentAny().State()) {
+		if _, ok := cards[c.GetName()]; !ok {
+			continue
+		}
+		switch c.GetRedundantRole() {
+		case oc.Platform_ComponentRedundantRole_PRIMARY:
+			r.primaries++
+		case oc.Platform_ComponentRedundantRole_SECONDARY:
+			r.secondaries++
+		}
+	}
+	return r
 }

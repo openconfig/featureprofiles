@@ -26,9 +26,12 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
-// fakeStream is a GNMI_SubscribeClient that returns queued responses.
+// fakeStream is a GNMI_SubscribeClient that returns queued responses. Like a
+// real gRPC stream, Recv returns the context error once the Subscribe
+// context is cancelled, so Close ends the receive goroutine.
 type fakeStream struct {
 	grpc.ClientStream
+	ctx   context.Context
 	sent  []*gpb.SubscribeRequest
 	resps chan *gpb.SubscribeResponse
 	errs  chan error
@@ -45,6 +48,8 @@ func (s *fakeStream) Recv() (*gpb.SubscribeResponse, error) {
 		return r, nil
 	case err := <-s.errs:
 		return nil, err
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
 	}
 }
 
@@ -54,7 +59,8 @@ type fakeClient struct {
 	stream *fakeStream
 }
 
-func (c *fakeClient) Subscribe(context.Context, ...grpc.CallOption) (gpb.GNMI_SubscribeClient, error) {
+func (c *fakeClient) Subscribe(ctx context.Context, _ ...grpc.CallOption) (gpb.GNMI_SubscribeClient, error) {
+	c.stream.ctx = ctx
 	return c.stream, nil
 }
 
@@ -262,6 +268,69 @@ func TestCollectorDropped(t *testing.T) {
 	}
 }
 
+func TestCloseEndsStream(t *testing.T) {
+	client, _ := newFake()
+	c, err := Start(client, nil)
+	if err != nil {
+		t.Fatalf("Start() returned error: %v", err)
+	}
+	c.Close()
+	if ended, err := c.AwaitTermination(time.Second); !ended || !errors.Is(err, context.Canceled) {
+		t.Errorf("AwaitTermination() after Close() = %v, %v, want true, %v", ended, err, context.Canceled)
+	}
+	c.Close() // Close is safe to call more than once.
+}
+
+func TestMarkSinceAndDeletesBeforeSync(t *testing.T) {
+	client, stream := newFake()
+	c, err := Start(client, nil)
+	if err != nil {
+		t.Fatalf("Start() returned error: %v", err)
+	}
+	defer c.Close()
+
+	p1 := Key(E("components"), E("component", "name", "P1"), E("state"), E("parent"))
+	stream.resps <- update(nil, "/components/component[name=P1]/state/parent", "IC1")
+	stream.resps <- del("/components/component[name=P9]")
+	stream.resps <- syncResp()
+	if err := c.AwaitSync(time.Second); err != nil {
+		t.Fatalf("AwaitSync() returned error: %v", err)
+	}
+	stream.resps <- update(nil, "/components/component[name=P1]/state/parent", "IC2")
+	stream.resps <- del("/components/component[name=P8]")
+	if _, ok := c.AwaitCondition(time.Second, func(s Snapshot) bool { return len(s.Deletes) == 2 }); !ok {
+		t.Fatalf("AwaitCondition() did not observe the post-sync delete")
+	}
+	m := c.Mark()
+	if got := c.HistorySince(m, p1); len(got) != 0 {
+		t.Errorf("HistorySince(Mark()) = %v, want empty", got)
+	}
+	if got := c.DeletesSince(m); len(got) != 0 {
+		t.Errorf("DeletesSince(Mark()) = %v, want empty", got)
+	}
+	stream.resps <- update(nil, "/components/component[name=P1]/state/parent", "IC3")
+	stream.resps <- del("/components/component[name=P7]")
+	if _, ok := c.AwaitCondition(time.Second, func(s Snapshot) bool { return len(s.Deletes) == 3 }); !ok {
+		t.Fatalf("AwaitCondition() did not observe the delete after Mark()")
+	}
+
+	var got []string
+	for _, v := range c.HistorySince(m, p1) {
+		got = append(got, v.GetStringVal())
+	}
+	if diff := cmp.Diff([]string{"IC3"}, got); diff != "" {
+		t.Errorf("HistorySince() diff (-want +got):\n%s", diff)
+	}
+	p7 := Key(E("components"), E("component", "name", "P7"))
+	if diff := cmp.Diff([]string{p7}, c.DeletesSince(m)); diff != "" {
+		t.Errorf("DeletesSince() diff (-want +got):\n%s", diff)
+	}
+	p9 := Key(E("components"), E("component", "name", "P9"))
+	if diff := cmp.Diff([]string{p9}, c.DeletesBeforeSync()); diff != "" {
+		t.Errorf("DeletesBeforeSync() diff (-want +got):\n%s", diff)
+	}
+}
+
 func TestDeleteCovers(t *testing.T) {
 	tests := []struct {
 		deleted, key string
@@ -272,6 +341,9 @@ func TestDeleteCovers(t *testing.T) {
 		{"/a/b", "/a/bc", false},
 		{"/a/b/c", "/a/b", false},
 		{"/", "/a", true},
+		// A delete of a keyless list node covers every list entry.
+		{"/components/component", "/components/component[name=P]/state/parent", true},
+		{"/components/comp", "/components/component[name=P]/state/parent", false},
 	}
 	for _, tc := range tests {
 		if got := DeleteCovers(tc.deleted, tc.key); got != tc.want {

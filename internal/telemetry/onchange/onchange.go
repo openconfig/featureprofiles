@@ -61,6 +61,8 @@ type Collector struct {
 	beforeSync map[string]*gpb.TypedValue
 	// syncHistoryLen records len(history[key]) for every key at sync_response.
 	syncHistoryLen map[string]int
+	// syncDeletesLen records len(deletes) at sync_response.
+	syncDeletesLen int
 	deletes        []string
 	// dropped counts updates and deletes whose path could not be converted to
 	// a full path string and were therefore not recorded.
@@ -141,6 +143,7 @@ func (c *Collector) receive(stream gpb.GNMI_SubscribeClient) {
 				for k, h := range c.history {
 					c.syncHistoryLen[k] = len(h)
 				}
+				c.syncDeletesLen = len(c.deletes)
 			}
 		case *gpb.SubscribeResponse_Update:
 			c.recordLocked(r.Update)
@@ -264,6 +267,50 @@ func (c *Collector) HistoryBeforeSync(key string) []*gpb.TypedValue {
 	return slices.Clone(c.history[key][:c.syncHistoryLen[key]])
 }
 
+// DeletesBeforeSync returns the full paths received in a delete before the
+// sync_response, in order, or nil if no sync_response has been received.
+func (c *Collector) DeletesBeforeSync() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.synced {
+		return nil
+	}
+	return slices.Clone(c.deletes[:c.syncDeletesLen])
+}
+
+// Mark identifies a point in the notifications received by a Collector, so
+// that a test can validate only the notifications received after it.
+type Mark struct {
+	historyLen map[string]int
+	deletesLen int
+}
+
+// Mark returns the current point in the received notifications.
+func (c *Collector) Mark() Mark {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := Mark{historyLen: make(map[string]int, len(c.history)), deletesLen: len(c.deletes)}
+	for k, h := range c.history {
+		m.historyLen[k] = len(h)
+	}
+	return m
+}
+
+// HistorySince returns every value received for key after m, in order.
+func (c *Collector) HistorySince(m Mark, key string) []*gpb.TypedValue {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h := c.history[key]
+	return slices.Clone(h[min(m.historyLen[key], len(h)):])
+}
+
+// DeletesSince returns the full paths received in a delete after m, in order.
+func (c *Collector) DeletesSince(m Mark) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.deletes[min(m.deletesLen, len(c.deletes)):])
+}
+
 // Dropped returns the number of updates and deletes received so far whose path
 // could not be converted to a full path string and were not recorded.
 func (c *Collector) Dropped() int {
@@ -360,7 +407,8 @@ func E(name string, kv ...string) *gpb.PathElem {
 }
 
 // DeleteCovers reports whether a delete of the full path deleted applies to
-// the full path key: key is deleted itself or is one of its descendants.
+// the full path key: key is deleted itself or is one of its descendants. A
+// delete of a list node without keys covers every entry of the list.
 func DeleteCovers(deleted, key string) bool {
-	return key == deleted || deleted == "/" || strings.HasPrefix(key, deleted+"/")
+	return key == deleted || deleted == "/" || strings.HasPrefix(key, deleted+"/") || strings.HasPrefix(key, deleted+"[")
 }
