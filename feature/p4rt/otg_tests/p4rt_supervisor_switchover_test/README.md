@@ -294,12 +294,12 @@ All parameters are configurable through test flags:
     * `in-pkts` on each DUT port under test increased by at least the number
       of packets sent to it, which confirms that the packets reached the DUT
       and that any PacketIn shortfall is a punt failure.
-* Send 10 LLDP and 10 GDP PacketOut messages from the primary P4RT client
-  with the `egress_port` metadata set to `1` (DUT port-1), and 10 of each
-  with `egress_port` set to `2` (DUT port-2), with `submit_to_ingress` set to
-  `0` (not set). The PacketOut frames use the source MAC
-  `02:00:aa:00:00:02`. Verify that ATE port-1 and ATE port-2 each capture
-  exactly 20 frames with this source MAC.
+* For each of DUT port-1 and DUT port-2 that is under test, send 10 LLDP and
+  10 GDP PacketOut messages from the primary P4RT client of the node hosting
+  that port, with the `egress_port` metadata set to the interface ID of the
+  port (`1` or `2`) and `submit_to_ingress` set to `0` (not set). The
+  PacketOut frames use the source MAC `02:00:aa:00:00:02`. Verify that the
+  corresponding ATE port captures exactly 20 frames with this source MAC.
 
 #### gRIBI Get validation
 
