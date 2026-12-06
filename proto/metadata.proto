@@ -1654,6 +1654,12 @@ message Metadata {
     // Arista: https://issuetracker.google.com/573499782
     bool p4rt_device_down_rpc_not_found_unsupported = 493;
 
+    // Device maps BGP external/internal route-distance to its route preference
+    // and evaluates it as the first BGP best-path selection criterion, before
+    // local preference and AS-path length.
+    // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+    bool bgp_distance_preempts_bgp_best_path = 494;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
