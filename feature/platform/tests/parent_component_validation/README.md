@@ -56,7 +56,8 @@ created in PLT-1.2.2.
 
 ### PLT-1.2.1 - Validate parent component of an interface:
 
-* Validate that the correct parent component "SwitchChip" is reported for DUT port1 and port2
+* Validate that the parent component reported for DUT port1 and port2 is a
+  switch chip
 * Post-reboot re-validation of DUT port1 and DUT port2 is performed by the
   bound port chain check in PLT-1.2.5.
 
@@ -69,9 +70,8 @@ created in PLT-1.2.2.
     port1 and DUT port2 may be operationally down. PLT-1.2.3 therefore always
     waits for the administrative and transceiver state changes, and waits for
     `oper-status` changes only when the baseline `oper-status` was `UP`.
-*   Interface names are resolved at runtime from the binding, for example
-    `et-0/0/0`, `Ethernet1/1` or `HundredGigE0/0/0/0`, depending on the
-    platform.
+*   Interface and component names are resolved at runtime from the testbed
+    binding and from telemetry. No naming format is assumed.
 *   No DUT configuration is required before PLT-1.2.2 starts. Only PLT-1.2.3
     changes configuration, and it restores the original values in its cleanup.
 *   Every wait watches a named telemetry leaf (gNMI `Subscribe` or
@@ -123,9 +123,9 @@ attributed to the reboot.
 
 *   For DUT port1 and DUT port2, use gNMI `Get` to record:
     *   `/interfaces/interface/state/hardware-port`, which is the `PORT`
-        component name, for example `Ethernet-1/1-Port`.
+        component name.
     *   `/components/component/state/parent` of that `PORT` component, which is
-        the `INTEGRATED_CIRCUIT` component name, for example `SwitchChip1/0`.
+        the `INTEGRATED_CIRCUIT` component name.
     *   `/components/component/integrated-circuit/state/node-id` of that
         `INTEGRATED_CIRCUIT` component, if present.
     *   `/interfaces/interface/state/admin-status` and
@@ -292,7 +292,7 @@ component or disrupting the `PORT` component telemetry.
     *   `subcomponents`: one path with `origin` `openconfig` and elements
         `components`, `component[name=PLT-1.2.4-NONEXISTENT-COMPONENT]`.
         Devices that only accept the component name as the subcomponent path
-        (deviation `gnoi_subcomponent_path`) receive that form instead.
+        receive that form instead.
 
 #### Step 2 - Validate the result
 
