@@ -2308,6 +2308,12 @@ test: {
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnmi/otg_tests/telemetry_under_churn_test/README.md"
 }
 test: {
+  id: "gNMI-1.31"
+  description: "Telemetry: Read-only OpenConfig gNMI schema and invariant validation."
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnmi/tests/telemetry_oc_schema_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnmi/tests/telemetry_oc_schema_test/telemetry_oc_schema_test.go"
+}
+test: {
   id: "gNMI-1.4"
   description: "Telemetry: Inventory"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/platform/tests/telemetry_inventory_test/README.md"

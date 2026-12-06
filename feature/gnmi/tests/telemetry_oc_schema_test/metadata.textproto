@@ -1,0 +1,12 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "25bea577-eaff-4df1-af64-0b7ef39b6c73"
+plan_id: "gNMI-1.31"
+description: "Telemetry: Read-only OpenConfig gNMI schema and invariant validation."
+testbed: TESTBED_DUT
+platform_exceptions: {
+  platform: {
+    vendor: PALOALTO
+  }
+}
