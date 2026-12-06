@@ -114,7 +114,7 @@ func TestTelemetryOCSchema(t *testing.T) {
 	config.CheckTimestamps = *checkTimestamps
 
 	specs := StandardOCPaths()
-	t.Logf("Starting gNMI-1.31 read-only validation: vendor=%s model=%q version=%q origin=%q paths=%d batch_timeout=%s inter_batch_delay=%s truncation_cap=%d",
+	t.Logf("Starting gNMI-1.31 OpenConfig schema and datatype validation: vendor=%s model=%q version=%q origin=%q paths=%d batch_timeout=%s inter_batch_delay=%s truncation_cap=%d",
 		dut.Vendor(), dut.Model(), dut.Version(), config.Origin, len(specs), config.BatchTimeout, config.InterBatchDelay, config.TruncationCap)
 
 	ctx := context.Background()
@@ -2285,7 +2285,7 @@ func (report *Report) FormatSummary() string {
 			failedInvariants++
 		}
 	}
-	fmt.Fprintf(&builder, "=== Read-Only OpenConfig gNMI Validation Summary ===\n")
+	fmt.Fprintf(&builder, "=== OpenConfig Schema and Datatype Validation Summary ===\n")
 	fmt.Fprintf(&builder, "Vendor: %s | Origin: %q | Paths: %d total, %d passed, %d failed | Invariants failed: %d/%d | Cap/path: %d\n",
 		report.Vendor, report.Origin, report.TotalPaths, report.PassedPaths, report.FailedPaths, failedInvariants, len(report.Invariants), report.TruncationCap)
 	if report.StoppedEarly {

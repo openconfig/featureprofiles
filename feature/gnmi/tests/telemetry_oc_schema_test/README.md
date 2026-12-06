@@ -1,4 +1,4 @@
-# gNMI-1.31: Telemetry: Read-only OpenConfig gNMI schema and invariant validation.
+# gNMI-1.31: Telemetry: OpenConfig schema and datatype validation
 
 ## Summary
 

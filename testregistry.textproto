@@ -2309,7 +2309,7 @@ test: {
 }
 test: {
   id: "gNMI-1.31"
-  description: "Telemetry: Read-only OpenConfig gNMI schema and invariant validation."
+  description: "Telemetry: OpenConfig schema and datatype validation"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnmi/tests/telemetry_oc_schema_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnmi/tests/telemetry_oc_schema_test/telemetry_oc_schema_test.go"
 }
