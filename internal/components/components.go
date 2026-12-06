@@ -785,3 +785,51 @@ func AwaitComponentsSwitchoverReady(t *testing.T, dut *ondatra.DUTDevice, names 
 	}
 	return notReady, len(notReady) == 0
 }
+
+// PortParents returns, for every component of type PORT in comps that reports
+// a non-empty /components/component/state/parent, the PORT name mapped to its
+// parent component name. comps is typically the result of a single wildcard
+// gnmi.GetAll on gnmi.OC().ComponentAny().State().
+func PortParents(comps []*oc.Component) map[string]string {
+	parents := map[string]string{}
+	for _, c := range comps {
+		if c.GetType() != oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_PORT {
+			continue
+		}
+		if p := c.GetParent(); p != "" {
+			parents[c.GetName()] = p
+		}
+	}
+	return parents
+}
+
+// PortTransceiver returns the name of the populated transceiver of port: the
+// component of type TRANSCEIVER in comps whose
+// /components/component/state/parent is port and whose
+// /components/component/state/empty is false. An unreported empty leaf is
+// treated as its YANG default, false. It returns false if there is no such
+// component.
+func PortTransceiver(comps []*oc.Component, port string) (string, bool) {
+	for _, c := range comps {
+		if c.GetType() != oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_TRANSCEIVER || c.GetParent() != port {
+			continue
+		}
+		if !c.GetEmpty() {
+			return c.GetName(), true
+		}
+	}
+	return "", false
+}
+
+// ParentFanout inverts portParents (PORT name to parent name, as returned by
+// PortParents) into parent name to the sorted list of its PORT names.
+func ParentFanout(portParents map[string]string) map[string][]string {
+	fanout := map[string][]string{}
+	for port, parent := range portParents {
+		fanout[parent] = append(fanout[parent], port)
+	}
+	for _, ports := range fanout {
+		slices.Sort(ports)
+	}
+	return fanout
+}
