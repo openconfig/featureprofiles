@@ -161,9 +161,14 @@ const (
 	// and maxValidations flow sets for the PacketIn validation procedure (the
 	// test runs it at most 5 times: baseline, P4RT-1.4.1 Steps 2 and 3, and
 	// P4RT-1.4.2 Steps 3 and 6; one spare flow set is configured).
-	noPuntFlowSet    = "np"
-	maxValidations   = 6
-	reconnectBackoff = 5 * time.Second
+	noPuntFlowSet  = "np"
+	maxValidations = 6
+	// packetInQueueSize is the PacketIn queue size of each P4RT stream. The
+	// p4rt_client default (100) is smaller than the number of PacketIns of one
+	// validation procedure (112) when all bound ports share one integrated
+	// circuit, and PacketIns are read only after all flows have been sent.
+	packetInQueueSize = 10000
+	reconnectBackoff  = 5 * time.Second
 	// awaitAttemptTimeout bounds each gNMI Await attempt while the controller
 	// cards switch over, so that a gNMI stream that went stale during the
 	// switchover is re-established on the next attempt.
@@ -1428,6 +1433,17 @@ func destroyP4RTStreams(s *testState) {
 	}
 }
 
+// setPacketInQueueSize sets the PacketIn queue size of a P4RT stream to
+// packetInQueueSize.
+func setPacketInQueueSize(t testing.TB, c *p4rt_client.P4RTClient, name string) {
+	t.Helper()
+	sc := c.StreamChannelGet(&name)
+	if sc == nil {
+		t.Fatalf("P4RT stream %s not found", name)
+	}
+	sc.SetPacketQSize(packetInQueueSize)
+}
+
 // connectP4RT connects primary and secondary P4RT clients to every node with the
 // given election IDs, retrying until the P4RT server accepts the arbitration.
 // Streams created by a failed attempt are destroyed before the next attempt so
@@ -1465,11 +1481,13 @@ func connectP4RT(t *testing.T, s *testState, primaryEID, secondaryEID uint64, ti
 			if err := p4rtutils.StreamArbitrate(primary, &p4rt_client.P4RTStreamParameters{Name: pName, DeviceId: n.deviceID, ElectionIdL: primaryEID}, time.Minute); err != nil {
 				tb.Fatalf("Primary arbitration on node %s failed: %v", n.name, err)
 			}
+			setPacketInQueueSize(tb, primary, pName)
 			created = append(created, stream{secondary, sName})
 			err := p4rtutils.StreamArbitrate(secondary, &p4rt_client.P4RTStreamParameters{Name: sName, DeviceId: n.deviceID, ElectionIdL: secondaryEID}, time.Minute)
 			if err := p4rtutils.CheckRPCErrorCode(err, codes.AlreadyExists); err != nil {
 				tb.Fatalf("Secondary client on node %s should not become primary: %v", n.name, err)
 			}
+			setPacketInQueueSize(tb, secondary, sName)
 		}
 		success = true
 		sess.primary, sess.secondary = primary, secondary
