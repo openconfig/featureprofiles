@@ -53,6 +53,7 @@ message Metadata {
     TESTBED_DUT_1_LOOP_100G = 21;
     TESTBED_DUT_1_LOOP_400G = 22;
     TESTBED_DUT_1_LOOP_800G = 23;
+    TESTBED_DUT_DUT_2LINKS = 24;
   }
   // Testbed on which the test is intended to run.
   Testbed testbed = 4;
@@ -1645,10 +1646,18 @@ message Metadata {
     // Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
     uint64 plq_generator_capabilities_max_bps = 492;
 
+    // Device does not return NOT_FOUND for P4RT MasterArbitrationUpdate,
+    // SetForwardingPipelineConfig, Write and Read RPCs targeting a device_id
+    // whose integrated circuit/linecard is powered down (RPCs are served by the
+    // supervisor), and does not return NOT_FOUND for Write and Read RPCs
+    // targeting an unconfigured device_id.
+    // Arista: https://issuetracker.google.com/573499782
+    bool p4rt_device_down_rpc_not_found_unsupported = 493;
+
     // Device does not support a P4RT interface ID
     // (/interfaces/interface/config/id) on an aggregate (LAG) interface and
     // only accepts P4RT interface IDs on physical interfaces.
-    bool p4rt_interface_id_on_aggregate_unsupported = 493;
+    bool p4rt_interface_id_on_aggregate_unsupported = 494;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
