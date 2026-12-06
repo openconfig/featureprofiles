@@ -357,6 +357,10 @@ and gRIBI `Get` work on the new primary.
     * Record the current time and issue gNOI `System.SwitchControlProcessor`
       with `control_processor` set to `SUP-B`. The P4RT and gRIBI sessions
       are expected to be terminated by the switchover.
+    * If the `SwitchControlProcessor` RPC fails without a response (for
+      example because the connection is reset) and `SUP-A` keeps reporting
+      `PRIMARY` on an available gNMI connection for 5 minutes, the DUT did not
+      process the request; issue it once more.
     * The gNMI connection is expected to drop. Retry the gNMI connection until
       it succeeds or `switchover_timeout` expires, then use gNMI Subscribe to
       wait until `SUP-B` reports
