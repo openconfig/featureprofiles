@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openconfig/entity-naming/entname"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	fpb "github.com/openconfig/gnoi/file"
@@ -57,6 +58,10 @@ const (
 	loopbackIPv6         = "2001:db8::1"
 	loopbackIPv6PLen     = uint8(128)
 	watchTimeout         = 2 * time.Minute
+	// operStatusWatchTimeout bounds the wait for the test loopback to stream
+	// oper-status UP before falling back to state/enabled, so platforms that do
+	// not stream loopback oper-status do not spend the full watchTimeout here.
+	operStatusWatchTimeout = 30 * time.Second
 	// rpcTimeout bounds each gnoi.file.File RPC (unary call or complete
 	// stream) so that a DUT that never responds fails the step instead of
 	// hanging the test.
@@ -313,19 +318,49 @@ type loopbackRevertState struct {
 	niAssigned bool
 }
 
+// namingVendors maps the DUT vendor to its OpenConfig entity-naming vendor. It
+// is used only to build the entname.DeviceParams for the loopback naming probe
+// in dedicatedLoopbackName, never to select vendor-specific test behavior.
+var namingVendors = map[ondatra.Vendor]entname.Vendor{
+	ondatra.ARISTA:  entname.VendorArista,
+	ondatra.CISCO:   entname.VendorCisco,
+	ondatra.JUNIPER: entname.VendorJuniper,
+	ondatra.NOKIA:   entname.VendorNokia,
+	ondatra.CIENA:   entname.VendorCiena,
+}
+
+// dedicatedLoopbackName probes the OpenConfig entity-naming library for the
+// platform name of the dedicated test loopback (index 10). It returns false if
+// the platform's loopback naming does not support a non-zero index (for
+// example, platforms that only support loopback index 0), instead of failing
+// the test as netutil.LoopbackInterface would.
+func dedicatedLoopbackName(t *testing.T, dut *ondatra.DUTDevice) (string, bool) {
+	t.Helper()
+	vendor, ok := namingVendors[dut.Vendor()]
+	if !ok {
+		t.Logf("DUT vendor %v is not supported by the OpenConfig entity-naming library", dut.Vendor())
+		return "", false
+	}
+	name, err := entname.LoopbackInterface(&entname.DeviceParams{Vendor: vendor, HardwareModel: dut.Model()}, testLoopbackIndex)
+	if err != nil {
+		t.Logf("Loopback index %d is not supported by the platform loopback naming (%v); falling back to loopback index %d", testLoopbackIndex, err, defaultLoopbackIndex)
+		return "", false
+	}
+	return name, true
+}
+
 // resolveTestLoopback selects the loopback that carries the dual-stack test
 // addresses. It uses a dedicated non-zero loopback (index 10, e.g. Loopback10 /
-// lo10) so Loopback0 / lo0 in-band management is never modified. Platforms
-// whose loopback naming only supports index 0 (e.g. Juniper, where
-// entity-naming rejects any other loopback index and only one loopback unit is
-// permitted per routing instance) are identified once here, and an active
-// non-zero lo0 subinterface is reused instead (reused=true); if none exists,
-// the test loopback is skipped, since the gNOI File checks do not depend on
-// it. All later loopback handling uses the returned reused flag.
+// lo10) so Loopback0 / lo0 in-band management is never modified. If the
+// platform's loopback naming only supports index 0 (e.g. only one loopback
+// unit is permitted per routing instance), as reported by the entity-naming
+// probe, an active non-zero lo0 subinterface is reused instead (reused=true);
+// if none exists, the test loopback is skipped, since the gNOI File checks do
+// not depend on it. All later loopback handling uses the returned reused flag.
 func resolveTestLoopback(t *testing.T, dut *ondatra.DUTDevice) testLoopback {
 	t.Helper()
-	if !deviations.CLITakesPrecedenceOverOC(dut) {
-		return testLoopback{name: netutil.LoopbackInterface(t, dut, testLoopbackIndex), subIdx: loopbackSubintf, configured: true}
+	if name, ok := dedicatedLoopbackName(t, dut); ok {
+		return testLoopback{name: name, subIdx: loopbackSubintf, configured: true}
 	}
 	lbIntfName := netutil.LoopbackInterface(t, dut, defaultLoopbackIndex)
 	for _, subVal := range gnmi.LookupAll(t, dut, gnmi.OC().Interface(lbIntfName).SubinterfaceAny().Index().State()) {
@@ -548,11 +583,11 @@ func awaitEnvironmentConvergence(t *testing.T, dut *ondatra.DUTDevice, targetHos
 // dual-stack address state convergence via gNMI.
 func awaitLoopbackConvergence(t *testing.T, dut *ondatra.DUTDevice, lbIntfName string, lbSubIdx uint32) {
 	t.Helper()
-	if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(lbIntfName).OperStatus().State(), watchTimeout, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+	if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(lbIntfName).OperStatus().State(), operStatusWatchTimeout, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
 		v, present := val.Val()
 		return present && v == oc.Interface_OperStatus_UP
 	}).Await(t); !ok {
-		t.Logf("Interface %s did not stream oper-status within %v; verifying /interfaces/interface[name=%s]/state/enabled is true", lbIntfName, watchTimeout, lbIntfName)
+		t.Logf("Interface %s did not stream oper-status UP within %v; verifying /interfaces/interface[name=%s]/state/enabled is true", lbIntfName, operStatusWatchTimeout, lbIntfName)
 		gnmi.Await(t, dut, gnmi.OC().Interface(lbIntfName).Enabled().State(), watchTimeout, true)
 	}
 	gnmi.Await(t, dut, gnmi.OC().Interface(lbIntfName).Subinterface(lbSubIdx).Ipv4().Address(loopbackIPv4).Ip().State(), watchTimeout, loopbackIPv4)
@@ -1007,26 +1042,31 @@ func isServerFailure(err error) bool {
 }
 
 // verifyFileStatNotFound asserts that gnoi.file.File.Stat returns a non-OK
-// gRPC error (for example NOT_FOUND) for a removed or uncommitted file path.
-// Server or session failures (UNAVAILABLE, UNIMPLEMENTED, PERMISSION_DENIED,
-// UNAUTHENTICATED) and client timeouts are not accepted as file-absent results.
-func verifyFileStatNotFound(ctx context.Context, t *testing.T, fc fpb.FileClient, path string) {
+// gRPC error (for example NOT_FOUND) for a removed or uncommitted file path,
+// and reports whether the file is confirmed absent. Failures are reported with
+// t.Errorf so the remaining steps and cleanup still run. Server or session
+// failures (UNAVAILABLE, UNIMPLEMENTED, PERMISSION_DENIED, UNAUTHENTICATED)
+// and client timeouts are not accepted as file-absent results.
+func verifyFileStatNotFound(ctx context.Context, t *testing.T, fc fpb.FileClient, path string) bool {
 	t.Helper()
 	resp, err := statFile(ctx, fc, path)
 	if err == nil {
-		t.Fatalf("gnoi.file.File.Stat(%q) succeeded with %d entries (%+v), want gRPC NOT_FOUND error", path, len(resp.GetStats()), resp.GetStats())
+		t.Errorf("gnoi.file.File.Stat(%q) succeeded with %d entries (%+v), want gRPC NOT_FOUND error", path, len(resp.GetStats()), resp.GetStats())
+		return false
 	}
 	if isRPCTimeout(err) {
 		t.Errorf("gnoi.file.File.Stat(%q) did not complete within %v: %v, want gRPC NOT_FOUND error", path, rpcTimeout, err)
-		return
+		return false
 	}
 	switch code := status.Code(err); {
 	case code == codes.NotFound:
 	case isStatServerFailure(err):
 		t.Errorf("gnoi.file.File.Stat(%q) returned %v (%v): server or session failure, not a valid file-absent result", path, code, err)
+		return false
 	default:
 		t.Logf("gnoi.file.File.Stat(%q) returned non-OK code %v (%v)", path, code, err)
 	}
+	return true
 }
 
 // verifyFileGet downloads a file via server-streaming gnoi.file.File.Get,
@@ -1269,7 +1309,7 @@ func TestGNOIFileConformance(t *testing.T) {
 			stepLabel  string
 			payload    []byte
 			method     tpb.HashType_HashMethod
-			zeroDigest []byte
+			sentDigest []byte
 			wantHex    string
 		}{
 			{
@@ -1277,7 +1317,7 @@ func TestGNOIFileConformance(t *testing.T) {
 				stepLabel:  "gNOI-5.4.3 - Steps 1 & 2 (SHA256)",
 				payload:    payloadABytes,
 				method:     tpb.HashType_SHA256,
-				zeroDigest: make([]byte, 32),
+				sentDigest: make([]byte, 32),
 				wantHex:    payloadASHA256Hex,
 			},
 			{
@@ -1285,15 +1325,19 @@ func TestGNOIFileConformance(t *testing.T) {
 				stepLabel:  "gNOI-5.4.3 - Step 3 (MD5)",
 				payload:    payloadBBytes,
 				method:     tpb.HashType_MD5,
-				zeroDigest: make([]byte, 16),
+				sentDigest: make([]byte, 16),
 				wantHex:    payloadBMD5Hex,
 			},
 			{
-				desc:       "UNSPECIFIED_HashMethod_Rejected",
-				stepLabel:  "gNOI-5.4.3 - Step 3b (UNSPECIFIED HashMethod)",
-				payload:    payloadABytes,
-				method:     tpb.HashType_UNSPECIFIED,
-				zeroDigest: make([]byte, 32),
+				desc:      "UNSPECIFIED_HashMethod_Rejected",
+				stepLabel: "gNOI-5.4.3 - Step 3b (UNSPECIFIED HashMethod)",
+				payload:   payloadABytes,
+				method:    tpb.HashType_UNSPECIFIED,
+				// The valid Payload A SHA256 digest is sent so a DUT that
+				// treats UNSPECIFIED as SHA256 accepts the digest instead of
+				// rejecting it as a mismatch; only rejection of the UNSPECIFIED
+				// method itself passes.
+				sentDigest: payloadADigest,
 				wantHex:    payloadASHA256Hex,
 			},
 		}
@@ -1328,7 +1372,7 @@ func TestGNOIFileConformance(t *testing.T) {
 					Request: &fpb.PutRequest_Hash{
 						Hash: &tpb.HashType{
 							Method: tc.method,
-							Hash:   tc.zeroDigest,
+							Hash:   tc.sentDigest,
 						},
 					},
 				}); err != nil && err != io.EOF {
@@ -1497,7 +1541,9 @@ func TestGNOIFileConformance(t *testing.T) {
 				t.Errorf("gnoi.file.File.Remove(%q) failed: %v", spec.path, err)
 				allRemoved = false
 			}
-			verifyFileStatNotFound(ctx, t, fc, spec.path)
+			if !verifyFileStatNotFound(ctx, t, fc, spec.path) {
+				allRemoved = false
+			}
 		}
 		// Skip the deferred cleanup only if every file was removed; otherwise
 		// the cleanup retries removal of all test files.
