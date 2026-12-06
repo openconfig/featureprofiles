@@ -17,6 +17,8 @@ package admin_distance_test
 import (
 	"fmt"
 	"math"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +33,9 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/ondatra/gnmi/oc/netinstbgp"
+	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -46,6 +51,33 @@ const (
 	peerGrpNameV4 = "BGP-PEER-GROUP-V4"
 	peerGrpNameV6 = "BGP-PEER-GROUP-V6"
 	lossTolerance = 1
+)
+
+// Constants used by RT-1.34.5 and RT-1.34.6.
+const (
+	ebgpRouteDistance     = uint8(9)
+	ibgpRouteDistance     = uint8(250)
+	cliDefaultDistance    = uint8(200)
+	staticRoutePreference = uint32(13)
+	staticNextHopIndex    = "0"
+	ibgpASPathASN         = uint32(64496)
+	ibgpLocalPreference   = uint32(100)
+	ibgpPeerGrpNameV4     = "IBGP-PEER-GROUP-V4"
+	ibgpPeerGrpNameV6     = "IBGP-PEER-GROUP-V6"
+	allowPolicyName       = "ALLOW"
+	trafficDuration       = 30 * time.Second
+	ebgpReEnableWait      = 10 * time.Second
+	routeDistanceTimeout  = 30 * time.Second
+	bgpTimeout            = 2 * time.Minute
+	prefixReceivedTimeout = 30 * time.Second
+	isisTimeout           = time.Minute
+	counterSettleTimeout  = 30 * time.Second
+)
+
+var (
+	// ebgpPrependASNs are added after the ATE local AS so that the eBGP AS-path
+	// carries six ASNs in total.
+	ebgpPrependASNs = []uint32{64497, 64498, 64499, 64500, 64501}
 )
 
 var (
@@ -93,7 +125,11 @@ func TestAdminDistance(t *testing.T) {
 	setupEBGPAndAdvertise(t, ts)
 	t.Run("BGP Setup", func(t *testing.T) {
 		t.Log("Verify DUT BGP sessions up")
-		cfgplugins.VerifyDUTBGPEstablished(t, ts.DUT)
+		if bgpInstanceName(ts.DUT) == bgpName {
+			cfgplugins.VerifyDUTBGPEstablished(t, ts.DUT)
+		} else {
+			awaitDUTNeighborsEstablished(t, ts, []string{isissession.ATETrafficAttrs.IPv4, isissession.ATETrafficAttrs.IPv6})
+		}
 
 		t.Log("Verify OTG BGP sessions up")
 		cfgplugins.VerifyOTGBGPEstablished(t, ts.ATE)
@@ -131,7 +167,7 @@ func TestAdminDistance(t *testing.T) {
 		},
 	}
 
-	bgpPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpName).Bgp()
+	bgpPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(ts.DUT)).Bgp()
 	t.Run("Test Admin Distance", func(t *testing.T) {
 		for _, tc := range testCases {
 			t.Run(tc.desc, func(t *testing.T) {
@@ -140,8 +176,8 @@ func TestAdminDistance(t *testing.T) {
 					if deviations.BgpDistanceOcPathUnsupported(ts.DUT) {
 						for _, af := range []string{"ipv4", "ipv6"} {
 							helpers.GnmiCLIConfig(t, ts.DUT, fmt.Sprintf(`
-							router bgp %d instance BGP address-family %s unicast distance bgp 20 %d 200
-							`, dutAS, af, tc.rd))
+							%s address-family %s unicast distance bgp 20 %d 200
+							`, cliBGPRouter(ts.DUT), af, tc.rd))
 						}
 					} else {
 						gnmi.Update(t, ts.DUT, bgpPath.Global().DefaultRouteDistance().InternalRouteDistance().Config(), tc.rd)
@@ -151,8 +187,8 @@ func TestAdminDistance(t *testing.T) {
 					if deviations.BgpDistanceOcPathUnsupported(ts.DUT) {
 						for _, af := range []string{"ipv4", "ipv6"} {
 							helpers.GnmiCLIConfig(t, ts.DUT, fmt.Sprintf(`
-							router bgp %d instance BGP address-family %s unicast distance bgp %d 200 200
-							`, dutAS, af, tc.rd))
+							%s address-family %s unicast distance bgp %d 200 200
+							`, cliBGPRouter(ts.DUT), af, tc.rd))
 						}
 					} else {
 						gnmi.Update(t, ts.DUT, bgpPath.Global().DefaultRouteDistance().ExternalRouteDistance().Config(), tc.rd)
@@ -186,6 +222,13 @@ func TestAdminDistance(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("RT-1.34.5: eBGP route-distance 9 vs floating static route preference 13", func(t *testing.T) {
+		testEBGPVsFloatingStatic(t, ts)
+	})
+	t.Run("RT-1.34.6: eBGP route-distance 9 vs iBGP route-distance 250", func(t *testing.T) {
+		testEBGPVsIBGP(t, ts)
+	})
 }
 
 func configureRoutePolicy(t *testing.T, dut *ondatra.DUTDevice, name string, pr oc.E_RoutingPolicy_PolicyResultType) {
@@ -203,7 +246,7 @@ func configureRoutePolicy(t *testing.T, dut *ondatra.DUTDevice, name string, pr 
 func changeProtocolToIBGP(t *testing.T, ts *isissession.TestSession) {
 	root := &oc.Root{}
 	dni := root.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT))
-	bgpP := dni.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpName)
+	bgpP := dni.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(ts.DUT))
 	bgpP.GetOrCreateBgp().GetOrCreateNeighbor(isissession.ATETrafficAttrs.IPv4).SetPeerAs(dutAS)
 	bgpP.GetOrCreateBgp().GetOrCreateNeighbor(isissession.ATETrafficAttrs.IPv6).SetPeerAs(dutAS)
 	gnmi.Update(t, ts.DUT, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).Config(), dni)
@@ -274,7 +317,7 @@ func setupEBGPAndAdvertise(t *testing.T, ts *isissession.TestSession) {
 	dni := root.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT))
 	dni.SetType(oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_DEFAULT_INSTANCE)
 
-	bgpP := dni.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpName)
+	bgpP := dni.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(ts.DUT))
 	bgpP.SetEnabled(true)
 	bgp := bgpP.GetOrCreateBgp()
 
@@ -345,4 +388,656 @@ func advertisePrefixFromISISPort(ts *isissession.TestSession) {
 
 	netV6 := ts.ATEIntf1.Isis().V6Routes().Add().SetName("netv6").SetLinkMetric(10).SetOriginType(gosnappi.IsisV6RouteRangeOriginType.EXTERNAL)
 	netV6.Addresses().Add().SetAddress(advertisedIPv6.address).SetPrefix(advertisedIPv6.prefix).SetCount(uint32(prefixesCount))
+}
+
+// testEBGPVsFloatingStatic implements RT-1.34.5. An eBGP route with
+// route-distance 9 must be preferred over a static route with preference 13,
+// and the static route must forward traffic while the eBGP session is down.
+func testEBGPVsFloatingStatic(t *testing.T, ts *isissession.TestSession) {
+	port2Nbrs := []string{isissession.ATETrafficAttrs.IPv4, isissession.ATETrafficAttrs.IPv6}
+	port2Peers := otgBGPPeerNames(ts.ATEIntf2)
+
+	t.Log("Configure eBGP session between DUT port-2 and ATE port-2")
+	changeProtocolToEBGP(t, ts)
+
+	t.Logf("Configure eBGP route-distance %d on DUT and validate the reported state", ebgpRouteDistance)
+	setBGPRouteDistance(t, ts, ebgpRouteDistance, 0)
+
+	t.Logf("Configure static routes for the advertised prefixes with next-hop towards port-1 and preference %d", staticRoutePreference)
+	configureStaticRoutes(t, ts)
+
+	t.Log("Disable IS-IS on DUT port-1")
+	disableISISOnPort1(t, ts)
+
+	t.Log("Advertise the prefixes from ATE port-2 over eBGP")
+	pushATEConfigAndStartProtocols(t, ts)
+	awaitOTGPeersEstablished(t, ts, port2Peers)
+	awaitDUTNeighborsEstablished(t, ts, port2Nbrs)
+	awaitPrefixesReceived(t, ts, port2Nbrs)
+
+	t.Log("Shut down the eBGP session from ATE port-2")
+	restorePort2Peers := shutOTGBGPPeers(t, ts, port2Peers)
+	awaitDUTNeighborsNotEstablished(t, ts, port2Nbrs)
+
+	t.Log("Generate traffic from ATE port-3 and validate it is received on ATE port-1 (static route)")
+	verifyTrafficOnPort(t, ts, "port1")
+
+	t.Logf("Wait for %v", ebgpReEnableWait)
+	time.Sleep(ebgpReEnableWait)
+
+	t.Log("Enable the eBGP session back from ATE port-2")
+	restorePort2Peers()
+	awaitOTGPeersEstablished(t, ts, port2Peers)
+	awaitDUTNeighborsEstablished(t, ts, port2Nbrs)
+	awaitPrefixesReceived(t, ts, port2Nbrs)
+
+	t.Log("Generate traffic from ATE port-3 and validate it is received on ATE port-2 (eBGP peer)")
+	verifyTrafficOnPort(t, ts, "port2")
+}
+
+// testEBGPVsIBGP implements RT-1.34.6. Route-distance is applied only between
+// protocols, so BGP best-path selection must still prefer the iBGP path with
+// the shorter AS-path over the eBGP path, even though the iBGP route-distance
+// (250) is higher than the eBGP route-distance (9). On DUTs with the
+// BgpDistancePreemptsBgpBestPath deviation, route-distance is evaluated first
+// in BGP best-path selection, so the eBGP path is expected to be preferred and
+// the iBGP path is validated as the failover path instead.
+func testEBGPVsIBGP(t *testing.T, ts *isissession.TestSession) {
+	port1Nbrs := []string{isissession.ATEISISAttrs.IPv4, isissession.ATEISISAttrs.IPv6}
+	port2Nbrs := []string{isissession.ATETrafficAttrs.IPv4, isissession.ATETrafficAttrs.IPv6}
+	allNbrs := append(append([]string{}, port1Nbrs...), port2Nbrs...)
+
+	t.Log("Remove static route configuration")
+	deleteStaticRoutes(t, ts)
+
+	t.Log("Keep IS-IS disabled on DUT port-1 so the iBGP path is the only route towards port-1")
+	disableISISOnPort1(t, ts)
+
+	t.Log("Configure eBGP session between DUT port-2 and ATE port-2")
+	changeProtocolToEBGP(t, ts)
+
+	t.Logf("Configure iBGP session between DUT port-1 and ATE port-1 and advertise the prefixes with AS-path [%d]", ibgpASPathASN)
+	configureIBGPOnPort1(t, ts)
+
+	t.Logf("Advertise the prefixes from ATE port-2 over eBGP with AS-path [%d %v]", ateAS, ebgpPrependASNs)
+	setEBGPASPath(t, ts)
+
+	t.Logf("Configure eBGP route-distance %d and iBGP route-distance %d on DUT and validate the reported state", ebgpRouteDistance, ibgpRouteDistance)
+	setBGPRouteDistance(t, ts, ebgpRouteDistance, ibgpRouteDistance)
+
+	pushATEConfigAndStartProtocols(t, ts)
+	awaitOTGPeersEstablished(t, ts, append(otgBGPPeerNames(ts.ATEIntf1), otgBGPPeerNames(ts.ATEIntf2)...))
+	awaitDUTNeighborsEstablished(t, ts, allNbrs)
+	awaitPrefixesReceived(t, ts, allNbrs)
+
+	if deviations.BgpDistancePreemptsBgpBestPath(ts.DUT) {
+		// The DUT evaluates route-distance as the first BGP best-path
+		// criterion, so the eBGP path (route-distance 9) is preferred over the
+		// iBGP path (route-distance 250) before AS-path length is compared.
+		t.Log("Generate traffic from ATE port-3 and validate it is received on ATE port-2 (eBGP peer, lower route-distance)")
+		verifyTrafficOnPort(t, ts, "port2")
+
+		t.Log("Shut down the eBGP session on port-2")
+		shutOTGBGPPeers(t, ts, otgBGPPeerNames(ts.ATEIntf2))
+		awaitDUTNeighborsNotEstablished(t, ts, port2Nbrs)
+
+		t.Log("Generate traffic from ATE port-3 and validate it is received on ATE port-1 (iBGP peer)")
+		verifyTrafficOnPort(t, ts, "port1")
+		return
+	}
+
+	t.Log("Generate traffic from ATE port-3 and validate it is received on ATE port-1 (iBGP peer)")
+	verifyTrafficOnPort(t, ts, "port1")
+
+	t.Log("Shut down the iBGP session on port-1")
+	shutOTGBGPPeers(t, ts, otgBGPPeerNames(ts.ATEIntf1))
+	awaitDUTNeighborsNotEstablished(t, ts, port1Nbrs)
+
+	t.Log("Generate traffic from ATE port-3 and validate it is received on ATE port-2 (eBGP peer)")
+	verifyTrafficOnPort(t, ts, "port2")
+}
+
+// bgpProtocolPath returns the path to the DUT BGP protocol instance.
+func bgpProtocolPath(dut *ondatra.DUTDevice) *netinstbgp.NetworkInstance_Protocol_BgpPath {
+	return gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(dut)).Bgp()
+}
+
+// bgpInstanceName returns the name of the DUT BGP protocol instance: the
+// default_bgp_instance_name deviation when it is set, otherwise bgpName.
+// deviations.DefaultBgpInstanceName returns "DEFAULT" when the deviation is not
+// set.
+func bgpInstanceName(dut *ondatra.DUTDevice) string {
+	if name := deviations.DefaultBgpInstanceName(dut); name != "DEFAULT" {
+		return name
+	}
+	return bgpName
+}
+
+// cliBGPRouter returns the CLI command that enters the DUT BGP instance
+// configuration, for devices that need CLI for BGP route-distance.
+func cliBGPRouter(dut *ondatra.DUTDevice) string {
+	if name := bgpInstanceName(dut); !strings.EqualFold(name, "DEFAULT") {
+		return fmt.Sprintf("router bgp %d instance %s", dutAS, name)
+	}
+	return fmt.Sprintf("router bgp %d", dutAS)
+}
+
+// setBGPRouteDistance configures the BGP external and, when internal is
+// non-zero, internal route-distance on the DUT and validates the reported
+// state. The configuration is removed on test cleanup.
+func setBGPRouteDistance(t *testing.T, ts *isissession.TestSession, external, internal uint8) {
+	t.Helper()
+	dut := ts.DUT
+	afs := []string{"ipv4", "ipv6"}
+
+	if deviations.BgpDistanceOcPathUnsupported(dut) {
+		cliInternal := cliDefaultDistance
+		if internal != 0 {
+			cliInternal = internal
+		}
+		t.Cleanup(func() {
+			for _, af := range afs {
+				helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("%s\n address-family %s unicast\n  no distance bgp\n !\n!\n", cliBGPRouter(dut), af))
+			}
+		})
+		for _, af := range afs {
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("%s\n address-family %s unicast\n  distance bgp %d %d %d\n !\n!\n", cliBGPRouter(dut), af, external, cliInternal, cliDefaultDistance))
+		}
+		return
+	}
+
+	rd := bgpProtocolPath(dut).Global().DefaultRouteDistance()
+	t.Cleanup(func() {
+		batch := &gnmi.SetBatch{}
+		gnmi.BatchDelete(batch, rd.ExternalRouteDistance().Config())
+		if internal != 0 {
+			gnmi.BatchDelete(batch, rd.InternalRouteDistance().Config())
+		}
+		batch.Set(t, dut)
+	})
+	batch := &gnmi.SetBatch{}
+	gnmi.BatchUpdate(batch, rd.ExternalRouteDistance().Config(), external)
+	if internal != 0 {
+		gnmi.BatchUpdate(batch, rd.InternalRouteDistance().Config(), internal)
+	}
+	batch.Set(t, dut)
+
+	// Wait for the state to converge, then validate it with a gNMI Subscribe
+	// ONCE (gnmi.Get) as specified in the README.
+	gnmi.Await(t, dut, rd.ExternalRouteDistance().State(), routeDistanceTimeout, external)
+	if got := gnmi.Get(t, dut, rd.ExternalRouteDistance().State()); got != external {
+		t.Errorf("external-route-distance state: got %d, want %d", got, external)
+	}
+	if internal != 0 {
+		gnmi.Await(t, dut, rd.InternalRouteDistance().State(), routeDistanceTimeout, internal)
+		if got := gnmi.Get(t, dut, rd.InternalRouteDistance().State()); got != internal {
+			t.Errorf("internal-route-distance state: got %d, want %d", got, internal)
+		}
+	}
+}
+
+// changeProtocolToEBGP configures the BGP sessions between DUT port-2 and
+// ATE port-2 as eBGP.
+func changeProtocolToEBGP(t *testing.T, ts *isissession.TestSession) {
+	t.Helper()
+	root := &oc.Root{}
+	dni := root.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT))
+	dni.SetType(oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_DEFAULT_INSTANCE)
+	bgp := dni.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(ts.DUT)).GetOrCreateBgp()
+	bgp.GetOrCreateNeighbor(isissession.ATETrafficAttrs.IPv4).SetPeerAs(ateAS)
+	bgp.GetOrCreateNeighbor(isissession.ATETrafficAttrs.IPv6).SetPeerAs(ateAS)
+	gnmi.Update(t, ts.DUT, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).Config(), dni)
+
+	bgp4Peer := ts.ATEIntf2.Bgp().Ipv4Interfaces().Items()[0].Peers().Items()[0]
+	bgp4Peer.SetAsNumber(ateAS).SetAsType(gosnappi.BgpV4PeerAsType.EBGP)
+	bgp6Peer := ts.ATEIntf2.Bgp().Ipv6Interfaces().Items()[0].Peers().Items()[0]
+	bgp6Peer.SetAsNumber(ateAS).SetAsType(gosnappi.BgpV6PeerAsType.EBGP)
+}
+
+// staticRouteCfgs returns the static routes for the advertised prefixes with
+// next-hop towards ATE port-1.
+func staticRouteCfgs(dut *ondatra.DUTDevice, remove bool) []*cfgplugins.StaticRouteCfg {
+	routes := []struct {
+		prefix  ipAddr
+		nextHop string
+	}{
+		{prefix: advertisedIPv4, nextHop: isissession.ATEISISAttrs.IPv4},
+		{prefix: advertisedIPv6, nextHop: isissession.ATEISISAttrs.IPv6},
+	}
+	var cfgs []*cfgplugins.StaticRouteCfg
+	for _, r := range routes {
+		cfgs = append(cfgs, &cfgplugins.StaticRouteCfg{
+			NetworkInstance: deviations.DefaultNetworkInstance(dut),
+			Prefix:          fmt.Sprintf("%s/%d", r.prefix.address, r.prefix.prefix),
+			NextHops: map[string]oc.NetworkInstance_Protocol_Static_NextHop_NextHop_Union{
+				staticNextHopIndex: oc.UnionString(r.nextHop),
+			},
+			Preference:        staticRoutePreference,
+			RemoveStaticRoute: remove,
+		})
+	}
+	return cfgs
+}
+
+// configureStaticRoutes configures the static routes on the DUT and removes
+// them on test cleanup.
+func configureStaticRoutes(t *testing.T, ts *isissession.TestSession) {
+	t.Helper()
+	t.Cleanup(func() { deleteStaticRoutes(t, ts) })
+	batch := &gnmi.SetBatch{}
+	for _, cfg := range staticRouteCfgs(ts.DUT, false) {
+		if _, err := cfgplugins.NewStaticRouteCfg(batch, cfg, ts.DUT); err != nil {
+			t.Fatalf("Failed to build static route config for %s: %v", cfg.Prefix, err)
+		}
+	}
+	batch.Set(t, ts.DUT)
+}
+
+// deleteStaticRoutes removes the static routes from the DUT. Only routes that
+// are present in the DUT config are deleted, so it is safe to call when the
+// routes were never configured or were already removed.
+func deleteStaticRoutes(t *testing.T, ts *isissession.TestSession) {
+	t.Helper()
+	dut := ts.DUT
+	sp := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut))
+	batch := &gnmi.SetBatch{}
+	deleted := 0
+	for _, cfg := range staticRouteCfgs(dut, true) {
+		if !gnmi.LookupConfig(t, dut, sp.Static(cfg.Prefix).Config()).IsPresent() {
+			continue
+		}
+		if _, err := cfgplugins.NewStaticRouteCfg(batch, cfg, dut); err != nil {
+			t.Fatalf("Failed to build static route delete for %s: %v", cfg.Prefix, err)
+		}
+		deleted++
+	}
+	if deleted == 0 {
+		t.Log("No static routes to remove")
+		return
+	}
+	batch.Set(t, dut)
+}
+
+// isisPort1IntfID returns the IS-IS interface ID used for DUT port-1 in the
+// DUT baseline IS-IS config.
+func isisPort1IntfID(ts *isissession.TestSession) string {
+	isis := ts.DUTConf.GetNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).GetProtocol(isissession.PTISIS, isissession.ISISName).GetIsis()
+	for _, id := range []string{ts.DUTPort1.Name(), ts.DUTPort1.Name() + ".0"} {
+		if isis.GetInterface(id) != nil {
+			return id
+		}
+	}
+	if deviations.ExplicitInterfaceInDefaultVRF(ts.DUT) || deviations.InterfaceRefInterfaceIDFormat(ts.DUT) {
+		return ts.DUTPort1.Name() + ".0"
+	}
+	return ts.DUTPort1.Name()
+}
+
+// disableISISOnPort1 removes DUT port-1 from IS-IS and waits until no IS-IS
+// adjacency is up on it. The IS-IS interface is restored on test cleanup.
+func disableISISOnPort1(t *testing.T, ts *isissession.TestSession) {
+	t.Helper()
+	intfID := isisPort1IntfID(ts)
+	intfPath := isissession.ISISPath(ts.DUT).Interface(intfID)
+	baseline := ts.DUTConf.GetNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).GetProtocol(isissession.PTISIS, isissession.ISISName).GetIsis().GetInterface(intfID)
+	if baseline == nil {
+		t.Fatalf("IS-IS interface %s not found in the DUT baseline config", intfID)
+	}
+
+	t.Cleanup(func() {
+		t.Logf("Restore IS-IS on DUT port-1 interface %s", intfID)
+		gnmi.Replace(t, ts.DUT, intfPath.Config(), baseline)
+		if _, err := ts.AwaitAdjacency(); err != nil {
+			t.Errorf("IS-IS adjacency not restored on DUT port-1: %v", err)
+		}
+	})
+
+	gnmi.Delete(t, ts.DUT, intfPath.Config())
+	_, ok := gnmi.Watch(t, ts.DUT, intfPath.State(), isisTimeout, func(val *ygnmi.Value[*oc.NetworkInstance_Protocol_Isis_Interface]) bool {
+		intf, present := val.Val()
+		if !present {
+			return true
+		}
+		for _, level := range intf.Level {
+			for _, adj := range level.Adjacency {
+				if adj.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UP {
+					return false
+				}
+			}
+		}
+		return true
+	}).Await(t)
+	if !ok {
+		t.Fatalf("IS-IS adjacency is still up on DUT port-1 interface %s after %v", intfID, isisTimeout)
+	}
+}
+
+// configureIBGPOnPort1 configures iBGP sessions between DUT port-1 and ATE
+// port-1. ATE port-1 advertises the prefixes with a single ASN in the AS-path.
+// The DUT configuration is removed on test cleanup.
+func configureIBGPOnPort1(t *testing.T, ts *isissession.TestSession) {
+	t.Helper()
+	dut := ts.DUT
+	nbrs := []struct {
+		peerGroup string
+		afi       oc.E_BgpTypes_AFI_SAFI_TYPE
+		addr      string
+	}{
+		{peerGroup: ibgpPeerGrpNameV4, afi: oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST, addr: isissession.ATEISISAttrs.IPv4},
+		{peerGroup: ibgpPeerGrpNameV6, afi: oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST, addr: isissession.ATEISISAttrs.IPv6},
+	}
+
+	root := &oc.Root{}
+	dni := root.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut))
+	dni.SetType(oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_DEFAULT_INSTANCE)
+	bgp := dni.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(ts.DUT)).GetOrCreateBgp()
+	for _, n := range nbrs {
+		pg := bgp.GetOrCreatePeerGroup(n.peerGroup)
+		pg.PeerAs = ygot.Uint32(dutAS)
+		pg.PeerGroupName = ygot.String(n.peerGroup)
+		pgAfiSafi := pg.GetOrCreateAfiSafi(n.afi)
+		pgAfiSafi.Enabled = ygot.Bool(true)
+		pgAfiSafi.GetOrCreateApplyPolicy().SetImportPolicy([]string{allowPolicyName})
+
+		nbr := bgp.GetOrCreateNeighbor(n.addr)
+		nbr.SetPeerAs(dutAS)
+		nbr.PeerGroup = ygot.String(n.peerGroup)
+		nbr.GetOrCreateAfiSafi(n.afi).Enabled = ygot.Bool(true)
+	}
+
+	t.Cleanup(func() {
+		bgpPath := bgpProtocolPath(dut)
+		nbrBatch := &gnmi.SetBatch{}
+		for _, n := range nbrs {
+			gnmi.BatchDelete(nbrBatch, bgpPath.Neighbor(n.addr).Config())
+		}
+		nbrBatch.Set(t, dut)
+		// Some devices keep a deleted neighbor in operational state for a short
+		// time and reject removing a peer group that it still references.
+		for _, n := range nbrs {
+			_, gone := gnmi.Watch(t, dut, bgpPath.Neighbor(n.addr).State(), bgpTimeout, func(v *ygnmi.Value[*oc.NetworkInstance_Protocol_Bgp_Neighbor]) bool {
+				return !v.IsPresent()
+			}).Await(t)
+			if !gone {
+				t.Logf("DUT BGP neighbor %s is still present in state after %v", n.addr, bgpTimeout)
+			}
+		}
+		pgBatch := &gnmi.SetBatch{}
+		for _, n := range nbrs {
+			gnmi.BatchDelete(pgBatch, bgpPath.PeerGroup(n.peerGroup).Config())
+		}
+		pgBatch.Set(t, dut)
+	})
+	gnmi.Update(t, dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Config(), dni)
+
+	// Configure the ATE port-1 iBGP peers only once, and remove them from the
+	// ATE config on cleanup so that later subtests are not affected.
+	if len(ts.ATEIntf1.Bgp().Ipv4Interfaces().Items()) > 0 {
+		return
+	}
+	t.Cleanup(func() {
+		ts.ATEIntf1.Bgp().Ipv4Interfaces().Clear()
+		ts.ATEIntf1.Bgp().Ipv6Interfaces().Clear()
+	})
+	devBGP := ts.ATEIntf1.Bgp().SetRouterId(isissession.ATEISISAttrs.IPv4)
+
+	ipv4 := ts.ATEIntf1.Ethernets().Items()[0].Ipv4Addresses().Items()[0]
+	bgp4Peer := devBGP.Ipv4Interfaces().Add().SetIpv4Name(ipv4.Name()).Peers().Add().SetName(ts.ATEIntf1.Name() + ".BGP4.peer")
+	bgp4Peer.SetPeerAddress(isissession.DUTISISAttrs.IPv4).SetAsNumber(dutAS).SetAsType(gosnappi.BgpV4PeerAsType.IBGP)
+	netV4 := bgp4Peer.V4Routes().Add().SetName("v4-ibgpNet-dev")
+	netV4.Addresses().Add().SetAddress(advertisedIPv4.address).SetPrefix(advertisedIPv4.prefix).SetCount(uint32(prefixesCount))
+	// Advertise an explicit LOCAL_PREF equal to the default, so the iBGP and
+	// eBGP paths tie on local preference and are compared on AS-path length.
+	netV4.Advanced().SetIncludeLocalPreference(true).SetLocalPreference(ibgpLocalPreference)
+	setIBGPASPath(netV4.AsPath())
+
+	ipv6 := ts.ATEIntf1.Ethernets().Items()[0].Ipv6Addresses().Items()[0]
+	bgp6Peer := devBGP.Ipv6Interfaces().Add().SetIpv6Name(ipv6.Name()).Peers().Add().SetName(ts.ATEIntf1.Name() + ".BGP6.peer")
+	bgp6Peer.SetPeerAddress(isissession.DUTISISAttrs.IPv6).SetAsNumber(dutAS).SetAsType(gosnappi.BgpV6PeerAsType.IBGP)
+	netV6 := bgp6Peer.V6Routes().Add().SetName("v6-ibgpNet-dev")
+	netV6.Addresses().Add().SetAddress(advertisedIPv6.address).SetPrefix(advertisedIPv6.prefix).SetCount(uint32(prefixesCount))
+	netV6.Advanced().SetIncludeLocalPreference(true).SetLocalPreference(ibgpLocalPreference)
+	setIBGPASPath(netV6.AsPath())
+}
+
+// setIBGPASPath sets a single-ASN AS-path on an iBGP route range. The local
+// AS must not be included for iBGP sessions.
+func setIBGPASPath(asPath gosnappi.BgpAsPath) {
+	asPath.SetAsSetMode(gosnappi.BgpAsPathAsSetMode.DO_NOT_INCLUDE_LOCAL_AS)
+	asPath.Segments().Clear()
+	asPath.Segments().Add().SetType(gosnappi.BgpAsPathSegmentType.AS_SEQ).SetAsNumbers([]uint32{ibgpASPathASN})
+}
+
+// setEBGPASPath sets a six-ASN AS-path (ATE local AS plus ebgpPrependASNs) on
+// the eBGP route ranges advertised from ATE port-2. The default AS-path is
+// restored in the ATE config on test cleanup.
+func setEBGPASPath(t *testing.T, ts *isissession.TestSession) {
+	t.Helper()
+	var asPaths []gosnappi.BgpAsPath
+	for _, r := range ts.ATEIntf2.Bgp().Ipv4Interfaces().Items()[0].Peers().Items()[0].V4Routes().Items() {
+		asPaths = append(asPaths, r.AsPath())
+	}
+	for _, r := range ts.ATEIntf2.Bgp().Ipv6Interfaces().Items()[0].Peers().Items()[0].V6Routes().Items() {
+		asPaths = append(asPaths, r.AsPath())
+	}
+	t.Cleanup(func() {
+		for _, asPath := range asPaths {
+			asPath.SetAsSetMode(gosnappi.BgpAsPathAsSetMode.DO_NOT_INCLUDE_LOCAL_AS)
+			asPath.Segments().Clear()
+		}
+	})
+	for _, asPath := range asPaths {
+		asPath.SetAsSetMode(gosnappi.BgpAsPathAsSetMode.INCLUDE_AS_SEQ)
+		asPath.Segments().Clear()
+		asPath.Segments().Add().SetType(gosnappi.BgpAsPathSegmentType.AS_SEQ).SetAsNumbers(ebgpPrependASNs)
+	}
+}
+
+// pushATEConfigAndStartProtocols recreates the per-port traffic flows, pushes
+// the ATE config and starts protocols.
+func pushATEConfigAndStartProtocols(t *testing.T, ts *isissession.TestSession) {
+	t.Helper()
+	ts.ATETop.Flows().Clear()
+	createPortFlows(ts.ATETop, "port1")
+	createPortFlows(ts.ATETop, "port2")
+	ts.ATE.OTG().PushConfig(t, ts.ATETop)
+	ts.ATE.OTG().StartProtocols(t)
+	otgutils.WaitForARP(t, ts.ATE.OTG(), ts.ATETop, "IPv4")
+	otgutils.WaitForARP(t, ts.ATE.OTG(), ts.ATETop, "IPv6")
+}
+
+// otgBGPPeerNames returns the IPv4 and IPv6 BGP peer names of an ATE device.
+func otgBGPPeerNames(dev gosnappi.Device) []string {
+	return []string{dev.Name() + ".BGP4.peer", dev.Name() + ".BGP6.peer"}
+}
+
+// setOTGBGPPeersState sets the state of the given ATE BGP peers.
+func setOTGBGPPeersState(t testing.TB, ts *isissession.TestSession, peerNames []string, state gosnappi.StateProtocolBgpPeersStateEnum) {
+	t.Helper()
+	cs := gosnappi.NewControlState()
+	cs.Protocol().Bgp().Peers().SetPeerNames(peerNames).SetState(state)
+	ts.ATE.OTG().SetControlState(t, cs)
+}
+
+// shutOTGBGPPeers brings the given ATE BGP peers down and returns a function
+// that brings them back up. The peers are also brought back up on test
+// cleanup if the returned function has not been called.
+func shutOTGBGPPeers(t *testing.T, ts *isissession.TestSession, peerNames []string) func() {
+	t.Helper()
+	restored := false
+	restore := func() {
+		if restored {
+			return
+		}
+		setOTGBGPPeersState(t, ts, peerNames, gosnappi.StateProtocolBgpPeersState.UP)
+		restored = true
+	}
+	t.Cleanup(restore)
+	setOTGBGPPeersState(t, ts, peerNames, gosnappi.StateProtocolBgpPeersState.DOWN)
+	return restore
+}
+
+// awaitDUTNeighborsEstablished waits until the given DUT BGP neighbors are
+// established.
+func awaitDUTNeighborsEstablished(t *testing.T, ts *isissession.TestSession, nbrs []string) {
+	t.Helper()
+	for _, nbr := range nbrs {
+		gnmi.Await(t, ts.DUT, bgpProtocolPath(ts.DUT).Neighbor(nbr).SessionState().State(), bgpTimeout, oc.Bgp_Neighbor_SessionState_ESTABLISHED)
+	}
+	t.Logf("DUT BGP neighbors %v are established", nbrs)
+}
+
+// awaitDUTNeighborsNotEstablished waits until the given DUT BGP neighbors
+// leave the established state.
+func awaitDUTNeighborsNotEstablished(t *testing.T, ts *isissession.TestSession, nbrs []string) {
+	t.Helper()
+	for _, nbr := range nbrs {
+		_, ok := gnmi.Watch(t, ts.DUT, bgpProtocolPath(ts.DUT).Neighbor(nbr).SessionState().State(), bgpTimeout, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+			state, present := val.Val()
+			return !present || state != oc.Bgp_Neighbor_SessionState_ESTABLISHED
+		}).Await(t)
+		if !ok {
+			t.Fatalf("DUT BGP neighbor %s is still established after %v", nbr, bgpTimeout)
+		}
+	}
+	t.Logf("DUT BGP neighbors %v are not established", nbrs)
+}
+
+// awaitPrefixesReceived waits until the given DUT BGP neighbors report at
+// least one received prefix. Traffic validation determines the verdict, so a
+// timeout is only logged.
+func awaitPrefixesReceived(t *testing.T, ts *isissession.TestSession, nbrs []string) {
+	t.Helper()
+	for _, nbr := range nbrs {
+		afi := oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST
+		if ip := net.ParseIP(nbr); ip != nil && ip.To4() != nil {
+			afi = oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST
+		}
+		_, ok := gnmi.Watch(t, ts.DUT, bgpProtocolPath(ts.DUT).Neighbor(nbr).AfiSafi(afi).Prefixes().Received().State(), prefixReceivedTimeout, func(val *ygnmi.Value[uint32]) bool {
+			received, present := val.Val()
+			return present && received >= uint32(prefixesCount)
+		}).Await(t)
+		if !ok {
+			t.Logf("DUT BGP neighbor %s did not report received prefixes within %v", nbr, prefixReceivedTimeout)
+		}
+	}
+}
+
+// awaitOTGPeersEstablished waits until the given ATE BGP peers report the
+// established state, so that DUT state from a previous session is not used.
+func awaitOTGPeersEstablished(t *testing.T, ts *isissession.TestSession, peerNames []string) {
+	t.Helper()
+	for _, peer := range peerNames {
+		gnmi.Await(t, ts.ATE.OTG(), gnmi.OTG().BgpPeer(peer).SessionState().State(), bgpTimeout, otgtelemetry.BgpPeer_SessionState_ESTABLISHED)
+	}
+	t.Logf("ATE BGP peers %v are established", peerNames)
+}
+
+// otgPortFlowNames returns the names of the IPv4 and IPv6 flows that send
+// traffic from ATE port-3 and expect it to be received only on rxPort.
+func otgPortFlowNames(rxPort string) []string {
+	return []string{"flowV4-" + rxPort, "flowV6-" + rxPort}
+}
+
+// createPortFlows adds IPv4 and IPv6 flows from ATE port-3 towards the
+// advertised prefixes that expect the traffic to be received only on rxPort.
+// Traffic forwarded by the DUT to any other port is reported as flow loss.
+func createPortFlows(config gosnappi.Config, rxPort string) {
+	names := otgPortFlowNames(rxPort)
+	for i, isV6 := range []bool{false, true} {
+		flow := config.Flows().Add().SetName(names[i])
+		flow.Metrics().SetEnable(true)
+		if isV6 {
+			flow.TxRx().Device().SetTxNames([]string{"port3.IPv6"}).SetRxNames([]string{rxPort + ".IPv6"})
+		} else {
+			flow.TxRx().Device().SetTxNames([]string{"port3.IPv4"}).SetRxNames([]string{rxPort + ".IPv4"})
+		}
+		flow.Size().SetFixed(512)
+		flow.Rate().SetPps(100)
+		flow.Duration().Continuous()
+		flow.Packet().Add().Ethernet().Src().SetValue(atePort3.MAC)
+		if isV6 {
+			ipHeader := flow.Packet().Add().Ipv6()
+			ipHeader.Src().SetValue(atePort3.IPv6)
+			ipHeader.Dst().SetValue(advertisedIPv6.address)
+		} else {
+			ipHeader := flow.Packet().Add().Ipv4()
+			ipHeader.Src().SetValue(atePort3.IPv4)
+			ipHeader.Dst().SetValue(advertisedIPv4.address)
+		}
+	}
+}
+
+// setOTGFlowsTransmitState starts or stops the given ATE flows.
+func setOTGFlowsTransmitState(t *testing.T, ts *isissession.TestSession, flowNames []string, state gosnappi.StateTrafficFlowTransmitStateEnum) {
+	t.Helper()
+	cs := gosnappi.NewControlState()
+	cs.Traffic().FlowTransmit().SetFlowNames(flowNames).SetState(state)
+	ts.ATE.OTG().SetControlState(t, cs)
+}
+
+// verifyTrafficOnPort runs only the flows that expect traffic on wantPort and
+// verifies that the flow loss is within lossTolerance. Since these flows only
+// count frames received on wantPort, traffic forwarded towards any other port
+// shows up as loss. Each per-port flow is run once per ATE config push.
+func verifyTrafficOnPort(t *testing.T, ts *isissession.TestSession, wantPort string) {
+	t.Helper()
+	otg := ts.ATE.OTG()
+	flows := otgPortFlowNames(wantPort)
+	defer func() {
+		otgutils.LogFlowMetrics(t, otg, ts.ATETop)
+		otgutils.LogPortMetrics(t, otg, ts.ATETop)
+	}()
+
+	setOTGFlowsTransmitState(t, ts, flows, gosnappi.StateTrafficFlowTransmitState.START)
+	time.Sleep(trafficDuration)
+	setOTGFlowsTransmitState(t, ts, flows, gosnappi.StateTrafficFlowTransmitState.STOP)
+
+	for _, flow := range flows {
+		txPkts, rxPkts := settledFlowStats(t, ts, flow)
+		if txPkts == 0 {
+			t.Fatalf("Flow %s did not transmit any packets", flow)
+		}
+		var lossPct float64
+		if rxPkts < txPkts {
+			lossPct = float64(txPkts-rxPkts) * 100 / float64(txPkts)
+		}
+		t.Logf("Flow %s: transmitted %d, received on %s %d, loss %.2f%%", flow, txPkts, wantPort, rxPkts, lossPct)
+		if lossPct > lossTolerance {
+			t.Errorf("Traffic loss for flow %s towards %s: got %.2f%%, want <= %d%%", flow, wantPort, lossPct, lossTolerance)
+		}
+	}
+}
+
+// settledFlowStats waits until the flow has stopped transmitting and its
+// transmit counter is stable with all transmitted packets received, then
+// returns the final transmit and receive packet counters. If the counters do
+// not converge (for example, because of real loss), the last reported values
+// are returned.
+func settledFlowStats(t *testing.T, ts *isissession.TestSession, flow string) (uint64, uint64) {
+	t.Helper()
+	otg := ts.ATE.OTG()
+	flowPath := gnmi.OTG().Flow(flow)
+	if _, ok := gnmi.Watch(t, otg, flowPath.Transmit().State(), counterSettleTimeout, func(val *ygnmi.Value[bool]) bool {
+		transmitting, present := val.Val()
+		return present && !transmitting
+	}).Await(t); !ok {
+		t.Logf("Flow %s still transmitting after %v", flow, counterSettleTimeout)
+	}
+
+	var lastTx uint64
+	if _, ok := gnmi.Watch(t, otg, flowPath.Counters().State(), counterSettleTimeout, func(val *ygnmi.Value[*otgtelemetry.Flow_Counters]) bool {
+		counters, present := val.Val()
+		if !present {
+			return false
+		}
+		tx, rx := counters.GetOutPkts(), counters.GetInPkts()
+		settled := tx > 0 && tx == lastTx && rx >= tx
+		lastTx = tx
+		return settled
+	}).Await(t); !ok {
+		t.Logf("Flow %s counters did not converge within %v; using the last reported values", flow, counterSettleTimeout)
+	}
+	counters := gnmi.Get(t, otg, flowPath.Counters().State())
+	return counters.GetOutPkts(), counters.GetInPkts()
 }

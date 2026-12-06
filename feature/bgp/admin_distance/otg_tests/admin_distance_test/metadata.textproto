@@ -26,6 +26,7 @@ platform_exceptions:  {
   deviations:  {
     isis_level_enabled: true
     interface_ref_interface_id_format: true
+    bgp_distance_preempts_bgp_best_path: true
   }
 }
 platform_exceptions:  {
@@ -34,6 +35,7 @@ platform_exceptions:  {
   }
   deviations:  {
     bgp_distance_oc_path_unsupported:  true
+    default_bgp_instance_name:  "default"
   }
 }
 platform_exceptions:  {
@@ -43,6 +45,8 @@ platform_exceptions:  {
   deviations:  {
     explicit_interface_in_default_vrf: true
     interface_enabled: true
+    static_protocol_name: "static"
+    bgp_distance_preempts_bgp_best_path: true
   }
 }
 
