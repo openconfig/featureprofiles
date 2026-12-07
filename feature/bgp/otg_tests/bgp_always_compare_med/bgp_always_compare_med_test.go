@@ -169,8 +169,10 @@ type medPolicySpec struct {
 	hasMED bool
 }
 
+const defaultBGPInstanceName = "BGP"
+
 func bgpProtocolPath(dut *ondatra.DUTDevice) *networkinstance.NetworkInstance_ProtocolPath {
-	return gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, deviations.DefaultBgpInstanceName(dut))
+	return gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, defaultBGPInstanceName)
 }
 
 func allNeighborIPs() []string {
@@ -245,7 +247,7 @@ func bgpCreateNbr(localAS uint32, dut *ondatra.DUTDevice) *oc.NetworkInstance_Pr
 
 	dutOCRoot := &oc.Root{}
 	ni1 := dutOCRoot.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut))
-	niProto := ni1.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, deviations.DefaultBgpInstanceName(dut))
+	niProto := ni1.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, defaultBGPInstanceName)
 	bgp := niProto.GetOrCreateBgp()
 	global := bgp.GetOrCreateGlobal()
 	global.RouterId = ygot.String(dutDst2.IPv4)
@@ -293,7 +295,7 @@ func bgpCreateConfedNbr(localAS uint32, dut *ondatra.DUTDevice, alwaysCompareMED
 
 	dutOCRoot := &oc.Root{}
 	ni1 := dutOCRoot.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut))
-	niProto := ni1.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, deviations.DefaultBgpInstanceName(dut))
+	niProto := ni1.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, defaultBGPInstanceName)
 	bgp := niProto.GetOrCreateBgp()
 	global := bgp.GetOrCreateGlobal()
 	global.RouterId = ygot.String(dutDst2.IPv4)
@@ -800,6 +802,46 @@ func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	gnmi.Replace(t, dut, gnmi.OC().RoutingPolicy().Config(), rp)
 }
 
+// verifyPolicyTelemetry validates set-med and set-med-action state leaves on configured MED policies.
+func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	specs := []medPolicySpec{
+		{name: setMEDPolicy100, med: 100, action: oc.BgpPolicy_BgpSetMedAction_SET, hasMED: true},
+		{name: setMEDPolicy50, med: 50, action: oc.BgpPolicy_BgpSetMedAction_SET, hasMED: true},
+		{name: addMEDPolicy50, med: 50, action: oc.BgpPolicy_BgpSetMedAction_ADD, hasMED: true},
+		{name: addMEDPolicy20, med: 20, action: oc.BgpPolicy_BgpSetMedAction_ADD, hasMED: true},
+		{name: subMEDPolicy20, med: 20, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
+		{name: subMEDPolicy60, med: 60, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
+		{name: subMEDPolicy150, med: 150, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
+	}
+	rpPath := gnmi.OC().RoutingPolicy()
+	for _, spec := range specs {
+		val, ok := gnmi.Watch(t, dut, rpPath.PolicyDefinition(spec.name).State(), 30*time.Second, func(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) bool {
+			pd, present := v.Val()
+			if !present {
+				return false
+			}
+			st := pd.GetStatement(aclStatement20)
+			if st == nil {
+				return false
+			}
+			ba := st.GetActions().GetBgpActions()
+			return ba.GetSetMed() == oc.UnionUint32(spec.med) && ba.GetSetMedAction() == spec.action
+		}).Await(t)
+		if !ok {
+			var gotMED oc.RoutingPolicy_PolicyDefinition_Statement_Actions_BgpActions_SetMed_Union
+			var gotAction oc.E_BgpPolicy_BgpSetMedAction
+			if pd, present := val.Val(); present {
+				if st := pd.GetStatement(aclStatement20); st != nil {
+					gotMED = st.GetActions().GetBgpActions().GetSetMed()
+					gotAction = st.GetActions().GetBgpActions().GetSetMedAction()
+				}
+			}
+			t.Errorf("Policy(%q) bgp-actions state = (set-med=%v, set-med-action=%v), want (%d, %v)", spec.name, gotMED, gotAction, spec.med, spec.action)
+		}
+	}
+}
+
 // verifySetMed validates MED on all 254 IPv4 and 254 IPv6 Prefix Set A routes received at OTG Port 1.
 func verifySetMed(t *testing.T, otg *otg.OTG, wantMED uint32) {
 	t.Helper()
@@ -1017,6 +1059,7 @@ func TestAlwaysCompareMED(t *testing.T) {
 	t.Run("Configure_BGP_and_Policies", func(t *testing.T) {
 		gnmi.Delete(t, dut, dutConfPath.Config())
 		configPolicy(t, dut)
+		verifyPolicyTelemetry(t, dut)
 		dutConf := bgpCreateNbr(dutAS, dut)
 		gnmi.Replace(t, dut, dutConfPath.Config(), dutConf)
 		fptest.LogQuery(t, "DUT BGP Config", dutConfPath.Config(), gnmi.Get(t, dut, dutConfPath.Config()))
@@ -1025,6 +1068,7 @@ func TestAlwaysCompareMED(t *testing.T) {
 	t.Cleanup(func() {
 		gnmi.Delete(t, dut, dutConfPath.Config())
 		gnmi.Delete(t, dut, gnmi.OC().RoutingPolicy().Config())
+		gnmi.Delete(t, dut, gnmi.OC().Interface(dut.Port(t, "port4").Name()).Subinterface(0).Config())
 	})
 
 	var otgConfig gosnappi.Config
