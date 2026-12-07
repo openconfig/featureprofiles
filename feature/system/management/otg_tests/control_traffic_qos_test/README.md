@@ -386,8 +386,10 @@ criteria:
 #### Testing negative verification of total management path failure (VRF isolation)
 ---
 
-*   Configure temporary default routes (`0.0.0.0/0` via `192.0.2.14`, `::/0` via
-    `2001:db8::e`) in the `DEFAULT` VRF over `<DUT_PORT4>`.
+*   Read and save the existing `DEFAULT` VRF static route configuration for
+    `0.0.0.0/0` and `::/0` (if any), then configure temporary default routes
+    (`0.0.0.0/0` via `192.0.2.14`, `::/0` via `2001:db8::e`) in the `DEFAULT`
+    VRF over `<DUT_PORT4>`.
 *   Disable `<DUT_PORT1>`, `<DUT_PORT2>`, and `<DUT_PORT3>`, start packet
     capture on `<ATE_PORT1>`–`<ATE_PORT4>`, and trigger the **10-Protocol
     Trigger Suite**.
@@ -396,7 +398,9 @@ criteria:
 *   Bring up `<DUT_PORT3>` then `<DUT_PORT1>` and `<DUT_PORT2>`, stop captures,
     validate recovery on `<DUT_PORT3>` and failback to
     `<DUT_PORT1>`/`<DUT_PORT2>` meet the **Standard Egress AF4 Verification**,
-    and remove the temporary `DEFAULT` VRF default routes.
+    and remove the temporary `DEFAULT` VRF default routes by restoring the
+    saved `0.0.0.0/0` and `::/0` static route configuration (a route is
+    deleted only if it did not exist before `MGT-2.7`).
 
 ### Cleanup
 
@@ -405,10 +409,12 @@ criteria:
 *   **Interface & Subtest State Restoration**: Ensure
     `<DUT_PORT1>`–`<DUT_PORT4>` are enabled
     (`/interfaces/interface/config/enabled = true`) with
-    `/interfaces/interface/state/oper-status = UP`, remove any temporary
-    `DEFAULT` VRF static default routes configured on `<DUT_PORT4>` during
-    `MGT-2.7`, and ensure `/sampling/sflow/config/dscp` is restored to `32` if
-    modified during `MGT-2.6`.
+    `/interfaces/interface/state/oper-status = UP`, restore the `DEFAULT` VRF
+    `0.0.0.0/0` and `::/0` static routes to the configuration saved before
+    `MGT-2.7` if the temporary routes on `<DUT_PORT4>` are still present
+    (pre-existing default static routes are never deleted), and ensure
+    `/sampling/sflow/config/dscp` is restored to `32` if modified during
+    `MGT-2.6`.
 *   **DUT Configuration Teardown**: Remove the 10-protocol management
     configurations (NTP servers, AAA `TACACS-MGMT` server-group and
     accounting configuration, DNS servers, sFlow collectors and `<DUT_PORT4>`
