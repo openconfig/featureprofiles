@@ -221,7 +221,8 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
     port1 to be `DOWN`. If the baseline `oper-status` of DUT port1 was `UP`,
     also wait up to 2 minutes for `/interfaces/interface/state/oper-status` to
     be `DOWN`.
-*   Set `/interfaces/interface/config/enabled` of DUT port1 to `true`.
+*   Restore `/interfaces/interface/config/enabled` of DUT port1 to its baseline
+    configuration, as described in Cleanup.
 *   Wait up to 2 minutes for `admin-status` to be `UP`. If the baseline
     `oper-status` of DUT port1 was `UP`, also wait up to 2 minutes for it to
     be `UP`.
@@ -235,6 +236,9 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
 *   If `/components/component/transceiver/state/enabled` of the transceiver
     was `false` in the PLT-1.2.2 baseline, log it and skip this step, so that
     the transceiver is left in its original state.
+*   If `/components/component/transceiver/state/enabled` was not recorded in
+    the baseline and the baseline `oper-status` of DUT port1 was not `UP`, log
+    it and skip this step, because the transceiver change cannot be observed.
 *   Set `/components/component/transceiver/config/enabled` of the transceiver
     to `false` with gNMI `Set` `UPDATE`, together with
     `/components/component/config/name`.
@@ -244,8 +248,8 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
     disabled. If the baseline `oper-status` of DUT port1 was `UP`, also wait
     up to 2 minutes for `/interfaces/interface/state/oper-status` to be any
     value other than `UP`, for example `DOWN` or `LOWER_LAYER_DOWN`.
-*   Set `/components/component/transceiver/config/enabled` of the transceiver
-    to `true`.
+*   Restore `/components/component/transceiver/config/enabled` to its baseline
+    configuration, as described in Cleanup.
 *   If `/components/component/transceiver/state/enabled` was recorded in the
     baseline, wait up to 2 minutes for it to be `true`. If the baseline
     `oper-status` of DUT port1 was `UP`, also wait up to 2 minutes for it to
@@ -271,16 +275,19 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
 *   Before Step 1 or Step 2 changes it, record the baseline configuration of
     `/interfaces/interface/config/enabled` of DUT port1 or
     `/components/component/transceiver/config/enabled` of its transceiver.
-*   Restore that leaf to its baseline configuration at the end of the step,
-    and in a cleanup action that runs regardless of the result if the test
-    ends while the leaf is still `false`: set the baseline value if the leaf
-    was configured, otherwise delete the leaf so that its default (`true`)
-    applies. If the delete fails, or the DUT does not report the interface or
-    transceiver enabled again within 2 minutes, set the leaf to `true`.
-*   The cleanup runs only if a gNMI `Set` to `false` succeeded. Steps 1 and 2
-    run only when the interface or transceiver is enabled in the baseline, so
-    nothing is changed when a step is skipped or when the `Set` to `false`
-    fails.
+*   Restoring a leaf to its baseline configuration means: if the leaf was
+    configured, set it to its baseline value; otherwise delete the leaf and
+    wait up to 2 minutes for the DUT to report the interface or transceiver
+    enabled again (`admin-status` `UP` for the interface;
+    `transceiver/state/enabled` `true`, or the interface `oper-status` `UP` if
+    that leaf is not reported, for the transceiver). If the delete fails or the
+    DUT does not report it enabled again, set the leaf to `true`.
+*   Once a gNMI `Set` of a leaf to `false` succeeds, the leaf is restored to its
+    baseline configuration regardless of the result: by Step 1 or Step 2
+    itself, or, if the test ends before the step restores it, by a cleanup
+    action. Steps 1 and 2 run only when the interface or transceiver is
+    enabled in the baseline, so nothing is changed when a step is skipped or
+    when the `Set` to `false` fails.
 
 ### PLT-1.2.4 - Validate that a reboot request for a non-existent component is rejected
 
@@ -432,9 +439,14 @@ disconnects while the device reboots.
     within the same 5 minutes instead. This cleanup runs regardless of the
     result.
 *   If a `CONTROLLER_CARD` reported `/components/component/state/switchover-ready`
-    `true` in the baseline, wait up to 5 minutes for it to report `true`
-    again, so that the next test starts with a redundant system that is ready
-    for switchover.
+    `true` in the baseline, wait up to 30 minutes, which allows for modular
+    chassis, for the `CONTROLLER_CARD` that reports `redundant-role` `PRIMARY`
+    after the reboot to report `switchover-ready` `true`. Roles can swap after
+    a cold reboot, so the card is selected after the reboot, not from the
+    baseline. This wait uses a separate gNMI watch that tolerates disconnects,
+    and runs regardless of the result once `/system/state/boot-time` has
+    advanced, so that the next test starts with a redundant system that is
+    ready for switchover.
 *   Close the post-reboot subscription.
 
 ## OpenConfig Path and RPC Coverage
