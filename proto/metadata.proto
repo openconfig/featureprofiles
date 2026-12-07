@@ -50,6 +50,10 @@ message Metadata {
     TESTBED_DUT_8_LOOP_2_ATE = 18;
     TESTBED_ATE_DUT1_4LINKS_DUT2_ATE = 19;
     TESTBED_DUT_DUT_ATE_8LINKS = 20;
+    TESTBED_DUT_1_LOOP_100G = 21;
+    TESTBED_DUT_1_LOOP_400G = 22;
+    TESTBED_DUT_1_LOOP_800G = 23;
+    TESTBED_DUT_DUT_2LINKS = 24;
   }
   // Testbed on which the test is intended to run.
   Testbed testbed = 4;
@@ -1638,6 +1642,17 @@ message Metadata {
     // Arista: https://issuetracker.google.com/issues/582304398
     // Cisco: https://issuetracker.google.com/issues/372605838
     bool controller_card_primary_power_disable_unsupported = 491;
+
+    // Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
+    uint64 plq_generator_capabilities_max_bps = 492;
+
+    // Device does not return NOT_FOUND for P4RT MasterArbitrationUpdate,
+    // SetForwardingPipelineConfig, Write and Read RPCs targeting a device_id
+    // whose integrated circuit/linecard is powered down (RPCs are served by the
+    // supervisor), and does not return NOT_FOUND for Write and Read RPCs
+    // targeting an unconfigured device_id.
+    // Arista: https://issuetracker.google.com/573499782
+    bool p4rt_device_down_rpc_not_found_unsupported = 493;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;

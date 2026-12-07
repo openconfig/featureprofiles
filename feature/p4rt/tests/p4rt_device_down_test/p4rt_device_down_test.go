@@ -95,6 +95,14 @@ var (
 	// p4InfoFile is the WBB P4Info sent with SetForwardingPipelineConfig.
 	p4InfoFile = flag.String("p4info_file_location", "../../data/wbb.p4info.pb.txt", "Path to the p4info file.")
 
+	// invalidDeviceDeviationCodes are the gRPC status codes accepted, with the
+	// P4rtDeviceDownRpcNotFoundUnsupported deviation, for the Write and Read RPCs
+	// to the unconfigured device_id 999 in P4RT-1.3.1 Step 6. They are the codes
+	// observed on the device: NOT_FOUND, PERMISSION_DENIED (the Write is rejected
+	// as "Not primary" since the arbitration for device_id 999 was rejected) and
+	// FAILED_PRECONDITION.
+	invalidDeviceDeviationCodes = []codes.Code{codes.NotFound, codes.PermissionDenied, codes.FailedPrecondition}
+
 	dutPort1 = attrs.Attributes{
 		Desc:    "dutPort1",
 		IPv4:    "192.0.2.1",
@@ -251,7 +259,11 @@ func testDownDevice(t *testing.T, env *testEnv) {
 	// MasterArbitrationUpdate for device_id = 222; verify it is rejected or
 	// returns NOT_FOUND.
 	if err := env.arbitrate(client2, "p4rt_1_3_1_dev222", deviceID2); err == nil {
-		t.Errorf("P4RT-1.3.1 Step 2: MasterArbitrationUpdate for down device_id %d was accepted, want rejected or NOT_FOUND", deviceID2)
+		if deviations.P4rtDeviceDownRpcNotFoundUnsupported(dut) {
+			t.Logf("P4RT-1.3.1 Step 2: MasterArbitrationUpdate for down device_id %d was accepted; allowed by deviation P4rtDeviceDownRpcNotFoundUnsupported", deviceID2)
+		} else {
+			t.Errorf("P4RT-1.3.1 Step 2: MasterArbitrationUpdate for down device_id %d was accepted, want rejected or NOT_FOUND", deviceID2)
+		}
 	}
 
 	// P4RT-1.3.1 Step 2: send the WBB P4Info via SetForwardingPipelineConfig for both
@@ -274,9 +286,7 @@ func testDownDevice(t *testing.T, env *testEnv) {
 			verifyForwardingPipeline(t, tc.client, tc.deviceID, env.p4Info)
 			continue
 		}
-		if err := p4rtutils.CheckRPCErrorNotFound(err); err != nil {
-			t.Errorf("P4RT-1.3.1 Step 2: SetForwardingPipelineConfig for %s: %v", tc.desc, err)
-		}
+		verifyNotFound(t, dut, fmt.Sprintf("P4RT-1.3.1 Step 2: SetForwardingPipelineConfig for %s", tc.desc), err)
 	}
 
 	// P4RT-1.3.1 Step 3 - Send Write RPC.
@@ -308,9 +318,7 @@ func testDownDevice(t *testing.T, env *testEnv) {
 			}
 			continue
 		}
-		if err := p4rtutils.CheckRPCErrorNotFound(err); err != nil {
-			t.Errorf("P4RT-1.3.1 Step 3: Write for %s: %v", tc.desc, err)
-		}
+		verifyNotFound(t, dut, fmt.Sprintf("P4RT-1.3.1 Step 3: Write for %s", tc.desc), err)
 	}
 
 	// P4RT-1.3.1 Step 4 - Send Read RPC.
@@ -336,9 +344,7 @@ func testDownDevice(t *testing.T, env *testEnv) {
 			}
 			continue
 		}
-		if err := p4rtutils.CheckRPCErrorNotFound(err); err != nil {
-			t.Errorf("P4RT-1.3.1 Step 4: Read for %s: %v", tc.desc, err)
-		}
+		verifyNotFound(t, dut, fmt.Sprintf("P4RT-1.3.1 Step 4: Read for %s", tc.desc), err)
 	}
 
 	// P4RT-1.3.1 Step 5 - Verify PacketOut to Down Device.
@@ -356,6 +362,10 @@ func testDownDevice(t *testing.T, env *testEnv) {
 	invalidCases := []struct {
 		rpc  string
 		call func() error
+		// deviationAllowed is true for the RPCs whose NOT_FOUND check is relaxed by
+		// the P4rtDeviceDownRpcNotFoundUnsupported deviation; they must still fail
+		// with one of invalidDeviceDeviationCodes.
+		deviationAllowed bool
 	}{
 		{
 			rpc:  "MasterArbitrationUpdate",
@@ -366,8 +376,9 @@ func testDownDevice(t *testing.T, env *testEnv) {
 			call: func() error { return setForwardingPipeline(client3, invalidDeviceID, env.p4Info) },
 		},
 		{
-			rpc:  "Write",
-			call: func() error { return writeLLDPEntry(client3, invalidDeviceID, p4pb.Update_INSERT) },
+			rpc:              "Write",
+			call:             func() error { return writeLLDPEntry(client3, invalidDeviceID, p4pb.Update_INSERT) },
+			deviationAllowed: true,
 		},
 		{
 			rpc: "Read",
@@ -375,11 +386,18 @@ func testDownDevice(t *testing.T, env *testEnv) {
 				_, err := readTableEntries(client3, invalidDeviceID)
 				return err
 			},
+			deviationAllowed: true,
 		},
 	}
 	for _, tc := range invalidCases {
-		if err := p4rtutils.CheckRPCErrorNotFound(tc.call()); err != nil {
-			t.Errorf("P4RT-1.3.1 Step 6: %s for invalid device_id %d: %v", tc.rpc, invalidDeviceID, err)
+		desc := fmt.Sprintf("P4RT-1.3.1 Step 6: %s for invalid device_id %d", tc.rpc, invalidDeviceID)
+		err := tc.call()
+		if tc.deviationAllowed {
+			verifyNotFound(t, dut, desc, err, invalidDeviceDeviationCodes...)
+			continue
+		}
+		if err := p4rtutils.CheckRPCErrorNotFound(err); err != nil {
+			t.Errorf("%s: %v", desc, err)
 		}
 	}
 }
@@ -426,33 +444,54 @@ func testDeviceStateTransitions(t *testing.T, env *testEnv) {
 	t.Logf("P4RT-1.3.2 Step 2 - Device goes down mid-operation (Up to Down): disabling Linecard 2 (%s)", env.node2.lcName)
 	disableLinecard(t, env, env.node2)
 
+	// The Write modifies the LLDP entry installed in Step 1. While device_id 222
+	// is up this MODIFY succeeds, so only a NOT_FOUND caused by the device being
+	// down satisfies the check; an INSERT would instead fail as a duplicate
+	// entry even if the device were up.
+	writeDevice2 := func() error { return writeLLDPEntry(client2, deviceID2, p4pb.Update_MODIFY) }
+	readDevice2 := func() error {
+		_, err := readTableEntries(client2, deviceID2)
+		return err
+	}
+	if deviations.P4rtDeviceDownRpcNotFoundUnsupported(env.dut) {
+		// The device keeps serving Write and Read for device_id 222 from the
+		// supervisor after its linecard is powered off, so neither RPC is
+		// expected to fail. Log the returned statuses instead of verifying them.
+		writeErr := writeDevice2()
+		readErr := readDevice2()
+		t.Logf("P4RT-1.3.2 Step 2: Write (MODIFY) for down device_id %d returned %v and Read returned %v; NOT_FOUND checks skipped by deviation P4rtDeviceDownRpcNotFoundUnsupported", deviceID2, writeErr, readErr)
+		return
+	}
+
 	// P4RT-1.3.2 Step 2: subsequent Write fails with NOT_FOUND. The P4RT server
 	// may reflect the linecard state change asynchronously, so the RPC is retried
 	// until it returns NOT_FOUND or notFoundTimeout expires.
-	if err := awaitNotFound(func() error { return writeLLDPEntry(client2, deviceID2, p4pb.Update_INSERT) }); err != nil {
+	if err := awaitRPCStatus(writeDevice2, p4rtutils.CheckRPCErrorNotFound); err != nil {
 		t.Errorf("P4RT-1.3.2 Step 2: Write for down device_id %d: %v", deviceID2, err)
 	}
 	// P4RT-1.3.2 Step 2: subsequent Read fails with NOT_FOUND.
-	if err := awaitNotFound(func() error {
-		_, err := readTableEntries(client2, deviceID2)
-		return err
-	}); err != nil {
+	if err := awaitRPCStatus(readDevice2, p4rtutils.CheckRPCErrorNotFound); err != nil {
 		t.Errorf("P4RT-1.3.2 Step 2: Read for down device_id %d: %v", deviceID2, err)
 	}
 	// Linecard 2 is re-enabled by the cleanup registered in setupEnvironment.
 }
 
 // verifyPacketOutToDownDevice implements P4RT-1.3.1 Step 5. A new StreamChannel
-// is opened for device_id 222 (the Step 2 stream was already terminated by the
-// server), a MasterArbitrationUpdate followed by a PacketOut whose egress_port is
-// DUT port-2 (on the disabled Linecard 2) is sent, and the test verifies the server
-// either returns an error or drops the packet (no frame received on ATE port-2).
+// is opened for device_id 222, a MasterArbitrationUpdate followed by a PacketOut
+// whose egress_port is DUT port-2 (on the disabled Linecard 2) is sent, and the
+// test verifies the server either returns an error or drops the packet (no frame
+// received on ATE port-2).
 func verifyPacketOutToDownDevice(t *testing.T, env *testEnv, client *p4rt_client.P4RTClient) {
 	t.Helper()
 	const streamName = "p4rt_1_3_1_packetout_dev222"
 	atePort2Name := env.ate.Port(t, env.node2.portID).ID()
 	rxBefore, rxBeforeOK := gnmi.Lookup(t, env.ate.OTG(), gnmi.OTG().Port(atePort2Name).Counters().InFrames().State()).Val()
 
+	// A server that accepted the Step 2 arbitration for device_id 222 keeps that
+	// StreamChannel open with the same election id, and would reject the new
+	// stream's arbitration as a duplicate election id instead of handling the
+	// PacketOut. Tear the Step 2 stream down first so that the PacketOut is sent.
+	env.destroyStreams(deviceID2)
 	p4rtutils.DrainStreamTermErr(client.StreamTermErr)
 	params := streamParams(streamName, deviceID2)
 	if err := client.StreamChannelCreate(params); err != nil {
@@ -475,6 +514,7 @@ func verifyPacketOutToDownDevice(t *testing.T, env *testEnv, client *p4rt_client
 	termErr := p4rtutils.StreamTermErrForStream(client.StreamTermErr, streamName, streamTermTimeout)
 	if termErr != nil || sendErr != nil {
 		// The server returned an error for the PacketOut to the down device.
+		t.Logf("P4RT-1.3.1 Step 5: PacketOut to down device_id %d returned an error (send: %v, stream: %v)", deviceID2, sendErr, termErr)
 		return
 	}
 	// No error returned: verify the server dropped the packet, i.e. nothing was
@@ -482,7 +522,9 @@ func verifyPacketOutToDownDevice(t *testing.T, env *testEnv, client *p4rt_client
 	rxAfter, rxAfterOK := gnmi.Lookup(t, env.ate.OTG(), gnmi.OTG().Port(atePort2Name).Counters().InFrames().State()).Val()
 	if rxBeforeOK && rxAfterOK && rxAfter > rxBefore {
 		t.Errorf("P4RT-1.3.1 Step 5: PacketOut to down device_id %d was neither rejected nor dropped: ATE %s in-frames increased %d -> %d", deviceID2, atePort2Name, rxBefore, rxAfter)
+		return
 	}
+	t.Logf("P4RT-1.3.1 Step 5: PacketOut to down device_id %d was accepted and dropped: ATE %s in-frames %d -> %d", deviceID2, atePort2Name, rxBefore, rxAfter)
 }
 
 // operStatusComponents returns the components whose oper-status represents the
@@ -930,22 +972,57 @@ func readTableEntries(client *p4rt_client.P4RTClient, deviceID uint64) ([]*p4pb.
 	return p4rtutils.ReadTableEntries(client, deviceID, p4rtutils.WbbTableMap["acl_wbb_ingress_table"])
 }
 
-// awaitNotFound calls rpc until it returns a NOT_FOUND gRPC status or
-// notFoundTimeout expires, and returns nil on NOT_FOUND or the last mismatch
+// awaitRPCStatus calls rpc until check accepts its returned error or
+// notFoundTimeout expires, and returns nil on success or the last mismatch
 // otherwise. It is used for RPCs sent right after a device goes down, which the
 // P4RT server may reflect asynchronously; the expected status is unchanged.
-func awaitNotFound(rpc func() error) error {
+func awaitRPCStatus(rpc func() error, check func(error) error) error {
 	deadline := time.Now().Add(notFoundTimeout)
 	for {
-		err := p4rtutils.CheckRPCErrorNotFound(rpc())
+		err := check(rpc())
 		if err == nil {
 			return nil
 		}
 		if time.Now().Add(notFoundPollInterval).After(deadline) {
-			return fmt.Errorf("no NOT_FOUND within %v: %w", notFoundTimeout, err)
+			return fmt.Errorf("expected status not received within %v: %w", notFoundTimeout, err)
 		}
 		time.Sleep(notFoundPollInterval)
 	}
+}
+
+// verifyNotFound verifies that err, returned by an RPC sent to a down or
+// unconfigured device_id, is a NOT_FOUND gRPC status. If the
+// P4rtDeviceDownRpcNotFoundUnsupported deviation is set, a different status is
+// logged instead of reported as an error. If deviationCodes is not empty, the
+// deviation only accepts a gRPC status with one of those codes.
+func verifyNotFound(t *testing.T, dut *ondatra.DUTDevice, desc string, err error, deviationCodes ...codes.Code) {
+	t.Helper()
+	notFoundErr := p4rtutils.CheckRPCErrorNotFound(err)
+	if notFoundErr == nil {
+		return
+	}
+	if !deviations.P4rtDeviceDownRpcNotFoundUnsupported(dut) {
+		t.Errorf("%s: %v", desc, notFoundErr)
+		return
+	}
+	if len(deviationCodes) > 0 {
+		if err := checkRPCErrorCodeIn(err, deviationCodes); err != nil {
+			t.Errorf("%s (deviation P4rtDeviceDownRpcNotFoundUnsupported): %v", desc, err)
+			return
+		}
+	}
+	t.Logf("%s: %v; allowed by deviation P4rtDeviceDownRpcNotFoundUnsupported", desc, notFoundErr)
+}
+
+// checkRPCErrorCodeIn returns nil if err is a gRPC status whose code is one of
+// want, and an error otherwise (including when the RPC succeeded).
+func checkRPCErrorCodeIn(err error, want []codes.Code) error {
+	for _, c := range want {
+		if p4rtutils.CheckRPCErrorCode(err, c) == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("got %v, want a gRPC status with one of the codes %v", err, want)
 }
 
 // verifyLLDPEntryPresent verifies the LLDP AclWbbIngressTableEntry is among the
