@@ -304,7 +304,7 @@ func TestAggregateAllNotForwardingViable(t *testing.T) {
 	})
 
 	// Reset Forwarding-Viable to True for all the ports of LAG_2
-	configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount], true)
+	configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount+1], true)
 
 	t.Run("RT-5.7.1.4: Setting Forwarding-Viable to False and Down some Port on Lag2", func(t *testing.T) {
 		// Ensure ISIS Adjacency is up on LAG_2
@@ -346,7 +346,7 @@ func TestAggregateAllNotForwardingViable(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
-			if err := confirmNonViableForwardingTraffic(t, dut, ate, atePortList[1:agg2.ateLagCount], dutPortList[2:agg2.ateLagCount]); err != nil {
+			if err := confirmNonViableForwardingTraffic(t, dut, ate, atePortList[1:agg2.ateLagCount+1], dutPortList[2:agg2.ateLagCount+1]); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -451,7 +451,7 @@ func TestAggregateAllNotForwardingViable(t *testing.T) {
 	})
 
 	// Reset Forwarding-Viable to True for all the ports of LAG_2
-	configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount], true)
+	configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount+1], true)
 
 	t.Run("RT-5.7.2.4: Setting Forwarding-Viable to False and Down some Port on Lag2", func(t *testing.T) {
 		// Ensure ISIS Adjacency is up on LAG_2
@@ -485,7 +485,7 @@ func TestAggregateAllNotForwardingViable(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
-			if err := confirmNonViableForwardingTraffic(t, dut, ate, atePortList[1:agg2.ateLagCount], dutPortList[2:agg2.ateLagCount]); err != nil {
+			if err := confirmNonViableForwardingTraffic(t, dut, ate, atePortList[1:agg2.ateLagCount+1], dutPortList[2:agg2.ateLagCount+1]); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1384,7 +1384,7 @@ func confirmNonViableForwardingTraffic(t *testing.T, dut *ondatra.DUTDevice, ate
 	// Ensure that traffic is delivered to ATE-1 port1
 	for _, port := range dutPort {
 		rxPkts := gnmi.Get(t, dut, gnmi.OC().Interface(port.Name()).Counters().InPkts().State()) - rxPktsBeforeTraffic[port]
-		txPkts := gnmi.Get(t, dut, gnmi.OC().Interface(dutPortList[0].Name()).Counters().OutPkts().State()) - txPktsBeforeTraffic[port]
+		txPkts := gnmi.Get(t, dut, gnmi.OC().Interface(dutPortList[0].Name()).Counters().OutPkts().State()) - txPktsBeforeTraffic[dutPortList[0]]
 		if got := rxPkts / 100; got == 0 {
 			return fmt.Errorf("No Packet received on Interface %s: got %d, want packet", port.Name(), got)
 		}
