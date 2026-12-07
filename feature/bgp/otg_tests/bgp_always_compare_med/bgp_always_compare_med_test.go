@@ -211,10 +211,15 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 // verifyPortsUp asserts that each port on the device is operating.
 func verifyPortsUp(t *testing.T, dev *ondatra.Device) {
 	t.Helper()
+	batch := gnmi.OCBatch()
 	for _, p := range dev.Ports() {
-		status := gnmi.Get(t, dev, gnmi.OC().Interface(p.Name()).OperStatus().State())
-		if want := oc.Interface_OperStatus_UP; status != want {
-			t.Errorf("Interface(%q).OperStatus = %v, want %v", p.Name(), status, want)
+		batch.AddPaths(gnmi.OC().Interface(p.Name()).OperStatus())
+	}
+	results := gnmi.Get(t, dev, batch.State())
+	for _, p := range dev.Ports() {
+		intf := results.GetInterface(p.Name())
+		if intf == nil || intf.GetOperStatus() != oc.Interface_OperStatus_UP {
+			t.Errorf("Interface(%q).OperStatus = %v, want %v", p.Name(), intf.GetOperStatus(), oc.Interface_OperStatus_UP)
 		}
 	}
 }
@@ -949,14 +954,24 @@ func verifyAlwaysCompareMEDState(t *testing.T, dut *ondatra.DUTDevice, want bool
 func verifyBGPCapabilities(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	t.Log("Verifying BGP capabilities.")
+	batch := gnmi.OCBatch()
 	bgpPath := bgpProtocolPath(dut).Bgp()
 	for _, nbr := range allNeighborIPs() {
-		nbrPath := bgpPath.Neighbor(nbr)
+		batch.AddPaths(bgpPath.Neighbor(nbr).SupportedCapabilities())
+	}
+	results := gnmi.Get(t, dut, batch.State())
+	bgp := results.GetNetworkInstance(deviations.DefaultNetworkInstance(dut)).
+		GetProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, defaultBGPInstanceName).
+		GetBgp()
+	for _, nbr := range allNeighborIPs() {
+		var gotCaps []oc.E_BgpTypes_BGP_CAPABILITY
+		if n := bgp.GetNeighbor(nbr); n != nil {
+			gotCaps = n.SupportedCapabilities
+		}
 		capabilities := map[oc.E_BgpTypes_BGP_CAPABILITY]bool{
 			oc.BgpTypes_BGP_CAPABILITY_ROUTE_REFRESH: false,
 			oc.BgpTypes_BGP_CAPABILITY_MPBGP:         false,
 		}
-		gotCaps := gnmi.Get(t, dut, nbrPath.SupportedCapabilities().State())
 		for _, cap := range gotCaps {
 			if _, tracked := capabilities[cap]; tracked {
 				capabilities[cap] = true
@@ -1017,10 +1032,12 @@ func refreshEBGPSessions(t *testing.T, dut *ondatra.DUTDevice, otg *otg.OTG, otg
 		}
 	})
 
+	bDisable := &gnmi.SetBatch{}
 	for _, nbrIP := range ebgpNbrs {
 		t.Logf("Disabling eBGP neighbor %s", nbrIP)
-		gnmi.Update(t, dut, bgpPath.Neighbor(nbrIP).Enabled().Config(), false)
+		gnmi.BatchUpdate(bDisable, bgpPath.Neighbor(nbrIP).Enabled().Config(), false)
 	}
+	bDisable.Set(t, dut)
 
 	for _, nbrIP := range ebgpNbrs {
 		nbrPath := bgpPath.Neighbor(nbrIP)
@@ -1037,10 +1054,12 @@ func refreshEBGPSessions(t *testing.T, dut *ondatra.DUTDevice, otg *otg.OTG, otg
 
 	// Bring Port 2 (ateDst1) up first so its routes are both oldest and lowest neighbor IP.
 	port2Nbrs := []string{ateDst1.IPv4, ateDst1.IPv6}
+	bPort2 := &gnmi.SetBatch{}
 	for _, nbrIP := range port2Nbrs {
 		t.Logf("Re-enabling Port 2 eBGP neighbor %s", nbrIP)
-		gnmi.Replace(t, dut, bgpPath.Neighbor(nbrIP).Enabled().Config(), true)
+		gnmi.BatchReplace(bPort2, bgpPath.Neighbor(nbrIP).Enabled().Config(), true)
 	}
+	bPort2.Set(t, dut)
 	for _, nbrIP := range port2Nbrs {
 		nbrPath := bgpPath.Neighbor(nbrIP)
 		status, ok := gnmi.Watch(t, dut, nbrPath.SessionState().State(), time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
@@ -1053,10 +1072,12 @@ func refreshEBGPSessions(t *testing.T, dut *ondatra.DUTDevice, otg *otg.OTG, otg
 		}
 	}
 
+	bPort3 := &gnmi.SetBatch{}
 	for _, nbrIP := range []string{ateDst2.IPv4, ateDst2.IPv6} {
 		t.Logf("Re-enabling Port 3 eBGP neighbor %s", nbrIP)
-		gnmi.Replace(t, dut, bgpPath.Neighbor(nbrIP).Enabled().Config(), true)
+		gnmi.BatchReplace(bPort3, bgpPath.Neighbor(nbrIP).Enabled().Config(), true)
 	}
+	bPort3.Set(t, dut)
 	neighborsRestored = true
 
 	verifyBgpTelemetry(t, dut)
