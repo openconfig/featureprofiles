@@ -21,15 +21,21 @@
 //   - Atomic updates only: ipv4-entry, ipv6-entry, next-hop-group, and
 //     next-hop are oc-ext:telemetry-atomic containers. Non-atomic AFT update
 //     notifications return an explicit error; atomic notifications carrying
-//     deletes are rejected.
+//     deletes are rejected (stricter than gNMI Section 2.1.1, which allows
+//     atomic deletes; intentionally matches VerifyAtomicFlagHook, AFT-3.1, and
+//     prior gnmi/cache behavior).
 //   - Atomic = replace: every AFT entry touched by an atomic notification is
 //     replaced as a whole (identified from notification prefix + update path).
+//     An atomic notification whose prefix is scoped below an entry key (for
+//     example, a single next-hop-group member) still replaces the whole entry
+//     per the aftcache contract; such notifications are counted and logged as
+//     compliance warnings.
 //   - Short-prefix atomic updates: atomic notifications without an entry-level
 //     prefix are accepted (entries are identified and replaced from full update
 //     paths) and counted/logged as compliance warnings.
 //   - Deletes: deletes must be non-atomic; any delete at or below an entry key
-//     removes the entire entry (table/ancestor deletes remove all matching
-//     entries).
+//     removes the entire entry (table, wildcard, and ancestor deletes remove
+//     all matching entries with existingTS <= delTS).
 //   - Deviation-agnostic: test deviations (such as route scale or expected next
 //     hops) are handled by callers rather than inside aftcache.
 package aftcache
@@ -49,6 +55,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/gnmi/cache"
 	"github.com/openconfig/gnmi/metadata"
@@ -74,6 +81,9 @@ const (
 	failingNHPrefixesFile = "failing_prefixes.txt"
 	// notificationsFile is the name of the file where all gNMI notifications are written.
 	notificationsFile = "notifications.txt"
+	// mapCompactMinPeak is the minimum high-water mark before shrinking a
+	// prefix map whose live count dropped by >= 8x after mass deletions.
+	mapCompactMinPeak = 4096
 )
 
 var (
@@ -155,6 +165,102 @@ func (a *AFTData) FilterByPrefixes(wantPrefixes map[string]bool) *AFTData {
 	}
 }
 
+// CompareAFTs compares two AFTData snapshots across wantPrefixes and their
+// referenced NextHopGroups and NextHops without cloning full prefix maps. When
+// the snapshots differ, it returns an error summarizing total mismatch counts
+// and up to 10 sample differences per category (prefix, NHG, NH).
+func CompareAFTs(aft1, aft2 *AFTData, wantPrefixes map[string]bool) error {
+	const maxDiffExamples = 10
+
+	var prefixDiffs int
+	var prefixExamples []string
+	usedNHGIDs := make(map[uint64]struct{})
+	for p := range wantPrefixes {
+		nhg1, ok1 := aft1.Prefixes[p]
+		nhg2, ok2 := aft2.Prefixes[p]
+		if ok1 {
+			usedNHGIDs[nhg1] = struct{}{}
+		}
+		if ok2 {
+			usedNHGIDs[nhg2] = struct{}{}
+		}
+		if ok1 != ok2 || nhg1 != nhg2 {
+			prefixDiffs++
+			if len(prefixExamples) < maxDiffExamples {
+				prefixExamples = append(prefixExamples, fmt.Sprintf("%s: session1=(present=%v, nhg=%d), session2=(present=%v, nhg=%d)", p, ok1, nhg1, ok2, nhg2))
+			}
+		}
+	}
+
+	sortSlices := cmpopts.SortSlices(func(a, b uint64) bool { return a < b })
+	var nhgDiffs int
+	var nhgExamples []string
+	usedNHIDs := make(map[uint64]struct{})
+	for nhgID := range usedNHGIDs {
+		g1, ok1 := aft1.NextHopGroups[nhgID]
+		g2, ok2 := aft2.NextHopGroups[nhgID]
+		if ok1 && g1 != nil {
+			for _, nhID := range g1.NHIDs {
+				usedNHIDs[nhID] = struct{}{}
+			}
+		}
+		if ok2 && g2 != nil {
+			for _, nhID := range g2.NHIDs {
+				usedNHIDs[nhID] = struct{}{}
+			}
+		}
+		if ok1 != ok2 {
+			nhgDiffs++
+			if len(nhgExamples) < maxDiffExamples {
+				nhgExamples = append(nhgExamples, fmt.Sprintf("NHG %d: session1 present=%v, session2 present=%v", nhgID, ok1, ok2))
+			}
+			continue
+		}
+		if diff := cmp.Diff(g1, g2, sortSlices); diff != "" {
+			nhgDiffs++
+			if len(nhgExamples) < maxDiffExamples {
+				nhgExamples = append(nhgExamples, fmt.Sprintf("NHG %d: %s", nhgID, diff))
+			}
+		}
+	}
+
+	var nhDiffs int
+	var nhExamples []string
+	for nhID := range usedNHIDs {
+		nh1, ok1 := aft1.NextHops[nhID]
+		nh2, ok2 := aft2.NextHops[nhID]
+		if ok1 != ok2 {
+			nhDiffs++
+			if len(nhExamples) < maxDiffExamples {
+				nhExamples = append(nhExamples, fmt.Sprintf("NH %d: session1 present=%v, session2 present=%v", nhID, ok1, ok2))
+			}
+			continue
+		}
+		if diff := cmp.Diff(nh1, nh2); diff != "" {
+			nhDiffs++
+			if len(nhExamples) < maxDiffExamples {
+				nhExamples = append(nhExamples, fmt.Sprintf("NH %d: %s", nhID, diff))
+			}
+		}
+	}
+
+	if prefixDiffs == 0 && nhgDiffs == 0 && nhDiffs == 0 {
+		return nil
+	}
+
+	var parts []string
+	if prefixDiffs > 0 {
+		parts = append(parts, fmt.Sprintf("%d prefix(es) differ (examples: %s)", prefixDiffs, strings.Join(prefixExamples, "; ")))
+	}
+	if nhgDiffs > 0 {
+		parts = append(parts, fmt.Sprintf("%d NHG(s) differ (examples: %s)", nhgDiffs, strings.Join(nhgExamples, "; ")))
+	}
+	if nhDiffs > 0 {
+		parts = append(parts, fmt.Sprintf("%d NH(s) differ (examples: %s)", nhDiffs, strings.Join(nhExamples, "; ")))
+	}
+	return fmt.Errorf("afts from two sessions are not consistent: %s", strings.Join(parts, " | "))
+}
+
 type prefixRecord struct {
 	nhgID          uint64
 	ts             int64
@@ -180,14 +286,18 @@ type aftCache struct {
 	defaultNI     string
 	prefixesV4    map[string]prefixRecord
 	prefixesV6    map[string]prefixRecord
+	peakV4        int
+	peakV6        int
 	nextHopGroups map[uint64]nhgRecord
 	nextHops      map[uint64]nhRecord
+	nhgSeen       map[uint64]struct{} // scratch map reused by replaceNHG under mu.Lock
 
 	leafCount              int64
 	addCount               int64
 	updateCount            int64
 	delCount               int64
 	shortPrefixAtomicCount int64
+	deepPrefixAtomicCount  int64
 }
 
 // aftNextHopGroup represents an AFT next hop group.
@@ -218,6 +328,64 @@ type aftNextHop struct {
 	LSPName string
 }
 
+// snapshotNHDataLocked returns a defensive copy of the small NextHopGroups and
+// NextHops tables while c.mu is held for reading, enforcing the same weight
+// completeness and empty-NH omission checks as ToAFT.
+func (c *aftCache) snapshotNHDataLocked() (*AFTData, error) {
+	nhgs := make(map[uint64]*aftNextHopGroup, len(c.nextHopGroups))
+	for id, rec := range c.nextHopGroups {
+		if rec.data == nil {
+			continue
+		}
+		if len(rec.data.NHIDs) != len(rec.data.NHWeights) {
+			return nil, fmt.Errorf("missing weights for NHG %d: got %d NHIDs and %d weights", id, len(rec.data.NHIDs), len(rec.data.NHWeights))
+		}
+		var conds []*aftNextHopGroupConditional
+		if len(rec.data.Conditionals) > 0 {
+			conds = make([]*aftNextHopGroupConditional, 0, len(rec.data.Conditionals))
+			for _, cd := range rec.data.Conditionals {
+				conds = append(conds, &aftNextHopGroupConditional{
+					NHGID: cd.NHGID,
+					DSCP:  slices.Clone(cd.DSCP),
+				})
+			}
+		}
+		nhgs[id] = &aftNextHopGroup{
+			NHIDs:        slices.Clone(rec.data.NHIDs),
+			NHWeights:    maps.Clone(rec.data.NHWeights),
+			Conditionals: conds,
+		}
+	}
+
+	nhs := make(map[uint64]*aftNextHop, len(c.nextHops))
+	for id, rec := range c.nextHops {
+		if rec.data == nil {
+			continue
+		}
+		// Match prior parseNH ErrNotExist behavior: omit next hops with no IP,
+		// LSP, or interface.
+		if rec.data.IP == "" && rec.data.LSPName == "" && rec.data.IntfName == "" {
+			continue
+		}
+		cp := *rec.data
+		nhs[id] = &cp
+	}
+
+	return &AFTData{
+		NextHopGroups: nhgs,
+		NextHops:      nhs,
+	}, nil
+}
+
+// withView executes fn under c.mu.RLock so internal periodic hooks can inspect
+// cached prefix maps without copying millions of entries. Callers must not
+// mutate the supplied maps or retain references to them after fn returns.
+func (c *aftCache) withView(fn func(v4, v6 map[string]prefixRecord) error) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return fn(c.prefixesV4, c.prefixesV6)
+}
+
 // ToAFT materializes an AFTData snapshot directly from the compact typed maps.
 func (ss *AFTStreamSession) ToAFT(_ *testing.T, _ *ondatra.DUTDevice) (*AFTData, error) {
 	c := ss.Cache
@@ -238,40 +406,12 @@ func (ss *AFTStreamSession) ToAFT(_ *testing.T, _ *ondatra.DUTDevice) (*AFTData,
 		prefixes[prefix] = rec.nhgID
 	}
 
-	nhgs := make(map[uint64]*aftNextHopGroup, len(c.nextHopGroups))
-	for id, rec := range c.nextHopGroups {
-		if rec.data == nil {
-			continue
-		}
-		if len(rec.data.NHIDs) != len(rec.data.NHWeights) {
-			return nil, fmt.Errorf("missing weights for NHG %d: got %d NHIDs and %d weights", id, len(rec.data.NHIDs), len(rec.data.NHWeights))
-		}
-		nhgs[id] = &aftNextHopGroup{
-			NHIDs:        slices.Clone(rec.data.NHIDs),
-			NHWeights:    maps.Clone(rec.data.NHWeights),
-			Conditionals: slices.Clone(rec.data.Conditionals),
-		}
+	nhData, err := c.snapshotNHDataLocked()
+	if err != nil {
+		return nil, err
 	}
-
-	nhs := make(map[uint64]*aftNextHop, len(c.nextHops))
-	for id, rec := range c.nextHops {
-		if rec.data == nil {
-			continue
-		}
-		// Match prior parseNH ErrNotExist behavior: omit next hops with no IP,
-		// LSP, or interface.
-		if rec.data.IP == "" && rec.data.LSPName == "" && rec.data.IntfName == "" {
-			continue
-		}
-		cp := *rec.data
-		nhs[id] = &cp
-	}
-
-	return &AFTData{
-		Prefixes:      prefixes,
-		NextHopGroups: nhgs,
-		NextHops:      nhs,
-	}, nil
+	nhData.Prefixes = prefixes
+	return nhData, nil
 }
 
 // logMetadata sends cache metadata to the test log.
@@ -282,6 +422,7 @@ func (c *aftCache) logMetadata(t *testing.T, start time.Time, prefix string) {
 	updateCount := c.updateCount
 	delCount := c.delCount
 	shortPrefixCount := c.shortPrefixAtomicCount
+	deepPrefixCount := c.deepPrefixAtomicCount
 	c.mu.RUnlock()
 
 	msg := fmt.Sprintf("%s After %v: %s:%d %s:%d %s:%d %s:%d ",
@@ -295,6 +436,9 @@ func (c *aftCache) logMetadata(t *testing.T, start time.Time, prefix string) {
 	t.Log(msg)
 	if shortPrefixCount > 0 {
 		t.Logf("%s WARNING: received %d atomic AFT update notification(s) without an entry-level prefix (gNMI spec Section 2.1.1 compliance warning)", prefix, shortPrefixCount)
+	}
+	if deepPrefixCount > 0 {
+		t.Logf("%s WARNING: received %d atomic AFT update notification(s) with prefix scoped below the entry key (replaced whole entry per aftcache contract)", prefix, deepPrefixCount)
 	}
 }
 
@@ -391,7 +535,16 @@ func findAFTInPath(a, b []*gnmipb.PathElem) (int, string) {
 }
 
 func (c *aftCache) matchesNI(niName string) bool {
-	return niName == "" || c.defaultNI == "" || niName == c.defaultNI
+	return niName == "" || niName == "*" || c.defaultNI == "" || niName == c.defaultNI
+}
+
+func isAFTTable(table string) bool {
+	switch table {
+	case "ipv4-unicast", "ipv6-unicast", "next-hop-groups", "next-hops":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *aftCache) hasMatchingAFTUpdate(prefixElems []*gnmipb.PathElem, updates []*gnmipb.Update) bool {
@@ -401,8 +554,7 @@ func (c *aftCache) hasMatchingAFTUpdate(prefixElems []*gnmipb.PathElem, updates 
 		if aftIdx < 0 || len(prefixElems)+len(uElems) < aftIdx+2 || !c.matchesNI(niName) {
 			continue
 		}
-		switch elemAt(prefixElems, uElems, aftIdx+1).GetName() {
-		case "ipv4-unicast", "ipv6-unicast", "next-hop-groups", "next-hops":
+		if isAFTTable(elemAt(prefixElems, uElems, aftIdx+1).GetName()) {
 			return true
 		}
 	}
@@ -468,13 +620,58 @@ func (c *aftCache) applyAtomicUpdates(prefixElems []*gnmipb.PathElem, updates []
 			return nil
 		}
 		table := prefixElems[aftIdx+1].GetName()
-		if key := extractEntryKey(table, prefixElems[aftIdx+2]); key != "" {
-			return c.replaceEntry(table, key, prefixElems, updates, ts)
+		if !isAFTTable(table) {
+			return nil
 		}
+		key := extractEntryKey(table, prefixElems[aftIdx+2])
+		if key == "" {
+			return fmt.Errorf("atomic AFT update for %s missing entry key in prefix", table)
+		}
+		deepPrefix := len(prefixElems) > aftIdx+3
+		return c.replaceEntry(table, key, prefixElems, updates, ts, deepPrefix, false)
 	}
 
-	// Short-prefix atomic path: group updates by (table, entryKey) so every
-	// touched entry is replaced as a whole, and record a compliance warning.
+	// Short/empty-prefix atomic path: first scan without allocating to check
+	// whether every update targets a single (table, key) entry (the common case
+	// for senders that omit Notification.prefix).
+	var firstTable, firstKey string
+	allSameEntry := true
+	hasMatchingAFT := false
+	for _, u := range updates {
+		uElems := u.GetPath().GetElem()
+		aftIdx, niName := findAFTInPath(prefixElems, uElems)
+		if aftIdx < 0 || len(prefixElems)+len(uElems) < aftIdx+2 || !c.matchesNI(niName) {
+			allSameEntry = false
+			continue
+		}
+		table := elemAt(prefixElems, uElems, aftIdx+1).GetName()
+		if !isAFTTable(table) {
+			allSameEntry = false
+			continue
+		}
+		hasMatchingAFT = true
+		if len(prefixElems)+len(uElems) < aftIdx+3 {
+			return fmt.Errorf("atomic AFT update for %s missing entry element", table)
+		}
+		key := extractEntryKey(table, elemAt(prefixElems, uElems, aftIdx+2))
+		if key == "" {
+			return fmt.Errorf("atomic AFT update for %s missing entry key", table)
+		}
+		if firstKey == "" {
+			firstTable, firstKey = table, key
+		} else if table != firstTable || key != firstKey {
+			allSameEntry = false
+		}
+	}
+	if !hasMatchingAFT {
+		return nil
+	}
+	if allSameEntry {
+		return c.replaceEntry(firstTable, firstKey, prefixElems, updates, ts, false, true)
+	}
+
+	// Multi-entry or mixed short-prefix fallback: group updates by (table, key)
+	// in encounter order so every touched entry is replaced as a whole.
 	grouped := make(map[aftEntryKey][]*gnmipb.Update)
 	var order []aftEntryKey
 	for _, u := range updates {
@@ -484,6 +681,9 @@ func (c *aftCache) applyAtomicUpdates(prefixElems []*gnmipb.PathElem, updates []
 			continue
 		}
 		table := elemAt(prefixElems, uElems, aftIdx+1).GetName()
+		if !isAFTTable(table) {
+			continue
+		}
 		key := extractEntryKey(table, elemAt(prefixElems, uElems, aftIdx+2))
 		if key == "" {
 			continue
@@ -504,7 +704,7 @@ func (c *aftCache) applyAtomicUpdates(prefixElems []*gnmipb.PathElem, updates []
 
 	staleOnly := true
 	for _, ek := range order {
-		err := c.replaceEntry(ek.table, ek.key, prefixElems, grouped[ek], ts)
+		err := c.replaceEntry(ek.table, ek.key, prefixElems, grouped[ek], ts, false, false)
 		if err != nil {
 			if errors.Is(err, cache.ErrStale) {
 				continue
@@ -519,22 +719,22 @@ func (c *aftCache) applyAtomicUpdates(prefixElems []*gnmipb.PathElem, updates []
 	return nil
 }
 
-func (c *aftCache) replaceEntry(table, key string, prefixElems []*gnmipb.PathElem, updates []*gnmipb.Update, ts int64) error {
+func (c *aftCache) replaceEntry(table, key string, prefixElems []*gnmipb.PathElem, updates []*gnmipb.Update, ts int64, deepPrefix, shortPrefix bool) error {
 	switch table {
 	case "ipv4-unicast":
-		return c.replacePrefix(false, key, prefixElems, updates, ts)
+		return c.replacePrefix(false, key, prefixElems, updates, ts, deepPrefix, shortPrefix)
 	case "ipv6-unicast":
-		return c.replacePrefix(true, key, prefixElems, updates, ts)
+		return c.replacePrefix(true, key, prefixElems, updates, ts, deepPrefix, shortPrefix)
 	case "next-hop-groups":
-		return c.replaceNHG(key, prefixElems, updates, ts)
+		return c.replaceNHG(key, prefixElems, updates, ts, deepPrefix, shortPrefix)
 	case "next-hops":
-		return c.replaceNH(key, prefixElems, updates, ts)
+		return c.replaceNH(key, prefixElems, updates, ts, deepPrefix, shortPrefix)
 	default:
 		return nil
 	}
 }
 
-func (c *aftCache) replacePrefix(isV6 bool, prefix string, prefixElems []*gnmipb.PathElem, updates []*gnmipb.Update, ts int64) error {
+func (c *aftCache) replacePrefix(isV6 bool, prefix string, prefixElems []*gnmipb.PathElem, updates []*gnmipb.Update, ts int64, deepPrefix, shortPrefix bool) error {
 	var nhgID uint64
 	var gotNHG bool
 	var gotStatePrefix bool
@@ -563,15 +763,21 @@ func (c *aftCache) replacePrefix(isV6 bool, prefix string, prefixElems []*gnmipb
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if deepPrefix {
+		c.deepPrefixAtomicCount++
+	}
+	if shortPrefix {
+		c.shortPrefixAtomicCount++
+	}
 	m := c.prefixesV4
 	if isV6 {
 		m = c.prefixesV6
 	}
 	if old, ok := m[prefix]; ok {
-		if ts > 0 && ts < old.ts {
+		if ts < old.ts {
 			return cache.ErrStale
 		}
-		if ts > 0 && ts == old.ts && old.hasNHG == gotNHG && old.nhgID == nhgID && old.hasStatePrefix == gotStatePrefix {
+		if ts == old.ts && old.hasNHG == gotNHG && old.nhgID == nhgID && old.hasStatePrefix == gotStatePrefix {
 			return cache.ErrStale
 		}
 	} else {
@@ -579,11 +785,20 @@ func (c *aftCache) replacePrefix(isV6 bool, prefix string, prefixElems []*gnmipb
 		c.addCount++
 	}
 	m[prefix] = prefixRecord{nhgID: nhgID, ts: ts, hasNHG: gotNHG, hasStatePrefix: gotStatePrefix}
+	if isV6 {
+		if len(m) > c.peakV6 {
+			c.peakV6 = len(m)
+		}
+	} else {
+		if len(m) > c.peakV4 {
+			c.peakV4 = len(m)
+		}
+	}
 	c.updateCount += int64(len(updates))
 	return nil
 }
 
-func (c *aftCache) replaceNHG(idStr string, prefixElems []*gnmipb.PathElem, updates []*gnmipb.Update, ts int64) error {
+func (c *aftCache) replaceNHG(idStr string, prefixElems []*gnmipb.PathElem, updates []*gnmipb.Update, ts int64, deepPrefix, shortPrefix bool) error {
 	nhgID, err := strconv.ParseUint(idStr, 10, 64)
 	if err != nil {
 		return err
@@ -608,9 +823,15 @@ func (c *aftCache) replaceNHG(idStr string, prefixElems []*gnmipb.PathElem, upda
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if deepPrefix {
+		c.deepPrefixAtomicCount++
+	}
+	if shortPrefix {
+		c.shortPrefixAtomicCount++
+	}
 
 	oldRec, exists := c.nextHopGroups[nhgID]
-	if exists && ts > 0 && ts < oldRec.ts {
+	if exists && ts < oldRec.ts {
 		return cache.ErrStale
 	}
 	if isConditional {
@@ -625,7 +846,13 @@ func (c *aftCache) replaceNHG(idStr string, prefixElems []*gnmipb.PathElem, upda
 	nhg := &aftNextHopGroup{
 		NHWeights: make(map[uint64]uint64),
 	}
-	seen := make(map[uint64]struct{})
+	// Per gNMI Section 2.1, update paths within a single Notification MUST be
+	// unique; c.nhgSeen is a low-cost scratch guard against non-compliant
+	// senders sending duplicate member index leaves.
+	if c.nhgSeen == nil {
+		c.nhgSeen = make(map[uint64]struct{})
+	}
+	defer clear(c.nhgSeen)
 
 	for _, u := range updates {
 		uElems := u.GetPath().GetElem()
@@ -644,9 +871,21 @@ func (c *aftCache) replaceNHG(idStr string, prefixElems []*gnmipb.PathElem, upda
 				return fmt.Errorf("NHG id mismatch between prefix (%d) and update (%d)", nhgID, gotID)
 			}
 		case "index":
+			if total < 3 || elemAt(prefixElems, uElems, total-3).GetName() != "next-hop" {
+				continue
+			}
 			id := u.GetVal().GetUintVal()
-			if _, ok := seen[id]; !ok {
-				seen[id] = struct{}{}
+			if keyStr := elemAt(prefixElems, uElems, total-3).GetKey()["index"]; keyStr != "" {
+				keyID, err := strconv.ParseUint(keyStr, 10, 64)
+				if err != nil {
+					return err
+				}
+				if keyID != id {
+					return fmt.Errorf("NHG %d member index mismatch between path key (%d) and value (%d)", nhgID, keyID, id)
+				}
+			}
+			if _, ok := c.nhgSeen[id]; !ok {
+				c.nhgSeen[id] = struct{}{}
 				nhg.NHIDs = append(nhg.NHIDs, id)
 			}
 		case "weight":
@@ -679,18 +918,10 @@ func (c *aftCache) replaceNHG(idStr string, prefixElems []*gnmipb.PathElem, upda
 	return nil
 }
 
-func (c *aftCache) replaceNH(idxStr string, prefixElems []*gnmipb.PathElem, updates []*gnmipb.Update, ts int64) error {
+func (c *aftCache) replaceNH(idxStr string, prefixElems []*gnmipb.PathElem, updates []*gnmipb.Update, ts int64, deepPrefix, shortPrefix bool) error {
 	nhID, err := strconv.ParseUint(idxStr, 10, 64)
 	if err != nil {
 		return err
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	oldRec, exists := c.nextHops[nhID]
-	if exists && ts > 0 && ts < oldRec.ts {
-		return cache.ErrStale
 	}
 
 	nh := &aftNextHop{}
@@ -721,6 +952,20 @@ func (c *aftCache) replaceNH(idxStr string, prefixElems []*gnmipb.PathElem, upda
 		}
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if deepPrefix {
+		c.deepPrefixAtomicCount++
+	}
+	if shortPrefix {
+		c.shortPrefixAtomicCount++
+	}
+
+	oldRec, exists := c.nextHops[nhID]
+	if exists && ts < oldRec.ts {
+		return cache.ErrStale
+	}
+
 	if !exists {
 		c.leafCount++
 		c.addCount++
@@ -732,6 +977,48 @@ func (c *aftCache) replaceNH(idxStr string, prefixElems []*gnmipb.PathElem, upda
 
 func shouldDelete(existingTS, delTS int64) bool {
 	return existingTS <= delTS
+}
+
+func deleteOlder[K comparable, V any](m map[K]V, ts int64, tsOf func(V) int64) int64 {
+	var deleted int64
+	for k, v := range m {
+		if shouldDelete(tsOf(v), ts) {
+			delete(m, k)
+			deleted++
+		}
+	}
+	return deleted
+}
+
+func deleteOne[K comparable, V any](m map[K]V, key K, ts int64, tsOf func(V) int64) int64 {
+	if v, ok := m[key]; ok && shouldDelete(tsOf(v), ts) {
+		delete(m, key)
+		return 1
+	}
+	return 0
+}
+
+func prefixRecordTS(r prefixRecord) int64 { return r.ts }
+func nhgRecordTS(r nhgRecord) int64       { return r.ts }
+func nhRecordTS(r nhRecord) int64         { return r.ts }
+
+// compactPrefixMap reclaims Go map bucket memory after mass deletions
+// (golang/go#20135), both when a map empties completely and when a large table
+// shrinks by >= 8x (real routers retain a handful of connected/local routes
+// even after full BGP withdrawal).
+func compactPrefixMap(m map[string]prefixRecord, peak *int) map[string]prefixRecord {
+	if len(m) == 0 {
+		if *peak > 0 {
+			*peak = 0
+			return make(map[string]prefixRecord)
+		}
+		return m
+	}
+	if *peak >= mapCompactMinPeak && len(m) <= *peak/8 {
+		*peak = len(m)
+		return maps.Clone(m)
+	}
+	return m
 }
 
 func isAFTAncestorDelete(prefixElems, dElems []*gnmipb.PathElem, defaultNI string) bool {
@@ -751,15 +1038,21 @@ func isAFTAncestorDelete(prefixElems, dElems []*gnmipb.PathElem, defaultNI strin
 			return false
 		}
 		niName := e.GetKey()["name"]
-		return niName == "" || defaultNI == "" || niName == defaultNI
+		return niName == "" || niName == "*" || defaultNI == "" || niName == defaultNI
 	}
 	return false
+}
+
+func (c *aftCache) recordDeletesLocked(n int64) {
+	c.leafCount -= n
+	c.delCount += n
 }
 
 func (c *aftCache) applyDeletes(prefixElems []*gnmipb.PathElem, deletes []*gnmipb.Path, ts int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	var deletedV4, deletedV6 bool
 	for _, d := range deletes {
 		dElems := d.GetElem()
 		aftIdx, niName := findAFTInPath(prefixElems, dElems)
@@ -783,122 +1076,130 @@ func (c *aftCache) applyDeletes(prefixElems []*gnmipb.PathElem, deletes []*gnmip
 		}
 
 		// Per gNMI spec Section 2.1.1, any delete at or below an atomic entry
-		// key removes the entire entry; table-level deletes remove all matching
-		// entries in that table.
+		// key removes the entire entry; table-level and wildcard deletes remove
+		// all matching entries in that table.
 		table := elemAt(prefixElems, dElems, aftIdx+1).GetName()
+		isTableDelete := func(entryElem, keyName string) (string, bool, bool) {
+			if total == aftIdx+2 {
+				return "", true, true
+			}
+			e := elemAt(prefixElems, dElems, aftIdx+2)
+			if e.GetName() != entryElem {
+				return "", false, false
+			}
+			key := e.GetKey()[keyName]
+			if key == "" || key == "*" {
+				return "", total == aftIdx+3, true
+			}
+			return key, false, true
+		}
+
 		switch table {
 		case "ipv4-unicast":
-			if total == aftIdx+2 || (total == aftIdx+3 && elemAt(prefixElems, dElems, aftIdx+2).GetKey()["prefix"] == "") {
-				for prefix, rec := range c.prefixesV4 {
-					if shouldDelete(rec.ts, ts) {
-						delete(c.prefixesV4, prefix)
-						c.leafCount--
-						c.delCount++
-					}
-				}
+			key, wholeTable, ok := isTableDelete("ipv4-entry", "prefix")
+			if !ok {
 				continue
 			}
-			if prefix := elemAt(prefixElems, dElems, aftIdx+2).GetKey()["prefix"]; prefix != "" {
-				if rec, ok := c.prefixesV4[prefix]; ok && shouldDelete(rec.ts, ts) {
-					delete(c.prefixesV4, prefix)
-					c.leafCount--
-					c.delCount++
-				}
+			var n int64
+			if wholeTable {
+				n = deleteOlder(c.prefixesV4, ts, prefixRecordTS)
+			} else if key != "" {
+				n = deleteOne(c.prefixesV4, key, ts, prefixRecordTS)
+			}
+			if n > 0 {
+				c.recordDeletesLocked(n)
+				deletedV4 = true
 			}
 
 		case "ipv6-unicast":
-			if total == aftIdx+2 || (total == aftIdx+3 && elemAt(prefixElems, dElems, aftIdx+2).GetKey()["prefix"] == "") {
-				for prefix, rec := range c.prefixesV6 {
-					if shouldDelete(rec.ts, ts) {
-						delete(c.prefixesV6, prefix)
-						c.leafCount--
-						c.delCount++
-					}
-				}
+			key, wholeTable, ok := isTableDelete("ipv6-entry", "prefix")
+			if !ok {
 				continue
 			}
-			if prefix := elemAt(prefixElems, dElems, aftIdx+2).GetKey()["prefix"]; prefix != "" {
-				if rec, ok := c.prefixesV6[prefix]; ok && shouldDelete(rec.ts, ts) {
-					delete(c.prefixesV6, prefix)
-					c.leafCount--
-					c.delCount++
-				}
+			var n int64
+			if wholeTable {
+				n = deleteOlder(c.prefixesV6, ts, prefixRecordTS)
+			} else if key != "" {
+				n = deleteOne(c.prefixesV6, key, ts, prefixRecordTS)
+			}
+			if n > 0 {
+				c.recordDeletesLocked(n)
+				deletedV6 = true
 			}
 
 		case "next-hop-groups":
-			if total == aftIdx+2 || (total == aftIdx+3 && elemAt(prefixElems, dElems, aftIdx+2).GetKey()["id"] == "") {
-				for id, rec := range c.nextHopGroups {
-					if shouldDelete(rec.ts, ts) {
-						delete(c.nextHopGroups, id)
-						c.leafCount--
-						c.delCount++
-					}
+			key, wholeTable, ok := isTableDelete("next-hop-group", "id")
+			if !ok {
+				continue
+			}
+			var n int64
+			if wholeTable {
+				n = deleteOlder(c.nextHopGroups, ts, nhgRecordTS)
+			} else if key != "" {
+				nhgID, err := strconv.ParseUint(key, 10, 64)
+				if err != nil {
+					continue
 				}
-				continue
+				n = deleteOne(c.nextHopGroups, nhgID, ts, nhgRecordTS)
 			}
-			idStr := elemAt(prefixElems, dElems, aftIdx+2).GetKey()["id"]
-			nhgID, err := strconv.ParseUint(idStr, 10, 64)
-			if err != nil {
-				continue
-			}
-			if rec, ok := c.nextHopGroups[nhgID]; ok && shouldDelete(rec.ts, ts) {
-				delete(c.nextHopGroups, nhgID)
-				c.leafCount--
-				c.delCount++
+			if n > 0 {
+				c.recordDeletesLocked(n)
+				if len(c.nextHopGroups) == 0 {
+					c.nextHopGroups = make(map[uint64]nhgRecord)
+				}
 			}
 
 		case "next-hops":
-			if total == aftIdx+2 || (total == aftIdx+3 && elemAt(prefixElems, dElems, aftIdx+2).GetKey()["index"] == "") {
-				for id, rec := range c.nextHops {
-					if shouldDelete(rec.ts, ts) {
-						delete(c.nextHops, id)
-						c.leafCount--
-						c.delCount++
-					}
+			key, wholeTable, ok := isTableDelete("next-hop", "index")
+			if !ok {
+				continue
+			}
+			var n int64
+			if wholeTable {
+				n = deleteOlder(c.nextHops, ts, nhRecordTS)
+			} else if key != "" {
+				nhID, err := strconv.ParseUint(key, 10, 64)
+				if err != nil {
+					continue
 				}
-				continue
+				n = deleteOne(c.nextHops, nhID, ts, nhRecordTS)
 			}
-			idxStr := elemAt(prefixElems, dElems, aftIdx+2).GetKey()["index"]
-			nhID, err := strconv.ParseUint(idxStr, 10, 64)
-			if err != nil {
-				continue
-			}
-			if rec, ok := c.nextHops[nhID]; ok && shouldDelete(rec.ts, ts) {
-				delete(c.nextHops, nhID)
-				c.leafCount--
-				c.delCount++
+			if n > 0 {
+				c.recordDeletesLocked(n)
+				if len(c.nextHops) == 0 {
+					c.nextHops = make(map[uint64]nhRecord)
+				}
 			}
 		}
+	}
+
+	if deletedV4 {
+		c.prefixesV4 = compactPrefixMap(c.prefixesV4, &c.peakV4)
+	}
+	if deletedV6 {
+		c.prefixesV6 = compactPrefixMap(c.prefixesV6, &c.peakV6)
 	}
 }
 
 func (c *aftCache) deleteAllMatchingLocked(ts int64) {
-	for prefix, rec := range c.prefixesV4 {
-		if shouldDelete(rec.ts, ts) {
-			delete(c.prefixesV4, prefix)
-			c.leafCount--
-			c.delCount++
+	if n := deleteOlder(c.prefixesV4, ts, prefixRecordTS); n > 0 {
+		c.recordDeletesLocked(n)
+		c.prefixesV4 = compactPrefixMap(c.prefixesV4, &c.peakV4)
+	}
+	if n := deleteOlder(c.prefixesV6, ts, prefixRecordTS); n > 0 {
+		c.recordDeletesLocked(n)
+		c.prefixesV6 = compactPrefixMap(c.prefixesV6, &c.peakV6)
+	}
+	if n := deleteOlder(c.nextHopGroups, ts, nhgRecordTS); n > 0 {
+		c.recordDeletesLocked(n)
+		if len(c.nextHopGroups) == 0 {
+			c.nextHopGroups = make(map[uint64]nhgRecord)
 		}
 	}
-	for prefix, rec := range c.prefixesV6 {
-		if shouldDelete(rec.ts, ts) {
-			delete(c.prefixesV6, prefix)
-			c.leafCount--
-			c.delCount++
-		}
-	}
-	for id, rec := range c.nextHopGroups {
-		if shouldDelete(rec.ts, ts) {
-			delete(c.nextHopGroups, id)
-			c.leafCount--
-			c.delCount++
-		}
-	}
-	for id, rec := range c.nextHops {
-		if shouldDelete(rec.ts, ts) {
-			delete(c.nextHops, id)
-			c.leafCount--
-			c.delCount++
+	if n := deleteOlder(c.nextHops, ts, nhRecordTS); n > 0 {
+		c.recordDeletesLocked(n)
+		if len(c.nextHops) == 0 {
+			c.nextHops = make(map[uint64]nhRecord)
 		}
 	}
 }
@@ -911,6 +1212,7 @@ func newAFTCache(target, defaultNI string) *aftCache {
 		prefixesV6:    make(map[string]prefixRecord),
 		nextHopGroups: make(map[uint64]nhgRecord),
 		nextHops:      make(map[uint64]nhRecord),
+		nhgSeen:       make(map[uint64]struct{}),
 	}
 }
 
@@ -965,8 +1267,8 @@ type AFTStreamSession struct {
 	Cache             *aftCache
 	start             time.Time
 	notifications     []*gnmipb.SubscribeResponse
-	missingPrefixes   map[string]bool
-	failingNHPrefixes map[string]bool
+	missingPrefixes   []string
+	failingNHPrefixes []string
 	debugMode         bool
 }
 
@@ -977,12 +1279,10 @@ func (ss *AFTStreamSession) sessionPrefix() string {
 // NewAFTStreamSession constructs an AFTStreamSession. It subscribes to a given gNMI client.
 func NewAFTStreamSession(ctx context.Context, t *testing.T, c gnmipb.GNMIClient, dut *ondatra.DUTDevice) *AFTStreamSession {
 	return &AFTStreamSession{
-		buffer:            aftSubscribe(ctx, t, c, dut),
-		Cache:             newAFTCache(dut.Name(), deviations.DefaultNetworkInstance(dut)),
-		notifications:     []*gnmipb.SubscribeResponse{},
-		missingPrefixes:   make(map[string]bool),
-		failingNHPrefixes: make(map[string]bool),
-		debugMode:         false,
+		buffer:        aftSubscribe(ctx, t, c, dut),
+		Cache:         newAFTCache(dut.Name(), deviations.DefaultNetworkInstance(dut)),
+		notifications: []*gnmipb.SubscribeResponse{},
+		debugMode:     false,
 	}
 }
 
@@ -1046,6 +1346,10 @@ func (ss *AFTStreamSession) loggingFinal(t *testing.T) {
 			t.Logf("%s Wrote all received notifications to %s", prefix, filename)
 		}
 	}
+	clear(ss.missingPrefixes)
+	ss.missingPrefixes = nil
+	clear(ss.failingNHPrefixes)
+	ss.failingNHPrefixes = nil
 	ss.notifications = nil
 }
 
@@ -1122,21 +1426,38 @@ func (ss *AFTStreamSession) listenUntil(ctx context.Context, t *testing.T, timeo
 }
 
 // DeletionStoppingCondition returns a PeriodicHook which can be used to check if all given prefixes have been deleted.
-func DeletionStoppingCondition(t *testing.T, dut *ondatra.DUTDevice, wantDeletePrefixes map[string]bool) PeriodicHook {
+func DeletionStoppingCondition(t *testing.T, _ *ondatra.DUTDevice, wantDeletePrefixes map[string]bool) PeriodicHook {
 	return PeriodicHook{
 		Description: "Route delete stopping condition",
 		PeriodicFunc: func(ss *AFTStreamSession) (bool, error) {
 			prefix := ss.sessionPrefix()
-			a, err := ss.ToAFT(t, dut)
-			if err != nil {
-				return false, err
-			}
-			gotPrefixes := a.Prefixes
 			nRem := 0
-			for p := range gotPrefixes {
-				if _, ok := wantDeletePrefixes[p]; ok {
-					nRem++
+			if err := ss.Cache.withView(func(v4, v6 map[string]prefixRecord) error {
+				if len(wantDeletePrefixes) < len(v4)+len(v6) {
+					for p := range wantDeletePrefixes {
+						if strings.Contains(p, ":") {
+							if _, ok := v6[p]; ok {
+								nRem++
+							}
+						} else if _, ok := v4[p]; ok {
+							nRem++
+						}
+					}
+					return nil
 				}
+				for p := range v4 {
+					if _, ok := wantDeletePrefixes[p]; ok {
+						nRem++
+					}
+				}
+				for p := range v6 {
+					if _, ok := wantDeletePrefixes[p]; ok {
+						nRem++
+					}
+				}
+				return nil
+			}); err != nil {
+				return false, err
 			}
 			t.Logf("%s Got %d deleted prefixes out of %d wanted prefixes to delete so far.", prefix, len(wantDeletePrefixes)-nRem, len(wantDeletePrefixes))
 			if nRem > 0 {
@@ -1149,119 +1470,154 @@ func DeletionStoppingCondition(t *testing.T, dut *ondatra.DUTDevice, wantDeleteP
 }
 
 // InitialSyncStoppingCondition returns a PeriodicHook which can be used to check if all wanted prefixes have been received with given next hop IP addresses.
-func InitialSyncStoppingCondition(t *testing.T, dut *ondatra.DUTDevice, wantPrefixes, wantIPV4NHs, wantIPV6NHs map[string]bool) PeriodicHook {
-	nhFailCount := 0
+func InitialSyncStoppingCondition(t *testing.T, _ *ondatra.DUTDevice, wantPrefixes, wantIPV4NHs, wantIPV6NHs map[string]bool) PeriodicHook {
+	var (
+		nhFailMu    sync.Mutex
+		nhFailCount = make(map[*AFTStreamSession]int)
+	)
 	const nhFailLimit = 20
 	const maxSamplePrefixes = 10
-	logDuration := func(start time.Time, stage, prefix string) {
-		t.Logf("%s InitialSyncStoppingCondition: Stage: %s took %.2f seconds", prefix, stage, time.Since(start).Seconds())
-	}
 	return PeriodicHook{
 		Description: "Initial sync stopping condition",
 		PeriodicFunc: func(ss *AFTStreamSession) (bool, error) {
 			prefix := ss.sessionPrefix()
 			start := time.Now()
-			a, err := ss.ToAFT(t, dut)
-			logDuration(start, "Convert cache to AFT", prefix)
-			if err != nil {
+			nPrefixes := len(wantPrefixes)
+
+			var (
+				nGot           int
+				nCorrect       int
+				diffs          map[string]int
+				checkPrefixDur time.Duration
+				checkNHDur     time.Duration
+			)
+
+			// Inspect prefixes and next hops under a single read lock without
+			// cloning the 2M-3M prefix map; release the lock before logging.
+			if err := ss.Cache.withView(func(v4, v6 map[string]prefixRecord) error {
+				checkPrefixStart := time.Now()
+				clear(ss.missingPrefixes)
+				ss.missingPrefixes = ss.missingPrefixes[:0]
+				for p := range wantPrefixes {
+					var (
+						rec prefixRecord
+						ok  bool
+					)
+					if strings.Contains(p, ":") {
+						rec, ok = v6[p]
+					} else {
+						rec, ok = v4[p]
+					}
+					if ok {
+						if !rec.hasNHG || !rec.hasStatePrefix {
+							return fmt.Errorf("missing required fields for prefix %s (hasPrefix=%v, hasNHG=%v)", p, rec.hasStatePrefix, rec.hasNHG)
+						}
+						nGot++
+					} else {
+						ss.missingPrefixes = append(ss.missingPrefixes, p)
+					}
+				}
+				checkPrefixDur = time.Since(checkPrefixStart)
+				if nGot < nPrefixes {
+					return nil
+				}
+				// All prefixes are present; release the diagnostic slice.
+				clear(ss.missingPrefixes)
+				ss.missingPrefixes = nil
+
+				// Snapshot only the small NHG/NH tables (reusing exact ToAFT
+				// validation and resolveNHGCBF logic).
+				nhData, err := ss.Cache.snapshotNHDataLocked()
+				if err != nil {
+					return err
+				}
+
+				checkNHStart := time.Now()
+				diffs = make(map[string]int)
+				clear(ss.failingNHPrefixes)
+				ss.failingNHPrefixes = ss.failingNHPrefixes[:0]
+				type nhgEvalKey struct {
+					nhgID  uint64
+					isIPv6 bool
+				}
+				nhgDiffMemo := make(map[nhgEvalKey]string, len(nhData.NextHopGroups)*2)
+
+				for p := range wantPrefixes {
+					isV6 := strings.Contains(p, ":")
+					var nhgID uint64
+					if isV6 {
+						nhgID = v6[p].nhgID
+					} else {
+						nhgID = v4[p].nhgID
+					}
+					key := nhgEvalKey{nhgID: nhgID, isIPv6: isV6}
+					diff, cached := nhgDiffMemo[key]
+					if !cached {
+						resolved, err := nhData.resolveNHGCBF(p, nhgID, 0)
+						got := map[string]bool{}
+						switch {
+						// Skip the check if NH is not found, retry on next periodic hook. Report missing NHs after timeout.
+						case errors.Is(err, ErrNotExist):
+						case err != nil:
+							return fmt.Errorf("error resolving next hops for prefix %v: %w", p, err)
+						default:
+							for _, r := range resolved {
+								got[r.IP] = true
+							}
+						}
+						want := wantIPV4NHs
+						if isV6 {
+							want = wantIPV6NHs
+						}
+						diff = cmp.Diff(want, got)
+						nhgDiffMemo[key] = diff
+					}
+					if diff == "" {
+						nCorrect++
+						continue
+					}
+					ss.failingNHPrefixes = append(ss.failingNHPrefixes, p)
+					diffs[diff]++
+				}
+				checkNHDur = time.Since(checkNHStart)
+				if nCorrect == nPrefixes {
+					clear(ss.failingNHPrefixes)
+					ss.failingNHPrefixes = nil
+				}
+				return nil
+			}); err != nil {
 				return false, err
 			}
 
-			// Check prefixes.
-			checkPrefixStart := time.Now()
-			gotPrefixes := a.Prefixes
-			nPrefixes := len(wantPrefixes)
-			nGot := 0
-			ss.missingPrefixes = make(map[string]bool)
-			for p := range wantPrefixes {
-				if _, ok := gotPrefixes[p]; ok {
-					nGot++
-				} else {
-					ss.missingPrefixes[p] = true
-				}
-			}
 			t.Logf("%s Got %d out of %d wanted prefixes so far.", prefix, nGot, nPrefixes)
-			logDuration(checkPrefixStart, "Check Prefixes", prefix)
+			t.Logf("%s InitialSyncStoppingCondition: Stage: Check Prefixes took %.2f seconds", prefix, checkPrefixDur.Seconds())
 			if nGot < nPrefixes {
 				t.Logf("%s %d missing prefixes", prefix, len(ss.missingPrefixes))
-				// Log a sample of missing prefixes for easier debugging.
-				i := 0
-				for p := range ss.missingPrefixes {
-					if i >= maxSamplePrefixes {
-						break
-					}
+				for _, p := range ss.missingPrefixes[:min(maxSamplePrefixes, len(ss.missingPrefixes))] {
 					t.Logf("%s Example missing prefix: %s", prefix, p)
-					i++
 				}
 				return false, nil
 			}
-			ss.missingPrefixes = make(map[string]bool) // All prefixes are present, so clear the list.
 
-			// Check next hops using O(H + N) memoization per unique
-			// (nhgID, isIPv6).
-			checkNHStart := time.Now()
-			nCorrect := 0
-			diffs := map[string]int{}
-			ss.failingNHPrefixes = make(map[string]bool)
-			type nhgEvalKey struct {
-				nhgID  uint64
-				isIPv6 bool
-			}
-			nhgDiffMemo := make(map[nhgEvalKey]string, len(a.NextHopGroups)*2)
-
-			for p := range wantPrefixes {
-				nhgID := gotPrefixes[p]
-				key := nhgEvalKey{nhgID: nhgID, isIPv6: strings.Contains(p, ":")}
-				diff, cached := nhgDiffMemo[key]
-				if !cached {
-					resolved, err := a.resolveNHGCBF(p, nhgID, 0)
-					got := map[string]bool{}
-					switch {
-					// Skip the check if NH is not found, retry on next periodic hook. Report missing NHs after timeout.
-					case errors.Is(err, ErrNotExist):
-					case err != nil:
-						return false, fmt.Errorf("error resolving next hops for prefix %v: %w", p, err)
-					default:
-						for _, r := range resolved {
-							got[r.IP] = true
-						}
-					}
-					want := wantIPV4NHs
-					if key.isIPv6 {
-						want = wantIPV6NHs
-					}
-					diff = cmp.Diff(want, got)
-					nhgDiffMemo[key] = diff
-				}
-				if diff == "" {
-					nCorrect++
-					continue
-				}
-				ss.failingNHPrefixes[p] = true
-				diffs[diff]++
-			}
 			for k, v := range diffs {
 				t.Logf("%s %d mismatches of (-want +got):\n%s", prefix, v, k)
 			}
 			t.Logf("%s Got %d of %d correct NH so far.", prefix, nCorrect, nPrefixes)
-			logDuration(checkNHStart, "Check Next Hops", prefix)
+			t.Logf("%s InitialSyncStoppingCondition: Stage: Check Next Hops took %.2f seconds", prefix, checkNHDur.Seconds())
 			if nCorrect != nPrefixes {
-				nhFailCount++
-				if nhFailCount == nhFailLimit {
+				nhFailMu.Lock()
+				nhFailCount[ss]++
+				tries := nhFailCount[ss]
+				nhFailMu.Unlock()
+				if tries >= nhFailLimit {
 					return false, fmt.Errorf("after %d tries, next hop validation still fails", nhFailLimit)
 				}
 				t.Logf("%s %d prefixes with failing next hop validation", prefix, len(ss.failingNHPrefixes))
-				i := 0
-				for p := range ss.failingNHPrefixes {
-					if i >= 10 {
-						break
-					}
+				for _, p := range ss.failingNHPrefixes[:min(maxSamplePrefixes, len(ss.failingNHPrefixes))] {
 					t.Logf("%s Example prefix with failing next hop validation: %s", prefix, p)
-					i++
 				}
 				return false, nil
 			}
-			ss.failingNHPrefixes = make(map[string]bool) // All NHs are correct, so clear the list.
 			t.Logf("%s Initial sync stopping condition took %.2f sec", prefix, time.Since(start).Seconds())
 			return true, nil
 		},
@@ -1270,71 +1626,107 @@ func InitialSyncStoppingCondition(t *testing.T, dut *ondatra.DUTDevice, wantPref
 
 // AssertNextHopCount returns a PeriodicHook which can be used to check if all the given prefixes
 // resolve to the expected number of next hops.
-func AssertNextHopCount(t *testing.T, dut *ondatra.DUTDevice, wantPrefixes map[string]bool, wantNHCount int) PeriodicHook {
-	logDuration := func(start time.Time, stage, prefix string) {
-		t.Logf("%s AssertNextHopCount: Stage: %s took %.2f seconds", prefix, stage, time.Since(start).Seconds())
-	}
+func AssertNextHopCount(t *testing.T, _ *ondatra.DUTDevice, wantPrefixes map[string]bool, wantNHCount int) PeriodicHook {
 	return PeriodicHook{
 		Description: "Assert next hop count",
 		PeriodicFunc: func(ss *AFTStreamSession) (bool, error) {
 			prefix := ss.sessionPrefix()
-			start := time.Now()
-			a, err := ss.ToAFT(t, dut)
-			logDuration(start, "Convert cache to AFT", prefix)
-			if err != nil {
+			nPrefixes := len(wantPrefixes)
+			var (
+				nGot           int
+				nCorrect       int
+				checkPrefixDur time.Duration
+				checkNHDur     time.Duration
+				mismatchPrefix string
+				mismatchCount  int
+			)
+
+			if err := ss.Cache.withView(func(v4, v6 map[string]prefixRecord) error {
+				checkPrefixStart := time.Now()
+				for p := range wantPrefixes {
+					var (
+						rec prefixRecord
+						ok  bool
+					)
+					if strings.Contains(p, ":") {
+						rec, ok = v6[p]
+					} else {
+						rec, ok = v4[p]
+					}
+					if ok {
+						if !rec.hasNHG || !rec.hasStatePrefix {
+							return fmt.Errorf("missing required fields for prefix %s (hasPrefix=%v, hasNHG=%v)", p, rec.hasStatePrefix, rec.hasNHG)
+						}
+						nGot++
+					}
+				}
+				checkPrefixDur = time.Since(checkPrefixStart)
+				if nGot < nPrefixes {
+					return nil
+				}
+
+				nhData, err := ss.Cache.snapshotNHDataLocked()
+				if err != nil {
+					return err
+				}
+
+				checkNHStart := time.Now()
+				type nhCountResult struct {
+					missing bool
+					count   int
+				}
+				nhCountMemo := make(map[uint64]nhCountResult, len(nhData.NextHopGroups))
+				for p := range wantPrefixes {
+					var nhgID uint64
+					if strings.Contains(p, ":") {
+						nhgID = v6[p].nhgID
+					} else {
+						nhgID = v4[p].nhgID
+					}
+					res, cached := nhCountMemo[nhgID]
+					if !cached {
+						resolved, err := nhData.resolveNHGCBF(p, nhgID, 0)
+						switch {
+						case errors.Is(err, ErrNotExist):
+							res = nhCountResult{missing: true}
+						case err != nil:
+							return fmt.Errorf("error resolving next hops for prefix %v: %w", p, err)
+						default:
+							res = nhCountResult{count: len(resolved)}
+						}
+						nhCountMemo[nhgID] = res
+					}
+					if res.missing {
+						continue
+					}
+					if res.count != wantNHCount {
+						mismatchPrefix = p
+						mismatchCount = res.count
+						checkNHDur = time.Since(checkNHStart)
+						return nil
+					}
+					nCorrect++
+				}
+				checkNHDur = time.Since(checkNHStart)
+				return nil
+			}); err != nil {
 				return false, err
 			}
 
-			// Check prefixes.
-			checkPrefixStart := time.Now()
-			nPrefixes := len(wantPrefixes)
-			nGot := 0
-			for p := range wantPrefixes {
-				if _, ok := a.Prefixes[p]; ok {
-					nGot++
-				}
-			}
 			t.Logf("%s Got %d out of %d wanted prefixes so far.", prefix, nGot, nPrefixes)
-			logDuration(checkPrefixStart, "Check Prefixes", prefix)
+			t.Logf("%s AssertNextHopCount: Stage: Check Prefixes took %.2f seconds", prefix, checkPrefixDur.Seconds())
 			if nGot < nPrefixes {
 				return false, nil
 			}
-
-			// Check next hops using O(H + N) memoization per unique NHG ID.
-			checkNHStart := time.Now()
-			nCorrect := 0
 			defer func() {
 				t.Logf("verified %d of %d prefixes in AssertNextHopCount.", nCorrect, len(wantPrefixes))
 			}()
-			defer logDuration(checkNHStart, "Check Next Hops", prefix)
-			type nhCountResult struct {
-				missing bool
-				count   int
-			}
-			nhCountMemo := make(map[uint64]nhCountResult, len(a.NextHopGroups))
-			for p := range wantPrefixes {
-				nhgID := a.Prefixes[p]
-				res, cached := nhCountMemo[nhgID]
-				if !cached {
-					resolved, err := a.resolveNHGCBF(p, nhgID, 0)
-					switch {
-					case errors.Is(err, ErrNotExist):
-						res = nhCountResult{missing: true}
-					case err != nil:
-						return false, fmt.Errorf("error resolving next hops for prefix %v: %w", p, err)
-					default:
-						res = nhCountResult{count: len(resolved)}
-					}
-					nhCountMemo[nhgID] = res
-				}
-				if res.missing {
-					continue
-				}
-				if res.count != wantNHCount {
-					t.Logf("prefix %s has %d next hops, want %d", p, res.count, wantNHCount)
-					return false, nil
-				}
-				nCorrect++
+			defer func() {
+				t.Logf("%s AssertNextHopCount: Stage: Check Next Hops took %.2f seconds", prefix, checkNHDur.Seconds())
+			}()
+			if mismatchPrefix != "" {
+				t.Logf("prefix %s has %d next hops, want %d", mismatchPrefix, mismatchCount, wantNHCount)
+				return false, nil
 			}
 			if nCorrect != nPrefixes {
 				return false, nil
@@ -1398,14 +1790,14 @@ func getTestLogPath(t *testing.T, filename string) string {
 	return filepath.Join(t.TempDir(), filename)
 }
 
-func writeMissingPrefixes(t *testing.T, missingPrefixes map[string]bool, target string, startTime time.Time) (string, error) {
+func writeMissingPrefixes(t *testing.T, missingPrefixes []string, target string, startTime time.Time) (string, error) {
 	path := getTestLogPath(t, fmt.Sprintf("%s_%d_%s", target, startTime.UnixNano(), missingPrefixesFile))
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	for p := range missingPrefixes {
+	for _, p := range missingPrefixes {
 		if _, err := fmt.Fprintln(f, p); err != nil {
 			return "", err
 		}
@@ -1413,14 +1805,14 @@ func writeMissingPrefixes(t *testing.T, missingPrefixes map[string]bool, target 
 	return path, nil
 }
 
-func writeFailingNHPrefixes(t *testing.T, failingNHPrefixes map[string]bool, target string, startTime time.Time) (string, error) {
+func writeFailingNHPrefixes(t *testing.T, failingNHPrefixes []string, target string, startTime time.Time) (string, error) {
 	path := getTestLogPath(t, fmt.Sprintf("%s_%d_%s", target, startTime.UnixNano(), failingNHPrefixesFile))
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	for p := range failingNHPrefixes {
+	for _, p := range failingNHPrefixes {
 		if _, err := fmt.Fprintln(f, p); err != nil {
 			return "", err
 		}

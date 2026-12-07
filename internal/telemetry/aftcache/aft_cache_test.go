@@ -15,16 +15,23 @@
 package aftcache
 
 import (
+	_ "embed"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/openconfig/gnmi/cache"
+	"google.golang.org/protobuf/encoding/prototext"
 
 	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
 )
+
+//go:embed testdata/aft_replay.textproto
+var aftReplayGolden string
 
 func pathElem(name string, kv ...string) *gnmipb.PathElem {
 	e := &gnmipb.PathElem{Name: name}
@@ -37,109 +44,95 @@ func pathElem(name string, kv ...string) *gnmipb.PathElem {
 	return e
 }
 
-func prefixNotification(ni, table, entry, prefix string, nhgID uint64, ts int64, atomic bool) *gnmipb.SubscribeResponse {
+func aftPath(ni string, elems ...*gnmipb.PathElem) []*gnmipb.PathElem {
+	p := []*gnmipb.PathElem{
+		pathElem("network-instances"),
+		pathElem("network-instance", "name", ni),
+		pathElem("afts"),
+	}
+	return append(p, elems...)
+}
+
+func uintUpd(val uint64, elems ...*gnmipb.PathElem) *gnmipb.Update {
+	return &gnmipb.Update{
+		Path: &gnmipb.Path{Elem: elems},
+		Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: val}},
+	}
+}
+
+func strUpd(val string, elems ...*gnmipb.PathElem) *gnmipb.Update {
+	return &gnmipb.Update{
+		Path: &gnmipb.Path{Elem: elems},
+		Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: val}},
+	}
+}
+
+func notif(ts int64, atomic bool, prefix []*gnmipb.PathElem, upd []*gnmipb.Update, del ...*gnmipb.Path) *gnmipb.SubscribeResponse {
+	var p *gnmipb.Path
+	if prefix != nil {
+		p = &gnmipb.Path{
+			Origin: "openconfig",
+			Target: "dut",
+			Elem:   prefix,
+		}
+	}
 	return &gnmipb.SubscribeResponse{
 		Response: &gnmipb.SubscribeResponse_Update{
 			Update: &gnmipb.Notification{
 				Timestamp: ts,
 				Atomic:    atomic,
-				Prefix: &gnmipb.Path{
-					Origin: "openconfig",
-					Target: "dut",
-					Elem: []*gnmipb.PathElem{
-						pathElem("network-instances"),
-						pathElem("network-instance", "name", ni),
-						pathElem("afts"),
-						pathElem(table),
-						pathElem(entry, "prefix", prefix),
-					},
-				},
-				Update: []*gnmipb.Update{
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("prefix")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: prefix}}},
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("prefix")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: prefix}}},
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("next-hop-group")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: nhgID}}},
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("origin-protocol")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: "BGP"}}},
-				},
+				Prefix:    p,
+				Update:    upd,
+				Delete:    del,
 			},
 		},
 	}
+}
+
+func prefixNotification(ni, table, entry, prefix string, nhgID uint64, ts int64, atomic bool) *gnmipb.SubscribeResponse {
+	return notif(ts, atomic,
+		aftPath(ni, pathElem(table), pathElem(entry, "prefix", prefix)),
+		[]*gnmipb.Update{
+			strUpd(prefix, pathElem("prefix")),
+			strUpd(prefix, pathElem("state"), pathElem("prefix")),
+			uintUpd(nhgID, pathElem("state"), pathElem("next-hop-group")),
+			strUpd("BGP", pathElem("state"), pathElem("origin-protocol")),
+		},
+	)
 }
 
 func nhgNotification(ni string, nhgID uint64, nhWeights map[uint64]uint64, ts int64, atomic bool) *gnmipb.SubscribeResponse {
 	updates := []*gnmipb.Update{
-		{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("id")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: nhgID}}},
-		{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("id")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: nhgID}}},
+		uintUpd(nhgID, pathElem("id")),
+		uintUpd(nhgID, pathElem("state"), pathElem("id")),
 	}
 	for nhID, w := range nhWeights {
 		idStr := fmt.Sprintf("%d", nhID)
 		updates = append(updates,
-			&gnmipb.Update{
-				Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hops"), pathElem("next-hop", "index", idStr), pathElem("state"), pathElem("index")}},
-				Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: nhID}},
-			},
-			&gnmipb.Update{
-				Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hops"), pathElem("next-hop", "index", idStr), pathElem("state"), pathElem("weight")}},
-				Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: w}},
-			},
+			uintUpd(nhID, pathElem("next-hops"), pathElem("next-hop", "index", idStr), pathElem("state"), pathElem("index")),
+			uintUpd(w, pathElem("next-hops"), pathElem("next-hop", "index", idStr), pathElem("state"), pathElem("weight")),
 		)
 	}
-	return &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: ts,
-				Atomic:    atomic,
-				Prefix: &gnmipb.Path{
-					Origin: "openconfig",
-					Target: "dut",
-					Elem: []*gnmipb.PathElem{
-						pathElem("network-instances"),
-						pathElem("network-instance", "name", ni),
-						pathElem("afts"),
-						pathElem("next-hop-groups"),
-						pathElem("next-hop-group", "id", fmt.Sprintf("%d", nhgID)),
-					},
-				},
-				Update: updates,
-			},
-		},
-	}
+	return notif(ts, atomic,
+		aftPath(ni, pathElem("next-hop-groups"), pathElem("next-hop-group", "id", fmt.Sprintf("%d", nhgID))),
+		updates,
+	)
 }
 
 func nhNotification(ni string, nhID uint64, ip, intf string, ts int64, atomic bool) *gnmipb.SubscribeResponse {
-	return &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: ts,
-				Atomic:    atomic,
-				Prefix: &gnmipb.Path{
-					Origin: "openconfig",
-					Target: "dut",
-					Elem: []*gnmipb.PathElem{
-						pathElem("network-instances"),
-						pathElem("network-instance", "name", ni),
-						pathElem("afts"),
-						pathElem("next-hops"),
-						pathElem("next-hop", "index", fmt.Sprintf("%d", nhID)),
-					},
-				},
-				Update: []*gnmipb.Update{
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("index")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: nhID}}},
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("ip-address")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: ip}}},
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("interface-ref"), pathElem("state"), pathElem("interface")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: intf}}},
-				},
-			},
+	return notif(ts, atomic,
+		aftPath(ni, pathElem("next-hops"), pathElem("next-hop", "index", fmt.Sprintf("%d", nhID))),
+		[]*gnmipb.Update{
+			uintUpd(nhID, pathElem("state"), pathElem("index")),
+			strUpd(ip, pathElem("state"), pathElem("ip-address")),
+			strUpd(intf, pathElem("interface-ref"), pathElem("state"), pathElem("interface")),
 		},
-	}
+	)
 }
 
 func TestAFTCacheAtomicLifecycleAndStoppingConditions(t *testing.T) {
 	c := newAFTCache("dut", "DEFAULT")
-	ss := &AFTStreamSession{
-		Cache:             c,
-		start:             time.Now(),
-		missingPrefixes:   make(map[string]bool),
-		failingNHPrefixes: make(map[string]bool),
-	}
+	ss := &AFTStreamSession{Cache: c, start: time.Now()}
 
 	// Add NHs, NHGs, and V4/V6 prefixes.
 	for i, n := range []*gnmipb.SubscribeResponse{
@@ -194,24 +187,9 @@ func TestAFTCacheAtomicLifecycleAndStoppingConditions(t *testing.T) {
 	}
 
 	// Delete individual prefix and verify DeletionStoppingCondition.
-	delNotif := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 200,
-				Prefix: &gnmipb.Path{
-					Origin: "openconfig",
-					Elem: []*gnmipb.PathElem{
-						pathElem("network-instances"),
-						pathElem("network-instance", "name", "DEFAULT"),
-						pathElem("afts"),
-					},
-				},
-				Delete: []*gnmipb.Path{
-					{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.1/32")}},
-				},
-			},
-		},
-	}
+	delNotif := notif(200, false, aftPath("DEFAULT"), nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.1/32")}},
+	)
 	if err := c.addAFTNotification(delNotif); err != nil {
 		t.Fatalf("addAFTNotification(delete 198.51.100.1/32) unexpected error: %v", err)
 	}
@@ -245,23 +223,9 @@ func TestAddAFTNotificationNonAtomicRejected(t *testing.T) {
 		},
 		{
 			name: "short_prefix_non_atomic",
-			notif: &gnmipb.SubscribeResponse{
-				Response: &gnmipb.SubscribeResponse_Update{
-					Update: &gnmipb.Notification{
-						Timestamp: 100,
-						Atomic:    false,
-						Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-							pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"), pathElem("afts"),
-						}},
-						Update: []*gnmipb.Update{
-							{
-								Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "203.0.113.1/32"), pathElem("state"), pathElem("prefix")}},
-								Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: "203.0.113.1/32"}},
-							},
-						},
-					},
-				},
-			},
+			notif: notif(100, false, aftPath("DEFAULT"), []*gnmipb.Update{
+				strUpd("203.0.113.1/32", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "203.0.113.1/32"), pathElem("state"), pathElem("prefix")),
+			}),
 		},
 	}
 	for _, tc := range tests {
@@ -299,47 +263,15 @@ func TestAddAFTNotificationShortPrefixAtomic(t *testing.T) {
 	// Send one short-prefix atomic notification updating prefix, NHG 10 (only
 	// NH 1), and NH 1 (only IP, dropping Ethernet1). Every touched entry must be
 	// replaced as a whole.
-	shortAtomic := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 200,
-				Atomic:    true,
-				Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-					pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"), pathElem("afts"),
-				}},
-				Update: []*gnmipb.Update{
-					{
-						Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "203.0.113.1/32"), pathElem("state"), pathElem("prefix")}},
-						Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: "203.0.113.1/32"}},
-					},
-					{
-						Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "203.0.113.1/32"), pathElem("state"), pathElem("next-hop-group")}},
-						Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 10}},
-					},
-					{
-						Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"), pathElem("state"), pathElem("id")}},
-						Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 10}},
-					},
-					{
-						Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"), pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("index")}},
-						Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 1}},
-					},
-					{
-						Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"), pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("weight")}},
-						Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 1}},
-					},
-					{
-						Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("index")}},
-						Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 1}},
-					},
-					{
-						Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("ip-address")}},
-						Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: "192.0.2.9"}},
-					},
-				},
-			},
-		},
-	}
+	shortAtomic := notif(200, true, aftPath("DEFAULT"), []*gnmipb.Update{
+		strUpd("203.0.113.1/32", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "203.0.113.1/32"), pathElem("state"), pathElem("prefix")),
+		uintUpd(10, pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "203.0.113.1/32"), pathElem("state"), pathElem("next-hop-group")),
+		uintUpd(10, pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"), pathElem("state"), pathElem("id")),
+		uintUpd(1, pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"), pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("index")),
+		uintUpd(1, pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"), pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("weight")),
+		uintUpd(1, pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("index")),
+		strUpd("192.0.2.9", pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("ip-address")),
+	})
 	if err := c.addAFTNotification(shortAtomic); err != nil {
 		t.Fatalf("addAFTNotification(shortAtomic) unexpected error: %v", err)
 	}
@@ -362,6 +294,66 @@ func TestAddAFTNotificationShortPrefixAtomic(t *testing.T) {
 	wantNH := &aftNextHop{IP: "192.0.2.9"}
 	if diff := cmp.Diff(wantNH, aft.NextHops[1]); diff != "" {
 		t.Errorf("ToAFT() NextHops[1] diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestAddAFTNotificationEmptyPrefixAtomic(t *testing.T) {
+	tests := []struct {
+		name         string
+		resp         *gnmipb.SubscribeResponse
+		wantPrefixes map[string]uint64
+	}{
+		{
+			name: "single_entry_nil_prefix",
+			resp: notif(100, true, nil, []*gnmipb.Update{
+				strUpd("198.51.100.10/32", aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.10/32"), pathElem("state"), pathElem("prefix"))...),
+				uintUpd(10, aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.10/32"), pathElem("state"), pathElem("next-hop-group"))...),
+			}),
+			wantPrefixes: map[string]uint64{"198.51.100.10/32": 10},
+		},
+		{
+			name: "single_entry_empty_prefix_elems",
+			resp: notif(100, true, []*gnmipb.PathElem{}, []*gnmipb.Update{
+				strUpd("2001:db8:1::10/128", aftPath("DEFAULT", pathElem("ipv6-unicast"), pathElem("ipv6-entry", "prefix", "2001:db8:1::10/128"), pathElem("state"), pathElem("prefix"))...),
+				uintUpd(20, aftPath("DEFAULT", pathElem("ipv6-unicast"), pathElem("ipv6-entry", "prefix", "2001:db8:1::10/128"), pathElem("state"), pathElem("next-hop-group"))...),
+			}),
+			wantPrefixes: map[string]uint64{"2001:db8:1::10/128": 20},
+		},
+		{
+			name: "multi_entry_and_mixed_vrf_nil_prefix",
+			resp: notif(100, true, nil, []*gnmipb.Update{
+				strUpd("198.51.100.11/32", aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.11/32"), pathElem("state"), pathElem("prefix"))...),
+				uintUpd(11, aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.11/32"), pathElem("state"), pathElem("next-hop-group"))...),
+				strUpd("198.51.100.12/32", aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.12/32"), pathElem("state"), pathElem("prefix"))...),
+				uintUpd(12, aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.12/32"), pathElem("state"), pathElem("next-hop-group"))...),
+				strUpd("203.0.113.99/32", aftPath("OTHER_VRF", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "203.0.113.99/32"), pathElem("state"), pathElem("prefix"))...),
+				uintUpd(99, aftPath("OTHER_VRF", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "203.0.113.99/32"), pathElem("state"), pathElem("next-hop-group"))...),
+			}),
+			wantPrefixes: map[string]uint64{
+				"198.51.100.11/32": 11,
+				"198.51.100.12/32": 12,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newAFTCache("dut", "DEFAULT")
+			ss := &AFTStreamSession{Cache: c, start: time.Now()}
+			if err := c.addAFTNotification(tc.resp); err != nil {
+				t.Fatalf("addAFTNotification(%s) unexpected error: %v", tc.name, err)
+			}
+			if c.shortPrefixAtomicCount != 1 {
+				t.Errorf("shortPrefixAtomicCount = %d, want 1", c.shortPrefixAtomicCount)
+			}
+			aft, err := ss.ToAFT(t, nil)
+			if err != nil {
+				t.Fatalf("ToAFT() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantPrefixes, aft.Prefixes); diff != "" {
+				t.Errorf("ToAFT() Prefixes diff (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -394,18 +386,11 @@ func TestAFTCacheAtomicReplaceAndDeleteSemantics(t *testing.T) {
 	}
 
 	// 2. Stale sub-entry delete (ts 50 < 100) must not remove entries.
-	staleDel := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 50,
-				Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-					pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"),
-					pathElem("afts"), pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.5/32"),
-				}},
-				Delete: []*gnmipb.Path{{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("origin-protocol")}}},
-			},
-		},
-	}
+	staleDel := notif(50, false,
+		aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.5/32")),
+		nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("origin-protocol")}},
+	)
 	if err := c.addAFTNotification(staleDel); err != nil {
 		t.Fatalf("addAFTNotification(staleDel ts=50) unexpected error: %v", err)
 	}
@@ -419,21 +404,11 @@ func TestAFTCacheAtomicReplaceAndDeleteSemantics(t *testing.T) {
 
 	// 3. Per gNMI spec Section 2.1.1, any delete below an atomic entry key
 	// removes the whole entry.
-	subEntryDels := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 200,
-				Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-					pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"), pathElem("afts"),
-				}},
-				Delete: []*gnmipb.Path{
-					{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.5/32"), pathElem("state"), pathElem("origin-protocol")}},
-					{Elem: []*gnmipb.PathElem{pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"), pathElem("next-hops"), pathElem("next-hop", "index", "3"), pathElem("state"), pathElem("weight")}},
-					{Elem: []*gnmipb.PathElem{pathElem("next-hops"), pathElem("next-hop", "index", "7"), pathElem("state"), pathElem("ip-address")}},
-				},
-			},
-		},
-	}
+	subEntryDels := notif(200, false, aftPath("DEFAULT"), nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.5/32"), pathElem("state"), pathElem("origin-protocol")}},
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"), pathElem("next-hops"), pathElem("next-hop", "index", "3"), pathElem("state"), pathElem("weight")}},
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hops"), pathElem("next-hop", "index", "7"), pathElem("state"), pathElem("ip-address")}},
+	)
 	if err := c.addAFTNotification(subEntryDels); err != nil {
 		t.Fatalf("addAFTNotification(subEntryDels) unexpected error: %v", err)
 	}
@@ -452,17 +427,135 @@ func TestAFTCacheAtomicReplaceAndDeleteSemantics(t *testing.T) {
 	}
 
 	// 4. Atomic delete is rejected.
-	atomicDel := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 400,
-				Atomic:    true,
-				Delete:    []*gnmipb.Path{{Elem: []*gnmipb.PathElem{pathElem("afts")}}},
+	atomicDel := notif(400, true, nil, nil, &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("afts")}})
+	if err := c.addAFTNotification(atomicDel); err == nil {
+		t.Errorf("addAFTNotification(atomic delete) = nil, want non-nil error")
+	}
+}
+
+func TestApplyDeletesWildcardAndTableGuard(t *testing.T) {
+	c := newAFTCache("dut", "DEFAULT")
+	for _, p := range []string{"198.51.100.1/32", "198.51.100.2/32"} {
+		if err := c.addAFTNotification(prefixNotification("DEFAULT", "ipv4-unicast", "ipv4-entry", p, 10, 100, true)); err != nil {
+			t.Fatalf("addAFTNotification(%s) unexpected error: %v", p, err)
+		}
+	}
+
+	// Non-entry child under ipv4-unicast must not wipe the table.
+	nonEntryDel := notif(200, false, aftPath("DEFAULT"), nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("state")}},
+	)
+	if err := c.addAFTNotification(nonEntryDel); err != nil {
+		t.Fatalf("addAFTNotification(nonEntryDel) unexpected error: %v", err)
+	}
+	if len(c.prefixesV4) != 2 {
+		t.Fatalf("len(prefixesV4) after non-entry delete = %d, want 2", len(c.prefixesV4))
+	}
+
+	// Wildcard key ipv4-entry[prefix=*] clears the table cleanly.
+	wildcardKeyDel := notif(200, false, aftPath("DEFAULT"), nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "*")}},
+	)
+	if err := c.addAFTNotification(wildcardKeyDel); err != nil {
+		t.Fatalf("addAFTNotification(wildcardKeyDel) unexpected error: %v", err)
+	}
+	if len(c.prefixesV4) != 0 {
+		t.Errorf("len(prefixesV4) after wildcard key delete = %d, want 0", len(c.prefixesV4))
+	}
+
+	// Wildcard network-instance[name=*] ancestor delete clears all tables.
+	if err := c.addAFTNotification(prefixNotification("DEFAULT", "ipv6-unicast", "ipv6-entry", "2001:db8:1::1/128", 20, 300, true)); err != nil {
+		t.Fatalf("addAFTNotification(v6) unexpected error: %v", err)
+	}
+	wildcardNIDel := notif(400, false, nil, nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("network-instances"), pathElem("network-instance", "name", "*")}},
+	)
+	if err := c.addAFTNotification(wildcardNIDel); err != nil {
+		t.Fatalf("addAFTNotification(wildcardNIDel) unexpected error: %v", err)
+	}
+	if len(c.prefixesV6) != 0 {
+		t.Errorf("len(prefixesV6) after wildcard NI delete = %d, want 0", len(c.prefixesV6))
+	}
+}
+
+func TestAFTCacheMassDeleteCompaction(t *testing.T) {
+	c := newAFTCache("dut", "DEFAULT")
+	const bgpCount = mapCompactMinPeak + 100
+	const connectedCount = 5
+
+	// Seed connected routes (kept) plus >4096 BGP routes (later withdrawn).
+	for i := 0; i < connectedCount; i++ {
+		p := fmt.Sprintf("192.0.2.%d/32", i+1)
+		if err := c.addAFTNotification(prefixNotification("DEFAULT", "ipv4-unicast", "ipv4-entry", p, 1, 100, true)); err != nil {
+			t.Fatalf("addAFTNotification(connected %s) unexpected error: %v", p, err)
+		}
+	}
+	resp := prefixNotification("DEFAULT", "ipv4-unicast", "ipv4-entry", "", 10, 100, true)
+	prefixKey := resp.GetUpdate().GetPrefix().GetElem()[4].GetKey()
+	prefixVal := resp.GetUpdate().GetUpdate()[0].GetVal().Value.(*gnmipb.TypedValue_StringVal)
+	statePrefixVal := resp.GetUpdate().GetUpdate()[1].GetVal().Value.(*gnmipb.TypedValue_StringVal)
+	for i := 0; i < bgpCount; i++ {
+		p := fmt.Sprintf("100.64.%d.%d/32", (i>>8)&0xff, i&0xff)
+		prefixKey["prefix"], prefixVal.StringVal, statePrefixVal.StringVal = p, p, p
+		if err := c.addAFTNotification(resp); err != nil {
+			t.Fatalf("addAFTNotification(%s) unexpected error: %v", p, err)
+		}
+	}
+	if c.peakV4 != bgpCount+connectedCount {
+		t.Fatalf("peakV4 = %d, want %d", c.peakV4, bgpCount+connectedCount)
+	}
+
+	// Withdraw all BGP routes individually while keeping the 5 connected routes
+	// (matching real router Step 3 behavior).
+	delResp := notif(200, false, aftPath("DEFAULT"), nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "")}},
+	)
+	delKey := delResp.GetUpdate().GetDelete()[0].GetElem()[1].GetKey()
+	for i := 0; i < bgpCount; i++ {
+		delKey["prefix"] = fmt.Sprintf("100.64.%d.%d/32", (i>>8)&0xff, i&0xff)
+		if err := c.addAFTNotification(delResp); err != nil {
+			t.Fatalf("addAFTNotification(delete %d) unexpected error: %v", i, err)
+		}
+	}
+	if len(c.prefixesV4) != connectedCount {
+		t.Errorf("len(prefixesV4) = %d, want %d", len(c.prefixesV4), connectedCount)
+	}
+	if c.peakV4 > (bgpCount+connectedCount)/8 {
+		t.Errorf("peakV4 = %d after mass delete, expected compaction to shrink peakV4 <= %d", c.peakV4, (bgpCount+connectedCount)/8)
+	}
+	for i := 0; i < connectedCount; i++ {
+		p := fmt.Sprintf("192.0.2.%d/32", i+1)
+		if _, ok := c.prefixesV4[p]; !ok {
+			t.Errorf("connected prefix %s missing after compaction", p)
+		}
+	}
+}
+
+func TestToAFTDeepCopiesConditionals(t *testing.T) {
+	c := newAFTCache("dut", "DEFAULT")
+	c.nextHopGroups[10] = nhgRecord{
+		ts: 100,
+		data: &aftNextHopGroup{
+			NHIDs:     []uint64{},
+			NHWeights: map[uint64]uint64{},
+			Conditionals: []*aftNextHopGroupConditional{
+				{NHGID: 20, DSCP: []uint8{10, 18}},
 			},
 		},
 	}
-	if err := c.addAFTNotification(atomicDel); err == nil {
-		t.Errorf("addAFTNotification(atomic delete) = nil, want non-nil error")
+	ss := &AFTStreamSession{Cache: c, start: time.Now()}
+	aft, err := ss.ToAFT(t, nil)
+	if err != nil {
+		t.Fatalf("ToAFT() unexpected error: %v", err)
+	}
+	aft.NextHopGroups[10].Conditionals[0].NHGID = 999
+	aft.NextHopGroups[10].Conditionals[0].DSCP[0] = 63
+
+	if got := c.nextHopGroups[10].data.Conditionals[0].NHGID; got != 20 {
+		t.Errorf("cache Conditionals[0].NHGID mutated to %d, want 20", got)
+	}
+	if got := c.nextHopGroups[10].data.Conditionals[0].DSCP[0]; got != 10 {
+		t.Errorf("cache Conditionals[0].DSCP[0] mutated to %d, want 10", got)
 	}
 }
 
@@ -504,6 +597,56 @@ func TestAFTDataFilterByPrefixes(t *testing.T) {
 	}
 }
 
+func TestCompareAFTs(t *testing.T) {
+	base := func() *AFTData {
+		prefixes := make(map[string]uint64, 15)
+		for i := 0; i < 15; i++ {
+			prefixes[fmt.Sprintf("198.51.100.%d/32", i+1)] = 10
+		}
+		return &AFTData{
+			Prefixes: prefixes,
+			NextHopGroups: map[uint64]*aftNextHopGroup{
+				10: {NHIDs: []uint64{1, 2}, NHWeights: map[uint64]uint64{1: 1, 2: 1}},
+			},
+			NextHops: map[uint64]*aftNextHop{
+				1: {IP: "192.0.2.2", IntfName: "Ethernet1"},
+				2: {IP: "192.0.2.6", IntfName: "Ethernet2"},
+			},
+		}
+	}
+	want := make(map[string]bool, 15)
+	for i := 0; i < 15; i++ {
+		want[fmt.Sprintf("198.51.100.%d/32", i+1)] = true
+	}
+
+	// Equal AFTs with reversed NHIDs order must compare equal.
+	a1, a2 := base(), base()
+	a2.NextHopGroups[10].NHIDs = []uint64{2, 1}
+	if err := CompareAFTs(a1, a2, want); err != nil {
+		t.Fatalf("CompareAFTs(equal) unexpected error: %v", err)
+	}
+
+	// Differing >10 prefixes, NHG, and NH must summarize total counts with
+	// bounded examples and include session2's divergent NHG/NH.
+	b1, b2 := base(), base()
+	for i := 0; i < 12; i++ {
+		b2.Prefixes[fmt.Sprintf("198.51.100.%d/32", i+1)] = 20
+	}
+	b2.NextHopGroups[20] = &aftNextHopGroup{NHIDs: []uint64{3}, NHWeights: map[uint64]uint64{3: 1}}
+	b2.NextHops[3] = &aftNextHop{IP: "192.0.2.9", IntfName: "Ethernet3"}
+
+	err := CompareAFTs(b1, b2, want)
+	if err == nil {
+		t.Fatal("CompareAFTs(divergent) error = nil, want non-nil")
+	}
+	msg := err.Error()
+	for _, substr := range []string{"12 prefix(es) differ", "1 NHG(s) differ", "1 NH(s) differ"} {
+		if !strings.Contains(msg, substr) {
+			t.Errorf("CompareAFTs error %q missing %q", msg, substr)
+		}
+	}
+}
+
 func TestVerifyAtomicFlagHook(t *testing.T) {
 	hook := VerifyAtomicFlagHook(t)
 	c := newAFTCache("dut", "DEFAULT")
@@ -528,27 +671,11 @@ func TestVerifyAtomicFlagHook(t *testing.T) {
 		},
 		{
 			name: "non_atomic_delete_passes",
-			resp: &gnmipb.SubscribeResponse{
-				Response: &gnmipb.SubscribeResponse_Update{
-					Update: &gnmipb.Notification{
-						Timestamp: 200,
-						Atomic:    false,
-						Delete:    []*gnmipb.Path{{Elem: []*gnmipb.PathElem{pathElem("ipv4-entry", "prefix", "198.51.100.1/32")}}},
-					},
-				},
-			},
+			resp: notif(200, false, nil, nil, &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-entry", "prefix", "198.51.100.1/32")}}),
 		},
 		{
-			name: "atomic_delete_fails",
-			resp: &gnmipb.SubscribeResponse{
-				Response: &gnmipb.SubscribeResponse_Update{
-					Update: &gnmipb.Notification{
-						Timestamp: 200,
-						Atomic:    true,
-						Delete:    []*gnmipb.Path{{Elem: []*gnmipb.PathElem{pathElem("ipv4-entry", "prefix", "198.51.100.1/32")}}},
-					},
-				},
-			},
+			name:    "atomic_delete_fails",
+			resp:    notif(200, true, nil, nil, &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-entry", "prefix", "198.51.100.1/32")}}),
 			wantErr: true,
 		},
 	}
@@ -565,12 +692,7 @@ func TestVerifyAtomicFlagHook(t *testing.T) {
 
 func TestWithDebugAndWaitForNotification(t *testing.T) {
 	c := newAFTCache("dut", "DEFAULT")
-	ss := (&AFTStreamSession{
-		Cache:             c,
-		start:             time.Now(),
-		missingPrefixes:   make(map[string]bool),
-		failingNHPrefixes: make(map[string]bool),
-	}).WithDebug()
+	ss := (&AFTStreamSession{Cache: c, start: time.Now()}).WithDebug()
 
 	if !ss.debugMode {
 		t.Fatalf("WithDebug() debugMode = false, want true")
@@ -579,37 +701,12 @@ func TestWithDebugAndWaitForNotification(t *testing.T) {
 	syncResp := &gnmipb.SubscribeResponse{
 		Response: &gnmipb.SubscribeResponse_SyncResponse{SyncResponse: true},
 	}
-	addResp := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 100,
-				Update: []*gnmipb.Update{
-					{
-						Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-							pathElem("ipv4-unicast"),
-							pathElem("ipv4-entry", "prefix", "198.51.100.10/32"),
-							pathElem("state"),
-							pathElem("next-hop-group"),
-						}},
-						Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 10}},
-					},
-				},
-			},
-		},
-	}
-	delResp := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 200,
-				Delete: []*gnmipb.Path{
-					{Elem: []*gnmipb.PathElem{
-						pathElem("ipv4-unicast"),
-						pathElem("ipv4-entry", "prefix", "198.51.100.20/32"),
-					}},
-				},
-			},
-		},
-	}
+	addResp := notif(100, false, nil, []*gnmipb.Update{
+		uintUpd(10, pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.10/32"), pathElem("state"), pathElem("next-hop-group")),
+	})
+	delResp := notif(200, false, nil, nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.20/32")}},
+	)
 	ss.notifications = []*gnmipb.SubscribeResponse{syncResp, addResp, delResp}
 
 	if got := len(ss.Notifications()); got != 3 {
@@ -627,27 +724,181 @@ func TestWithDebugAndWaitForNotification(t *testing.T) {
 		t.Errorf("WaitForNotification(add+delete) = (%v, %v), want (true, nil)", done, err)
 	}
 
-	// Times out cleanly when expected prefix is not present.
+	// Times out deterministically without sleeping when NotificationWait < 0.
 	waitMissing := WaitForNotification(t, NotificationExpectation{
 		AddPrefix:        "203.0.113.99/32",
-		NotificationWait: time.Millisecond,
+		NotificationWait: -time.Second,
 	})
-	time.Sleep(5 * time.Millisecond)
 	done, err = waitMissing.PeriodicFunc(ss)
 	if err == nil || done {
 		t.Errorf("WaitForNotification(missing) = (%v, %v), want (false, non-nil timeout error)", done, err)
 	}
 }
 
+func TestConcurrentIngestAndToAFT(t *testing.T) {
+	c := newAFTCache("dut", "DEFAULT")
+	ss := &AFTStreamSession{Cache: c, start: time.Now()}
+	if err := c.addAFTNotification(nhNotification("DEFAULT", 1, "192.0.2.2", "Ethernet1", 100, true)); err != nil {
+		t.Fatalf("addAFTNotification(NH 1) unexpected error: %v", err)
+	}
+	if err := c.addAFTNotification(nhgNotification("DEFAULT", 10, map[uint64]uint64{1: 1}, 100, true)); err != nil {
+		t.Fatalf("addAFTNotification(NHG 10) unexpected error: %v", err)
+	}
+
+	want := map[string]bool{"198.51.100.1/32": true}
+	initHook := InitialSyncStoppingCondition(t, nil, want, map[string]bool{"192.0.2.2": true}, nil)
+	delHook := DeletionStoppingCondition(t, nil, want)
+	countHook := AssertNextHopCount(t, nil, want, 1)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var ts int64 = 100
+		for i := 0; i < 400; i++ {
+			ts++
+			p := fmt.Sprintf("198.51.100.%d/32", (i%20)+1)
+			if err := c.addAFTNotification(prefixNotification("DEFAULT", "ipv4-unicast", "ipv4-entry", p, 10, ts, true)); err != nil {
+				t.Errorf("addAFTNotification(%s) unexpected error: %v", p, err)
+				return
+			}
+			if i%10 == 0 {
+				ts++
+				del := notif(ts, false, aftPath("DEFAULT"), nil,
+					&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", p)}},
+				)
+				if err := c.addAFTNotification(del); err != nil {
+					t.Errorf("addAFTNotification(delete %s) unexpected error: %v", p, err)
+					return
+				}
+			}
+		}
+		close(stop)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if _, err := ss.ToAFT(t, nil); err != nil {
+					t.Errorf("ToAFT() unexpected error: %v", err)
+					return
+				}
+				if _, err := initHook.PeriodicFunc(ss); err != nil {
+					t.Errorf("InitialSyncStoppingCondition() unexpected error: %v", err)
+					return
+				}
+				if _, err := delHook.PeriodicFunc(ss); err != nil {
+					t.Errorf("DeletionStoppingCondition() unexpected error: %v", err)
+					return
+				}
+				if _, err := countHook.PeriodicFunc(ss); err != nil {
+					t.Errorf("AssertNextHopCount() unexpected error: %v", err)
+					return
+				}
+			}
+		}
+	}()
+
+	wg.Wait()
+}
+
+func TestAddAFTNotificationZeroAllocs(t *testing.T) {
+	// Entry-level prefix fast path must incur 0 allocations on update.
+	c := newAFTCache("dut", "DEFAULT")
+	entryNotif := prefixNotification("DEFAULT", "ipv4-unicast", "ipv4-entry", "198.51.100.1/32", 10, 100, true)
+	if err := c.addAFTNotification(entryNotif); err != nil {
+		t.Fatalf("seed entryNotif unexpected error: %v", err)
+	}
+	var ts int64 = 100
+	if allocs := testing.AllocsPerRun(1000, func() {
+		ts++
+		entryNotif.GetUpdate().Timestamp = ts
+		if err := c.addAFTNotification(entryNotif); err != nil {
+			t.Fatalf("addAFTNotification(entryNotif) unexpected error: %v", err)
+		}
+	}); allocs != 0 {
+		t.Errorf("entry-prefix addAFTNotification allocs/op = %v, want 0", allocs)
+	}
+
+	// Single-entry empty-prefix fast path must also incur 0 allocations.
+	emptyNotif := notif(100, true, nil, []*gnmipb.Update{
+		strUpd("198.51.100.2/32", aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.2/32"), pathElem("state"), pathElem("prefix"))...),
+		uintUpd(10, aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.2/32"), pathElem("state"), pathElem("next-hop-group"))...),
+	})
+	if err := c.addAFTNotification(emptyNotif); err != nil {
+		t.Fatalf("seed emptyNotif unexpected error: %v", err)
+	}
+	if allocs := testing.AllocsPerRun(1000, func() {
+		ts++
+		emptyNotif.GetUpdate().Timestamp = ts
+		if err := c.addAFTNotification(emptyNotif); err != nil {
+			t.Fatalf("addAFTNotification(emptyNotif) unexpected error: %v", err)
+		}
+	}); allocs != 0 {
+		t.Errorf("empty-prefix single-entry addAFTNotification allocs/op = %v, want 0", allocs)
+	}
+}
+
+func TestAFTCacheReplayGolden(t *testing.T) {
+	c := newAFTCache("dut", "DEFAULT")
+	ss := &AFTStreamSession{Cache: c, start: time.Now()}
+
+	records := strings.Split(aftReplayGolden, "\n---\n")
+	for i, rec := range records {
+		rec = strings.TrimSpace(rec)
+		if rec == "" {
+			continue
+		}
+		var resp gnmipb.SubscribeResponse
+		if err := prototext.Unmarshal([]byte(rec), &resp); err != nil {
+			t.Fatalf("prototext.Unmarshal(record %d) failed: %v", i, err)
+		}
+		err := c.addAFTNotification(&resp)
+		if err != nil && !errors.Is(err, cache.ErrStale) {
+			t.Fatalf("addAFTNotification(record %d) unexpected error: %v", i, err)
+		}
+	}
+
+	got, err := ss.ToAFT(t, nil)
+	if err != nil {
+		t.Fatalf("ToAFT() unexpected error: %v", err)
+	}
+	want := &AFTData{
+		Prefixes: map[string]uint64{
+			"198.51.100.1/32":   10,
+			"2001:db8:1::1/128": 20,
+		},
+		NextHopGroups: map[uint64]*aftNextHopGroup{
+			10: {NHIDs: []uint64{1}, NHWeights: map[uint64]uint64{1: 1}},
+			20: {NHIDs: []uint64{3}, NHWeights: map[uint64]uint64{3: 1}},
+		},
+		NextHops: map[uint64]*aftNextHop{
+			1: {IP: "192.0.2.2", IntfName: "Ethernet1"},
+			2: {IP: "192.0.2.6", IntfName: "Ethernet2"},
+			3: {IP: "2001:db8::2", IntfName: "Ethernet1"},
+		},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("replay AFTData diff (-want +got):\n%s", diff)
+	}
+	if c.shortPrefixAtomicCount != 1 {
+		t.Errorf("replay shortPrefixAtomicCount = %d, want 1", c.shortPrefixAtomicCount)
+	}
+	if c.deepPrefixAtomicCount != 1 {
+		t.Errorf("replay deepPrefixAtomicCount = %d, want 1", c.deepPrefixAtomicCount)
+	}
+}
+
 func TestAFTCacheScale(t *testing.T) {
 	const routeCount = 200000
 	c := newAFTCache("dut", "DEFAULT")
-	ss := &AFTStreamSession{
-		Cache:             c,
-		start:             time.Now(),
-		missingPrefixes:   make(map[string]bool),
-		failingNHPrefixes: make(map[string]bool),
-	}
+	ss := &AFTStreamSession{Cache: c, start: time.Now()}
 	if err := c.addAFTNotification(nhNotification("DEFAULT", 1, "192.0.2.2", "Ethernet3/1", 100, true)); err != nil {
 		t.Fatalf("addAFTNotification(NH 1) unexpected error: %v", err)
 	}
@@ -662,8 +913,7 @@ func TestAFTCacheScale(t *testing.T) {
 	statePrefixVal := resp.GetUpdate().GetUpdate()[1].GetVal().Value.(*gnmipb.TypedValue_StringVal)
 
 	for i := 0; i < routeCount; i++ {
-		// RFC 6598 (100.64.0.0/10) provides 4M documentation-approved test
-		// addresses.
+		// 100.64.0.0/10 (RFC 6598 CGN shared address space), used only as unique in-memory map keys.
 		prefix := fmt.Sprintf("100.%d.%d.%d/32", 64+((i>>16)&0x3f), (i>>8)&0xff, i&0xff)
 		want[prefix] = true
 		prefixKey["prefix"] = prefix
@@ -685,6 +935,7 @@ func BenchmarkAFTCacheIngest(b *testing.B) {
 	c := newAFTCache("dut", "DEFAULT")
 	prefixes := make([]string, b.N)
 	for i := 0; i < b.N; i++ {
+		// 100.64.0.0/10 (RFC 6598 CGN shared address space), used only as unique in-memory map keys.
 		prefixes[i] = fmt.Sprintf("100.%d.%d.%d/32", 64+((i>>16)&0x3f), (i>>8)&0xff, i&0xff)
 	}
 	resp := prefixNotification("DEFAULT", "ipv4-unicast", "ipv4-entry", "", 10, 100, true)
@@ -716,26 +967,61 @@ func TestAddAFTNotificationStatePrefixMismatch(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newAFTCache("dut", "DEFAULT")
-			n := &gnmipb.SubscribeResponse{
-				Response: &gnmipb.SubscribeResponse_Update{
-					Update: &gnmipb.Notification{
-						Timestamp: 100,
-						Atomic:    true,
-						Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-							pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"),
-							pathElem("afts"), pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.1/32"),
-						}},
-						Update: []*gnmipb.Update{
-							{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("prefix")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: tc.badVal}}},
-							{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("next-hop-group")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 10}}},
-						},
-					},
+			n := notif(100, true,
+				aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.1/32")),
+				[]*gnmipb.Update{
+					strUpd(tc.badVal, pathElem("state"), pathElem("prefix")),
+					uintUpd(10, pathElem("state"), pathElem("next-hop-group")),
 				},
-			}
+			)
 			if err := c.addAFTNotification(n); err == nil {
 				t.Errorf("addAFTNotification(state/prefix=%q) = nil, want non-nil error", tc.badVal)
 			}
 		})
+	}
+}
+
+func TestAddAFTNotificationMissingEntryKeyError(t *testing.T) {
+	tests := []struct {
+		name string
+		resp *gnmipb.SubscribeResponse
+	}{
+		{
+			name: "entry_prefix_missing_key",
+			resp: notif(100, true,
+				aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry")),
+				[]*gnmipb.Update{uintUpd(10, pathElem("state"), pathElem("next-hop-group"))},
+			),
+		},
+		{
+			name: "short_prefix_missing_key",
+			resp: notif(100, true, aftPath("DEFAULT"), []*gnmipb.Update{
+				uintUpd(10, pathElem("ipv4-unicast"), pathElem("ipv4-entry"), pathElem("state"), pathElem("next-hop-group")),
+			}),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newAFTCache("dut", "DEFAULT")
+			if err := c.addAFTNotification(tc.resp); err == nil {
+				t.Errorf("addAFTNotification(%s) = nil, want non-nil error", tc.name)
+			}
+		})
+	}
+}
+
+func TestReplaceNHGMemberKeyMismatch(t *testing.T) {
+	c := newAFTCache("dut", "DEFAULT")
+	badNHG := notif(100, true,
+		aftPath("DEFAULT", pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10")),
+		[]*gnmipb.Update{
+			uintUpd(10, pathElem("state"), pathElem("id")),
+			uintUpd(2, pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("index")),
+			uintUpd(1, pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("weight")),
+		},
+	)
+	if err := c.addAFTNotification(badNHG); err == nil {
+		t.Errorf("addAFTNotification(member key mismatch) = nil, want non-nil error")
 	}
 }
 
@@ -745,40 +1031,32 @@ func TestToAFTMissingRequiredPrefixFields(t *testing.T) {
 		updates []*gnmipb.Update
 	}{
 		{
-			name: "missing_nhg",
-			updates: []*gnmipb.Update{
-				{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("prefix")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_StringVal{StringVal: "198.51.100.1/32"}}},
-			},
+			name:    "missing_nhg",
+			updates: []*gnmipb.Update{strUpd("198.51.100.1/32", pathElem("state"), pathElem("prefix"))},
 		},
 		{
-			name: "missing_state_prefix",
-			updates: []*gnmipb.Update{
-				{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("next-hop-group")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 10}}},
-			},
+			name:    "missing_state_prefix",
+			updates: []*gnmipb.Update{uintUpd(10, pathElem("state"), pathElem("next-hop-group"))},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newAFTCache("dut", "DEFAULT")
 			ss := &AFTStreamSession{Cache: c, start: time.Now()}
-			n := &gnmipb.SubscribeResponse{
-				Response: &gnmipb.SubscribeResponse_Update{
-					Update: &gnmipb.Notification{
-						Timestamp: 100,
-						Atomic:    true,
-						Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-							pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"),
-							pathElem("afts"), pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.1/32"),
-						}},
-						Update: tc.updates,
-					},
-				},
-			}
+			n := notif(100, true,
+				aftPath("DEFAULT", pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.1/32")),
+				tc.updates,
+			)
 			if err := c.addAFTNotification(n); err != nil {
 				t.Fatalf("addAFTNotification(%s) unexpected error: %v", tc.name, err)
 			}
 			if _, err := ss.ToAFT(t, nil); err == nil {
 				t.Errorf("ToAFT(%s) error = nil, want non-nil error", tc.name)
+			}
+			// Periodic hooks using withView must also enforce the same completeness check.
+			sc := InitialSyncStoppingCondition(t, nil, map[string]bool{"198.51.100.1/32": true}, map[string]bool{"192.0.2.2": true}, nil)
+			if _, err := sc.PeriodicFunc(ss); err == nil {
+				t.Errorf("InitialSyncStoppingCondition(%s) error = nil, want non-nil error", tc.name)
 			}
 		})
 	}
@@ -787,21 +1065,10 @@ func TestToAFTMissingRequiredPrefixFields(t *testing.T) {
 func TestToAFTOmitsEmptyNextHop(t *testing.T) {
 	c := newAFTCache("dut", "DEFAULT")
 	ss := &AFTStreamSession{Cache: c, start: time.Now()}
-	emptyNH := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 100,
-				Atomic:    true,
-				Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-					pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"),
-					pathElem("afts"), pathElem("next-hops"), pathElem("next-hop", "index", "1"),
-				}},
-				Update: []*gnmipb.Update{
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("index")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 1}}},
-				},
-			},
-		},
-	}
+	emptyNH := notif(100, true,
+		aftPath("DEFAULT", pathElem("next-hops"), pathElem("next-hop", "index", "1")),
+		[]*gnmipb.Update{uintUpd(1, pathElem("state"), pathElem("index"))},
+	)
 	for i, n := range []*gnmipb.SubscribeResponse{
 		emptyNH,
 		nhgNotification("DEFAULT", 10, map[uint64]uint64{1: 1}, 100, true),
@@ -827,24 +1094,15 @@ func TestToAFTOmitsEmptyNextHop(t *testing.T) {
 func TestToAFTNHGWeightCountMismatch(t *testing.T) {
 	c := newAFTCache("dut", "DEFAULT")
 	ss := &AFTStreamSession{Cache: c, start: time.Now()}
-	missingWeightNHG := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 100,
-				Atomic:    true,
-				Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-					pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"),
-					pathElem("afts"), pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"),
-				}},
-				Update: []*gnmipb.Update{
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("state"), pathElem("id")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 10}}},
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("index")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 1}}},
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hops"), pathElem("next-hop", "index", "2"), pathElem("state"), pathElem("index")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 2}}},
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("next-hops"), pathElem("next-hop", "index", "2"), pathElem("state"), pathElem("weight")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 1}}},
-				},
-			},
+	missingWeightNHG := notif(100, true,
+		aftPath("DEFAULT", pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10")),
+		[]*gnmipb.Update{
+			uintUpd(10, pathElem("state"), pathElem("id")),
+			uintUpd(1, pathElem("next-hops"), pathElem("next-hop", "index", "1"), pathElem("state"), pathElem("index")),
+			uintUpd(2, pathElem("next-hops"), pathElem("next-hop", "index", "2"), pathElem("state"), pathElem("index")),
+			uintUpd(1, pathElem("next-hops"), pathElem("next-hop", "index", "2"), pathElem("state"), pathElem("weight")),
 		},
-	}
+	)
 	if err := c.addAFTNotification(missingWeightNHG); err != nil {
 		t.Fatalf("addAFTNotification(missingWeightNHG) unexpected error: %v", err)
 	}
@@ -873,38 +1131,18 @@ func TestAddAFTNotificationTimestampBoundaries(t *testing.T) {
 	}
 
 	// Same-timestamp delete (ts=200 == 200) deletes .2 cleanly.
-	sameTSDel := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 200,
-				Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-					pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"), pathElem("afts"),
-				}},
-				Delete: []*gnmipb.Path{
-					{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.2/32")}},
-				},
-			},
-		},
-	}
+	sameTSDel := notif(200, false, aftPath("DEFAULT"), nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.2/32")}},
+	)
 	if err := c.addAFTNotification(sameTSDel); err != nil {
 		t.Fatalf("addAFTNotification(sameTSDel ts=200) unexpected error: %v", err)
 	}
 
 	// Zero-timestamp delete must not override a positive-timestamp entry
 	// (.1 has ts=300).
-	zeroTSDel := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 0,
-				Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-					pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"), pathElem("afts"),
-				}},
-				Delete: []*gnmipb.Path{
-					{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.1/32")}},
-				},
-			},
-		},
-	}
+	zeroTSDel := notif(0, false, aftPath("DEFAULT"), nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("ipv4-unicast"), pathElem("ipv4-entry", "prefix", "198.51.100.1/32")}},
+	)
 	if err := c.addAFTNotification(zeroTSDel); err != nil {
 		t.Fatalf("addAFTNotification(zeroTSDel ts=0) unexpected error: %v", err)
 	}
@@ -932,21 +1170,12 @@ func TestAddAFTNotificationConditionalNHGAndAncestorDelete(t *testing.T) {
 	}
 
 	// Conditional NHG replacing regular NHG 10 must evict the old entry.
-	cnhgNotif := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 200,
-				Atomic:    true,
-				Prefix: &gnmipb.Path{Elem: []*gnmipb.PathElem{
-					pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT"),
-					pathElem("afts"), pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10"),
-				}},
-				Update: []*gnmipb.Update{
-					{Path: &gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("conditional"), pathElem("condition", "id", "1"), pathElem("state"), pathElem("next-hop-group")}}, Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_UintVal{UintVal: 20}}},
-				},
-			},
+	cnhgNotif := notif(200, true,
+		aftPath("DEFAULT", pathElem("next-hop-groups"), pathElem("next-hop-group", "id", "10")),
+		[]*gnmipb.Update{
+			uintUpd(20, pathElem("conditional"), pathElem("condition", "id", "1"), pathElem("state"), pathElem("next-hop-group")),
 		},
-	}
+	)
 	if err := c.addAFTNotification(cnhgNotif); err != nil {
 		t.Fatalf("addAFTNotification(conditional NHG 10) unexpected error: %v", err)
 	}
@@ -960,16 +1189,9 @@ func TestAddAFTNotificationConditionalNHGAndAncestorDelete(t *testing.T) {
 
 	// Ancestor delete at network-instance[name=DEFAULT] clears remaining
 	// cached entries.
-	ancestorDel := &gnmipb.SubscribeResponse{
-		Response: &gnmipb.SubscribeResponse_Update{
-			Update: &gnmipb.Notification{
-				Timestamp: 300,
-				Delete: []*gnmipb.Path{
-					{Elem: []*gnmipb.PathElem{pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT")}},
-				},
-			},
-		},
-	}
+	ancestorDel := notif(300, false, nil, nil,
+		&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem("network-instances"), pathElem("network-instance", "name", "DEFAULT")}},
+	)
 	if err := c.addAFTNotification(ancestorDel); err != nil {
 		t.Fatalf("addAFTNotification(ancestorDel) unexpected error: %v", err)
 	}
