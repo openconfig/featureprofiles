@@ -133,7 +133,7 @@ var (
 	ateDst2 = attrs.Attributes{
 		Name:    "atedst2",
 		IPv4:    "192.0.2.10",
-		IPv6:    "2001:db8::192:0:2:10",
+		IPv6:    "2001:db8::192:0:2:a",
 		MAC:     "02:00:03:01:01:01",
 		IPv4Len: plenIPv4,
 		IPv6Len: plenIPv6,
@@ -719,7 +719,9 @@ func sendAndVerifyTraffic(t *testing.T, ate *ondatra.ATEDevice, c gosnappi.Confi
 	t.Logf("Stopping traffic")
 	otg.StopTraffic(t)
 
-	defer otgutils.LogFlowMetrics(t, otg, c)
+	if c != nil {
+		defer otgutils.LogFlowMetrics(t, otg, c)
+	}
 	verifyTraffic(t, ate, flow1, !port2Wins)
 	verifyTraffic(t, ate, flow1V6, !port2Wins)
 	verifyTraffic(t, ate, flow2, port2Wins)
@@ -734,7 +736,9 @@ func sendAndVerifyFlowPair(t *testing.T, ate *ondatra.ATEDevice, c gosnappi.Conf
 	time.Sleep(trafficDuration)
 	otg.StopTraffic(t)
 
-	defer otgutils.LogFlowMetrics(t, otg, c)
+	if c != nil {
+		defer otgutils.LogFlowMetrics(t, otg, c)
+	}
 	verifyTraffic(t, ate, winV4, false)
 	verifyTraffic(t, ate, winV6, false)
 	verifyTraffic(t, ate, loseV4, true)
@@ -924,9 +928,16 @@ func verifySetMed(t *testing.T, otg *otg.OTG, wantMED uint32) {
 func verifyAlwaysCompareMEDState(t *testing.T, dut *ondatra.DUTDevice, want bool) {
 	t.Helper()
 	statePath := bgpProtocolPath(dut).Bgp().Global().RouteSelectionOptions().AlwaysCompareMed().State()
-	got, ok := gnmi.Await(t, dut, statePath, time.Minute, want).Val()
+	val, ok := gnmi.Watch(t, dut, statePath, time.Minute, func(v *ygnmi.Value[bool]) bool {
+		got, present := v.Val()
+		if !want {
+			return !present || !got
+		}
+		return present && got
+	}).Await(t)
 	if !ok {
-		t.Errorf("AlwaysCompareMed().State() = %v, want %v", got, want)
+		got, present := val.Val()
+		t.Errorf("AlwaysCompareMed().State() = (val=%v, present=%v), want %v", got, present, want)
 	}
 }
 
@@ -1068,7 +1079,11 @@ func TestAlwaysCompareMED(t *testing.T) {
 	t.Cleanup(func() {
 		gnmi.Delete(t, dut, dutConfPath.Config())
 		gnmi.Delete(t, dut, gnmi.OC().RoutingPolicy().Config())
-		gnmi.Delete(t, dut, gnmi.OC().Interface(dut.Port(t, "port4").Name()).Subinterface(0).Config())
+		port4Name := dut.Port(t, "port4").Name()
+		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
+			gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Interface(port4Name+".0").Config())
+		}
+		gnmi.Delete(t, dut, gnmi.OC().Interface(port4Name).Subinterface(0).Config())
 	})
 
 	var otgConfig gosnappi.Config
