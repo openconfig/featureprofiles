@@ -60,7 +60,7 @@ This test suite aims to thoroughly validate the correct implementation  of the A
                 config:  
                     port: 49  
                     source-address: dut_loopback_address  
-                    secret-key: acacs_password
+                    secret-key: tacacs_password
     ```
 *   Verification:
     *   Get the device configuration via gNMI and verify that the TACACS+ server has been successfully created with the correct parameters.
@@ -157,13 +157,50 @@ user must succeed, and the SSH server process on the DUT must remain stable
         uses the documentation addresses `192.0.2.10` and `2001:db8::10` as
         placeholders. If no IPv6 address is provided, the IPv6 TACACS+ server
         case is skipped with an explicit log message.
-    *   Accepts each incoming TCP connection from the DUT, reads the TACACS+
-        authentication START packet, and immediately closes the socket (TCP
-        FIN) without sending any TACACS+ REPLY, producing an "unexpected EOF
-        from server" condition on the DUT.
+    *   Accepts each incoming TCP connection from the DUT, reads the complete
+        TACACS+ authentication START packet, and then closes the connection
+        cleanly without sending any TACACS+ REPLY, producing an "unexpected
+        EOF from server" condition on the DUT. To guarantee a clean close
+        (TCP FIN) rather than a reset (TCP RST), the EOF server must:
+        *   Read the 12-byte TACACS+ header, take the body length from the
+            header's `length` field, and read exactly that many body bytes, so
+            that no unread data remains in the socket receive buffer. Closing
+            a socket with unread data causes most TCP stacks to send an RST,
+            which exercises a different (connection reset) error path on the
+            DUT instead of the end-of-file path under test.
+        *   Close the connection with an orderly shutdown (for example
+            `shutdown(SHUT_WR)` followed by `close()`), without setting
+            `SO_LINGER` with a zero timeout.
     *   Exposes the number of accepted connections (for example through a log
         or a simple status endpoint) so the test can confirm that the DUT
-        actually attempted TACACS+ authentication.
+        actually attempted TACACS+ authentication. The count must include
+        every accepted TCP connection, including connections that close
+        without sending any TACACS+ data (the test confirms the server is
+        listening with a bare TCP connection and waits for it to be counted).
+        Where the EOF server is shared by several DUTs, it should expose the
+        count per source address, and the status endpoint passed to the test
+        (for example `--tacacs_eof_server_status_url`) should return the count
+        for the DUT under test only, so that connections from other devices
+        are not credited to it.
+*   TACACS+ server reachability on the DUT: the EOF server must be the only
+    TACACS+ server the DUT contacts during this subtest, otherwise a
+    pre-existing TACACS+ server may answer (for example with a REJECT) before
+    the EOF server is tried, and the EOF condition is never exercised.
+    *   If the testbed baseline configuration contains other TACACS+ servers,
+        they must be removed (and restored during cleanup) for the duration of
+        this subtest, or the testbed must document that none are configured.
+    *   Implementations that do not support a server-group name as an entry in
+        `authentication-method` must use an equivalent method (for example
+        `TACACS_ALL`) with `tacacs_eof_group` as the only configured TACACS+
+        server-group, through a documented deviation.
+    *   Implementations that place a TACACS+ server in a "dead" state after a
+        failure (dead-time / hold-down) must disable that behavior for
+        `tacacs_eof_group` during this subtest, so that every SSH login
+        contacts the EOF server.
+    *   The DUT must be able to reach the EOF server from the network instance
+        used for TACACS+ (for example the management network instance), with
+        any required source address or network-instance configuration applied
+        through the platform's documented mechanism.
 *   SSH transport: all SSH logins in this subtest use the standard Ondatra SSH
     target for the DUT (the same target used by the binding for SSH/CLI access,
     for example as returned by the `credz.GetDutTarget` helper). The address
