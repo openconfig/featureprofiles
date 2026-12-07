@@ -11,6 +11,7 @@ platform_exceptions: {
     vendor: ARISTA
   }
   deviations: {
+    mpls_label_block_custom_names_unsupported: true
     interface_enabled: true
     default_network_instance: "default"
     isis_counter_manual_address_drop_from_areas_unsupported: true

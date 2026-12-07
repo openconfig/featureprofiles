@@ -2617,3 +2617,8 @@ func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
+
+// MPLSLabelBlockCustomNamesUnsupported reports whether MPLS label blocks require only well-known names.
+func MPLSLabelBlockCustomNamesUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMplsLabelBlockCustomNamesUnsupported()
+}

@@ -54,6 +54,8 @@ const (
 	srgbLocalUpperBound                       = 41000
 	srgbLocalID                               = "100.1.1.1"
 	srlbLocalID                               = "200.1.1.1"
+	srgbLocalIDReconfigure                    = "99.99.99.99"
+	srlbLocalIDReconfigure                    = "88.88.88.88"
 	plenIPv4                                  = 30
 	plenIPv6                                  = 126
 	password                                  = "google"
@@ -76,8 +78,21 @@ const (
 	devIsisName                               = "devIsis"
 )
 
+// labelBlockNames holds the label block names and IDs for one test run.
+type labelBlockNames struct {
+	srReservedLabelblockName string
+	srgbLocalID              string
+	srlbLocalID              string
+	srgbMplsLabelBlockName   string
+	srlbMplsLabelBlockName   string
+	srgbLocalIDReconfigure   string
+	srlbLocalIDReconfigure   string
+	srgbGblBlockReconfigure  string
+	srgbLclBlockReconfigure  string
+}
+
 // configureSRGBGlobalPath
-func configureSRGBViaMplsGlobalPath(LowerBoundLabel int, UpperBoundLabel int) *oc.Root {
+func configureSRGBViaMplsGlobalPath(labelNames labelBlockNames, LowerBoundLabel int, UpperBoundLabel int) *oc.Root {
 
 	d := &oc.Root{}
 
@@ -85,28 +100,28 @@ func configureSRGBViaMplsGlobalPath(LowerBoundLabel int, UpperBoundLabel int) *o
 	netInstance.Name = ygot.String("DEFAULT")
 	mplsGlobal := netInstance.GetOrCreateMpls().GetOrCreateGlobal()
 
-	rlb := mplsGlobal.GetOrCreateReservedLabelBlock(SRReservedLabelblockName)
-	rlb.LocalId = ygot.String(SRReservedLabelblockName)
+	rlb := mplsGlobal.GetOrCreateReservedLabelBlock(labelNames.srReservedLabelblockName)
+	rlb.LocalId = ygot.String(labelNames.srReservedLabelblockName)
 	rlb.LowerBound = oc.UnionUint32(LowerBoundLabel)
 	rlb.UpperBound = oc.UnionUint32(UpperBoundLabel)
 
 	sr := netInstance.GetOrCreateSegmentRouting()
-	srgb := sr.GetOrCreateSrgb(SRReservedLabelblockName)
-	srgb.LocalId = ygot.String(SRReservedLabelblockName)
-	srgb.SetMplsLabelBlocks([]string{SRReservedLabelblockName})
+	srgb := sr.GetOrCreateSrgb(labelNames.srReservedLabelblockName)
+	srgb.LocalId = ygot.String(labelNames.srReservedLabelblockName)
+	srgb.SetMplsLabelBlocks([]string{labelNames.srReservedLabelblockName})
 
 	return d
 }
 
-func ReconfigureSRGBViaMplsGlobalPath(t *testing.T, dut *ondatra.DUTDevice) {
+func ReconfigureSRGBViaMplsGlobalPath(t *testing.T, dut *ondatra.DUTDevice, labelNames labelBlockNames) {
 	t.Run("Segment Routing state checks - SR, SRGB and SRLB", func(t *testing.T) {
 
 		// Update SR Config
-		srgbGlobalReConfig := configureSRGBViaMplsGlobalPath(srgbGlobalLowerBound, srgbGlobalUpperBound)
+		srgbGlobalReConfig := configureSRGBViaMplsGlobalPath(labelNames, srgbGlobalLowerBound, srgbGlobalUpperBound)
 		gnmi.Update(t, dut, gnmi.OC().Config(), srgbGlobalReConfig)
 
 		// Verify Reconfig
-		srReconfigPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Mpls().Global().ReservedLabelBlock(SRReservedLabelblockName).State()
+		srReconfigPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Mpls().Global().ReservedLabelBlock(labelNames.srReservedLabelblockName).State()
 		srReconfigResponse := gnmi.Get(t, dut, srReconfigPath)
 
 		if got := srReconfigResponse.GetLowerBound(); got != oc.UnionUint32(srgbGlobalLowerBound) {
@@ -124,28 +139,28 @@ func ReconfigureSRGBViaMplsGlobalPath(t *testing.T, dut *ondatra.DUTDevice) {
 }
 
 // configureISISMPLSSRReconfigure configures isis and MPLS SR on DUT with new label block bounds.
-func configureISISMPLSSRReconfigure(t *testing.T, ts *isissession.TestSession, SRReservedLabelblockLowerbound uint32, SRReservedLabelblockUpperbound uint32, srgbGblBlock string, srgbLclBlock string) {
+func configureISISMPLSSRReconfigure(t *testing.T, ts *isissession.TestSession, labelNames labelBlockNames, SRReservedLabelblockLowerbound uint32, SRReservedLabelblockUpperbound uint32) {
 	t.Helper()
 	d := ts.DUTConf
 	netInstance := d.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT))
 	prot := netInstance.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isissession.ISISName)
 	prot.Enabled = ygot.Bool(false)
 	mplsprot := netInstance.GetOrCreateMpls().GetOrCreateGlobal()
-	mplsprot.GetOrCreateReservedLabelBlock(SRReservedLabelblockName).LowerBound = oc.UnionUint32(SRReservedLabelblockLowerbound)
-	mplsprot.GetOrCreateReservedLabelBlock(SRReservedLabelblockName).UpperBound = oc.UnionUint32(SRReservedLabelblockUpperbound)
+	mplsprot.GetOrCreateReservedLabelBlock(labelNames.srReservedLabelblockName).LowerBound = oc.UnionUint32(SRReservedLabelblockLowerbound)
+	mplsprot.GetOrCreateReservedLabelBlock(labelNames.srReservedLabelblockName).UpperBound = oc.UnionUint32(SRReservedLabelblockUpperbound)
 	// SRGB and SRLB Configurations
 	segmentrouting := netInstance.GetOrCreateSegmentRouting()
-	srgb := segmentrouting.GetOrCreateSrgb("99.99.99.99")
-	srgb.LocalId = ygot.String("99.99.99.99")
-	srgb.SetMplsLabelBlocks([]string{srgbGblBlock})
+	srgb := segmentrouting.GetOrCreateSrgb(labelNames.srgbLocalIDReconfigure)
+	srgb.LocalId = ygot.String(labelNames.srgbLocalIDReconfigure)
+	srgb.SetMplsLabelBlocks([]string{labelNames.srgbGblBlockReconfigure})
 
-	srlb := segmentrouting.GetOrCreateSrlb("88.88.88.88")
-	srlb.LocalId = ygot.String("88.88.88.88")
-	srlb.SetMplsLabelBlock(srgbLclBlock)
+	srlb := segmentrouting.GetOrCreateSrlb(labelNames.srlbLocalIDReconfigure)
+	srlb.LocalId = ygot.String(labelNames.srlbLocalIDReconfigure)
+	srlb.SetMplsLabelBlock(labelNames.srgbLclBlockReconfigure)
 }
 
 // configureISIS configures isis on DUT.
-func configureISISMPLSSR(t *testing.T, ts *isissession.TestSession) {
+func configureISISMPLSSR(t *testing.T, ts *isissession.TestSession, labelNames labelBlockNames) {
 	t.Helper()
 	d := ts.DUTConf
 	netInstance := d.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT))
@@ -155,21 +170,25 @@ func configureISISMPLSSR(t *testing.T, ts *isissession.TestSession) {
 	// ISIS Segment Routing configurations
 	isissr := prot.GetOrCreateIsis().GetOrCreateGlobal().GetOrCreateSegmentRouting()
 	isissr.Enabled = ygot.Bool(true)
+	if !deviations.SrIgpConfigUnsupported(ts.DUT) {
+		isissr.Srgb = ygot.String(labelNames.srgbLocalID)
+		isissr.Srlb = ygot.String(labelNames.srlbLocalID)
+	}
 
 	// MPLS reserved label block.
 	mplsprot := netInstance.GetOrCreateMpls().GetOrCreateGlobal()
-	mplsprot.GetOrCreateReservedLabelBlock(SRReservedLabelblockName).LowerBound = oc.UnionUint32(SRReservedLabelblockLowerbound)
-	mplsprot.GetOrCreateReservedLabelBlock(SRReservedLabelblockName).UpperBound = oc.UnionUint32(SRReservedLabelblockUpperbound)
+	mplsprot.GetOrCreateReservedLabelBlock(labelNames.srReservedLabelblockName).LowerBound = oc.UnionUint32(SRReservedLabelblockLowerbound)
+	mplsprot.GetOrCreateReservedLabelBlock(labelNames.srReservedLabelblockName).UpperBound = oc.UnionUint32(SRReservedLabelblockUpperbound)
 
 	// SRGB and SRLB Configurations
 	segmentrouting := netInstance.GetOrCreateSegmentRouting()
-	srgb := segmentrouting.GetOrCreateSrgb("srgb-global")
-	srgb.LocalId = ygot.String(srgbLocalID)
-	srgb.SetMplsLabelBlocks([]string{srgbMplsLabelBlockName})
+	srgb := segmentrouting.GetOrCreateSrgb(labelNames.srgbLocalID)
+	srgb.LocalId = ygot.String(labelNames.srgbLocalID)
+	srgb.SetMplsLabelBlocks([]string{labelNames.srgbMplsLabelBlockName})
 
-	srlb := segmentrouting.GetOrCreateSrlb(srgbLocalID)
-	srlb.LocalId = ygot.String(srlbLocalID)
-	srlb.SetMplsLabelBlock(srlbMplsLabelBlockName)
+	srlb := segmentrouting.GetOrCreateSrlb(labelNames.srlbLocalID)
+	srlb.LocalId = ygot.String(labelNames.srlbLocalID)
+	srlb.SetMplsLabelBlock(labelNames.srlbMplsLabelBlockName)
 
 	isis := prot.GetOrCreateIsis()
 	globalISIS := isis.GetOrCreateGlobal()
@@ -364,7 +383,7 @@ func verifyISIS(t *testing.T, ts *isissession.TestSession) {
 }
 
 // verifyMPLSSR verifies MPLS SR on DUT.
-func verifyMPLSSR(t *testing.T, ts *isissession.TestSession, LowerBoundLabel int, UpperBoundLabel int) {
+func verifyMPLSSR(t *testing.T, ts *isissession.TestSession, labelNames labelBlockNames, LowerBoundLabel int, UpperBoundLabel int) {
 	t.Helper()
 	netInstance := ts.DUTConf.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT))
 	pcl := ts.DUTConf.GetNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).GetProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isissession.ISISName)
@@ -396,12 +415,12 @@ func verifyMPLSSR(t *testing.T, ts *isissession.TestSession, LowerBoundLabel int
 		}
 
 		mplsprot := netInstance.GetOrCreateMpls().GetOrCreateGlobal()
-		if got := mplsprot.GetReservedLabelBlock(SRReservedLabelblockName).GetLowerBound(); got != oc.UnionUint32(LowerBoundLabel) {
+		if got := mplsprot.GetReservedLabelBlock(labelNames.srReservedLabelblockName).GetLowerBound(); got != oc.UnionUint32(LowerBoundLabel) {
 			t.Errorf("FAIL- SR Reserved Block is not present on DUT, got %d, want %d", got, LowerBoundLabel)
 		} else {
 			t.Logf("SR Reserved Block is present on DUT value: %d, want %d", got, LowerBoundLabel)
 		}
-		if got := mplsprot.GetReservedLabelBlock(SRReservedLabelblockName).GetUpperBound(); got != oc.UnionUint32(UpperBoundLabel) {
+		if got := mplsprot.GetReservedLabelBlock(labelNames.srReservedLabelblockName).GetUpperBound(); got != oc.UnionUint32(UpperBoundLabel) {
 			t.Errorf("FAIL- SR Reserved Block is not present on DUT, got %d, want %d", got, UpperBoundLabel)
 		} else {
 			t.Logf("SR Reserved Block is present on DUT value: %d, want %d", got, UpperBoundLabel)
@@ -414,13 +433,39 @@ func TestMPLSLabelBlockWithISIS(t *testing.T) {
 
 	dut := ondatra.DUT(t, "dut")
 	ts := isissession.MustNew(t).WithISIS()
-	configureISISMPLSSR(t, ts)
+
+	labelNames := labelBlockNames{
+		srReservedLabelblockName: SRReservedLabelblockName,
+		srgbLocalID:              srgbLocalID,
+		srlbLocalID:              srlbLocalID,
+		srgbMplsLabelBlockName:   srgbMplsLabelBlockName,
+		srlbMplsLabelBlockName:   srlbMplsLabelBlockName,
+		srgbLocalIDReconfigure:   srgbLocalIDReconfigure,
+		srlbLocalIDReconfigure:   srlbLocalIDReconfigure,
+		srgbGblBlockReconfigure:  srgbGblBlockReconfigure,
+		srgbLclBlockReconfigure:  srgbLclBlockReconfigure,
+	}
+
+	// Some devices require well-known label block names.
+	if deviations.MPLSLabelBlockCustomNamesUnsupported(ts.DUT) {
+		labelNames.srReservedLabelblockName = "isis-sr"
+		labelNames.srgbMplsLabelBlockName = "isis-sr"
+		labelNames.srlbMplsLabelBlockName = "srlb"
+		labelNames.srgbLocalID = "isis-sr"
+		labelNames.srlbLocalID = "srlb"
+		labelNames.srgbGblBlockReconfigure = "isis-sr"
+		labelNames.srgbLclBlockReconfigure = "srlb"
+		labelNames.srgbLocalIDReconfigure = "isis-sr"
+		labelNames.srlbLocalIDReconfigure = "srlb"
+	}
+
+	configureISISMPLSSR(t, ts, labelNames)
 
 	switch deviations.SrIgpConfigUnsupported(ts.DUT) {
 	case true:
 		// Configures SRGB via network-instance/mpls/global/ OC Path as SR-IGP Not needed or supported
 		t.Log("configure SR label block via network-instance/mpls/global/ OC Path")
-		srgbGlobalConfig := configureSRGBViaMplsGlobalPath(SRReservedLabelblockLowerbound, SRReservedLabelblockUpperbound)
+		srgbGlobalConfig := configureSRGBViaMplsGlobalPath(labelNames, SRReservedLabelblockLowerbound, SRReservedLabelblockUpperbound)
 		gnmi.Update(t, dut, gnmi.OC().Config(), srgbGlobalConfig)
 	case false:
 		// Other vendors
@@ -459,18 +504,18 @@ func TestMPLSLabelBlockWithISIS(t *testing.T) {
 	verifyISIS(t, ts)
 
 	// Checking MPLS SR
-	verifyMPLSSR(t, ts, SRReservedLabelblockLowerbound, SRReservedLabelblockUpperbound)
+	verifyMPLSSR(t, ts, labelNames, SRReservedLabelblockLowerbound, SRReservedLabelblockUpperbound)
 
 	// Reconfigure MPLS SR
 	switch deviations.SrIgpConfigUnsupported(ts.DUT) {
 	case true:
 		// Verify SR Config via MPLS OC Path
 		t.Log("in this case we only need to reconfigure the SRGP block under MPLS")
-		ReconfigureSRGBViaMplsGlobalPath(t, ts.DUT)
+		ReconfigureSRGBViaMplsGlobalPath(t, ts.DUT, labelNames)
 	case false:
-		configureISISMPLSSRReconfigure(t, ts, SRReservedLabelblockLowerboundReconfigure, SRReservedLabelblockUpperboundReconfigure, srgbGblBlockReconfigure, srgbLclBlockReconfigure)
+		configureISISMPLSSRReconfigure(t, ts, labelNames, SRReservedLabelblockLowerboundReconfigure, SRReservedLabelblockUpperboundReconfigure)
 		// Checking MPLS SR
-		verifyMPLSSR(t, ts, srgbGlobalLowerBound, srgbGlobalUpperBound)
+		verifyMPLSSR(t, ts, labelNames, SRReservedLabelblockLowerboundReconfigure, SRReservedLabelblockUpperboundReconfigure)
 	}
 
 	// Traffic checks
