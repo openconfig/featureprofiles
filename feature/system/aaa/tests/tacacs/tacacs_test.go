@@ -828,14 +828,16 @@ func listCoreFiles(t *testing.T, dut *ondatra.DUTDevice) coreSnapshot {
 			t.Fatalf("gnoi.file.File.Stat(%q): %v", path, err)
 		}
 		for _, st := range resp.GetStats() {
-			// Stat on a regular file returns a single entry with the same path;
-			// Stat on a directory returns its entries.
-			if st.GetPath() != path && depth < maxCoreDirDepth {
-				walk(st.GetPath(), depth+1)
-				continue
-			}
+			// Entries matching the core file pattern are recorded directly from
+			// the parent listing, avoiding one Stat RPC per core file.
 			if pattern.MatchString(st.GetPath()) {
 				snap[st.GetPath()] = coreFile{path: st.GetPath(), size: st.GetSize(), lastModified: st.GetLastModified()}
+				continue
+			}
+			// Any other entry may be a subdirectory. Stat on a regular file
+			// returns a single entry with the same path, which ends the walk.
+			if st.GetPath() != path && depth < maxCoreDirDepth {
+				walk(st.GetPath(), depth+1)
 			}
 		}
 	}
