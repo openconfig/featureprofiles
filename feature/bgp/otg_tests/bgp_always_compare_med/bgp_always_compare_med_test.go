@@ -400,7 +400,11 @@ func verifyBgpTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 func verifyConfederationState(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	confedPath := bgpProtocolPath(dut).Bgp().Global().Confederation()
-	if got, ok := gnmi.Await(t, dut, confedPath.Identifier().State(), time.Minute, uint32(confedID)).Val(); !ok {
+	if val, ok := gnmi.Watch(t, dut, confedPath.Identifier().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
+		got, present := v.Val()
+		return present && got == uint32(confedID)
+	}).Await(t); !ok {
+		got, _ := val.Val()
 		t.Errorf("BGP Confederation.Identifier().State() = %d, want %d", got, confedID)
 	}
 	val, ok := gnmi.Watch(t, dut, confedPath.MemberAs().State(), time.Minute, func(v *ygnmi.Value[[]uint32]) bool {
@@ -979,10 +983,18 @@ func verifyPrefixesTelemetry(t *testing.T, dut *ondatra.DUTDevice, wantInstalled
 		{name: "IPv6", nbrIP: ateSrc.IPv6, afiSafi: oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST},
 	} {
 		prefixes := bgpPath.Neighbor(af.nbrIP).AfiSafi(af.afiSafi).Prefixes()
-		if got, ok := gnmi.Await(t, dut, prefixes.Installed().State(), time.Minute, wantInstalled).Val(); !ok {
+		if val, ok := gnmi.Watch(t, dut, prefixes.Installed().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
+			got, present := v.Val()
+			return present && got == wantInstalled
+		}).Await(t); !ok {
+			got, _ := val.Val()
 			t.Errorf("%s Neighbor(%q) installed prefixes = %d, want %d", af.name, af.nbrIP, got, wantInstalled)
 		}
-		if got, ok := gnmi.Await(t, dut, prefixes.Sent().State(), time.Minute, wantSent).Val(); !ok {
+		if val, ok := gnmi.Watch(t, dut, prefixes.Sent().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
+			got, present := v.Val()
+			return present && got == wantSent
+		}).Await(t); !ok {
+			got, _ := val.Val()
 			t.Errorf("%s Neighbor(%q) sent prefixes = %d, want %d", af.name, af.nbrIP, got, wantSent)
 		}
 	}
