@@ -1187,6 +1187,12 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/isis/otg_tests/lsp_updates_test/lsp_updates_test.go"
 }
 test: {
+  id: "RT-2.20"
+  description: "IS-IS Level-1/Level-2 ATT Bit Signaling and Default Route Installation"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/isis/otg_tests/isis_l1_l2_att_bit_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/isis/otg_tests/isis_l1_l2_att_bit_test/isis_l1_l2_att_bit_test.go"
+}
+test: {
   id: "RT-2.6"
   description: "IS-IS Hello-Padding  enabled at interface level"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/isis/otg_tests/isis_interface_hello_padding_enable_test/README.md"
