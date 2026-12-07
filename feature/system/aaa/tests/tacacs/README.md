@@ -438,6 +438,10 @@ Cleanup is registered so that it runs regardless of pass or fail, and is
 performed in the following order so that the authentication method list
 never references a deleted server-group:
 
+*   If baseline TACACS+ server-groups were removed for this subtest (see
+    Topology and TACACS+ EOF server), restore them exactly as recorded before
+    the subtest. This is done first because the original authentication
+    method list restored in the next step may reference them.
 *   Restore `/system/aaa/authentication/config/authentication-method`:
     *   If it was set before this subtest, restore the recorded value.
     *   If it was not set before this subtest, delete
