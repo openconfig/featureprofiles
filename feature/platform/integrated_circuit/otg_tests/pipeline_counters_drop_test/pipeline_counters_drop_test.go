@@ -164,18 +164,19 @@ type flowSpec struct {
 
 // testEnv holds the state shared by the sequential subtests.
 type testEnv struct {
-	dut           *ondatra.DUTDevice
-	ate           *ondatra.ATEDevice
-	top           gosnappi.Config
-	ni            string
-	dutMAC        map[string]string // port ID -> DUT interface MAC
-	ics           []string          // all INTEGRATED_CIRCUIT components
-	icByPort      map[string]string // port ID -> INTEGRATED_CIRCUIT
-	icMapComplete bool
-	stream        *pipelinecounters.Stream
-	streamOpts    pipelinecounters.Options
-	routes        map[string]*cfgplugins.StaticRouteCfg // installed static routes by prefix
-	discardLeaves map[bool][]string                     // ipv6 -> leaves with ingress sum N in 1.29.6
+	dut            *ondatra.DUTDevice
+	ate            *ondatra.ATEDevice
+	top            gosnappi.Config
+	ni             string
+	dutMAC         map[string]string // port ID -> DUT interface MAC
+	ics            []string          // all INTEGRATED_CIRCUIT components
+	icByPort       map[string]string // port ID -> INTEGRATED_CIRCUIT
+	icMapComplete  bool
+	periodicStream bool // true if 1.29.4 confirmed periodic SAMPLE refreshes
+	stream         *pipelinecounters.Stream
+	streamOpts     pipelinecounters.Options
+	routes         map[string]*cfgplugins.StaticRouteCfg // installed static routes by prefix
+	discardLeaves  map[bool][]string                     // ipv6 -> leaves with ingress sum N in 1.29.6
 	// nonIngressErrs collects gNMI-1.29.9.4 violations seen during
 	// single-flow steps of gNMI-1.29.6 and gNMI-1.29.8, and nonIngressSteps
 	// the steps that were evaluated.
@@ -1225,7 +1226,7 @@ func checkControlPlaneFallback(t *testing.T, env *testEnv, d pipelinecounters.Sn
 		t.Logf("0 pipeline vendor drops recorded, but %d control plane drops recorded. Traffic matching a no-route condition was punted to the CPU and dropped by CoPP.", cpDelta)
 		return
 	}
-	t.Errorf("Neither the vendor drop leaves nor the control plane dropped-aggregate account for %d drops: 0 pipeline vendor drops, control plane dropped-aggregate delta %d (summed over all integrated circuits)", n, cpDelta)
+	t.Errorf("Neither the vendor drop leaves nor the control plane dropped-aggregate account for %d drops: 0 pipeline vendor drops, control plane dropped-aggregate delta %d (summed over ingress integrated circuits, or all integrated circuits if none report it)", n, cpDelta)
 }
 
 // checkNotAdverseOrCongestion implements P5 and P6. OC aggregates are
@@ -1453,6 +1454,8 @@ func testDiscovery(t *testing.T, env *testEnv) {
 			examples = examples[:maxListedLeaves]
 		}
 		t.Errorf("%d of %d vendor drop leaves were not streamed at the %v sample interval (gap longer than %v); first %d: %v", len(gaps), len(leaves), sampleInterval, 2*sampleInterval, len(examples), examples)
+	} else if len(leaves) > 0 {
+		env.periodicStream = true
 	}
 	if ft := env.streamOpts.FunctionalTranslator; ft != "" {
 		if n := env.stream.TranslationErrors(); n != 0 {
@@ -1961,13 +1964,13 @@ func testTTLExpiry(t *testing.T, env *testEnv) {
 			var final pipelinecounters.Snapshot
 			if punted {
 				t.Logf("Deviation pipeline_drop_ttl_expired_punted: TTL expired packets are punted to the CPU; verify the control plane queued-aggregate + dropped-aggregate rose by at least %d above the background rate.", pktCount)
-				// Wait two full sample rounds after traffic stops so final (for P5)
-				// is fully settled. Read cpEnd after round 1 to keep the active CP
-				// window tight, and use round 2 as a post-traffic quiet sample.
-				env.stream.AwaitRounds(t, 1, roundTimeout)
+				// Wait two full sample rounds after traffic stops so both final
+				// (for P5) and the control plane counter are fully settled, then
+				// use round 3 as a post-traffic quiet sample.
+				final = env.stream.AwaitRounds(t, 2, roundTimeout)
 				tEnd := time.Now()
 				cpEnd := readControlPlanePunted(t, env.dut, cpICs)
-				final = env.stream.AwaitRounds(t, 1, roundTimeout)
+				env.stream.AwaitRounds(t, 1, roundTimeout)
 				tPost := time.Now()
 				cpPost := readControlPlanePunted(t, env.dut, cpICs)
 				postQuietDur := tPost.Sub(tEnd)
@@ -2080,6 +2083,15 @@ func testNonExistentVendor(t *testing.T, env *testEnv) {
 			t.Errorf("Drop subscription failed: %v", err)
 		}
 		env.stream.AwaitRounds(t, 1, roundTimeout)
+		if env.periodicStream {
+			if gaps := env.stream.LeavesExceedingGap(2 * sampleInterval); len(gaps) != 0 {
+				examples := gaps
+				if len(examples) > maxListedLeaves {
+					examples = examples[:maxListedLeaves]
+				}
+				t.Errorf("Drop subscription stopped streaming periodically (%d leaf/leaves exceeded %v gap); first %d: %v", len(gaps), 2*sampleInterval, len(examples), examples)
+			}
+		}
 	}
 }
 

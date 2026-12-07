@@ -893,7 +893,9 @@ counters must stop incrementing.
     to the CPU and dropped by control plane policing (CoPP) instead of being
     counted as a pipeline drop. Before each flow, record the sum of
     `/components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/dropped-aggregate`
-    over all integrated circuits. If no vendor drop leaf increments at all
+    on the ingress integrated circuits (falling back to all integrated circuits
+    if none of the ingress integrated circuits report it). If no vendor drop
+    leaf increments at all
     during the flow, P4 passes when the delta of this sum is at least 1,000;
     log that 0 pipeline vendor drops and the control plane drop count were
     recorded. The step fails if neither the vendor drop leaves nor the control
@@ -1064,12 +1066,12 @@ forwarded traffic never increments drop counters (gNMI-1.29.5 and flow
   the CPU or dropped by control plane policing. Prepare the OTG flow before
   the quiet baseline, measure the pre-traffic quiet background rate over 2
   sample rounds after the quiet baseline, start the flow, wait 2 sample rounds
-  after the flow stops (reading the active control plane end count after round
-  1 and using round 2 as a post-traffic quiet sample), and verify that the
-  control plane counter delta is at least 1,000 and that the net increase above
-  the expected background count (using the combined pre- and post-traffic quiet
-  rate) is at least 800 (or at least 1,000 when the expected background count
-  is 0). The ATE port 4 check and P5 still apply.
+  after the flow stops before reading the active control plane end count (and
+  final drop snapshot), wait a 3rd sample round as a post-traffic quiet sample,
+  and verify that the control plane counter delta is at least 1,000 and that
+  the net increase above the expected background count (using the combined pre-
+  and post-traffic quiet rate) is at least 800 (or at least 1,000 when the
+  expected background count is 0). The ATE port 4 check and P5 still apply.
 * Verify P5: the `adverse` counters do not increment.
 
 #### gNMI-1.29.9.6 - Subscription To A Non-Existent Vendor Container

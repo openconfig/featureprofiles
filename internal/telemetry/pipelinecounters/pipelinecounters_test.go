@@ -217,8 +217,24 @@ func TestAwaitRound(t *testing.T) {
 	s := newStream()
 	pp := vendorElems("NPU0", "Acme", "asic1", "packet-processing", "state", "NULL_ROUTE")
 	s.apply(&gpb.Notification{Update: []*gpb.Update{uintUpdate(pp, 1)}})
-	go s.apply(&gpb.Notification{Update: []*gpb.Update{uintUpdate(pp, 2)}})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				s.apply(&gpb.Notification{Update: []*gpb.Update{uintUpdate(pp, 2)}})
+			}
+		}
+	}()
 	snap, ok, err := s.AwaitRound(5 * time.Second)
+	close(stop)
+	<-done
 	if err != nil || !ok {
 		t.Fatalf("AwaitRound() = ok %t, err %v; want ok true, err nil", ok, err)
 	}
