@@ -2312,6 +2312,32 @@ func TestGribiDecap(t *testing.T) {
 		fptest.ConfigureDefaultNetworkInstance(t, dut)
 	})
 
+	t.Cleanup(func() {
+		defaultNI := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut))
+		bgpPath := defaultNI.Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Config()
+		if gnmi.LookupConfig(t, dut, bgpPath).IsPresent() {
+			gnmi.Delete(t, dut, bgpPath)
+		}
+		isisPath := defaultNI.Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isisInstance).Config()
+		if gnmi.LookupConfig(t, dut, isisPath).IsPresent() {
+			gnmi.Delete(t, dut, isisPath)
+		}
+		staticPath := defaultNI.Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut)).Config()
+		if gnmi.LookupConfig(t, dut, staticPath).IsPresent() {
+			gnmi.Delete(t, dut, staticPath)
+		}
+		pfPath := defaultNI.PolicyForwarding().Config()
+		if gnmi.LookupConfig(t, dut, pfPath).IsPresent() {
+			gnmi.Delete(t, dut, pfPath)
+		}
+		for _, vrf := range []string{niDecapTeVrf, niEncapTeVrfA, niEncapTeVrfB, niTeVrf222, niTeVrf111} {
+			vrfPath := gnmi.OC().NetworkInstance(vrf).Config()
+			if gnmi.LookupConfig(t, dut, vrfPath).IsPresent() {
+				gnmi.Delete(t, dut, vrfPath)
+			}
+		}
+	})
+
 	t.Run("Configure Non-Default Network Instances", func(t *testing.T) {
 		configNonDefaultNetworkInstance(t, dut)
 	})
