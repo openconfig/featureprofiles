@@ -200,8 +200,18 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 		{port: "port3", attr: dutDst2},
 		{port: "port4", attr: dutDst3},
 	} {
-		intf := spec.attr.NewOCInterface(dut.Port(t, spec.port).Name(), dut)
-		gnmi.Replace(t, dut, dc.Interface(intf.GetName()).Config(), intf)
+		p := dut.Port(t, spec.port)
+		intf := spec.attr.NewOCInterface(p.Name(), dut)
+		if deviations.FrBreakoutFix(dut) && p.PMD() == ondatra.PMD100GBASEFR {
+			eth := intf.GetOrCreateEthernet()
+			eth.SetAutoNegotiate(false)
+			eth.SetDuplexMode(oc.Ethernet_DuplexMode_FULL)
+			eth.SetPortSpeed(oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB)
+		}
+		gnmi.Update(t, dut, dc.Interface(intf.GetName()).Config(), intf)
+		if deviations.ExplicitPortSpeed(dut) {
+			fptest.SetPortSpeed(t, p)
+		}
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			fptest.AssignToNetworkInstance(t, dut, intf.GetName(), deviations.DefaultNetworkInstance(dut), 0)
 		}
