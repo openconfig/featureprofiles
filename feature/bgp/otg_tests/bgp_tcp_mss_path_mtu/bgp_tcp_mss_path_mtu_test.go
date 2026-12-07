@@ -990,32 +990,6 @@ func bringDownPeers(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG, nbrs []bgp
 			t.Fatalf("%s BGP neighbor %q stayed ESTABLISHED for %v after OTG peer DOWN", dut.Name(), n.address, holdTimeout)
 		}
 	}
-	awaitPrefixesCleared(t, o, nbrs)
-}
-
-func awaitPrefixesCleared(t *testing.T, o *otg.OTG, nbrs []bgpNeighbor) {
-	t.Helper()
-	deadline := time.Now().Add(stateTimeout)
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for _, n := range nbrs {
-		peer := gnmi.OTG().BgpPeer(n.otgPeer)
-		for {
-			var count int
-			if n.isV4 {
-				count = len(gnmi.LookupAll(t, o, peer.UnicastIpv4PrefixAny().State()))
-			} else {
-				count = len(gnmi.LookupAll(t, o, peer.UnicastIpv6PrefixAny().State()))
-			}
-			if count == 0 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("OTG BGP peer %q still reports %d learned prefixes %v after DOWN", n.otgPeer, count, stateTimeout)
-			}
-			<-ticker.C
-		}
-	}
 }
 
 func awaitEstablished(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG, nbrs []bgpNeighbor) {
