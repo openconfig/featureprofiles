@@ -1654,6 +1654,13 @@ message Metadata {
     // Arista: https://issuetracker.google.com/573499782
     bool p4rt_device_down_rpc_not_found_unsupported = 493;
 
+    // Directory containing gNOI Healthz artifacts on the DUT to manually remove
+    // via gNOI File.Remove when Healthz.Acknowledge fails or cannot run due to
+    // an empty event ID, preventing persistent storage exhaustion.
+    // Arista: https://issuetracker.google.com/issues/580809217
+    // Arista: https://issuetracker.google.com/issues/580808763
+    string healthz_artifact_cleanup_dir = 494;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }

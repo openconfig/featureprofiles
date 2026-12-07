@@ -44,6 +44,7 @@ platform_exceptions: {
     secondary_controller_card_cpu_utilization_unsupported: true
     secondary_controller_card_memory_utilization_unsupported: true
     subinterface_0_state_unsupported: true
+    healthz_artifact_cleanup_dir: "/mnt/flash/persist/healthz"
   }
 }
 

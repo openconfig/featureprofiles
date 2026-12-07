@@ -18,6 +18,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -228,6 +229,11 @@ func TestComponentStatus(t *testing.T) {
 			} else {
 				t.Logf("INFO: Component %s Healthz Check Status: %s", component, checkResponse.GetStatus().GetStatus())
 			}
+			if checkResponse != nil && checkResponse.GetStatus() != nil {
+				t.Cleanup(func() {
+					cleanupHealthzArtifacts(t, dut, healthPath, checkResponse)
+				})
+			}
 
 			getReq := &hpb.GetRequest{
 				Path: healthPath,
@@ -237,35 +243,6 @@ func TestComponentStatus(t *testing.T) {
 				t.Errorf("ERROR: %v", err)
 			} else {
 				t.Logf("INFO: Component %s Healthz Get Status: %s", component, getResponse.GetComponent().GetStatus())
-			}
-
-			// Clean up artifacts from the DUT
-			if checkResponse != nil && checkResponse.GetStatus() != nil {
-				t.Logf("Acknowledging Healthz event to free device flash space...")
-				ackReq := &hpb.AcknowledgeRequest{
-					Path: getReq.GetPath(),
-					Id:   checkResponse.GetStatus().GetId(),
-				}
-				if _, ackErr := gnoiClient.Healthz().Acknowledge(context.Background(), ackReq); ackErr != nil {
-					t.Logf("Warning: Failed to acknowledge Healthz event %v: %v", ackReq.Id, ackErr)
-					// Fallback clause for devices that bug out on Acknowledge (e.g. Arista with blank Event IDs).
-					// We will manually sweep the artifacts directly through gNOI File system RPC.
-					if dut.Vendor() == ondatra.ARISTA {
-						artifacts := checkResponse.GetStatus().GetArtifacts()
-						for _, artifact := range artifacts {
-							if artifact.GetId() == "" {
-								t.Logf("Warning: Skipping artifact with empty ID to prevent directory deletion")
-								continue
-							}
-							remotePath := fmt.Sprintf("/mnt/flash/persist/healthz/%s", artifact.GetId())
-							if _, rmErr := gnoiClient.File().Remove(context.Background(), &fpb.RemoveRequest{RemoteFile: remotePath}); rmErr != nil {
-								t.Logf("Warning: Manual sweep fallback also failed to remove artifact %v: %v", artifact.GetId(), rmErr)
-							} else {
-								t.Logf("Manual Sweep: Successfully removed artifact %v from disk to prevent storage leak", artifact.GetId())
-							}
-						}
-					}
-				}
 			}
 		})
 	}
@@ -1274,6 +1251,66 @@ func validateNoHighCPUSpike(t *testing.T, dut *ondatra.DUTDevice, component stri
 		t.Logf("INFO: %s CPU utilization %s samples over %v: %v (peak %d%%, threshold %d%%, longest run above threshold: %d samples)", component, c.name, cpuSampleWindow, samples, peak, *cpuUtilizationThreshold, longest)
 		if longest > c.maxConsecutive {
 			t.Errorf("ERROR: %s high CPU utilization: %s exceeded threshold %d%% for %d consecutive samples (peak %d%%), want at most %d", component, c.name, *cpuUtilizationThreshold, longest, peak, c.maxConsecutive)
+		}
+	}
+}
+
+func cleanupHealthzArtifacts(t *testing.T, dut *ondatra.DUTDevice, healthPath *tpb.Path, chkRes *hpb.CheckResponse) {
+	t.Helper()
+	if chkRes == nil || chkRes.GetStatus() == nil {
+		return
+	}
+	gnoiClient := dut.RawAPIs().GNOI(t)
+	ackSucceeded := false
+	if eventID := strings.TrimSpace(chkRes.GetStatus().GetId()); eventID != "" {
+		t.Logf("Acknowledging Healthz event %v to free device storage...", eventID)
+		ackReq := &hpb.AcknowledgeRequest{
+			Path: healthPath,
+			Id:   eventID,
+		}
+		if _, ackErr := gnoiClient.Healthz().Acknowledge(context.Background(), ackReq); ackErr != nil {
+			t.Logf("Warning: Failed to acknowledge Healthz event %v: %v", ackReq.Id, ackErr)
+		} else {
+			ackSucceeded = true
+		}
+	} else {
+		t.Logf("Healthz Check response has empty event ID; skipping Acknowledge RPC")
+	}
+	if ackSucceeded {
+		return
+	}
+	rawDir := strings.TrimSpace(deviations.HealthzArtifactCleanupDir(dut))
+	if rawDir == "" {
+		return
+	}
+	cleanupDir := filepath.Clean(rawDir)
+	if !filepath.IsAbs(cleanupDir) || cleanupDir == "/" {
+		t.Logf("Warning: Skipping manual sweep with invalid cleanup directory %q", rawDir)
+		return
+	}
+	for _, artifact := range chkRes.GetStatus().GetArtifacts() {
+		if artifact == nil {
+			continue
+		}
+		artID := strings.TrimSpace(artifact.GetId())
+		if artID == "" || artID == "." || artID == ".." {
+			t.Logf("Warning: Skipping invalid artifact ID %q", artifact.GetId())
+			continue
+		}
+		remotePath := artID
+		if !filepath.IsAbs(remotePath) {
+			remotePath = filepath.Join(cleanupDir, remotePath)
+		}
+		remotePath = filepath.Clean(remotePath)
+		rel, err := filepath.Rel(cleanupDir, remotePath)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			t.Logf("Warning: Skipping artifact path %q outside cleanup directory %q", remotePath, cleanupDir)
+			continue
+		}
+		if _, rmErr := gnoiClient.File().Remove(context.Background(), &fpb.RemoveRequest{RemoteFile: remotePath}); rmErr != nil {
+			t.Logf("Warning: Manual sweep failed to remove artifact %v: %v", artID, rmErr)
+		} else {
+			t.Logf("Manual Sweep: Successfully removed artifact %v from disk to prevent storage leak", artID)
 		}
 	}
 }
