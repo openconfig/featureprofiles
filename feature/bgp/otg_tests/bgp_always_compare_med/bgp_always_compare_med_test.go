@@ -939,10 +939,7 @@ func verifyAlwaysCompareMEDState(t *testing.T, dut *ondatra.DUTDevice, want bool
 	statePath := bgpProtocolPath(dut).Bgp().Global().RouteSelectionOptions().AlwaysCompareMed().State()
 	val, ok := gnmi.Watch(t, dut, statePath, time.Minute, func(v *ygnmi.Value[bool]) bool {
 		got, present := v.Val()
-		if !want {
-			return !present || !got
-		}
-		return present && got
+		return present && got == want
 	}).Await(t)
 	if !ok {
 		got, present := val.Val()
