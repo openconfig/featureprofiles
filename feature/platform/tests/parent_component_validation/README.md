@@ -67,16 +67,24 @@ created in PLT-1.2.2.
 
 *   Use DUT `port1` and DUT `port2` from the testbed binding, referred to below
     as DUT port1 and DUT port2. The ATE is not used by these subtests. DUT
-    port1 and DUT port2 may be operationally down. PLT-1.2.3 therefore always
-    waits for the administrative and transceiver state changes, and waits for
-    `oper-status` changes only when the baseline `oper-status` was `UP`.
+    port1 and DUT port2 may be operationally down. When PLT-1.2.3 Step 1 or
+    Step 2 runs, it therefore waits for the administrative or transceiver
+    state change, and waits for `oper-status` changes only when the baseline
+    `oper-status` was `UP`.
 *   Interface and component names are resolved at runtime from the testbed
     binding and from telemetry. No naming format is assumed.
 *   No DUT configuration is required before PLT-1.2.2 starts. Only PLT-1.2.3
     changes configuration, and it restores the original values in its cleanup.
 *   Every wait watches a named telemetry leaf (gNMI `Subscribe` or
     `gnmi.Watch`) up to the timeout given in the step, and stops as soon as
-    the expected value is observed. No fixed sleep is used.
+    the expected value is observed. No fixed sleep is used, other than a
+    retry back-off of up to 30 seconds while the DUT does not accept gNMI
+    requests during the PLT-1.2.5 reboot.
+*   "gNMI `Get`" below means a one-time read of the given paths (for example
+    ondatra `gnmi.Get`, which sends gNMI `Subscribe` with mode `ONCE`).
+*   Each gNMI and gNOI request is bounded by 2 minutes. A healthy run takes
+    about 5 to 10 minutes; if every wait runs to its limit, the subtests take
+    up to about 2 hours, mostly in PLT-1.2.5.
 
 #### Definitions
 
@@ -141,8 +149,9 @@ attributed to the reboot.
         `/components/component/transceiver/config/enabled` (PLT-1.2.3 Step 2
         is then skipped), and if present.
 *   Use one wildcard gNMI `Get` on `/components/component` (the whole
-    component subtree) and one on `/interfaces/interface/state` to record the
-    chassis-wide baseline. Do not issue one `Get` per component.
+    component subtree) and one on `/interfaces/interface` to record the
+    chassis-wide baseline, including the DUT port1 and DUT port2 values above.
+    Do not issue one `Get` per component.
     *   Build the baseline `PORT` list from `/components/component/state/type`
         and `/components/component/state/parent`.
     *   For each `CONTROLLER_CARD` component, record
@@ -171,6 +180,7 @@ Log the following values. They are warnings only and do not fail the test.
     *   `subscribe.encoding`: `PROTO`
     *   `subscribe.updates_only`: `false`
     *   `subscribe.prefix.origin`: `openconfig`
+    *   `subscribe.prefix.target`: the DUT name
     *   One `subscription` entry with `mode`: `ON_CHANGE` for each of these
         paths, with wildcards for all list keys:
         *   `/components/component/state/type`
@@ -194,8 +204,10 @@ Using only the notifications received before the `sync_response`:
 #### Pass/Fail criteria
 
 *   **Pass:** All Step 4 validations pass.
-*   **Fail:** The baseline `PORT` list is empty, no `sync_response` is received
-    within 5 minutes, or any Step 4 validation fails.
+*   **Fail:** The baseline `PORT` list is empty; DUT port1 or DUT port2 has no
+    `hardware-port`, or its `PORT` component is not in the baseline `PORT`
+    list; `/system/state/boot-time` is not reported; no `sync_response` is
+    received within 5 minutes; or any Step 4 validation fails.
 
 #### Cleanup
 
@@ -213,10 +225,11 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
 *   If the baseline `admin-status` of DUT port1 is not `UP`, log it and skip
     this step, so that the port is left in its original state.
 *   Set `/interfaces/interface/config/enabled` of DUT port1 to `false` with
-    gNMI `Set` `UPDATE`. Include `/interfaces/interface/config/name` and
-    `/interfaces/interface/config/type` (`ethernetCsmacd`) in the same update,
-    because some devices reject an interface config without its mandatory
-    `type`.
+    gNMI `Set` `UPDATE` of that leaf alone. If the DUT rejects it, because
+    some devices reject an interface config without its mandatory `type`,
+    repeat the update with `/interfaces/interface/config/name` and
+    `/interfaces/interface/config/type` (`ethernetCsmacd`) included, and use
+    that form for every later `Set` of this leaf.
 *   Wait up to 2 minutes for `/interfaces/interface/state/admin-status` of DUT
     port1 to be `DOWN`. If the baseline `oper-status` of DUT port1 was `UP`,
     also wait up to 2 minutes for `/interfaces/interface/state/oper-status` to
@@ -240,8 +253,9 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
     the baseline and the baseline `oper-status` of DUT port1 was not `UP`, log
     it and skip this step, because the transceiver change cannot be observed.
 *   Set `/components/component/transceiver/config/enabled` of the transceiver
-    to `false` with gNMI `Set` `UPDATE`, together with
-    `/components/component/config/name`.
+    to `false` with gNMI `Set` `UPDATE` of that leaf alone. If the DUT rejects
+    it, repeat the update with `/components/component/config/name` included,
+    and use that form for every later `Set` of this leaf.
 *   If `/components/component/transceiver/state/enabled` was recorded in the
     baseline, wait up to 2 minutes for it to be `false` or no longer reported,
     because some devices remove the transceiver state while the transceiver is
@@ -266,15 +280,17 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
 #### Pass/Fail criteria
 
 *   **Pass:** All Step 3 validations pass.
-*   **Fail:** A `PORT` parent is deleted or changes value, the `Get` in Step 3
-    returns a different or missing value, or DUT port1 or its transceiver does
-    not reach an expected state within 2 minutes.
+*   **Fail:** A `PORT` parent is deleted or changes value; the `Get` in Step 3
+    returns a different or missing value; DUT port1 or its transceiver does
+    not reach an expected state within 2 minutes; a required gNMI `Set` is
+    rejected; or the PLT-1.2 subscription ends.
 
 #### Cleanup
 
 *   Before Step 1 or Step 2 changes it, record the baseline configuration of
     `/interfaces/interface/config/enabled` of DUT port1 or
-    `/components/component/transceiver/config/enabled` of its transceiver.
+    `/components/component/transceiver/config/enabled` of its transceiver. If
+    it cannot be read, restoring it means setting it to `true`.
 *   Restoring a leaf to its baseline configuration means: if the leaf was
     configured, set it to its baseline value; otherwise delete the leaf and
     wait up to 2 minutes for the DUT to report the interface or transceiver
@@ -282,12 +298,18 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
     `transceiver/state/enabled` `true`, or the interface `oper-status` `UP` if
     that leaf is not reported, for the transceiver). If the delete fails or the
     DUT does not report it enabled again, set the leaf to `true`.
+*   If Step 1 had to include `/interfaces/interface/config/type` and that leaf
+    was not configured in the baseline, delete it after restoring `enabled`.
+    If that delete fails, log a warning. `config/name` is the list key and is
+    not removed.
 *   Once a gNMI `Set` of a leaf to `false` succeeds, the leaf is restored to its
     baseline configuration regardless of the result: by Step 1 or Step 2
     itself, or, if the test ends before the step restores it, by a cleanup
-    action. Steps 1 and 2 run only when the interface or transceiver is
-    enabled in the baseline, so nothing is changed when a step is skipped or
-    when the `Set` to `false` fails.
+    action. If that cleanup fails, report it and set the leaf to `true`.
+*   Steps 1 and 2 run only when the interface or transceiver is enabled in the
+    baseline, or, for Step 2, when `transceiver/state/enabled` is not reported
+    and DUT port1 is `UP`. Nothing is changed when a step is skipped or when
+    the `Set` to `false` fails.
 
 ### PLT-1.2.4 - Validate that a reboot request for a non-existent component is rejected
 
@@ -393,15 +415,17 @@ disconnects while the device reboots.
     `/components/component/state/parent` value on the post-reboot
     subscription.
 *   The PORT parent check passes on the post-reboot subscription.
-*   For each `PORT` component without a `parent` after 15 minutes, use gNMI
-    `Get` on `/components/component/state/parent` to classify the failure:
+*   For the `PORT` components without a `parent` after 15 minutes, use one
+    wildcard gNMI `Get` on `/components/component` to classify each failure:
 
-    | gNMI `Get` result | Reported failure |
+    | Result for the `PORT` | Reported failure |
     |---|---|
-    | Returns a value | Parent present in the data tree, but the `ON_CHANGE` update was not streamed |
-    | Returns no value | Parent missing after reboot |
+    | `parent` present, subscription still open | Parent present in the data tree, but the `ON_CHANGE` update was not streamed |
+    | `parent` present, subscription ended | Parent present in the data tree; the post-reboot subscription ended before it was received |
+    | No `parent` | Parent missing after reboot |
+    | The `Get` fails | Parent not streamed; classification unavailable |
 
-*   Log all failing `PORT` components, grouped by their baseline
+*   Log the `PORT` components without a `parent`, grouped by their baseline
     `INTEGRATED_CIRCUIT` parent.
 
 #### Step 5 - Validate the bound port chain
@@ -411,15 +435,24 @@ disconnects while the device reboots.
 #### Pass/Fail criteria
 
 *   **Pass:** `/system/state/boot-time` advances within 30 minutes of the
-    reboot RPC, and all Step 4 and Step 5 validations pass.
+    reboot RPC, all Step 4 and Step 5 validations pass, and the Cleanup
+    checks pass.
 *   **Fail:** Any of the following:
+    *   The reboot RPC returns a gRPC status code other than `OK`,
+        `UNAVAILABLE` or `DEADLINE_EXCEEDED`.
     *   The DUT does not accept gNMI requests, or `/system/state/boot-time`
         does not advance, within 30 minutes of the reboot RPC.
-    *   No `sync_response` is received on the post-reboot subscription within
-        5 minutes.
+    *   The new gNMI connection cannot be opened within 2 minutes, no
+        `sync_response` is received on the post-reboot subscription within
+        5 minutes, or that subscription ends before the collection completes.
     *   Any baseline `PORT` component does not stream a `parent`, even if gNMI
         `Get` returns it.
     *   The PORT parent check or the bound port chain check fails.
+    *   Controller card recovery is not observed within the Cleanup wait.
+    *   A `CONTROLLER_CARD` reported `switchover-ready` `true` in the baseline,
+        and after the reboot not exactly one `CONTROLLER_CARD` reports
+        `PRIMARY`, or that card does not report `switchover-ready` `true`
+        within 30 minutes.
 
 #### Cleanup
 
@@ -435,18 +468,20 @@ disconnects while the device reboots.
 *   If recovery is not observed when Step 5 completes, keep watching the
     post-reboot subscription for up to 5 more minutes. If that subscription
     has ended, or the test ends before Step 5 completes once
-    `/system/state/boot-time` has advanced, watch the same leaves with gNMI
-    within the same 5 minutes instead. This cleanup runs regardless of the
-    result.
+    `/system/state/boot-time` has advanced, use gNMI instead: watch
+    `oper-status` of the baseline-`ACTIVE` cards (tolerating disconnects),
+    then read `redundant-role` once with a wildcard gNMI `Get`. This cleanup
+    runs regardless of the result.
 *   If a `CONTROLLER_CARD` reported `/components/component/state/switchover-ready`
     `true` in the baseline, wait up to 30 minutes, which allows for modular
     chassis, for the `CONTROLLER_CARD` that reports `redundant-role` `PRIMARY`
-    after the reboot to report `switchover-ready` `true`. Roles can swap after
-    a cold reboot, so the card is selected after the reboot, not from the
-    baseline. This wait uses a separate gNMI watch that tolerates disconnects,
-    and runs regardless of the result once `/system/state/boot-time` has
-    advanced, so that the next test starts with a redundant system that is
-    ready for switchover.
+    after the reboot (taken from the recovery check) to report
+    `switchover-ready` `true`. Roles can swap after a cold reboot, so the card
+    is selected after the reboot, not from the baseline. If not exactly one
+    card reports `PRIMARY`, report it and skip the wait. This wait uses a
+    separate gNMI watch that tolerates disconnects, and runs regardless of the
+    result once `/system/state/boot-time` has advanced, so that the next test
+    starts with a redundant system that is ready for switchover.
 *   Close the post-reboot subscription.
 
 ## OpenConfig Path and RPC Coverage
@@ -460,6 +495,8 @@ paths:
     platform_type: ["PORT", "TRANSCEIVER"]
   /components/component/state/type:
     platform_type: ["CONTROLLER_CARD", "INTEGRATED_CIRCUIT", "LINECARD", "PORT", "TRANSCEIVER"]
+  /components/component/state/name:
+    platform_type: ["INTEGRATED_CIRCUIT"]
   /components/component/state/empty:
     platform_type: ["TRANSCEIVER"]
   /components/component/state/oper-status:
