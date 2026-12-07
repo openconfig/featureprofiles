@@ -15,6 +15,8 @@ package copying_debug_files_test
 
 import (
 	"context"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/system"
+	fpb "github.com/openconfig/gnoi/file"
 	hpb "github.com/openconfig/gnoi/healthz"
 	spb "github.com/openconfig/gnoi/system"
 	tpb "github.com/openconfig/gnoi/types"
@@ -125,8 +128,14 @@ func TestCopyingDebugFiles(t *testing.T) {
 		Path: healthPath,
 	}
 	t.Logf("Triggering Healthz Check for %v", componentName)
-	if _, checkErr := gnoiClient.Healthz().Check(context.Background(), checkReq); checkErr != nil {
+	chkRes, checkErr := gnoiClient.Healthz().Check(context.Background(), checkReq)
+	if checkErr != nil {
 		t.Logf("Warning: Healthz Check failed (may not be supported for this component): %v", checkErr)
+	}
+	if chkRes != nil && chkRes.GetStatus() != nil {
+		t.Cleanup(func() {
+			cleanupHealthzArtifacts(t, dut, healthPath, chkRes)
+		})
 	}
 
 	// Poll for the results using Get()
@@ -183,6 +192,9 @@ func TestChassisComponentArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Unexpected error on executing Healthz Check RPC: %v", err)
 	}
+	t.Cleanup(func() {
+		cleanupHealthzArtifacts(t, dut, chkReq.GetPath(), chkRes)
+	})
 	// Fetch artifact related metadata that was returned in the Check Response.
 	artifacts := chkRes.GetStatus().GetArtifacts()
 	if len(artifacts) == 0 {
@@ -205,6 +217,66 @@ func TestChassisComponentArtifacts(t *testing.T) {
 		t.Logf("Header of artifact %v: %v", artID, h1)
 		if err != nil {
 			t.Fatalf("Unexpected error when fetching the header of artifact %v: %v", artID, err)
+		}
+	}
+}
+
+func cleanupHealthzArtifacts(t *testing.T, dut *ondatra.DUTDevice, healthPath *tpb.Path, chkRes *hpb.CheckResponse) {
+	t.Helper()
+	if chkRes == nil || chkRes.GetStatus() == nil {
+		return
+	}
+	gnoiClient := dut.RawAPIs().GNOI(t)
+	ackSucceeded := false
+	if eventID := strings.TrimSpace(chkRes.GetStatus().GetId()); eventID != "" {
+		t.Logf("Acknowledging Healthz event %v to free device storage...", eventID)
+		ackReq := &hpb.AcknowledgeRequest{
+			Path: healthPath,
+			Id:   eventID,
+		}
+		if _, ackErr := gnoiClient.Healthz().Acknowledge(context.Background(), ackReq); ackErr != nil {
+			t.Logf("Warning: Failed to acknowledge Healthz event %v: %v", ackReq.Id, ackErr)
+		} else {
+			ackSucceeded = true
+		}
+	} else {
+		t.Logf("Healthz Check response has empty event ID; skipping Acknowledge RPC")
+	}
+	if ackSucceeded {
+		return
+	}
+	rawDir := strings.TrimSpace(deviations.HealthzArtifactCleanupDir(dut))
+	if rawDir == "" {
+		return
+	}
+	cleanupDir := filepath.Clean(rawDir)
+	if !filepath.IsAbs(cleanupDir) || cleanupDir == "/" {
+		t.Logf("Warning: Skipping manual sweep with invalid cleanup directory %q", rawDir)
+		return
+	}
+	for _, artifact := range chkRes.GetStatus().GetArtifacts() {
+		if artifact == nil {
+			continue
+		}
+		artID := strings.TrimSpace(artifact.GetId())
+		if artID == "" || artID == "." || artID == ".." {
+			t.Logf("Warning: Skipping invalid artifact ID %q", artifact.GetId())
+			continue
+		}
+		remotePath := artID
+		if !filepath.IsAbs(remotePath) {
+			remotePath = filepath.Join(cleanupDir, remotePath)
+		}
+		remotePath = filepath.Clean(remotePath)
+		rel, err := filepath.Rel(cleanupDir, remotePath)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			t.Logf("Warning: Skipping artifact path %q outside cleanup directory %q", remotePath, cleanupDir)
+			continue
+		}
+		if _, rmErr := gnoiClient.File().Remove(context.Background(), &fpb.RemoveRequest{RemoteFile: remotePath}); rmErr != nil {
+			t.Logf("Warning: Manual sweep failed to remove artifact %v: %v", artID, rmErr)
+		} else {
+			t.Logf("Manual Sweep: Successfully removed artifact %v from disk to prevent storage leak", artID)
 		}
 	}
 }

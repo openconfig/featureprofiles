@@ -13,3 +13,11 @@ platform_exceptions: {
     chassis_get_rpc_unsupported: true
   }
 }
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    healthz_artifact_cleanup_dir: "/mnt/flash/persist/healthz"
+  }
+}
