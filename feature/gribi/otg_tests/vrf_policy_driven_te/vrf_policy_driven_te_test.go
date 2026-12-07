@@ -2141,6 +2141,37 @@ func testTunnelTrafficNoDecap(ctx context.Context, t *testing.T, dut *ondatra.DU
 	*/
 }
 
+// verifyPortEgressTraffic watches the ingress frame counter on portName until it
+// matches the transmitted packet count across flowNames within tolerancePct.
+func verifyPortEgressTraffic(t *testing.T, args *testArgs, portName string, flowNames []string) {
+	t.Helper()
+	var inPkts, expectedPkts uint64
+	_, ok := gnmi.Watch(t, args.ate.OTG(), gnmi.OTG().Port(portName).Counters().InFrames().State(), time.Minute, func(val *ygnmi.Value[uint64]) bool {
+		var present bool
+		inPkts, present = val.Val()
+		if !present {
+			return false
+		}
+		var sum uint64
+		for _, flowName := range flowNames {
+			outPkts, ok := gnmi.Lookup(t, args.otg, gnmi.OTG().Flow(flowName).Counters().OutPkts().State()).Val()
+			if !ok {
+				return false
+			}
+			sum += outPkts
+		}
+		expectedPkts = sum
+		return expectedPkts > 0 && inPkts >= expectedPkts*(100-tolerancePct)/100
+	}).Await(t)
+	if !ok {
+		if expectedPkts == 0 {
+			t.Error("No packets were transmitted by the traffic generator")
+		} else {
+			t.Errorf("Traffic did not egress through Default VRF on %s: expected at least %d pkts, got %d", portName, expectedPkts*(100-tolerancePct)/100, inPkts)
+		}
+	}
+}
+
 // testTunnelTrafficMatchDefaultTerm is to validate subtest 5.
 // Test-5: match on "default term", send to default VRF
 // Tests support for TE disabled IPinIP IPv4 (IP protocol 4) cluster traffic arriving on WAN
@@ -2173,14 +2204,7 @@ func testTunnelTrafficMatchDefaultTerm(ctx context.Context, t *testing.T, dut *o
 	verifyTraffic(t, args, []string{"flow1", "flow2"}, !wantLoss)
 
 	// Verify received pkts on DUT port-4 per the route in the DEFAULT VRF.
-	expectedPkts := gnmi.Get(t, args.otg, gnmi.OTG().Flow("flow1").Counters().OutPkts().State()) +
-		gnmi.Get(t, args.otg, gnmi.OTG().Flow("flow2").Counters().OutPkts().State())
-	inPkts := gnmi.Get(t, args.ate.OTG(), gnmi.OTG().Port("port4").State()).GetCounters().GetInFrames()
-	if expectedPkts == 0 {
-		t.Error("No packets were transmitted by the traffic generator")
-	} else if inPkts < expectedPkts*(100-tolerancePct)/100 {
-		t.Errorf("Traffic did not egress through Default VRF on port4: expected at least %d pkts, got %d", expectedPkts*(100-tolerancePct)/100, inPkts)
-	}
+	verifyPortEgressTraffic(t, args, "port4", []string{"flow1", "flow2"})
 
 	flow3 := createFlow(&flowArgs{flowName: "flow3",
 		outHdrSrcIP: ipv4OuterSrc111, outHdrDstIP: ipv4InnerDst, proto: 17, udp: true,
@@ -2196,14 +2220,7 @@ func testTunnelTrafficMatchDefaultTerm(ctx context.Context, t *testing.T, dut *o
 	verifyTraffic(t, args, []string{"flow3", "flow4"}, !wantLoss)
 
 	// Verify received pkts on DUT port-4 per the route in the DEFAULT VRF.
-	expectedPkts = gnmi.Get(t, args.otg, gnmi.OTG().Flow("flow3").Counters().OutPkts().State()) +
-		gnmi.Get(t, args.otg, gnmi.OTG().Flow("flow4").Counters().OutPkts().State())
-	inPkts = gnmi.Get(t, args.ate.OTG(), gnmi.OTG().Port("port4").State()).GetCounters().GetInFrames()
-	if expectedPkts == 0 {
-		t.Error("No packets were transmitted by the traffic generator")
-	} else if inPkts < expectedPkts*(100-tolerancePct)/100 {
-		t.Errorf("Traffic did not egress through Default VRF on port4: expected at least %d pkts, got %d", expectedPkts*(100-tolerancePct)/100, inPkts)
-	}
+	verifyPortEgressTraffic(t, args, "port4", []string{"flow3", "flow4"})
 
 	// Remove the matching route (e.g. stop the BGP routes) in
 	// the DEFAULT VRF and verify that the traffic are dropped.

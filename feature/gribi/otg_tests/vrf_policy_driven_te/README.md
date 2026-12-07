@@ -801,6 +801,13 @@ Tests support for TE disabled IPinIP IPv4 (IP protocol 4) cluster traffic arrivi
     *   egress on DUT port-2 and port-3 per the hierarchical weight.
 
 
+### Cleanup
+
+*   Stop all OTG traffic streams and packet captures.
+*   Flush all programmed gRIBI entries (`gRIBI.Flush`) and restore any temporarily withdrawn BGP routes.
+*   Revert all DUT configurations modified during the test (VRFs, interfaces, policy-forwarding VRF selection policies, IS-IS, BGP, and static ARP/routes) so the DUT is restored to its baseline operational state upon test completion.
+
+
 ## Config Parameter Coverage
 
 *   network-instances/network-instance/name
