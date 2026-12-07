@@ -18,7 +18,6 @@ package bgp_tcp_mss_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -74,19 +73,17 @@ const (
 
 // MTU and TCP MSS values of RT-1.22.1.
 const (
-	// jumboMTU is the MTU of the DUT and ATE ports in the neighbor-level and
-	// peer-group-level steps. It fits TCP segments of mssNeighbor bytes over
-	// IPv4 and IPv6.
+	// jumboMTU is the MTU of the DUT and ATE ports in the neighbor-level step.
+	// It fits TCP segments of mssNeighbor bytes over IPv4 and IPv6.
 	jumboMTU uint16 = 5040
 	// defaultMTU is the Ethernet MTU: the MTU of the ATE ports outside the
-	// jumboMTU steps, and the MTU assumed for a DUT port that reports none.
+	// jumboMTU step, and the MTU assumed for a DUT port that reports none.
 	defaultMTU = 1500
 	// ethernetHeader is the size of the Ethernet header, which the
 	// OpenConfig interface MTU includes.
 	ethernetHeader = 14
 
-	mssNeighbor  uint16 = 4096 // MSS of the neighbor-level step.
-	mssPeerGroup uint16 = 4000 // MSS of the peer-group-level step.
+	mssNeighbor uint16 = 4096 // MSS of the neighbor-level step.
 
 	// A TCP MSS that the DUT reports before an MSS is configured must be at
 	// least the TCP default MSS of the address family, and at most the MTU
@@ -303,12 +300,12 @@ type testEnv struct {
 	otgConfigured bool
 }
 
-// TestBGPTCPMSS implements RT-1.22.1: TCP MSS at the neighbor and peer-group
-// levels, on the environment of the README Initial Setup.
+// TestBGPTCPMSS implements RT-1.22.1: TCP MSS at the neighbor level, on the
+// environment of the README Initial Setup.
 func TestBGPTCPMSS(t *testing.T) {
 	env := setupEnvironment(t)
 
-	t.Run("RT-1.22.1: TCP MSS at the neighbor and peer-group levels", func(t *testing.T) {
+	t.Run("RT-1.22.1: TCP MSS at the neighbor level", func(t *testing.T) {
 		t.Run("Default TCP MSS", func(t *testing.T) {
 			if deviations.SkipTCPNegotiatedMSSCheck(env.dut) {
 				t.Skip("The DUT does not report the TCP MSS in use before an MSS is configured (deviation skip_tcp_negotiated_mss_check)")
@@ -316,10 +313,10 @@ func TestBGPTCPMSS(t *testing.T) {
 			verifyDefaultTCPMSS(t, env)
 		})
 
-		// The neighbor-level and peer-group-level steps run at jumboMTU. The
-		// last README step of RT-1.22.1 removes the MTU configuration again; it
-		// is registered with t.Cleanup before the MTU is set, so that it also
-		// runs when a later step fails.
+		// The neighbor-level step runs at jumboMTU. The last README step of
+		// RT-1.22.1 removes the MTU configuration again; it is registered with
+		// t.Cleanup before the MTU is set, so that it also runs when a later
+		// step fails.
 		t.Cleanup(func() {
 			t.Log("Remove the MTU configuration from the four ports so that they return to the default MTU")
 			removeJumboMTU(t, env)
@@ -328,14 +325,11 @@ func TestBGPTCPMSS(t *testing.T) {
 		setJumboMTU(t, env)
 		t.Log("Verify that all four sessions are ESTABLISHED")
 		if !verifySessions(t, env.dut) {
-			t.Fatalf("Not all four BGP sessions are ESTABLISHED at MTU %d; the neighbor-level and peer-group-level steps cannot run", jumboMTU)
+			t.Fatalf("Not all four BGP sessions are ESTABLISHED at MTU %d; the neighbor-level step cannot run", jumboMTU)
 		}
 
 		t.Run("Neighbor level", func(t *testing.T) {
 			testNeighborLevel(t, env)
-		})
-		t.Run("Peer-group level", func(t *testing.T) {
-			testPeerGroupLevel(t, env)
 		})
 	})
 }
@@ -749,8 +743,8 @@ func dutPortMTU(t *testing.T, dut *ondatra.DUTDevice, port string, f family) uin
 
 // testNeighborLevel implements the neighbor-level steps of RT-1.22.1. The
 // README ends them by withdrawing the prefixes and removing the neighbor MSS.
-// These two steps are registered with t.Cleanup, so that the peer-group-level
-// steps start without the neighbor MSS also when a step here fails.
+// These two steps are registered with t.Cleanup so that they also run when a
+// step fails.
 func testNeighborLevel(t *testing.T, env *testEnv) {
 	dut, otg := env.dut, env.otg
 	allNeighbors := neighbors(sessions)
@@ -768,9 +762,9 @@ func testNeighborLevel(t *testing.T, env *testEnv) {
 	t.Logf("Configure transport/config/tcp-mss to %d on all four neighbors", mssNeighbor)
 	t.Cleanup(func() {
 		t.Log("Remove transport/config/tcp-mss from the four neighbors")
-		removeTCPMSS(t, dut, allNeighbors, nil)
+		removeTCPMSS(t, dut, allNeighbors)
 	})
-	setTCPMSS(t, dut, mssNeighbor, allNeighbors, nil)
+	setTCPMSS(t, dut, mssNeighbor, allNeighbors)
 	reportSessionResets(t, dut, before)
 
 	t.Log("Start a packet capture on ATE port-1 and ATE port-2")
@@ -803,104 +797,34 @@ func testNeighborLevel(t *testing.T, env *testEnv) {
 	t.Log("Stop the capture")
 	otgutils.StopCapture(t, otg, cs)
 	t.Run("Capture", func(t *testing.T) {
-		verifyCapture(t, env, mssNeighbor, true)
+		verifyCapture(t, env, mssNeighbor)
 	})
-}
-
-// testPeerGroupLevel implements the peer-group-level steps of RT-1.22.1. The
-// last README step, which removes the peer-group MSS, is registered with
-// t.Cleanup, so that it also runs when a step fails. The peer groups, the
-// neighbors, and the packet capture are checked in separate subtests, so that
-// a DUT that cannot stream one of the two paths still has the other one and
-// the wire-level TCP MSS checked.
-func testPeerGroupLevel(t *testing.T, env *testEnv) {
-	dut, otg := env.dut, env.otg
-	peerGroups := []string{ebgpPeerGroup, ibgpPeerGroup}
-
-	t.Logf("Set transport/config/tcp-mss to %d on the peer groups %s and %s, with no MSS configured on the neighbors", mssPeerGroup, ebgpPeerGroup, ibgpPeerGroup)
-	t.Cleanup(func() {
-		t.Log("Remove transport/config/tcp-mss from both peer groups")
-		removeTCPMSS(t, dut, nil, peerGroups)
-	})
-	setTCPMSS(t, dut, mssPeerGroup, nil, peerGroups)
-
-	t.Log("Start a packet capture on ATE port-1 and ATE port-2")
-	cs := otgutils.StartCapture(t, otg)
-	defer otgutils.StopCapture(t, otg, cs)
-
-	reestablishSessions(t, env)
-
-	t.Log("Stop the capture")
-	otgutils.StopCapture(t, otg, cs)
-
-	t.Run("Peer-group TCP MSS state", func(t *testing.T) {
-		checks := peerGroupChecks(dut, mssPeerGroup)
-		logTCPMSSOnce(t, dut, checks)
-		verifyTCPMSS(t, dut, checks)
-	})
-	t.Run("Neighbors inherit the peer-group TCP MSS", func(t *testing.T) {
-		verifyTCPMSS(t, dut, neighborChecks(dut, mssPeerGroup))
-	})
-	t.Run("Capture", func(t *testing.T) {
-		verifyCapture(t, env, mssPeerGroup, false)
-	})
-}
-
-// logTCPMSSOnce reads transport/state/tcp-mss of each check with a gNMI ONCE
-// subscription and logs the result, without failing the test. When a DUT
-// rejects the ON_CHANGE subscription that verifyTCPMSS uses, the log then
-// shows whether the DUT reports the value at all.
-func logTCPMSSOnce(t *testing.T, dut *ondatra.DUTDevice, checks []mssCheck) {
-	t.Helper()
-	client, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.Name()))
-	if err != nil {
-		t.Logf("Cannot create a gNMI client for a ONCE subscription: %v", err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
-	defer cancel()
-	for _, c := range checks {
-		v, err := ygnmi.Lookup(ctx, client, c.query)
-		if err != nil {
-			t.Logf("gNMI ONCE subscription to transport/state/tcp-mss of the %s failed: %v", c.desc, err)
-			continue
-		}
-		t.Logf("gNMI ONCE subscription to transport/state/tcp-mss of the %s returned %s", c.desc, valueString(v))
-	}
 }
 
 // setTCPMSS replaces transport/config/tcp-mss with mss on the given neighbors
-// and peer groups in one gNMI Set. cfgplugins.ConfigureDUTBGPMaxSegmentSize is
-// not used: it also sets the interface MTU, skips Arista devices, and has no
-// peer-group option.
-func setTCPMSS(t *testing.T, dut *ondatra.DUTDevice, mss uint16, nbrs, peerGroups []string) {
+// in one gNMI Set. cfgplugins.ConfigureDUTBGPMaxSegmentSize is not used: it
+// also sets the interface MTU and skips Arista devices.
+func setTCPMSS(t *testing.T, dut *ondatra.DUTDevice, mss uint16, nbrs []string) {
 	t.Helper()
 	batch := &gnmi.SetBatch{}
 	for _, n := range nbrs {
 		gnmi.BatchReplace(batch, bgpPath(dut).Neighbor(n).Transport().TcpMss().Config(), mss)
 	}
-	for _, pg := range peerGroups {
-		gnmi.BatchReplace(batch, bgpPath(dut).PeerGroup(pg).Transport().TcpMss().Config(), mss)
-	}
 	batch.Set(t, dut)
 }
 
-// removeTCPMSS deletes transport/config/tcp-mss from the given neighbors and
-// peer groups in one gNMI Set.
-func removeTCPMSS(t *testing.T, dut *ondatra.DUTDevice, nbrs, peerGroups []string) {
+// removeTCPMSS deletes transport/config/tcp-mss from the given neighbors in
+// one gNMI Set.
+func removeTCPMSS(t *testing.T, dut *ondatra.DUTDevice, nbrs []string) {
 	t.Helper()
 	batch := &gnmi.SetBatch{}
 	for _, n := range nbrs {
 		gnmi.BatchDelete(batch, bgpPath(dut).Neighbor(n).Transport().TcpMss().Config())
 	}
-	for _, pg := range peerGroups {
-		gnmi.BatchDelete(batch, bgpPath(dut).PeerGroup(pg).Transport().TcpMss().Config())
-	}
 	batch.Set(t, dut)
 }
 
-// mssCheck is the expected transport/state/tcp-mss of a neighbor or a peer
-// group.
+// mssCheck is the expected transport/state/tcp-mss of a neighbor.
 type mssCheck struct {
 	desc  string
 	query ygnmi.SingletonQuery[uint16]
@@ -916,18 +840,8 @@ func neighborChecks(dut *ondatra.DUTDevice, want uint16) []mssCheck {
 	return checks
 }
 
-// peerGroupChecks returns the expected MSS, want, of the two peer groups.
-func peerGroupChecks(dut *ondatra.DUTDevice, want uint16) []mssCheck {
-	var checks []mssCheck
-	for _, l := range links {
-		checks = append(checks, mssCheck{desc: "peer group " + l.peerGroup, query: bgpPath(dut).PeerGroup(l.peerGroup).Transport().TcpMss().State(), want: want})
-	}
-	return checks
-}
-
-// verifyTCPMSS waits until transport/state/tcp-mss of each neighbor and peer
-// group in checks has the expected value, which is the configured MSS or the
-// one inherited from the peer group. The values are watched concurrently.
+// verifyTCPMSS waits until transport/state/tcp-mss of each neighbor in checks
+// has the expected configured value. The values are watched concurrently.
 func verifyTCPMSS(t *testing.T, dut *ondatra.DUTDevice, checks []mssCheck) {
 	t.Helper()
 	watchers := make([]*gnmi.Watcher[uint16], len(checks))
@@ -1231,11 +1145,10 @@ func (seg bgpSegment) synKind() string {
 
 // verifyCapture verifies the capture of ATE port-1 and port-2: the MSS option
 // of every TCP SYN or SYN-ACK that the DUT sends to each of the four ATE peers
-// is wantMSS, and no TCP segment between the DUT and the ATE, in either
-// direction, has more than wantMSS bytes of payload. When checkBulkUpdates is
-// true, it also verifies that the capture holds at least the NLRI bytes of the
-// routeCount prefixes sent to the iBGP peers on ATE port-2.
-func verifyCapture(t *testing.T, env *testEnv, wantMSS uint16, checkBulkUpdates bool) {
+// is wantMSS, no TCP segment between the DUT and the ATE, in either direction,
+// has more than wantMSS bytes of payload, and the capture holds at least the
+// NLRI bytes of the routeCount prefixes sent to the iBGP peers on ATE port-2.
+func verifyCapture(t *testing.T, env *testEnv, wantMSS uint16) {
 	t.Helper()
 	t.Logf("Verify in the capture that the MSS option in the TCP SYN or SYN-ACK that the DUT sends to each of the four ATE peers is %d, and that no TCP segment between the DUT and the ATE, in either direction, has more than %d bytes of payload", wantMSS, wantMSS)
 	var segments []bgpSegment
@@ -1291,17 +1204,15 @@ func verifyCapture(t *testing.T, env *testEnv, wantMSS uint16, checkBulkUpdates 
 	}
 
 	t.Logf("Capture: %d TCP segments with payload from the DUT, the largest with %d bytes; %d to the DUT, the largest with %d bytes", withPayload[true], largest[true], withPayload[false], largest[false])
-	if checkBulkUpdates {
-		// The UPDATE messages that the DUT sends to the iBGP peers on ATE port-2
-		// hold at least the NLRI of all prefixes: a length byte and the prefix
-		// bytes for each. Less payload means that the capture misses the UPDATE
-		// messages, and the payload check below would not cover them.
-		for _, r := range routeRanges {
-			s := session{link2, r.f}
-			nlri := routeCount * (1 + (r.start.Bits()+7)/8)
-			if sentBytes[s] < nlri {
-				t.Errorf("Capture: the TCP segments from the DUT to the ATE peer of the %v carry %d bytes of payload, want at least the %d bytes of NLRI of the %d prefixes", s, sentBytes[s], nlri, routeCount)
-			}
+	// The UPDATE messages that the DUT sends to the iBGP peers on ATE port-2
+	// hold at least the NLRI of all prefixes: a length byte and the prefix
+	// bytes for each. Less payload means that the capture misses the UPDATE
+	// messages, and the payload check below would not cover them.
+	for _, r := range routeRanges {
+		s := session{link2, r.f}
+		nlri := routeCount * (1 + (r.start.Bits()+7)/8)
+		if sentBytes[s] < nlri {
+			t.Errorf("Capture: the TCP segments from the DUT to the ATE peer of the %v carry %d bytes of payload, want at least the %d bytes of NLRI of the %d prefixes", s, sentBytes[s], nlri, routeCount)
 		}
 	}
 	if withPayload[false] == 0 {

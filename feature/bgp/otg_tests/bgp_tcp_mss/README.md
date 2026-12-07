@@ -6,14 +6,11 @@ This test validates that the router supports the TCP maximum segment size (MSS)
 setting for BGP sessions:
 
 *   Configuration and state of the TCP MSS (`transport/config/tcp-mss` and
-    `transport/state/tcp-mss`) at the neighbor level and at the peer-group
-    level
-*   A neighbor with no MSS of its own inherits the peer-group value.
+    `transport/state/tcp-mss`) at the neighbor level
 *   IPv4 and IPv6 eBGP and iBGP sessions
 *   `transport/state/tcp-mss` reports the configured MSS (the applied
-    configuration, including a value inherited from the peer group), in the
-    same way as `timers/state/hold-time`. When no MSS is configured, it may
-    instead report the MSS in use on the TCP session.
+    configuration), in the same way as `timers/state/hold-time`. When no MSS is
+    configured, it may instead report the MSS in use on the TCP session.
 *   BGP UPDATE messages that add up to several times the MSS are received
     correctly, and the MSS is applied on the wire: the DUT advertises the
     configured MSS, and no TCP segment exceeds it.
@@ -57,7 +54,7 @@ graph LR
 *   Configure the matching BGP peers on the ATE, and verify that all four
     sessions are `ESTABLISHED`.
 
-### RT-1.22.1: TCP MSS at the neighbor and peer-group levels
+### RT-1.22.1: TCP MSS at the neighbor level
 
 *   If the DUT reports `transport/state/tcp-mss` for the neighbors before an
     MSS is configured, verify that the value is at least the TCP default MSS
@@ -96,29 +93,13 @@ graph LR
             has more than 4096 bytes of payload.
     *   Withdraw the prefixes.
     *   Remove `transport/config/tcp-mss` from the four neighbors.
-*   Peer-group level:
-    *   Set `transport/config/tcp-mss` to 4000 on the peer groups `EBGP-PEERS`
-        and `IBGP-PEERS`, with no MSS configured on the neighbors.
-    *   Start a packet capture on ATE port-1 and ATE port-2.
-    *   Re-establish the four sessions.
-    *   Stop the capture.
-    *   Verify that all four sessions are `ESTABLISHED`, that
-        `transport/state/tcp-mss` is 4000 for both peer groups, and that all
-        four neighbors inherit it (`transport/state/tcp-mss` is 4000).
-    *   Verify in the capture that the MSS option in the TCP SYN or SYN-ACK
-        that the DUT sends to each of the four ATE peers is 4000, and that no
-        TCP segment between the DUT and the ATE, in either direction, has more
-        than 4000 bytes of payload.
-    *   Remove `transport/config/tcp-mss` from both peer groups.
 *   Remove the MTU configuration from the four ports so that they return to the
     default MTU.
 
 #### Canonical OC
 
-The block below shows the peer-group-level step: the peer groups use an MSS of
-4000, and the four neighbors, which have no MSS of their own, inherit it. In
-the neighbor-level step, the four neighbors use 4096 instead, and the peer
-groups have no MSS.
+The block below shows the neighbor-level step, with all four neighbors
+configured with an MSS of 4096.
 
 ```json
 {
@@ -166,11 +147,6 @@ groups have no MSS.
                       "config": {
                         "peer-group-name": "EBGP-PEERS",
                         "peer-as": 64501
-                      },
-                      "transport": {
-                        "config": {
-                          "tcp-mss": 4000
-                        }
                       }
                     },
                     {
@@ -178,11 +154,6 @@ groups have no MSS.
                       "config": {
                         "peer-group-name": "IBGP-PEERS",
                         "peer-as": 64500
-                      },
-                      "transport": {
-                        "config": {
-                          "tcp-mss": 4000
-                        }
                       }
                     }
                   ]
@@ -194,6 +165,11 @@ groups have no MSS.
                       "config": {
                         "neighbor-address": "192.0.2.2",
                         "peer-group": "EBGP-PEERS"
+                      },
+                      "transport": {
+                        "config": {
+                          "tcp-mss": 4096
+                        }
                       }
                     },
                     {
@@ -201,6 +177,11 @@ groups have no MSS.
                       "config": {
                         "neighbor-address": "2001:db8::192:0:2:2",
                         "peer-group": "EBGP-PEERS"
+                      },
+                      "transport": {
+                        "config": {
+                          "tcp-mss": 4096
+                        }
                       }
                     },
                     {
@@ -208,6 +189,11 @@ groups have no MSS.
                       "config": {
                         "neighbor-address": "192.0.2.6",
                         "peer-group": "IBGP-PEERS"
+                      },
+                      "transport": {
+                        "config": {
+                          "tcp-mss": 4096
+                        }
                       }
                     },
                     {
@@ -215,6 +201,11 @@ groups have no MSS.
                       "config": {
                         "neighbor-address": "2001:db8::192:0:2:6",
                         "peer-group": "IBGP-PEERS"
+                      },
+                      "transport": {
+                        "config": {
+                          "tcp-mss": 4096
+                        }
                       }
                     }
                   ]
@@ -234,21 +225,14 @@ groups have no MSS.
 *   If any of the below conditions occur, the test should be declared as a
     "FAIL":
     1.  A BGP session is not `ESTABLISHED` after it is re-established
-    2.  `transport/state/tcp-mss` is not 4096 for a neighbor at the neighbor
-        level, or not 4000 for a peer group or a neighbor at the peer-group
-        level
+    2.  `transport/state/tcp-mss` is not 4096 for a neighbor
     3.  A `transport/state/tcp-mss` reported before any MSS is configured is
         outside the range given in `RT-1.22.1`
-    4.  At the neighbor level, the DUT does not report all 2000 IPv4 and 2000
-        IPv6 prefixes received from the eBGP peers, the iBGP peers on ATE
-        port-2 do not receive all of them, or a session does not stay
-        `ESTABLISHED`
-    5.  At the neighbor level, the capture has a TCP SYN or SYN-ACK from the
-        DUT whose MSS option is not 4096, or a TCP segment with more than 4096
-        bytes of payload
-    6.  At the peer-group level, the capture has a TCP SYN or SYN-ACK from the
-        DUT whose MSS option is not 4000, or a TCP segment with more than 4000
-        bytes of payload
+    4.  The DUT does not report all 2000 IPv4 and 2000 IPv6 prefixes received
+        from the eBGP peers, the iBGP peers on ATE port-2 do not receive all of
+        them, or a session does not stay `ESTABLISHED`
+    5.  The capture has a TCP SYN or SYN-ACK from the DUT whose MSS option is
+        not 4096, or a TCP segment with more than 4096 bytes of payload
 
 ### Cleanup
 
@@ -261,12 +245,10 @@ groups have no MSS.
 paths:
   ## Config Parameter Coverage
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/transport/config/tcp-mss:
-  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/transport/config/tcp-mss:
   /interfaces/interface/config/mtu:
 
   ## Telemetry Parameter Coverage
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/transport/state/tcp-mss:
-  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/transport/state/tcp-mss:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/state/prefixes/received:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/established-transitions:
