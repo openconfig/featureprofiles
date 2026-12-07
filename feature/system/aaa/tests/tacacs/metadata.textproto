@@ -5,3 +5,21 @@ uuid:  "2e1c4f53-5d19-4fd0-a76e-987f0a2b97ed"
 plan_id:  "SYS-3.1"
 description:  "AAA and TACACS+ Configuration Verification Test Suite"
 testbed:  TESTBED_DUT
+
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    ssh_server_counters_unsupported: true
+  }
+}
+
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    ssh_server_counters_unsupported: true
+  }
+}

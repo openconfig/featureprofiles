@@ -1,0 +1,1064 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package tacacs_test implements SYS-3.1: AAA and TACACS+ Configuration
+// Verification Test Suite, as specified in
+// feature/system/aaa/tests/tacacs/README.md.
+//
+// File layout (in README order):
+//
+//  1. Flags and constants
+//  2. TestMain / TestTacacs (subtest table)
+//  3. Test environment setup
+//  4. SYS-3.1.1 .. SYS-3.1.5 configuration subtests
+//  5. SYS-3.1.6 TACACS+ EOF local fallback (setup, Steps 1-4, cleanup)
+//  6. AAA configuration helpers
+//  7. Verification helpers
+//  8. Core file helpers (gnoi.file.File.Stat)
+//  9. Process snapshot helpers
+//  10. EOF server and SSH helpers
+package tacacs_test
+
+import (
+	"context"
+	"crypto/rand"
+	"flag"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/netip"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/openconfig/featureprofiles/internal/deviations"
+	"github.com/openconfig/featureprofiles/internal/fptest"
+	"github.com/openconfig/featureprofiles/internal/helpers"
+	"github.com/openconfig/featureprofiles/internal/security/credz"
+	fpb "github.com/openconfig/gnoi/file"
+	"github.com/openconfig/ondatra"
+	"github.com/openconfig/ondatra/binding"
+	"github.com/openconfig/ondatra/gnmi"
+	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/ondatra/netutil"
+	"github.com/openconfig/ygnmi/ygnmi"
+	"github.com/openconfig/ygot/ygot"
+)
+
+// =============================================================================
+// 1. Flags and constants
+// =============================================================================
+
+// Flags describing the testbed-provided TACACS+ "EOF server" used by
+// SYS-3.1.6. The EOF server accepts a TACACS+ connection, reads the
+// authentication START packet and closes the socket without sending a REPLY.
+// It is provided by the testbed (container/VM on the management network, KNE
+// pod, or lab server) rather than bound by the test runner, because
+// unprivileged runners cannot bind privileged ports and proxied labs often do
+// not allow the DUT to reach back into the runner.
+var (
+	eofServerIPv4 = flag.String("tacacs_eof_server_ipv4", "",
+		"IPv4 address of the testbed-provided TACACS+ EOF server, reachable from the DUT. SYS-3.1.6 is skipped if empty.")
+	eofServerIPv6 = flag.String("tacacs_eof_server_ipv6", "",
+		"IPv6 address of the testbed-provided TACACS+ EOF server, reachable from the DUT. The SYS-3.1.6 IPv6 case is skipped if empty.")
+	eofServerPort = flag.Uint("tacacs_eof_server_port", 4949,
+		"TCP port of the TACACS+ EOF server. Defaults to an unprivileged port; 49 may be used where the deployment allows it.")
+	eofServerStatusURL = flag.String("tacacs_eof_server_status_url", "",
+		"HTTP URL returning the EOF server's cumulative accepted TCP connection count as a plain-text integer. SYS-3.1.6 is skipped if empty.")
+)
+
+// Test environment setup: loopback addressing (RFC 5737 / RFC 3849).
+const (
+	loopbackIPv4    = "198.51.100.31"
+	loopbackIPv4Len = 32
+	loopbackIPv6    = "2001:db8:31::1"
+	loopbackIPv6Len = 64
+)
+
+// SYS-3.1.1 local user.
+const (
+	testUser       = "testuser"
+	nativeUserRole = "network-admin" // Used only with the set_native_user deviation.
+)
+
+// SYS-3.1.2 TACACS+ server. The README example address 192.168.1.1 is
+// replaced with an RFC 5737 documentation address as required by the
+// featureprofiles style guide (192.168.0.0/16 must not be used).
+const (
+	serverGroupName = "my_server_group"
+	tacacsServer1   = "tacacs_server_1"
+	tacacsServerIP  = "192.0.2.1"
+	tacacsPort      = 49
+	tacacsKey       = "tacacs_password"
+	tacacsTimeout   = 4
+)
+
+// SYS-3.1.6 TACACS+ EOF test parameters.
+const (
+	eofGroupName  = "tacacs_eof_group"
+	eofServerName = "tacacs_eof_server"
+	eofTimeout    = 5
+
+	sshSessions   = 5
+	sshLoginLimit = 30 * time.Second
+	// sshSessionCommand is a benign, vendor-neutral command used to open and
+	// complete an SSH session channel.
+	sshSessionCommand = "show version"
+	sshProcessName    = "ssh"
+
+	// Core dump settle window (Step 4).
+	coreInitialWait  = 15 * time.Second
+	corePollInterval = 5 * time.Second
+	coreMaxWait      = 60 * time.Second
+	maxCoreDirDepth  = 4
+
+	// Processes started at least this long before the Step 2 baseline are
+	// treated as long-running daemons.
+	longRunningMinAge = 5 * time.Minute
+
+	// Bound for the EOF server to count the listening probe connection.
+	eofProbeCountTimeout = 10 * time.Second
+)
+
+const stateTimeout = 2 * time.Minute
+
+// Platform-specific core dump directories and file name patterns, matching
+// the featureprofiles core file validator (internal/core).
+var (
+	coreDirByVendor = map[ondatra.Vendor]string{
+		ondatra.JUNIPER: "/var/core/",
+		ondatra.CISCO:   "/misc/disk1/",
+		ondatra.NOKIA:   "/var/core/",
+		ondatra.ARISTA:  "/var/core/",
+	}
+	coreFileByVendor = map[ondatra.Vendor]*regexp.Regexp{
+		ondatra.JUNIPER: regexp.MustCompile(`.*\.tar\.gz`),
+		ondatra.CISCO:   regexp.MustCompile(`/misc/disk1(/coredumps)?/.*\bcore\b.*\.(?:gz|lz4|txt)$`),
+		ondatra.NOKIA:   regexp.MustCompile(`/var/core/coredump-.*`),
+		ondatra.ARISTA:  regexp.MustCompile(`/var/core/core.*`),
+	}
+)
+
+// =============================================================================
+// 2. TestMain / TestTacacs
+// =============================================================================
+
+func TestMain(m *testing.M) {
+	fptest.RunTests(m)
+}
+
+// TestTacacs runs every SYS-3.1 subtest in README order. Each subtest
+// registers its own cleanup so that the DUT is restored to its baseline AAA
+// configuration regardless of pass or fail.
+func TestTacacs(t *testing.T) {
+	dut := ondatra.DUT(t, "dut")
+
+	// Test environment setup.
+	setupEnvironment(t, dut)
+
+	// The local user password is generated so that it satisfies password
+	// complexity rules on every vendor and is safe to embed in a native CLI
+	// command; the README value "password" is a placeholder.
+	password := cliSafePassword(t)
+
+	subtests := []struct {
+		name string
+		fn   func(t *testing.T, dut *ondatra.DUTDevice, password string)
+	}{
+		{"SYS-3.1.1 User Configuration Test", testUserConfiguration},
+		{"SYS-3.1.2 TACACS+ Server Configuration Test", testTacacsServerConfiguration},
+		{"SYS-3.1.3 AAA Authentication Configuration Test", testAuthenticationConfiguration},
+		{"SYS-3.1.4 AAA Authorization Configuration Test", testAuthorizationConfiguration},
+		{"SYS-3.1.5 AAA Accounting Configuration Test", testAccountingConfiguration},
+		{"SYS-3.1.6 Local Fallback Authentication on Unexpected TACACS+ Server EOF", testLocalFallbackOnTacacsEOF},
+	}
+	for _, st := range subtests {
+		t.Run(st.name, func(t *testing.T) { st.fn(t, dut, password) })
+	}
+}
+
+// =============================================================================
+// 3. Test environment setup
+// =============================================================================
+
+// setupEnvironment configures the loopback interface with IPv4 /32 and IPv6
+// /64 addresses. The loopback IPv4 address is used as the TACACS+ source
+// address in SYS-3.1.2. Only what this test adds is removed on cleanup, so a
+// pre-existing loopback interface is left intact.
+func setupEnvironment(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	lbName := netutil.LoopbackInterface(t, dut, 0)
+	lbPath := gnmi.OC().Interface(lbName)
+	_, lbExisted := gnmi.LookupConfig(t, dut, lbPath.Config()).Val()
+
+	lb := &oc.Interface{
+		Name:        ygot.String(lbName),
+		Description: ygot.String("SYS-3.1 loopback"),
+		Type:        oc.IETFInterfaces_InterfaceType_softwareLoopback,
+	}
+	if deviations.InterfaceEnabled(dut) {
+		lb.Enabled = ygot.Bool(true)
+	}
+	si := lb.GetOrCreateSubinterface(0)
+	v4 := si.GetOrCreateIpv4()
+	if deviations.InterfaceEnabled(dut) && !deviations.IPv4MissingEnabled(dut) {
+		v4.Enabled = ygot.Bool(true)
+	}
+	v4.GetOrCreateAddress(loopbackIPv4).PrefixLength = ygot.Uint8(loopbackIPv4Len)
+	v6 := si.GetOrCreateIpv6()
+	if deviations.InterfaceEnabled(dut) {
+		v6.Enabled = ygot.Bool(true)
+	}
+	v6.GetOrCreateAddress(loopbackIPv6).PrefixLength = ygot.Uint8(loopbackIPv6Len)
+
+	t.Cleanup(func() {
+		if !lbExisted {
+			gnmi.Delete(t, dut, lbPath.Config())
+			return
+		}
+		gnmi.Delete(t, dut, lbPath.Subinterface(0).Ipv4().Address(loopbackIPv4).Config())
+		gnmi.Delete(t, dut, lbPath.Subinterface(0).Ipv6().Address(loopbackIPv6).Config())
+	})
+	gnmi.Update(t, dut, lbPath.Config(), lb)
+
+	// Wait for the addresses to be reported in state before use.
+	gnmi.Await(t, dut, lbPath.Subinterface(0).Ipv4().Address(loopbackIPv4).Ip().State(), stateTimeout, loopbackIPv4)
+	gnmi.Await(t, dut, lbPath.Subinterface(0).Ipv6().Address(loopbackIPv6).Ip().State(), stateTimeout, loopbackIPv6)
+}
+
+// =============================================================================
+// 4. SYS-3.1.1 .. SYS-3.1.5 configuration subtests
+// =============================================================================
+
+// testUserConfiguration implements SYS-3.1.1 User Configuration Test.
+func testUserConfiguration(t *testing.T, dut *ondatra.DUTDevice, password string) {
+	// SYS-3.1.1: create "testuser" with role SYSTEM_ROLE_ADMIN.
+	configureLocalUser(t, dut, password)
+
+	// SYS-3.1.1 verification: the user exists with the expected role.
+	userPath := gnmi.OC().System().Aaa().Authentication().User(testUser)
+	gnmi.Await(t, dut, userPath.Username().State(), stateTimeout, testUser)
+	if _, ok := gnmi.Watch(t, dut, userPath.Role().State(), stateTimeout, func(v *ygnmi.Value[oc.System_Aaa_Authentication_User_Role_Union]) bool {
+		role, ok := v.Val()
+		return ok && role == oc.AaaTypes_SYSTEM_DEFINED_ROLES_SYSTEM_ROLE_ADMIN
+	}).Await(t); !ok {
+		t.Errorf("SYS-3.1.1: %s state/role is not SYSTEM_ROLE_ADMIN", testUser)
+	}
+
+	// SYS-3.1.1 verification: a hashed password is reported in state. Only
+	// checked when OC password leaves are valid (no set_native_user).
+	if !deviations.SetNativeUser(dut) {
+		if h, ok := gnmi.Lookup(t, dut, userPath.PasswordHashed().State()).Val(); !ok || h == "" {
+			t.Errorf("SYS-3.1.1: %s state/password-hashed is not populated", testUser)
+		}
+	}
+}
+
+// testTacacsServerConfiguration implements SYS-3.1.2 TACACS+ Server
+// Configuration Test.
+func testTacacsServerConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
+	sgPath := gnmi.OC().System().Aaa().ServerGroup(serverGroupName)
+	t.Cleanup(func() { gnmi.Delete(t, dut, sgPath.Config()) })
+
+	// SYS-3.1.2: TACACS+ server (address, port 49, key, timeout 4) with the
+	// loopback IPv4 address as the source address of outgoing TACACS+ packets.
+	gnmi.Update(t, dut, sgPath.Config(), tacacsServerGroup(serverGroupName, tacacsServer{
+		name:          tacacsServer1,
+		address:       tacacsServerIP,
+		port:          tacacsPort,
+		secretKey:     tacacsKey,
+		timeout:       tacacsTimeout,
+		sourceAddress: loopbackIPv4,
+	}))
+
+	// SYS-3.1.2 verification.
+	srv := sgPath.Server(tacacsServerIP)
+	gnmi.Await(t, dut, sgPath.Type().State(), stateTimeout, oc.AaaTypes_AAA_SERVER_TYPE_TACACS)
+	gnmi.Await(t, dut, srv.Name().State(), stateTimeout, tacacsServer1)
+	gnmi.Await(t, dut, srv.Address().State(), stateTimeout, tacacsServerIP)
+	gnmi.Await(t, dut, srv.Timeout().State(), stateTimeout, uint16(tacacsTimeout))
+	gnmi.Await(t, dut, srv.Tacacs().Port().State(), stateTimeout, uint16(tacacsPort))
+	gnmi.Await(t, dut, srv.Tacacs().SourceAddress().State(), stateTimeout, loopbackIPv4)
+}
+
+// testAuthenticationConfiguration implements SYS-3.1.3 AAA Authentication
+// Configuration Test.
+func testAuthenticationConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
+	restoreAuthenticationMethodOnCleanup(t, dut)
+
+	// SYS-3.1.3: TACACS+ primary, local fallback.
+	want := []oc.System_Aaa_Authentication_AuthenticationMethod_Union{
+		oc.AaaTypes_AAA_METHOD_TYPE_TACACS_ALL,
+		oc.AaaTypes_AAA_METHOD_TYPE_LOCAL,
+	}
+	setAuthenticationMethod(t, dut, want)
+
+	// SYS-3.1.3 verification.
+	awaitAuthenticationMethod(t, dut, want)
+}
+
+// testAuthorizationConfiguration implements SYS-3.1.4 AAA Authorization
+// Configuration Test.
+func testAuthorizationConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
+	authzPath := gnmi.OC().System().Aaa().Authorization()
+	orig, existed := gnmi.LookupConfig(t, dut, authzPath.Config()).Val()
+	t.Cleanup(func() {
+		if existed {
+			gnmi.Replace(t, dut, authzPath.Config(), orig)
+			return
+		}
+		gnmi.Delete(t, dut, authzPath.Config())
+	})
+
+	// SYS-3.1.4: TACACS+ first, local fallback, for command and
+	// configuration-mode events.
+	events := []oc.E_AaaTypes_AAA_AUTHORIZATION_EVENT_TYPE{
+		oc.AaaTypes_AAA_AUTHORIZATION_EVENT_TYPE_AAA_AUTHORIZATION_EVENT_COMMAND,
+		oc.AaaTypes_AAA_AUTHORIZATION_EVENT_TYPE_AAA_AUTHORIZATION_EVENT_CONFIG,
+	}
+	authz := &oc.System_Aaa_Authorization{}
+	authz.SetAuthorizationMethod([]oc.System_Aaa_Authorization_AuthorizationMethod_Union{
+		oc.AaaTypes_AAA_METHOD_TYPE_TACACS_ALL,
+		oc.AaaTypes_AAA_METHOD_TYPE_LOCAL,
+	})
+	for _, ev := range events {
+		authz.GetOrCreateEvent(ev)
+	}
+	gnmi.Update(t, dut, authzPath.Config(), authz)
+
+	// SYS-3.1.4 verification.
+	if _, ok := gnmi.Watch(t, dut, authzPath.AuthorizationMethod().State(), stateTimeout, func(v *ygnmi.Value[[]oc.System_Aaa_Authorization_AuthorizationMethod_Union]) bool {
+		got, ok := v.Val()
+		return ok && len(got) == 2 &&
+			got[0] == oc.AaaTypes_AAA_METHOD_TYPE_TACACS_ALL &&
+			got[1] == oc.AaaTypes_AAA_METHOD_TYPE_LOCAL
+	}).Await(t); !ok {
+		t.Errorf("SYS-3.1.4: authorization-method state is not [TACACS_ALL, LOCAL]")
+	}
+	for _, ev := range events {
+		gnmi.Await(t, dut, authzPath.Event(ev).EventType().State(), stateTimeout, ev)
+	}
+}
+
+// testAccountingConfiguration implements SYS-3.1.5 AAA Accounting
+// Configuration Test.
+func testAccountingConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
+	acctPath := gnmi.OC().System().Aaa().Accounting()
+	orig, existed := gnmi.LookupConfig(t, dut, acctPath.Config()).Val()
+	t.Cleanup(func() {
+		if existed {
+			gnmi.Replace(t, dut, acctPath.Config(), orig)
+			return
+		}
+		gnmi.Delete(t, dut, acctPath.Config())
+	})
+
+	// SYS-3.1.5: TACACS+ accounting, START_STOP records for CLI commands and
+	// login sessions.
+	events := []oc.E_AaaTypes_AAA_ACCOUNTING_EVENT_TYPE{
+		oc.AaaTypes_AAA_ACCOUNTING_EVENT_TYPE_AAA_ACCOUNTING_EVENT_COMMAND,
+		oc.AaaTypes_AAA_ACCOUNTING_EVENT_TYPE_AAA_ACCOUNTING_EVENT_LOGIN,
+	}
+	acct := &oc.System_Aaa_Accounting{}
+	acct.SetAccountingMethod([]oc.System_Aaa_Accounting_AccountingMethod_Union{
+		oc.AaaTypes_AAA_METHOD_TYPE_TACACS_ALL,
+	})
+	for _, ev := range events {
+		acct.GetOrCreateEvent(ev).SetRecord(oc.Event_Record_START_STOP)
+	}
+	gnmi.Update(t, dut, acctPath.Config(), acct)
+
+	// SYS-3.1.5 verification.
+	if _, ok := gnmi.Watch(t, dut, acctPath.AccountingMethod().State(), stateTimeout, func(v *ygnmi.Value[[]oc.System_Aaa_Accounting_AccountingMethod_Union]) bool {
+		got, ok := v.Val()
+		return ok && len(got) == 1 && got[0] == oc.AaaTypes_AAA_METHOD_TYPE_TACACS_ALL
+	}).Await(t); !ok {
+		t.Errorf("SYS-3.1.5: accounting-method state is not [TACACS_ALL]")
+	}
+	for _, ev := range events {
+		gnmi.Await(t, dut, acctPath.Event(ev).EventType().State(), stateTimeout, ev)
+		gnmi.Await(t, dut, acctPath.Event(ev).Record().State(), stateTimeout, oc.Event_Record_START_STOP)
+	}
+}
+
+// =============================================================================
+// 5. SYS-3.1.6 Local Fallback Authentication on Unexpected TACACS+ Server EOF
+// =============================================================================
+
+// eofCase is one address-family case of SYS-3.1.6.
+type eofCase struct {
+	name    string
+	address string
+}
+
+// eofBaseline holds the SYS-3.1.6 Step 2 baseline state.
+type eofBaseline struct {
+	bootTime          uint64
+	processes         processSnapshot
+	sshListener       processInfo
+	sshListenerFound  bool
+	longRunningCutoff uint64 // start-time (ns); older processes are long-running.
+	accessAccepts     uint64
+	accessRejects     uint64
+	tacacsCounters    *oc.System_Aaa_ServerGroup_Server
+	cores             coreSnapshot
+	eofConnections    uint64
+}
+
+// testLocalFallbackOnTacacsEOF implements SYS-3.1.6.
+func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password string) {
+	// SYS-3.1.6 Topology: the EOF server is testbed-provided.
+	if *eofServerIPv4 == "" || *eofServerStatusURL == "" {
+		t.Skip("SYS-3.1.6 skipped: --tacacs_eof_server_ipv4 and --tacacs_eof_server_status_url must be provided for the testbed-provided TACACS+ EOF server")
+	}
+	port := uint16(*eofServerPort)
+	ipv4 := canonicalAddr(t, *eofServerIPv4)
+	ipv6 := ""
+	if *eofServerIPv6 != "" {
+		ipv6 = canonicalAddr(t, *eofServerIPv6)
+	}
+
+	// SYS-3.1.6 Cleanup order (README): restore/delete authentication-method,
+	// then delete tacacs_eof_group, then remove testuser. t.Cleanup is LIFO,
+	// so cleanups are registered in reverse order.
+	configureLocalUser(t, dut, password) // Cleanup 3 (runs last).
+	sgPath := gnmi.OC().System().Aaa().ServerGroup(eofGroupName)
+	t.Cleanup(func() { gnmi.Delete(t, dut, sgPath.Config()) }) // Cleanup 2.
+	restoreAuthenticationMethodOnCleanup(t, dut)               // Cleanup 1 (runs first).
+
+	// SYS-3.1.6 Configuration: server-group pointing to the IPv4 EOF server
+	// (gNMI UPDATE) and authentication-method ["tacacs_eof_group", LOCAL]
+	// (REPLACE scoped only to that leaf-list). /system/aaa is never replaced.
+	gnmi.Update(t, dut, sgPath.Config(), eofServerGroup(ipv4, port))
+	wantMethods := []oc.System_Aaa_Authentication_AuthenticationMethod_Union{
+		oc.UnionString(eofGroupName),
+		oc.AaaTypes_AAA_METHOD_TYPE_LOCAL,
+	}
+	setAuthenticationMethod(t, dut, wantMethods)
+
+	cases := []eofCase{
+		{name: "IPv4 TACACS+ server", address: ipv4},
+		{name: "IPv6 TACACS+ server", address: ipv6},
+	}
+	current := ipv4
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.address == "" {
+				t.Skip("SYS-3.1.6 Procedure (IPv6 TACACS+ server) skipped: --tacacs_eof_server_ipv6 not provided")
+			}
+			if tc.address != current {
+				switchEOFServer(t, dut, current, tc.address, port)
+				current = tc.address
+			}
+			runEOFProcedure(t, dut, password, tc.address, port, wantMethods)
+		})
+	}
+}
+
+// switchEOFServer implements the SYS-3.1.6 IPv6 procedure server swap:
+// servers/server is keyed by address, so delete the previous entry, add the
+// new one, and verify the previous entry is gone.
+func switchEOFServer(t *testing.T, dut *ondatra.DUTDevice, prev, next string, port uint16) {
+	t.Helper()
+	sgPath := gnmi.OC().System().Aaa().ServerGroup(eofGroupName)
+	gnmi.Delete(t, dut, sgPath.Server(prev).Config())
+	gnmi.Update(t, dut, sgPath.Config(), eofServerGroup(next, port))
+	if _, ok := gnmi.Watch(t, dut, sgPath.Server(prev).Address().State(), stateTimeout, func(v *ygnmi.Value[string]) bool {
+		return !v.IsPresent()
+	}).Await(t); !ok {
+		t.Fatalf("SYS-3.1.6 IPv6: server entry %s still present in %s after deletion", prev, eofGroupName)
+	}
+}
+
+// runEOFProcedure implements SYS-3.1.6 Steps 1-4 for one TACACS+ server
+// address.
+func runEOFProcedure(t *testing.T, dut *ondatra.DUTDevice, password, address string, port uint16, wantMethods []oc.System_Aaa_Authentication_AuthenticationMethod_Union) {
+	// Step 1 - Verify configuration, keyed by tacacs_eof_group and address.
+	srv := gnmi.OC().System().Aaa().ServerGroup(eofGroupName).Server(address)
+	gnmi.Await(t, dut, srv.Address().State(), stateTimeout, address)
+	gnmi.Await(t, dut, srv.Timeout().State(), stateTimeout, uint16(eofTimeout))
+	gnmi.Await(t, dut, srv.Tacacs().Port().State(), stateTimeout, port)
+	awaitAuthenticationMethod(t, dut, wantMethods)
+
+	// Step 3 precondition - Confirm the EOF server is listening. Done before
+	// the Step 2 baseline, waiting until the probe is counted, so the probe
+	// can never be credited as a DUT connection in Step 4.
+	preProbe := eofAcceptedConnections(t)
+	confirmEOFServerListening(t, address, port)
+	awaitEOFCountAbove(t, preProbe)
+
+	// Step 2 - Record baseline state.
+	base := recordEOFBaseline(t, dut, address)
+
+	// Step 4 core dump check is deferred so that it always runs, even if an
+	// SSH login or an earlier Step 4 validation fails.
+	defer verifyNoNewCoreFiles(t, dut, base.cores)
+
+	// Step 3 - Trigger the TACACS+ EOF condition.
+	succeeded := triggerEOFLogins(t, dut, password, address, port)
+
+	// Step 4 - Validate behavior.
+	verifyEOFBehavior(t, dut, address, base, succeeded)
+}
+
+// recordEOFBaseline implements SYS-3.1.6 Step 2 - Record baseline state.
+func recordEOFBaseline(t *testing.T, dut *ondatra.DUTDevice, address string) eofBaseline {
+	t.Helper()
+	var b eofBaseline
+	b.bootTime = gnmi.Get(t, dut, gnmi.OC().System().BootTime().State())
+	b.processes = snapshotProcesses(t, dut)
+	b.longRunningCutoff = uint64(time.Now().Add(-longRunningMinAge).UnixNano())
+	b.sshListener, b.sshListenerFound = oldestProcessMatching(b.processes, sshProcessName)
+	if !deviations.SSHServerCountersUnsupported(dut) {
+		c := gnmi.Get(t, dut, gnmi.OC().System().SshServer().Counters().State())
+		b.accessAccepts, b.accessRejects = c.GetAccessAccepts(), c.GetAccessRejects()
+	}
+	srv := gnmi.OC().System().Aaa().ServerGroup(eofGroupName).Server(address)
+	if s, ok := gnmi.Lookup(t, dut, srv.State()).Val(); ok {
+		b.tacacsCounters = s
+	}
+	b.cores = listCoreFiles(t, dut)
+	b.eofConnections = eofAcceptedConnections(t)
+	t.Logf("SYS-3.1.6 Step 2 baseline: boot-time=%d ssh-listener=%+v accepts=%d rejects=%d cores=%d eof-connections=%d",
+		b.bootTime, b.sshListener, b.accessAccepts, b.accessRejects, len(b.cores), b.eofConnections)
+	return b
+}
+
+// triggerEOFLogins implements SYS-3.1.6 Step 3: sequentially open
+// sshSessions SSH sessions as testuser. Each login sends a TACACS+ START to the
+// EOF server, which closes the connection without a REPLY; the DUT is
+// expected to fall back to LOCAL. Returns the number of successful logins.
+func triggerEOFLogins(t *testing.T, dut *ondatra.DUTDevice, password, address string, port uint16) int {
+	t.Helper()
+	t.Logf("SYS-3.1.6 Step 3: opening %d SSH sessions as %q with TACACS+ server %s:%d", sshSessions, testUser, address, port)
+	succeeded := 0
+	for i := 1; i <= sshSessions; i++ {
+		if err := sshLogin(t, dut, password); err != nil {
+			t.Errorf("SYS-3.1.6 Step 4: SSH login %d/%d as %q failed or exceeded %v: %v", i, sshSessions, testUser, sshLoginLimit, err)
+			continue
+		}
+		succeeded++
+	}
+	return succeeded
+}
+
+// verifyEOFBehavior implements SYS-3.1.6 Step 4 (all checks except the core
+// dump check, which is deferred in runEOFProcedure).
+func verifyEOFBehavior(t *testing.T, dut *ondatra.DUTDevice, address string, base eofBaseline, succeeded int) {
+	t.Helper()
+
+	// Each SSH login completed successfully within sshLoginLimit.
+	if succeeded != sshSessions {
+		t.Errorf("SYS-3.1.6 Step 4: %d/%d SSH logins succeeded via LOCAL fallback, want %d", succeeded, sshSessions, sshSessions)
+	}
+
+	// EOF server observed at least sshSessions new connections relative to this
+	// case's baseline.
+	if got := eofAcceptedConnections(t); got < base.eofConnections+sshSessions {
+		t.Errorf("SYS-3.1.6 Step 4: EOF server connection count is %d (baseline %d), want at least %d new connections (TACACS+ path not exercised)", got, base.eofConnections, sshSessions)
+	}
+
+	// SSH server counters, where supported.
+	if !deviations.SSHServerCountersUnsupported(dut) {
+		counters := gnmi.OC().System().SshServer().Counters()
+		want := base.accessAccepts + sshSessions
+		if _, ok := gnmi.Watch(t, dut, counters.AccessAccepts().State(), stateTimeout, func(v *ygnmi.Value[uint64]) bool {
+			got, ok := v.Val()
+			return ok && got >= want
+		}).Await(t); !ok {
+			t.Errorf("SYS-3.1.6 Step 4: ssh-server access-accepts did not reach %d (baseline %d + %d)", want, base.accessAccepts, sshSessions)
+		}
+		if got := gnmi.Get(t, dut, counters.AccessRejects().State()); got != base.accessRejects {
+			t.Errorf("SYS-3.1.6 Step 4: ssh-server access-rejects changed from %d to %d, want unchanged", base.accessRejects, got)
+		}
+	}
+
+	// TACACS+ server counters, where supported.
+	verifyTacacsCounters(t, dut, address, base.tacacsCounters)
+
+	// DUT responsive to gNMI and boot-time unchanged.
+	if got := gnmi.Get(t, dut, gnmi.OC().System().BootTime().State()); got != base.bootTime {
+		t.Errorf("SYS-3.1.6 Step 4: boot-time changed from %d to %d, DUT rebooted", base.bootTime, got)
+	}
+
+	// Process stability.
+	verifyProcessesStable(t, dut, base)
+}
+
+// verifyTacacsCounters checks, where supported, that connection-opens
+// increased and connection-aborts or errors-received increased.
+func verifyTacacsCounters(t *testing.T, dut *ondatra.DUTDevice, address string, before *oc.System_Aaa_ServerGroup_Server) {
+	t.Helper()
+	srv := gnmi.OC().System().Aaa().ServerGroup(eofGroupName).Server(address)
+	after, ok := gnmi.Lookup(t, dut, srv.State()).Val()
+	if before == nil || !ok || before.ConnectionOpens == nil || after.ConnectionOpens == nil {
+		t.Log("SYS-3.1.6 Step 4: TACACS+ server counters not supported; skipping counter check")
+		return
+	}
+	if after.GetConnectionOpens() <= before.GetConnectionOpens() {
+		t.Errorf("SYS-3.1.6 Step 4: TACACS+ connection-opens did not increase (%d -> %d)", before.GetConnectionOpens(), after.GetConnectionOpens())
+	}
+	if after.GetConnectionAborts() <= before.GetConnectionAborts() && after.GetErrorsReceived() <= before.GetErrorsReceived() {
+		t.Errorf("SYS-3.1.6 Step 4: neither TACACS+ connection-aborts (%d -> %d) nor errors-received (%d -> %d) increased",
+			before.GetConnectionAborts(), after.GetConnectionAborts(), before.GetErrorsReceived(), after.GetErrorsReceived())
+	}
+}
+
+// verifyProcessesStable checks that the SSH server listener kept its PID and
+// start-time, no process was restarted (PID reused), and no long-running
+// process disappeared. SSH-named processes other than the listener are
+// excluded from the disappearance check as they may be per-session children.
+func verifyProcessesStable(t *testing.T, dut *ondatra.DUTDevice, base eofBaseline) {
+	t.Helper()
+	after := snapshotProcesses(t, dut)
+	if base.sshListenerFound {
+		got, ok := after[base.sshListener.pid]
+		if !ok || got.startTime != base.sshListener.startTime {
+			t.Errorf("SYS-3.1.6 Step 4: SSH server process %q (pid %d, start-time %d) crashed or restarted; now %+v (present=%v)",
+				base.sshListener.name, base.sshListener.pid, base.sshListener.startTime, got, ok)
+		}
+	} else {
+		t.Logf("SYS-3.1.6 Step 4: no process name containing %q reported; relying on the core file check", sshProcessName)
+	}
+	if restarted := restartedProcesses(base.processes, after); len(restarted) > 0 {
+		t.Errorf("SYS-3.1.6 Step 4: processes restarted during the test:\n%s", strings.Join(restarted, "\n"))
+	}
+	if gone := disappearedProcesses(base.processes, after, base.longRunningCutoff, sshProcessName); len(gone) > 0 {
+		t.Errorf("SYS-3.1.6 Step 4: long-running processes disappeared during the test:\n%s", strings.Join(gone, "\n"))
+	}
+}
+
+// verifyNoNewCoreFiles implements the SYS-3.1.6 Step 4 core dump check: wait
+// for asynchronous core generation to settle, then require that no new (or
+// rewritten) core file appeared relative to the Step 2 baseline.
+func verifyNoNewCoreFiles(t *testing.T, dut *ondatra.DUTDevice, baseline coreSnapshot) {
+	t.Helper()
+	settled, ok := awaitCoreFilesSettled(t, dut)
+	if !ok {
+		t.Logf("SYS-3.1.6 Step 4: core file listing did not stabilize within %v; using the last listing", coreMaxWait)
+	}
+	if added := newCoreFiles(baseline, settled); len(added) > 0 {
+		t.Errorf("SYS-3.1.6 Step 4: new core dump files found:\n%s", strings.Join(added, "\n"))
+	}
+}
+
+// =============================================================================
+// 6. AAA configuration helpers
+// =============================================================================
+
+// tacacsServer describes one TACACS+ server inside a server-group.
+type tacacsServer struct {
+	name          string
+	address       string
+	port          uint16
+	secretKey     string
+	timeout       uint16
+	sourceAddress string
+}
+
+// tacacsServerGroup builds a TACACS+ server-group.
+func tacacsServerGroup(name string, servers ...tacacsServer) *oc.System_Aaa_ServerGroup {
+	sg := (&oc.System_Aaa{}).GetOrCreateServerGroup(name)
+	sg.SetType(oc.AaaTypes_AAA_SERVER_TYPE_TACACS)
+	for _, s := range servers {
+		srv := sg.GetOrCreateServer(s.address)
+		srv.SetName(s.name)
+		srv.SetTimeout(s.timeout)
+		tac := srv.GetOrCreateTacacs()
+		tac.SetPort(s.port)
+		tac.SetSecretKey(s.secretKey)
+		if s.sourceAddress != "" {
+			tac.SetSourceAddress(s.sourceAddress)
+		}
+	}
+	return sg
+}
+
+// eofServerGroup builds tacacs_eof_group with a single EOF server.
+func eofServerGroup(address string, port uint16) *oc.System_Aaa_ServerGroup {
+	return tacacsServerGroup(eofGroupName, tacacsServer{
+		name:      eofServerName,
+		address:   address,
+		port:      port,
+		secretKey: tacacsKey,
+		timeout:   eofTimeout,
+	})
+}
+
+// setAuthenticationMethod replaces only the
+// /system/aaa/authentication/config/authentication-method leaf-list.
+func setAuthenticationMethod(t *testing.T, dut *ondatra.DUTDevice, methods []oc.System_Aaa_Authentication_AuthenticationMethod_Union) {
+	t.Helper()
+	gnmi.Replace(t, dut, gnmi.OC().System().Aaa().Authentication().AuthenticationMethod().Config(), methods)
+}
+
+// restoreAuthenticationMethodOnCleanup records the current
+// authentication-method and registers a cleanup that restores it, or deletes
+// it if it was not set.
+func restoreAuthenticationMethodOnCleanup(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	path := gnmi.OC().System().Aaa().Authentication().AuthenticationMethod()
+	orig, existed := gnmi.LookupConfig(t, dut, path.Config()).Val()
+	t.Cleanup(func() {
+		if existed {
+			gnmi.Replace(t, dut, path.Config(), orig)
+			return
+		}
+		gnmi.Delete(t, dut, path.Config())
+	})
+}
+
+// configureLocalUser creates testuser with role SYSTEM_ROLE_ADMIN and the
+// given password, and registers a cleanup that removes it.
+//
+// By default the user is configured through
+// /system/aaa/authentication/users/user/config. With the set_native_user
+// deviation (for example when gNSI Credentialz is enabled and the OC
+// password/password-hashed leaves are invalid), the password is set through
+// gnsi.Credentialz.RotateAccountCredentials, or native CLI on Arista.
+func configureLocalUser(t *testing.T, dut *ondatra.DUTDevice, password string) {
+	t.Helper()
+	userPath := gnmi.OC().System().Aaa().Authentication().User(testUser)
+	if !deviations.SetNativeUser(dut) {
+		t.Cleanup(func() { gnmi.Delete(t, dut, userPath.Config()) })
+		gnmi.Update(t, dut, userPath.Config(), &oc.System_Aaa_Authentication_User{
+			Username: ygot.String(testUser),
+			Password: ygot.String(password),
+			Role:     oc.AaaTypes_SYSTEM_DEFINED_ROLES_SYSTEM_ROLE_ADMIN,
+		})
+		return
+	}
+	switch dut.Vendor() {
+	case ondatra.ARISTA:
+		t.Cleanup(func() { helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("no username %s", testUser)) })
+		helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("username %s privilege 15 role %s secret %s", testUser, nativeUserRole, password))
+	default:
+		// credz.SetupUser creates the user with its role via OC and registers
+		// its own cleanup; the password is then set via gNSI Credentialz.
+		credz.SetupUser(t, dut, testUser)
+		credz.RotateUserPassword(t, dut, testUser, password, credz.GenerateVersion(), uint64(time.Now().Unix()))
+	}
+}
+
+// =============================================================================
+// 7. Verification helpers
+// =============================================================================
+
+// awaitAuthenticationMethod waits until
+// /system/aaa/authentication/state/authentication-method equals want, in
+// order.
+func awaitAuthenticationMethod(t *testing.T, dut *ondatra.DUTDevice, want []oc.System_Aaa_Authentication_AuthenticationMethod_Union) {
+	t.Helper()
+	wantStr := methodStrings(want)
+	var last []string
+	path := gnmi.OC().System().Aaa().Authentication().AuthenticationMethod().State()
+	if _, ok := gnmi.Watch(t, dut, path, stateTimeout, func(v *ygnmi.Value[[]oc.System_Aaa_Authentication_AuthenticationMethod_Union]) bool {
+		got, ok := v.Val()
+		last = methodStrings(got)
+		return ok && cmp.Equal(last, wantStr)
+	}).Await(t); !ok {
+		t.Fatalf("authentication-method state = %v, want %v", last, wantStr)
+	}
+}
+
+// methodStrings renders an authentication method list as strings.
+func methodStrings(methods []oc.System_Aaa_Authentication_AuthenticationMethod_Union) []string {
+	var out []string
+	for _, m := range methods {
+		switch v := m.(type) {
+		case oc.UnionString:
+			out = append(out, string(v))
+		case oc.E_AaaTypes_AAA_METHOD_TYPE:
+			out = append(out, v.String())
+		default:
+			out = append(out, fmt.Sprintf("%v", v))
+		}
+	}
+	return out
+}
+
+// =============================================================================
+// 8. Core file helpers (gnoi.file.File.Stat)
+// =============================================================================
+
+// coreFile is one core dump file on the DUT.
+type coreFile struct {
+	path         string
+	size         uint64
+	lastModified uint64 // Nanoseconds since epoch.
+}
+
+// coreSnapshot is a set of core dump files keyed by path.
+type coreSnapshot map[string]coreFile
+
+// listCoreFiles returns all core dump files on the DUT using
+// gnoi.file.File.Stat on the platform-specific core dump directory,
+// traversing subdirectories recursively (for example /var/core/re0/ or
+// /misc/disk1/coredumps/).
+func listCoreFiles(t *testing.T, dut *ondatra.DUTDevice) coreSnapshot {
+	t.Helper()
+	root, ok := coreDirByVendor[dut.Vendor()]
+	if !ok {
+		t.Fatalf("no core dump directory defined for vendor %v", dut.Vendor())
+	}
+	pattern := coreFileByVendor[dut.Vendor()]
+	client := dut.RawAPIs().GNOI(t).File()
+	snap := coreSnapshot{}
+	var walk func(path string, depth int)
+	walk = func(path string, depth int) {
+		resp, err := client.Stat(t.Context(), &fpb.StatRequest{Path: path})
+		if err != nil {
+			t.Fatalf("gnoi.file.File.Stat(%q): %v", path, err)
+		}
+		for _, st := range resp.GetStats() {
+			// Stat on a regular file returns a single entry with the same path;
+			// Stat on a directory returns its entries.
+			if st.GetPath() != path && depth < maxCoreDirDepth {
+				walk(st.GetPath(), depth+1)
+				continue
+			}
+			if pattern.MatchString(st.GetPath()) {
+				snap[st.GetPath()] = coreFile{path: st.GetPath(), size: st.GetSize(), lastModified: st.GetLastModified()}
+			}
+		}
+	}
+	walk(root, 0)
+	return snap
+}
+
+// awaitCoreFilesSettled waits for asynchronous core generation (for example
+// .tar.gz or .core.gz archiving) to finish. Core files are only observable via
+// gnoi.file.File.Stat (no gNMI path to Watch), so timed polling is required:
+// wait coreInitialWait, then list every corePollInterval until two consecutive
+// listings are identical in (path, size, last_modified), capped at coreMaxWait
+// including the initial wait. Returns false if the listings did not settle.
+func awaitCoreFilesSettled(t *testing.T, dut *ondatra.DUTDevice) (coreSnapshot, bool) {
+	t.Helper()
+	deadline := time.Now().Add(coreMaxWait)
+	time.Sleep(coreInitialWait)
+	prev := listCoreFiles(t, dut)
+	for !time.Now().Add(corePollInterval).After(deadline) {
+		time.Sleep(corePollInterval)
+		cur := listCoreFiles(t, dut)
+		if cmp.Equal(cur, prev, cmp.AllowUnexported(coreFile{})) {
+			return cur, true
+		}
+		prev = cur
+	}
+	return prev, false
+}
+
+// newCoreFiles returns sorted paths of core files in current that are absent
+// from baseline or were rewritten (different size or last-modified time).
+func newCoreFiles(baseline, current coreSnapshot) []string {
+	var out []string
+	for p, cur := range current {
+		if base, ok := baseline[p]; !ok || base != cur {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// =============================================================================
+// 9. Process snapshot helpers
+// =============================================================================
+
+// processInfo is the identity of a process from
+// /system/processes/process/state.
+type processInfo struct {
+	name      string
+	pid       uint64
+	startTime uint64
+}
+
+// processSnapshot maps PID to process identity.
+type processSnapshot map[uint64]processInfo
+
+// snapshotProcesses returns all processes reported by the DUT.
+func snapshotProcesses(t *testing.T, dut *ondatra.DUTDevice) processSnapshot {
+	t.Helper()
+	snap := processSnapshot{}
+	for _, p := range gnmi.GetAll(t, dut, gnmi.OC().System().ProcessAny().State()) {
+		snap[p.GetPid()] = processInfo{name: p.GetName(), pid: p.GetPid(), startTime: p.GetStartTime()}
+	}
+	return snap
+}
+
+// oldestProcessMatching returns the longest-running process whose name
+// contains substr (case-insensitive): for daemons that fork a child per
+// session (such as an SSH server) this is the long-running listener.
+func oldestProcessMatching(snap processSnapshot, substr string) (processInfo, bool) {
+	var best processInfo
+	found := false
+	for _, p := range snap {
+		if !strings.Contains(strings.ToLower(p.name), strings.ToLower(substr)) {
+			continue
+		}
+		if !found || p.startTime < best.startTime || (p.startTime == best.startTime && p.pid < best.pid) {
+			best, found = p, true
+		}
+	}
+	return best, found
+}
+
+// restartedProcesses returns processes still present by PID whose name or
+// start-time changed, which indicates a restart with PID reuse.
+func restartedProcesses(before, after processSnapshot) []string {
+	var out []string
+	for pid, b := range before {
+		if a, ok := after[pid]; ok && (a.startTime != b.startTime || a.name != b.name) {
+			out = append(out, fmt.Sprintf("pid %d: %q start-time %d -> %q start-time %d", pid, b.name, b.startTime, a.name, a.startTime))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// disappearedProcesses returns long-running processes (start-time before
+// cutoff) that are no longer present by PID, skipping names that contain
+// excludeSubstr (case-insensitive).
+func disappearedProcesses(before, after processSnapshot, cutoff uint64, excludeSubstr string) []string {
+	var out []string
+	for pid, b := range before {
+		if b.startTime == 0 || b.startTime >= cutoff {
+			continue
+		}
+		if excludeSubstr != "" && strings.Contains(strings.ToLower(b.name), strings.ToLower(excludeSubstr)) {
+			continue
+		}
+		if _, ok := after[pid]; !ok {
+			out = append(out, fmt.Sprintf("pid %d: %q (start-time %d) disappeared", pid, b.name, b.startTime))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// =============================================================================
+// 10. EOF server and SSH helpers
+// =============================================================================
+
+// sshLogin opens one SSH session to the DUT using the standard Ondatra SSH
+// target (binding DialSSH), opens a session channel by running a benign
+// command, waits for it to complete and closes the connection.
+func sshLogin(t *testing.T, dut *ondatra.DUTDevice, password string) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), sshLoginLimit)
+	defer cancel()
+	client, err := dut.RawAPIs().BindingDUT().DialSSH(ctx, binding.PasswordAuth{User: testUser, Password: password})
+	if err != nil {
+		return fmt.Errorf("SSH authentication: %w", err)
+	}
+	defer client.Close()
+	if _, err := client.RunCommand(ctx, sshSessionCommand); err != nil {
+		return fmt.Errorf("SSH session channel (%q): %w", sshSessionCommand, err)
+	}
+	return nil
+}
+
+// confirmEOFServerListening verifies that the EOF server accepts TCP
+// connections on address:port.
+func confirmEOFServerListening(t *testing.T, address string, port uint16) {
+	t.Helper()
+	target := net.JoinHostPort(address, strconv.Itoa(int(port)))
+	conn, err := net.DialTimeout("tcp", target, 10*time.Second)
+	if err != nil {
+		t.Fatalf("SYS-3.1.6 Step 3: EOF server is not listening on %s: %v", target, err)
+	}
+	conn.Close()
+}
+
+// eofAcceptedConnections returns the EOF server's cumulative accepted
+// connection count from --tacacs_eof_server_status_url.
+func eofAcceptedConnections(t *testing.T) uint64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *eofServerStatusURL, nil)
+	if err != nil {
+		t.Fatalf("EOF server status request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("EOF server status %s: %v", *eofServerStatusURL, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("EOF server status read: %v", err)
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(string(body)), 10, 64)
+	if err != nil {
+		t.Fatalf("EOF server status %q is not an integer connection count: %v", body, err)
+	}
+	return n
+}
+
+// awaitEOFCountAbove waits (bounded by eofProbeCountTimeout) until the EOF
+// server's accepted connection count exceeds prev. The count is only exposed
+// over HTTP (no gNMI path to Watch), so short timed polling is used.
+func awaitEOFCountAbove(t *testing.T, prev uint64) {
+	t.Helper()
+	deadline := time.Now().Add(eofProbeCountTimeout)
+	for eofAcceptedConnections(t) <= prev {
+		if time.Now().After(deadline) {
+			t.Logf("SYS-3.1.6: EOF server count did not register the listening probe within %v; continuing", eofProbeCountTimeout)
+			return
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// canonicalAddr returns the canonical text form of an IP address so that it
+// matches the form reported in DUT state.
+func canonicalAddr(t *testing.T, s string) string {
+	t.Helper()
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		t.Fatalf("invalid EOF server address %q: %v", s, err)
+	}
+	return a.String()
+}
+
+// cliSafePassword returns a 24-character password with lowercase, uppercase,
+// digit and symbol characters, restricted to symbols that need no quoting in
+// vendor CLIs (used by the set_native_user path).
+func cliSafePassword(t *testing.T) string {
+	t.Helper()
+	classes := []string{"abcdefghijkmnopqrstuvwxyz", "ABCDEFGHJKLMNPQRSTUVWXYZ", "23456789", "_-.+="}
+	all := strings.Join(classes, "")
+	pick := func(set string) byte {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
+		if err != nil {
+			t.Fatalf("generating password: %v", err)
+		}
+		return set[n.Int64()]
+	}
+	var b strings.Builder
+	for _, c := range classes {
+		b.WriteByte(pick(c))
+	}
+	for b.Len() < 24 {
+		b.WriteByte(pick(all))
+	}
+	return b.String()
+}
