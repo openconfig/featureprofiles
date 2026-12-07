@@ -386,9 +386,12 @@ func awaitOperStatus(t *testing.T, dut *ondatra.DUTDevice, name string, want oc.
 	gnmi.Await(t, dut, gnmi.OC().Interface(name).OperStatus().State(), timeout, want)
 }
 
-// restorePorts brings any port that is not UP back to the baseline configuration.
+// restorePorts brings any port that is not UP back to the baseline configuration. Every down port
+// is configured before waiting for any of them, because the two ports are looped back to each
+// other and neither link can come UP until both ports are configured.
 func restorePorts(t *testing.T, dut *ondatra.DUTDevice, ports []*zrPort, withL3 bool) {
 	t.Helper()
+	var down []*zrPort
 	for _, p := range ports {
 		if st, ok := gnmi.Lookup(t, dut, gnmi.OC().Interface(p.name).OperStatus().State()).Val(); ok && st == oc.Interface_OperStatus_UP {
 			continue
@@ -397,6 +400,9 @@ func restorePorts(t *testing.T, dut *ondatra.DUTDevice, ports []*zrPort, withL3 
 		if withL3 {
 			configureL3(t, dut, p)
 		}
+		down = append(down, p)
+	}
+	for _, p := range down {
 		awaitOperStatus(t, dut, p.name, oc.Interface_OperStatus_UP, linkUpTimeout)
 	}
 }
@@ -419,9 +425,10 @@ func openFECStreams(t *testing.T, dut *ondatra.DUTDevice, p *zrPort) *fecStreams
 }
 
 // settleAndValidateFEC discards one full PM interval sample, which may still cover an optical
-// lock transition, and then verifies count consecutive PM interval samples. Each sample must be 0,
-// or must not exceed the settling sample when deviations.NonIntervalFecErrorCounter is set.
-func settleAndValidateFEC(t *testing.T, dut *ondatra.DUTDevice, f *fecSampler, count int) {
+// lock transition, and then verifies count consecutive PM interval samples. Each sample must be 0.
+// When deviations.NonIntervalFecErrorCounter is set, each sample must instead not exceed ceiling,
+// or the settling sample when ceiling is nil.
+func settleAndValidateFEC(t *testing.T, dut *ondatra.DUTDevice, f *fecSampler, count int, ceiling *uint64) {
 	t.Helper()
 	settled, ok := f.await(t)
 	if !ok {
@@ -429,6 +436,11 @@ func settleAndValidateFEC(t *testing.T, dut *ondatra.DUTDevice, f *fecSampler, c
 	}
 	t.Logf("%s: settling interval sample = %d (discarded)", f.desc, settled)
 	nonInterval := deviations.NonIntervalFecErrorCounter(dut)
+	limit, limitDesc := settled, "settling sample"
+	if ceiling != nil {
+		limit, limitDesc = *ceiling, "value before PLQ"
+		t.Logf("%s: settling sample %d, limit %d (%s)", f.desc, settled, limit, limitDesc)
+	}
 	for i := 1; i <= count; i++ {
 		got, ok := f.await(t)
 		if !ok {
@@ -436,8 +448,8 @@ func settleAndValidateFEC(t *testing.T, dut *ondatra.DUTDevice, f *fecSampler, c
 		}
 		t.Logf("%s [PM interval %d/%d]: got %d", f.desc, i, count, got)
 		switch {
-		case nonInterval && got > settled:
-			t.Errorf("%s [PM interval %d/%d]: cumulative counter increased on a stable link: got %d, want <= %d", f.desc, i, count, got, settled)
+		case nonInterval && got > limit:
+			t.Errorf("%s [PM interval %d/%d]: cumulative counter increased: got %d, want <= %d (%s)", f.desc, i, count, got, limit, limitDesc)
 		case !nonInterval && got != 0:
 			t.Errorf("%s [PM interval %d/%d]: got %d, want 0", f.desc, i, count, got)
 		}
@@ -486,14 +498,17 @@ func TestZrUncorrectableFrames(t *testing.T) {
 			stream := samplestream.New(t, dut, gnmi.OC().TerminalDevice().Channel(p.otnIdx).Otn().FecUncorrectableBlocks().State(), sampleInterval)
 			t.Cleanup(stream.Close)
 			desc := p.name + " " + otnFECPath
-			settleAndValidateFEC(t, dut, newFECSampler(stream, desc+" (before flap)"), 1)
+			settleAndValidateFEC(t, dut, newFECSampler(stream, desc+" (before flap)"), 1, nil)
 
+			// Re-enable the port even if this subtest fails while it is admin-down, so that the
+			// next port's subtest starts with both links UP.
+			t.Cleanup(func() { setInterfaceEnabled(t, dut, p.name, true) })
 			setInterfaceEnabled(t, dut, p.name, false)
 			awaitOperStatus(t, dut, p.name, oc.Interface_OperStatus_DOWN, intUpdateTime)
 			setInterfaceEnabled(t, dut, p.name, true)
 			awaitOperStatus(t, dut, p.name, oc.Interface_OperStatus_UP, intUpdateTime)
 
-			settleAndValidateFEC(t, dut, newFECSampler(stream, desc+" (after flap)"), 1)
+			settleAndValidateFEC(t, dut, newFECSampler(stream, desc+" (after flap)"), 1, nil)
 		})
 	}
 }
@@ -840,15 +855,51 @@ func verifyIPState(t *testing.T, dut *ondatra.DUTDevice, p *zrPort, phase string
 }
 
 // validateOTNFECConcurrently runs settleAndValidateFEC on the OTN FEC leaf of every port at the
-// same time, so that every port is checked over the same PM intervals.
-func validateOTNFECConcurrently(t *testing.T, dut *ondatra.DUTDevice, ports []*zrPort, streams map[string]*samplestream.SampleStream[uint64], step string) {
+// same time, so that every port is checked over the same PM intervals. beforePLQ holds the value
+// recorded before PLQ for platforms with a cumulative counter; it is nil otherwise.
+func validateOTNFECConcurrently(t *testing.T, dut *ondatra.DUTDevice, ports []*zrPort, streams map[string]*samplestream.SampleStream[uint64], step string, beforePLQ map[string]uint64) {
 	t.Helper()
 	var checks []func()
 	for _, p := range ports {
 		f := newFECSampler(streams[p.name], step+" "+p.name+" "+otnFECPath)
-		checks = append(checks, func() { settleAndValidateFEC(t, dut, f, 1) })
+		var ceiling *uint64
+		if v, ok := beforePLQ[p.name]; ok {
+			ceiling = &v
+		}
+		checks = append(checks, func() { settleAndValidateFEC(t, dut, f, 1, ceiling) })
 	}
 	runConcurrently(checks)
+}
+
+// recordOTNFECBeforePLQ discards one PM interval sample, which may still cover the optical lock
+// transition after the link came UP, and returns the next streamed OTN FEC value of every port.
+// It is used on platforms with a cumulative counter, so that FEC errors caused while PLQ sets up
+// its loopback cannot be hidden by the settling sample taken later.
+func recordOTNFECBeforePLQ(t *testing.T, ports []*zrPort, streams map[string]*samplestream.SampleStream[uint64]) map[string]uint64 {
+	t.Helper()
+	var mu sync.Mutex
+	before := make(map[string]uint64, len(ports))
+	var checks []func()
+	for _, p := range ports {
+		f := newFECSampler(streams[p.name], "Step 1 (before PLQ) "+p.name+" "+otnFECPath)
+		checks = append(checks, func() {
+			settled, ok := f.await(t)
+			if !ok {
+				return
+			}
+			t.Logf("%s: settling interval sample = %d (discarded)", f.desc, settled)
+			v, ok := f.await(t)
+			if !ok {
+				return
+			}
+			t.Logf("%s: value before PLQ = %d", f.desc, v)
+			mu.Lock()
+			defer mu.Unlock()
+			before[p.name] = v
+		})
+	}
+	runConcurrently(checks)
+	return before
 }
 
 // TestZrLinkQualification validates TRANSCEIVER-10.1.2: Validate 400ZR Link Qualification and
@@ -879,6 +930,10 @@ func TestZrLinkQualification(t *testing.T) {
 			inFcsBaseline[p.name] = gnmi.Get(t, dut, gnmi.OC().Interface(p.name).Counters().InFcsErrors().State())
 		}
 	}
+	var beforePLQ map[string]uint64
+	if deviations.NonIntervalFecErrorCounter(dut) {
+		beforePLQ = recordOTNFECBeforePLQ(t, ports, otnStreams)
+	}
 	plan := planPLQ(t, dut)
 
 	// Step 2: Packet Link Qualification.
@@ -894,7 +949,7 @@ func TestZrLinkQualification(t *testing.T) {
 	if got := plqState(t, dut, nearEndQualID); got != plqpb.QualificationState_QUALIFICATION_STATE_RUNNING {
 		t.Errorf("PLQ session %s state before the during-PLQ FEC check: got %v, want QUALIFICATION_STATE_RUNNING", nearEndQualID, got)
 	}
-	validateOTNFECConcurrently(t, dut, ports, otnStreams, "Step 2 (during PLQ)")
+	validateOTNFECConcurrently(t, dut, ports, otnStreams, "Step 2 (during PLQ)", beforePLQ)
 	awaitPLQStates(t, dut, plqpb.QualificationState_QUALIFICATION_STATE_COMPLETED, plan.completedBy, nearEndQualID, farEndQualID)
 	verifyPLQResults(t, dut)
 	cleanupPLQ(t, dut, ports)
@@ -909,5 +964,5 @@ func TestZrLinkQualification(t *testing.T) {
 			}
 		}
 	}
-	validateOTNFECConcurrently(t, dut, ports, otnStreams, "Step 3 (after PLQ)")
+	validateOTNFECConcurrently(t, dut, ports, otnStreams, "Step 3 (after PLQ)", beforePLQ)
 }

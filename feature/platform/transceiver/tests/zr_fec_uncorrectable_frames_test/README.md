@@ -72,9 +72,10 @@ The following setup applies to the base test and to every subtest below.
 *   Platforms with the `non_interval_fec_error_counter` deviation (currently
     Juniper) report a cumulative counter instead of a per-PM-interval count. On
     those platforms, a check that requires `0` instead requires that the value
-    does not increase on a stable link. This masks a constant stale non-zero
-    value, which cannot be told apart from a cumulative counter with no new
-    errors, so the deviation is expected to be removed once the platform
+    does not increase on a stable link; in TRANSCEIVER-10.1.2 it must not exceed
+    the value recorded before the qualification. This masks a constant stale
+    non-zero value, which cannot be told apart from a cumulative counter with no
+    new errors, so the deviation is expected to be removed once the platform
     reports per-PM-interval counts.
 
 ### TRANSCEIVER-10.1: Validate FEC Uncorrectable Frames Streaming
@@ -394,6 +395,13 @@ the purpose of this subtest.
         `/interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/state/ip`
         on both ports. Record `/interfaces/interface/state/counters/in-fcs-errors`
         on both ports.
+    *   On platforms that report a cumulative FEC counter (see [Setup](#setup)),
+        discard one PM interval sample of
+        `/terminal-device/logical-channels/channel/otn/state/fec-uncorrectable-blocks`
+        and record the next one on both ports before the qualification is
+        created. In steps 2 and 3 the
+        value must not exceed this recorded value, so FEC errors caused while the
+        qualification sets up its loopback are detected.
     *   Invoke `gnoi.packet_link_qualification.LinkQualification.Capabilities`
         and verify that:
         *   The packet generator reports `max_mtu >= 8184` and
