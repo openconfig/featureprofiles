@@ -51,8 +51,10 @@ const (
 	ruleSeqIPv4 = 10
 	ruleSeqIPv6 = 20
 
-	matchIPv4SrcPrefix   = "198.18.1.0/24"
-	matchIPv6SrcPrefix   = "2001:db8:10::/48"
+	matchIPv4SrcPrefix   = "198.18.1.1/32"
+	matchIPv6SrcPrefix   = "2001:db8:10::1/128"
+	matchIPv4Src         = "198.18.1.1"
+	matchIPv6Src         = "2001:db8:10::1"
 	matchIPv4DstPrefix   = "198.51.100.0/24"
 	matchIPv6DstPrefix   = "2001:db8:100::/48"
 	nomatchIPv4DstPrefix = "203.0.113.0/24"
@@ -102,22 +104,21 @@ const (
 	lcPortUpTimeout      = 3 * time.Minute
 )
 
-// Test environment setup: DUT port1..port6 are ingress ports in DEFAULT; port7 is the DEFAULT
-// egress and port8 the VRF-1 egress.
-var (
-	ingressPorts  = []string{"port1", "port2", "port3", "port4", "port5", "port6"}
-	defaultEgress = "port7"
-	vrfEgress     = "port8"
-	allPorts      = append(append([]string{}, ingressPorts...), defaultEgress, vrfEgress)
-)
+// Test environment setup: 4-link testbed (port1..port4). Two ports on distinct linecards are
+// selected dynamically as ingress ports in DEFAULT; the remaining two serve as the DEFAULT egress
+// and VRF-1 egress.
+var allPorts = []string{"port1", "port2", "port3", "port4"}
 
 // testEnv holds the state shared by the RT-3.6 subtests.
 type testEnv struct {
-	dut       *ondatra.DUTDevice
-	ate       *ondatra.ATEDevice
-	otgCfg    gosnappi.Config
-	defaultNI string
-	// portLC maps each of port1..port8 to the LINECARD component that hosts it.
+	dut           *ondatra.DUTDevice
+	ate           *ondatra.ATEDevice
+	otgCfg        gosnappi.Config
+	defaultNI     string
+	ingressPorts  []string
+	defaultEgress string
+	vrfEgress     string
+	// portLC maps each of port1..port4 to the LINECARD component that hosts it.
 	portLC map[string]string
 	// lastEgressInFrames records the last observed ATE InFrames count per egress port across
 	// traffic windows so that a transient zero/missing lookup after StartProtocols is not
@@ -125,7 +126,7 @@ type testEnv struct {
 	lastEgressInFrames map[string]uint64
 }
 
-// portAttrs returns the DUT and ATE attributes of port N (1..8) as defined in the README test
+// portAttrs returns the DUT and ATE attributes of port N (1..4) as defined in the README test
 // environment setup: DUT 192.0.2.(4N-3)/30 and 2001:db8:0:N::1/126, ATE 192.0.2.(4N-2) and
 // 2001:db8:0:N::2.
 func portAttrs(n int) (dut, ate attrs.Attributes) {
@@ -159,7 +160,7 @@ func portNum(name string) int {
 // ipv6RuleSupported reports whether rule 20 (IPv6) can share CLUSTER_FACING_POLICY with rule 10
 // (IPv4). Devices with the MixedAFPolicyForwardingUnsupported deviation reject IPv4 and IPv6
 // rules in one VRF_SELECTION_POLICY; on them the policy has rule 10 only, and the matched IPv6
-// flows are expected to follow the DEFAULT route to port7 (see the README).
+// flows are expected to follow the DEFAULT route to egress_default (see the README).
 func ipv6RuleSupported(dut *ondatra.DUTDevice) bool {
 	return !deviations.MixedAFPolicyForwardingUnsupported(dut)
 }
@@ -184,7 +185,7 @@ func TestVRFSelectionMultiLinecard(t *testing.T) {
 		t.Log("RT-3.6.1: wait for ARP/ND on all ATE ports")
 		otgutils.WaitForARP(t, ate.OTG(), env.otgCfg, "IPv4")
 		otgutils.WaitForARP(t, ate.OTG(), env.otgCfg, "IPv6")
-		t.Log("RT-3.6.1: send the 24 flows concurrently and verify every flow reaches its expected egress port")
+		t.Log("RT-3.6.1: send the 8 flows concurrently and verify every flow reaches its expected egress port")
 		verifyTraffic(t, env, windowRT361)
 	})
 
@@ -195,7 +196,7 @@ func TestVRFSelectionMultiLinecard(t *testing.T) {
 		t.Log("RT-3.6.2: issue a gNOI System.Reboot COLD for the chassis and wait for boot-time to advance")
 		components.ColdRebootChassis(t, dut, "RT-3.6.2 chassis reboot", chassisRebootTimeout)
 
-		t.Log("RT-3.6.2: wait for every linecard hosting port1..port8 (ingress and egress) to be ACTIVE")
+		t.Log("RT-3.6.2: wait for every linecard hosting port1..port4 (ingress and egress) to be ACTIVE")
 		awaitLinecardsActive(t, dut, env.linecardsHosting(allPorts), linecardActiveTimeout)
 		t.Log("RT-3.6.2: wait for all ports to be UP")
 		awaitPortsUp(t, dut, allPorts, portUpTimeout)
@@ -223,8 +224,8 @@ func TestVRFSelectionMultiLinecard(t *testing.T) {
 		if !chassisRecovered {
 			t.Skip("The DUT did not recover from the RT-3.6.2 chassis reboot; skipping the linecard reboot")
 		}
-		// RT-3.6.3: select one ingress linecard, preferring one that hosts neither port7 nor
-		// port8 so that the egress ports stay up.
+		// RT-3.6.3: select one ingress linecard, preferring one that hosts neither egress port so
+		// that the egress ports stay up.
 		lc := pickRebootLinecard(t, env)
 		lcPorts := env.portsOn(lc)
 		t.Logf("RT-3.6.3: rebooting linecard %s, which hosts %v", lc, lcPorts)
@@ -251,10 +252,11 @@ func TestVRFSelectionMultiLinecard(t *testing.T) {
 	})
 }
 
-// setupEnvironment implements the README "Test environment setup": it configures the DUT and
-// the ATE, maps port1..port8 to their linecards and skips the test unless the ingress ports span
-// at least 2 linecards. The README "Cleanup" is registered with t.Cleanup before any
-// configuration is pushed, so it runs whether the test passes or fails.
+// setupEnvironment implements the README "Test environment setup": it snapshots the DUT, maps
+// port1..port4 to their linecards, dynamically selects 2 ingress ports on 2 distinct linecards
+// (skipping if port1..port4 do not span at least 2 linecards), and configures the DUT and ATE.
+// The README "Cleanup" is registered with t.Cleanup before any configuration is pushed, so it
+// runs whether the test passes or fails.
 //
 // setupEnvironment is called at the start of the test function rather than from TestMain:
 // fptest.RunTests owns the testbed reservation and TestMain has no *testing.T, so devices can only
@@ -272,14 +274,16 @@ func setupEnvironment(t *testing.T) *testEnv {
 	// Cleanup: snapshot the config the test modifies so that it can be restored exactly, rather
 	// than deleting config that existed before the test.
 	snap := snapshotDUT(t, env.dut, env.defaultNI)
-	t.Cleanup(func() { cleanupDUT(t, env.dut, env.defaultNI, snap) })
+	t.Cleanup(func() { cleanupDUT(t, env, snap) })
 
-	configureDUT(t, env.dut, env.defaultNI)
-	// Some platforms report hardware-port only for configured interfaces, so the ports are mapped
-	// to linecards after configureDUT.
+	// Some platforms report hardware-port only for configured interfaces, so push base interface
+	// config (without IP addresses or VRF assignment) for port1..port4 before mapping linecards.
+	configureBaseInterfaces(t, env.dut)
 	env.portLC = mapLinecards(t, env.dut)
+	assignPortRoles(t, env)
 
-	env.otgCfg = configureATE(t, env.ate, env.dut)
+	configureDUT(t, env)
+	env.otgCfg = configureATE(t, env)
 	// Cleanup: stop ATE traffic. Registered after the DUT cleanup, so it runs first.
 	t.Cleanup(func() { env.ate.OTG().StopTraffic(t) })
 	return env
@@ -300,9 +304,35 @@ func requireModularDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 }
 
-// mapLinecards implements the README linecard resolution step: it maps each of port1..port8 to
-// its parent LINECARD (hardware-port, then /components/component/state/parent up to a LINECARD)
-// and skips the test unless the ingress ports span at least 2 linecards.
+// configureBaseInterfaces pushes minimal base interface config (type, enabled, description,
+// port-speed, and subinterface 0 without addresses) for port1..port4 so platforms report
+// hardware-port before port roles are assigned while keeping subinterface 0 unaddressed for
+// InterfaceConfigVRFBeforeAddress.
+func configureBaseInterfaces(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	b := &gnmi.SetBatch{}
+	for _, p := range allPorts {
+		port := dut.Port(t, p)
+		dutAttrs, _ := portAttrs(portNum(p))
+		base := &oc.Interface{
+			Name:        ygot.String(port.Name()),
+			Description: ygot.String(dutAttrs.Desc),
+			Type:        oc.IETFInterfaces_InterfaceType_ethernetCsmacd,
+		}
+		if deviations.InterfaceEnabled(dut) {
+			base.Enabled = ygot.Bool(true)
+		}
+		if deviations.ExplicitPortSpeed(dut) {
+			base.GetOrCreateEthernet().PortSpeed = fptest.GetIfSpeed(t, port)
+		}
+		base.GetOrCreateSubinterface(0)
+		gnmi.BatchUpdate(b, gnmi.OC().Interface(port.Name()).Config(), base)
+	}
+	b.Set(t, dut)
+}
+
+// mapLinecards implements the README linecard resolution step: it maps each of port1..port4 to
+// its parent LINECARD (hardware-port, then /components/component/state/parent up to a LINECARD).
 func mapLinecards(t *testing.T, dut *ondatra.DUTDevice) map[string]string {
 	t.Helper()
 	ports := make([]*ondatra.Port, 0, len(allPorts))
@@ -314,21 +344,42 @@ func mapLinecards(t *testing.T, dut *ondatra.DUTDevice) map[string]string {
 	case errors.Is(err, components.ErrNoLinecardComponents):
 		t.Skip("DUT has no LINECARD components; RT-3.6 requires a modular DUT")
 	case err != nil:
-		t.Fatalf("Could not map port1..port8 to linecards: %v", err)
+		t.Fatalf("Could not map port1..port4 to linecards: %v", err)
 	}
 	portLC := make(map[string]string, len(ports))
 	for _, p := range ports {
 		portLC[p.ID()] = byName[p.Name()]
 		t.Logf("%s (%s) is on linecard %s", p.ID(), p.Name(), portLC[p.ID()])
 	}
-	ingressLCs := make(map[string]bool)
-	for _, p := range ingressPorts {
-		ingressLCs[portLC[p]] = true
-	}
-	if len(ingressLCs) < 2 {
-		t.Skipf("Ingress ports %v span %d linecard(s); RT-3.6 needs at least 2", ingressPorts, len(ingressLCs))
-	}
 	return portLC
+}
+
+// assignPortRoles selects 2 ingress ports on 2 distinct linecards from port1..port4 and assigns
+// the remaining 2 ports as DEFAULT egress and VRF-1 egress. It skips the test unless port1..port4
+// span at least 2 linecards.
+func assignPortRoles(t *testing.T, env *testEnv) {
+	t.Helper()
+	seenLC := make(map[string]bool)
+	var ingress, egress []string
+	for _, p := range allPorts {
+		lc := env.portLC[p]
+		if len(ingress) < 2 && !seenLC[lc] {
+			seenLC[lc] = true
+			ingress = append(ingress, p)
+		} else {
+			egress = append(egress, p)
+		}
+	}
+	if len(ingress) < 2 {
+		t.Skipf("Ports %v span only 1 linecard (%s); RT-3.6 needs at least 2", allPorts, env.portLC[allPorts[0]])
+	}
+	env.ingressPorts = ingress
+	env.defaultEgress = egress[0]
+	env.vrfEgress = egress[1]
+	t.Logf("Port roles: ingress=%v (linecards %s, %s), DEFAULT egress=%s (%s), VRF-1 egress=%s (%s)",
+		env.ingressPorts, env.portLC[ingress[0]], env.portLC[ingress[1]],
+		env.defaultEgress, env.portLC[env.defaultEgress],
+		env.vrfEgress, env.portLC[env.vrfEgress])
 }
 
 // linecardsHosting returns, without duplicates and in port order, the linecards that host ports.
@@ -344,7 +395,7 @@ func (e *testEnv) linecardsHosting(ports []string) []string {
 	return lcs
 }
 
-// portsOn returns the ports among port1..port8 that are hosted on linecard lc.
+// portsOn returns the ports among port1..port4 that are hosted on linecard lc.
 func (e *testEnv) portsOn(lc string) []string {
 	var ports []string
 	for _, p := range allPorts {
@@ -356,12 +407,12 @@ func (e *testEnv) portsOn(lc string) []string {
 }
 
 // pickRebootLinecard implements the RT-3.6.3 linecard selection: the first ingress linecard
-// that hosts neither port7 nor port8 or, if every ingress linecard hosts an egress port, the
+// that hosts neither egress port or, if every ingress linecard hosts an egress port, the
 // first ingress linecard.
 func pickRebootLinecard(t *testing.T, env *testEnv) string {
 	t.Helper()
-	egressLCs := map[string]bool{env.portLC[defaultEgress]: true, env.portLC[vrfEgress]: true}
-	lcs := env.linecardsHosting(ingressPorts)
+	egressLCs := map[string]bool{env.portLC[env.defaultEgress]: true, env.portLC[env.vrfEgress]: true}
+	lcs := env.linecardsHosting(env.ingressPorts)
 	for _, lc := range lcs {
 		if !egressLCs[lc] {
 			return lc
@@ -372,8 +423,9 @@ func pickRebootLinecard(t *testing.T, env *testEnv) string {
 }
 
 // configureDUT implements the README test environment setup on the DUT.
-func configureDUT(t *testing.T, dut *ondatra.DUTDevice, defaultNI string) {
+func configureDUT(t *testing.T, env *testEnv) {
 	t.Helper()
+	dut, defaultNI := env.dut, env.defaultNI
 	// Baseline prerequisite, intentionally not reverted by Cleanup: the platform hardware-init
 	// config that VRF selection needs (e.g. an Arista TCAM profile). It is idempotent, and changing
 	// it back requires a forwarding-agent restart, so it is left in place as in the other
@@ -385,22 +437,22 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, defaultNI string) {
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
 	cfgplugins.UpdateNetworkInstanceOnDut(t, dut, vrfName, cfgplugins.ConfigureNetworkInstance(t, dut, vrfName, false))
 
-	// Setup: address port8 and assign its subinterface 0 to VRF-1.
-	configureVRFEgress(t, dut)
+	// Setup: address the VRF-1 egress port and assign its subinterface 0 to VRF-1.
+	configureVRFEgress(t, dut, env.vrfEgress)
 
-	// Setup, in one gNMI Set: address port1..port7 (subinterface 0 stays in DEFAULT), the static
-	// routes in VRF-1 and DEFAULT, and CLUSTER_FACING_POLICY with rule 10 (IPv4 source-address
-	// 198.18.1.0/24 -> VRF-1) and rule 20 (IPv6 source-address 2001:db8:10::/48 -> VRF-1) bound to
-	// subinterface 0 of port1..port6.
+	// Setup, in one gNMI Set: address the ingress and DEFAULT egress ports (subinterface 0 stays
+	// in DEFAULT), the static routes in VRF-1 and DEFAULT, and CLUSTER_FACING_POLICY with rule 10
+	// (IPv4 source-address 198.18.1.1/32 -> VRF-1) and rule 20 (IPv6 source-address
+	// 2001:db8:10::1/128 -> VRF-1) bound to subinterface 0 of the 2 ingress ports.
 	b := &gnmi.SetBatch{}
 	for _, p := range allPorts {
-		if p != vrfEgress {
+		if p != env.vrfEgress {
 			addDefaultPort(t, dut, b, p, defaultNI)
 		}
 	}
-	addStaticRoutes(t, dut, b, defaultNI)
+	addStaticRoutes(t, env, b)
 	var ingressNames []string
-	for _, p := range ingressPorts {
+	for _, p := range env.ingressPorts {
 		ingressNames = append(ingressNames, dut.Port(t, p).Name())
 	}
 	rules := []cfgplugins.VrfSelectionSrcRule{
@@ -420,25 +472,23 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, defaultNI string) {
 
 // dutSnapshot holds the DUT config that the test modifies, captured before the test.
 type dutSnapshot struct {
-	// interfaces is the config of port1..port8.
+	// interfaces is the config of port1..port4.
 	interfaces cfgplugins.InterfaceConfigSnapshot
-	// defaultNIIntfs records, for the subinterface 0 of port1..port7, whether it was already
-	// assigned to the default network instance. Only used with ExplicitInterfaceInDefaultVRF.
+	// defaultNIIntfs records, for subinterface 0 of port1..port4, whether it was already assigned
+	// to the default network instance. Only used with ExplicitInterfaceInDefaultVRF.
 	defaultNIIntfs map[string]bool
 }
 
-// defaultNIInterfaceIDs returns the default network-instance interface ids that the test
-// assigns: subinterface 0 of port1..port7, when the DUT needs explicit assignment.
+// defaultNIInterfaceIDs returns the default network-instance interface ids that may be assigned:
+// subinterface 0 of port1..port4, when the DUT needs explicit assignment.
 func defaultNIInterfaceIDs(t *testing.T, dut *ondatra.DUTDevice) []string {
 	t.Helper()
 	if !deviations.ExplicitInterfaceInDefaultVRF(dut) {
 		return nil
 	}
-	var ids []string
+	ids := make([]string, 0, len(allPorts))
 	for _, p := range allPorts {
-		if p != vrfEgress {
-			ids = append(ids, dut.Port(t, p).Name()+".0")
-		}
+		ids = append(ids, dut.Port(t, p).Name()+".0")
 	}
 	return ids
 }
@@ -474,42 +524,46 @@ func cleanupStep(t *testing.T, desc string, step func(t testing.TB)) {
 // step that fails (e.g. because the test failed before that config was pushed) does not prevent
 // the others. The steps run in an order that never leaves a dangling reference: the policy and
 // its bindings, so that no rule references VRF-1; the static routes; the default network-instance
-// assignments added by the test and VRF-1 (which removes the port8 membership); then the
-// pre-test interface config of port1..port8, which removes the addressing added by the test.
-func cleanupDUT(t *testing.T, dut *ondatra.DUTDevice, defaultNI string, snap *dutSnapshot) {
+// assignments added by the test and VRF-1 (which removes the VRF egress membership); then the
+// pre-test interface config of port1..port4, which removes the addressing added by the test.
+func cleanupDUT(t *testing.T, env *testEnv, snap *dutSnapshot) {
 	t.Helper()
+	dut, defaultNI := env.dut, env.defaultNI
 	t.Log("Cleanup: removing the test configuration and restoring the original DUT configuration")
-	cleanupStep(t, "deleting CLUSTER_FACING_POLICY and its bindings", func(t testing.TB) {
-		b := &gnmi.SetBatch{}
-		pf := gnmi.OC().NetworkInstance(defaultNI).PolicyForwarding()
-		for _, p := range ingressPorts {
-			gnmi.BatchDelete(b, pf.Interface(cfgplugins.PolicyForwardingInterfaceID(dut, dut.Port(t, p).Name(), 0)).Config())
-		}
-		gnmi.BatchDelete(b, pf.Policy(policyName).Config())
-		b.Set(t, dut)
-	})
-	cleanupStep(t, "deleting the DEFAULT static routes", func(t testing.TB) {
-		b := &gnmi.SetBatch{}
-		for _, r := range staticRoutes(defaultNI) {
-			if r.ni == vrfName {
-				continue // Removed with VRF-1 below.
+	if len(env.ingressPorts) > 0 {
+		cleanupStep(t, "deleting CLUSTER_FACING_POLICY and its bindings", func(t testing.TB) {
+			b := &gnmi.SetBatch{}
+			pf := gnmi.OC().NetworkInstance(defaultNI).PolicyForwarding()
+			for _, p := range env.ingressPorts {
+				gnmi.BatchDelete(b, pf.Interface(cfgplugins.PolicyForwardingInterfaceID(dut, dut.Port(t, p).Name(), 0)).Config())
 			}
-			gnmi.BatchDelete(b, gnmi.OC().NetworkInstance(r.ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut)).Static(r.prefix).Config())
-		}
-		b.Set(t, dut)
-	})
-	cleanupStep(t, "removing the test network-instance assignments and VRF-1", func(t testing.TB) {
-		b := &gnmi.SetBatch{}
-		for id, existed := range snap.defaultNIIntfs {
-			if !existed {
-				gnmi.BatchDelete(b, gnmi.OC().NetworkInstance(defaultNI).Interface(id).Config())
+			gnmi.BatchDelete(b, pf.Policy(policyName).Config())
+			b.Set(t, dut)
+		})
+		cleanupStep(t, "deleting the DEFAULT static routes", func(t testing.TB) {
+			b := &gnmi.SetBatch{}
+			for _, r := range staticRoutes(env) {
+				if r.ni == vrfName {
+					continue // Removed with VRF-1 below.
+				}
+				gnmi.BatchDelete(b, gnmi.OC().NetworkInstance(r.ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut)).Static(r.prefix).Config())
 			}
-		}
-		gnmi.BatchDelete(b, gnmi.OC().NetworkInstance(vrfName).Config())
-		b.Set(t, dut)
-	})
+			b.Set(t, dut)
+		})
+		cleanupStep(t, "removing the test network-instance assignments and VRF-1", func(t testing.TB) {
+			b := &gnmi.SetBatch{}
+			vrfID := dut.Port(t, env.vrfEgress).Name() + ".0"
+			for id, existed := range snap.defaultNIIntfs {
+				if !existed && id != vrfID {
+					gnmi.BatchDelete(b, gnmi.OC().NetworkInstance(defaultNI).Interface(id).Config())
+				}
+			}
+			gnmi.BatchDelete(b, gnmi.OC().NetworkInstance(vrfName).Config())
+			b.Set(t, dut)
+		})
+	}
 	restore := cfgplugins.RestoreInterfacesConfig(t, dut, &gnmi.SetBatch{}, snap.interfaces)
-	cleanupStep(t, "restoring the port1..port8 interface config", func(t testing.TB) {
+	cleanupStep(t, "restoring the port1..port4 interface config", func(t testing.TB) {
 		restore.Set(t, dut)
 	})
 }
@@ -545,11 +599,11 @@ func addDefaultPort(t *testing.T, dut *ondatra.DUTDevice, b *gnmi.SetBatch, p, d
 	}
 }
 
-// configureVRFEgress addresses port8 and assigns its subinterface 0 to VRF-1
+// configureVRFEgress addresses vrfEgress and assigns its subinterface 0 to VRF-1
 // (/network-instances/network-instance/interfaces/interface/config/{interface,subinterface}).
 // It is configured on its own because, with the InterfaceConfigVRFBeforeAddress deviation, the
 // VRF assignment must be committed before the addresses are added.
-func configureVRFEgress(t *testing.T, dut *ondatra.DUTDevice) {
+func configureVRFEgress(t *testing.T, dut *ondatra.DUTDevice, vrfEgress string) {
 	t.Helper()
 	intf := interfaceConfig(t, dut, vrfEgress)
 	intfPath := gnmi.OC().Interface(intf.GetName()).Config()
@@ -572,26 +626,26 @@ func configureVRFEgress(t *testing.T, dut *ondatra.DUTDevice) {
 type staticRoute struct{ ni, prefix, nh string }
 
 // staticRoutes returns the README setup static routes: the matched flow destination prefixes
-// routed in both VRF-1 (via ATE port8, 192.0.2.30 / 2001:db8:0:8::2) and DEFAULT (via ATE port7,
-// 192.0.2.26 / 2001:db8:0:7::2), so traffic that bypasses the policy is delivered to port7 instead
-// of port8, and the unmatched destination prefixes routed in DEFAULT only.
-func staticRoutes(defaultNI string) []staticRoute {
-	_, defaultATE := portAttrs(portNum(defaultEgress))
-	_, vrfATE := portAttrs(portNum(vrfEgress))
+// routed in both VRF-1 (via ATE egress_vrf) and DEFAULT (via ATE egress_default), so traffic that
+// bypasses the policy is delivered to egress_default instead of egress_vrf, and the unmatched
+// destination prefixes routed in DEFAULT only.
+func staticRoutes(env *testEnv) []staticRoute {
+	_, defaultATE := portAttrs(portNum(env.defaultEgress))
+	_, vrfATE := portAttrs(portNum(env.vrfEgress))
 	return []staticRoute{
 		{vrfName, matchIPv4DstPrefix, vrfATE.IPv4},
 		{vrfName, matchIPv6DstPrefix, vrfATE.IPv6},
-		{defaultNI, matchIPv4DstPrefix, defaultATE.IPv4},
-		{defaultNI, matchIPv6DstPrefix, defaultATE.IPv6},
-		{defaultNI, nomatchIPv4DstPrefix, defaultATE.IPv4},
-		{defaultNI, nomatchIPv6DstPrefix, defaultATE.IPv6},
+		{env.defaultNI, matchIPv4DstPrefix, defaultATE.IPv4},
+		{env.defaultNI, matchIPv6DstPrefix, defaultATE.IPv6},
+		{env.defaultNI, nomatchIPv4DstPrefix, defaultATE.IPv4},
+		{env.defaultNI, nomatchIPv6DstPrefix, defaultATE.IPv6},
 	}
 }
 
 // addStaticRoutes appends the README setup static routes (see staticRoutes) to b.
-func addStaticRoutes(t *testing.T, dut *ondatra.DUTDevice, b *gnmi.SetBatch, defaultNI string) {
+func addStaticRoutes(t *testing.T, env *testEnv, b *gnmi.SetBatch) {
 	t.Helper()
-	for _, r := range staticRoutes(defaultNI) {
+	for _, r := range staticRoutes(env) {
 		cfg := &cfgplugins.StaticRouteCfg{
 			NetworkInstance: r.ni,
 			Prefix:          r.prefix,
@@ -599,7 +653,7 @@ func addStaticRoutes(t *testing.T, dut *ondatra.DUTDevice, b *gnmi.SetBatch, def
 				"0": oc.UnionString(r.nh),
 			},
 		}
-		if _, err := cfgplugins.NewStaticRouteCfg(b, cfg, dut); err != nil {
+		if _, err := cfgplugins.NewStaticRouteCfg(b, cfg, env.dut); err != nil {
 			t.Fatalf("NewStaticRouteCfg(%s %s): %v", r.ni, r.prefix, err)
 		}
 	}
@@ -611,39 +665,39 @@ type flowSpec struct {
 }
 
 // ingressFlows returns the 4 RT-3.6.1 flows sent from ingress port p in traffic window window:
-// IPV4-MATCH (src 198.18.1.N, dst 198.51.100.1) and IPV6-MATCH (src 2001:db8:10::N, dst
-// 2001:db8:100::1) expected on port8; IPV4-NOMATCH (src 192.0.2.(4N-2), dst 203.0.113.1) and
-// IPV6-NOMATCH (src 2001:db8:0:N::2, dst 2001:db8:200::1) expected on port7. Without rule 20
-// (MixedAFPolicyForwardingUnsupported) IPV6-MATCH is expected on port7.
-func ingressFlows(dut *ondatra.DUTDevice, window, p string) []flowSpec {
-	n := portNum(p)
-	_, ateAttrs := portAttrs(n)
-	ipv6MatchEgress := vrfEgress
-	if !ipv6RuleSupported(dut) {
-		ipv6MatchEgress = defaultEgress
+// IPV4-MATCH (src 198.18.1.1, dst 198.51.100.1) and IPV6-MATCH (src 2001:db8:10::1, dst
+// 2001:db8:100::1) expected on egress_vrf; IPV4-NOMATCH (src 192.0.2.(4N-2), dst 203.0.113.1) and
+// IPV6-NOMATCH (src 2001:db8:0:N::2, dst 2001:db8:200::1) expected on egress_default. Without rule
+// 20 (MixedAFPolicyForwardingUnsupported) IPV6-MATCH is expected on egress_default.
+func ingressFlows(env *testEnv, window, p string) []flowSpec {
+	_, ateAttrs := portAttrs(portNum(p))
+	ipv6MatchEgress := env.vrfEgress
+	if !ipv6RuleSupported(env.dut) {
+		ipv6MatchEgress = env.defaultEgress
 	}
 	return []flowSpec{
-		{fmt.Sprintf("%s-%s-IPV4-MATCH", window, p), "IPv4", fmt.Sprintf("198.18.1.%d", n), matchIPv4Dst, vrfEgress},
-		{fmt.Sprintf("%s-%s-IPV6-MATCH", window, p), "IPv6", fmt.Sprintf("2001:db8:10::%x", n), matchIPv6Dst, ipv6MatchEgress},
-		{fmt.Sprintf("%s-%s-IPV4-NOMATCH", window, p), "IPv4", ateAttrs.IPv4, nomatchIPv4Dst, defaultEgress},
-		{fmt.Sprintf("%s-%s-IPV6-NOMATCH", window, p), "IPv6", ateAttrs.IPv6, nomatchIPv6Dst, defaultEgress},
+		{fmt.Sprintf("%s-%s-IPV4-MATCH", window, p), "IPv4", matchIPv4Src, matchIPv4Dst, env.vrfEgress},
+		{fmt.Sprintf("%s-%s-IPV6-MATCH", window, p), "IPv6", matchIPv6Src, matchIPv6Dst, ipv6MatchEgress},
+		{fmt.Sprintf("%s-%s-IPV4-NOMATCH", window, p), "IPv4", ateAttrs.IPv4, nomatchIPv4Dst, env.defaultEgress},
+		{fmt.Sprintf("%s-%s-IPV6-NOMATCH", window, p), "IPv6", ateAttrs.IPv6, nomatchIPv6Dst, env.defaultEgress},
 	}
 }
 
 // configureATE pushes one OTG config with three disjoint flow sets, one per subtest (RT-3.6.1,
 // RT-3.6.2 and RT-3.6.3), so the post-reboot traffic needs no OTG config push and starts from
 // fresh counters.
-func configureATE(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice) gosnappi.Config {
+func configureATE(t *testing.T, env *testEnv) gosnappi.Config {
 	t.Helper()
+	ate := env.ate
 	cfg := gosnappi.NewConfig()
 	for _, p := range allPorts {
 		dutAttrs, ateAttrs := portAttrs(portNum(p))
 		ateAttrs.AddToOTG(cfg, ate.Port(t, p), &dutAttrs)
 	}
 	for _, window := range []string{windowRT361, windowRT362, windowRT363} {
-		for _, p := range ingressPorts {
+		for _, p := range env.ingressPorts {
 			_, src := portAttrs(portNum(p))
-			for _, f := range ingressFlows(dut, window, p) {
+			for _, f := range ingressFlows(env, window, p) {
 				_, dst := portAttrs(portNum(f.egress))
 				addFlow(cfg, f, src, dst)
 			}
@@ -725,15 +779,15 @@ func awaitIngressBindings(t *testing.T, env *testEnv, step string, timeout time.
 	t.Helper()
 	dut := env.dut
 	pfPath := gnmi.OC().NetworkInstance(env.defaultNI).PolicyForwarding()
-	ids := make(map[string]string, len(ingressPorts))
+	ids := make(map[string]string, len(env.ingressPorts))
 	var queries []ygnmi.UntypedQuery
-	for _, p := range ingressPorts {
+	for _, p := range env.ingressPorts {
 		ids[p] = cfgplugins.PolicyForwardingInterfaceID(dut, dut.Port(t, p).Name(), 0)
 		queries = append(queries, pfPath.Interface(ids[p]).ApplyVrfSelectionPolicy().State())
 	}
 	unbound := awaitAll(t, dut, stateBatch(t, queries...), timeout, func(root *oc.Root) []string {
 		var out []string
-		for _, p := range ingressPorts {
+		for _, p := range env.ingressPorts {
 			if root.GetNetworkInstance(env.defaultNI).GetPolicyForwarding().GetInterface(ids[p]).GetApplyVrfSelectionPolicy() != policyName {
 				out = append(out, fmt.Sprintf("%s (%s on %s)", p, ids[p], env.portLC[p]))
 			}
@@ -741,7 +795,7 @@ func awaitIngressBindings(t *testing.T, env *testEnv, step string, timeout time.
 		return out
 	})
 	if len(unbound) > 0 {
-		t.Fatalf("%s: configuration failure: ingress ports %v do not report apply-vrf-selection-policy %q in state within %v", step, unbound, policyName, timeout)
+		t.Fatalf("%s: configuration failure: ingress ports %v do not report apply-vrf-selection-policy %q within %v", step, unbound, policyName, timeout)
 	}
 }
 
@@ -837,26 +891,29 @@ func awaitPortsUp(t *testing.T, dut *ondatra.DUTDevice, ports []string, timeout 
 }
 
 // verifyTraffic implements the RT-3.6.1 traffic checks for traffic window window: it sends the 4
-// flows of every ingress port concurrently (24 flows) and checks that every flow transmitted
+// flows of every ingress port concurrently (8 flows) and checks that every flow transmitted
 // 10,000 packets and that all of them reached its expected egress port (Rx == Tx), and that ATE
-// port7 and port8 each received the expected total, allowing +1% for ARP/ND/LLDP and -0.1% for
-// ATE port counter undercounting.
+// egress_default and egress_vrf each received the expected total, allowing +1% for ARP/ND/LLDP
+// and -0.1% for ATE port counter undercounting.
 func verifyTraffic(t *testing.T, env *testEnv, window string) {
 	t.Helper()
-	dut, ate := env.dut, env.ate
+	ate := env.ate
 	var flows []flowSpec
 	var names []string
 	wantRx := map[string]uint64{}
-	for _, p := range ingressPorts {
-		for _, f := range ingressFlows(dut, window, p) {
+	for _, p := range env.ingressPorts {
+		for _, f := range ingressFlows(env, window, p) {
 			flows = append(flows, f)
 			names = append(names, f.name)
 			wantRx[f.egress] += packetsPerFlow
 		}
 	}
-	egressIDs := map[string]string{defaultEgress: ate.Port(t, defaultEgress).ID(), vrfEgress: ate.Port(t, vrfEgress).ID()}
-	before := baselineEgressInFrames(t, ate, egressIDs, env.lastEgressInFrames)
-	t.Logf("%s: baseline ATE egress InFrames: %s=%d, %s=%d", window, defaultEgress, before[defaultEgress], vrfEgress, before[vrfEgress])
+	egressIDs := map[string]string{
+		env.defaultEgress: ate.Port(t, env.defaultEgress).ID(),
+		env.vrfEgress:     ate.Port(t, env.vrfEgress).ID(),
+	}
+	before := baselineEgressInFrames(t, env, egressIDs)
+	t.Logf("%s: baseline ATE egress InFrames: %s=%d, %s=%d", window, env.defaultEgress, before[env.defaultEgress], env.vrfEgress, before[env.vrfEgress])
 
 	b := gnmi.OTGBatch()
 	for _, n := range names {
@@ -891,7 +948,7 @@ func verifyTraffic(t *testing.T, env *testEnv, window string) {
 				return false
 			}
 		}
-		return egressDelta(root, defaultEgress) >= egressMin(wantRx[defaultEgress]) && egressDelta(root, vrfEgress) >= egressMin(wantRx[vrfEgress])
+		return egressDelta(root, env.defaultEgress) >= egressMin(wantRx[env.defaultEgress]) && egressDelta(root, env.vrfEgress) >= egressMin(wantRx[env.vrfEgress])
 	}).Await(t)
 
 	after, _ := gnmi.Lookup(t, ate.OTG(), counters).Val()
@@ -908,11 +965,11 @@ func verifyTraffic(t *testing.T, env *testEnv, window string) {
 			t.Errorf("%s (ingress %s on %s): %d/%d packets reached %s; the policy is not programmed correctly on %s", f.name, p, env.portLC[p], rx, tx, f.egress, env.portLC[p])
 		}
 	}
-	// RT-3.6.1: ATE port7 and port8 each received the expected total, allowing +1% for ARP/ND/LLDP
-	// and -0.1% for ATE port counter undercounting. Since each flow's only receiver is its
-	// expected egress port, the upper bound of these totals detects misdelivery.
-	for _, e := range []string{defaultEgress, vrfEgress} {
-		afterFrames := gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(egressIDs[e]).State()).GetCounters().GetInFrames()
+	// RT-3.6.1: ATE egress_default and egress_vrf each received the expected total, allowing +1%
+	// for ARP/ND/LLDP and -0.1% for ATE port counter undercounting. Since each flow's only receiver
+	// is its expected egress port, the upper bound of these totals detects misdelivery.
+	for _, e := range []string{env.defaultEgress, env.vrfEgress} {
+		afterFrames := after.GetPort(egressIDs[e]).GetCounters().GetInFrames()
 		env.lastEgressInFrames[e] = afterFrames
 		if got, lo, hi := afterFrames-min(afterFrames, before[e]), egressMin(wantRx[e]), egressMax(wantRx[e]); got < lo || got > hi {
 			t.Errorf("ATE %s InFrames delta got %d (before=%d, after=%d), want [%d, %d] (expected %d)", e, got, before[e], afterFrames, lo, hi, wantRx[e])
@@ -926,10 +983,11 @@ func verifyTraffic(t *testing.T, env *testEnv, window string) {
 // transiently reports a count below the previous traffic window's count (prev), it waits up to
 // baselineCounterTimeout via a single-port gnmi.Watch and re-reads once, while still accepting a
 // counter that genuinely reset on a link bounce.
-func baselineEgressInFrames(t *testing.T, ate *ondatra.ATEDevice, egressIDs map[string]string, prev map[string]uint64) map[string]uint64 {
+func baselineEgressInFrames(t *testing.T, env *testEnv, egressIDs map[string]string) map[string]uint64 {
 	t.Helper()
+	ate, prev := env.ate, env.lastEgressInFrames
 	got := make(map[string]uint64, len(egressIDs))
-	for _, e := range []string{defaultEgress, vrfEgress} {
+	for _, e := range []string{env.defaultEgress, env.vrfEgress} {
 		q := gnmi.OTG().Port(egressIDs[e]).State()
 		p, ok := gnmi.Lookup(t, ate.OTG(), q).Val()
 		if ok && p != nil {
