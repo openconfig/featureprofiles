@@ -30,7 +30,7 @@ import (
 	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
 )
 
-//go:embed testdata/aft_replay.textproto
+//go:embed testdata/aft_replay.pbtxt
 var aftReplayGolden string
 
 func pathElem(name string, kv ...string) *gnmipb.PathElem {
