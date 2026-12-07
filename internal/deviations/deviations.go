@@ -2617,3 +2617,12 @@ func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
+
+// HealthzArtifactCleanupDir returns the DUT directory containing gNOI Healthz
+// artifacts to manually remove via gNOI File.Remove when Healthz.Acknowledge
+// fails or cannot run due to an empty event ID. Default value is "".
+// Arista: https://issuetracker.google.com/issues/580809217
+// Arista: https://issuetracker.google.com/issues/580808763
+func HealthzArtifactCleanupDir(dut *ondatra.DUTDevice) string {
+	return lookupDUTDeviations(dut).GetHealthzArtifactCleanupDir()
+}
