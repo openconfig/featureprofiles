@@ -27,7 +27,10 @@ const (
 
 	ethertypeIPv4 = oc.PacketMatchTypes_ETHERTYPE_ETHERTYPE_IPV4
 	ethertypeIPv6 = oc.PacketMatchTypes_ETHERTYPE_ETHERTYPE_IPV6
-	seqIDBase     = uint32(10)
+	// seqIDBase is a 3-digit offset so policies with >89 rules (e.g., 16 encap
+	// VRFs = 102 rules) stay fixed-width (101..202) and do not wrap from 2 digits
+	// to 3 digits under lexicographic ordering.
+	seqIDBase = uint32(100)
 
 	// cliConfigSetTimeout bounds a native CLI configuration gNMI Set so that an
 	// unresponsive device cannot hang the test indefinitely.
