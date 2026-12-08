@@ -14,9 +14,9 @@ Discovery (PMTUD) for IPv4 and IPv6 eBGP and iBGP sessions:
     port MTU. Bulk BGP UPDATE messages span multiple TCP segments, and packet
     capture verifies the DUT advertises MSS 4096 both when it opens the TCP
     connection (SYN) and when it accepts it (SYN-ACK), and sends no segment with
-    more than 4096 bytes of payload. Which side opens each connection is fixed
-    with `transport/config/passive-mode` on the DUT and passive mode on the ATE
-    peer.
+    more than 4096 bytes of payload. The capture runs twice so that both roles
+    are deterministic: once with `transport/config/passive-mode` on the DUT
+    neighbors, and once with all ATE BGP peers in passive mode.
 *   **PMTUD (`RT-1.21.2`):** Configuration and state of
     `transport/config/mtu-discovery` and `transport/state/mtu-discovery` at the
     neighbor level across an intermediate transit router (`DUT1`) with a lower
@@ -68,14 +68,6 @@ graph LR
     *   `FEEDER-PEERS` (AS `64502`): `192.0.2.2` and `2001:db8:1::2`.
     *   `IBGP-PEERS` (AS `64500`): `192.0.2.3` and `2001:db8:1::3`.
     *   `EBGP-PEERS` (AS `64501`): `192.0.2.4` and `2001:db8:1::4`.
-*   Fix which side opens the TCP connection for each of the four `Rx` neighbors,
-    so that every address family and both iBGP and eBGP cover `DUT1` as the
-    active and as the passive side:
-    *   `DUT1` active (`DUT1` sends the SYN): `192.0.2.3` and `2001:db8:1::4`.
-        The matching ATE peers are configured in passive mode.
-    *   `DUT1` passive (`DUT1` answers with a SYN-ACK): `2001:db8:1::3` and
-        `192.0.2.4`. `DUT1` sets `transport/config/passive-mode: true` on these
-        neighbors.
 *   Configure the three matching emulated ATE devices on `ATE:port1` (default
     MTU 1500) peering directly with `DUT1:port1` (`192.0.2.1` /
     `2001:db8:1::1`), keep the Feeder route ranges withdrawn, and verify all six
@@ -97,24 +89,33 @@ graph LR
     (`100.64.0.0/24` onwards) and 2000 IPv6 prefixes (`2001:db8:100::/64`
     onwards) from `Feeder` (all with the same path attributes), and verify
     `DUT1` reports 2000 received prefixes from each `Feeder` neighbor.
-*   Start a packet capture on `ATE:port1`, re-enable the four `Rx` BGP neighbors
-    on `DUT1`, and verify:
+*   **Pass 1, `DUT1` passive:** Configure `transport/config/passive-mode: true`
+    on the four `Rx` neighbors so the ATE peers open the TCP connections, then
+    run the capture steps below. `DUT1` must send a SYN-ACK and no SYN.
+*   **Pass 2, `DUT1` active:** Disable the four `Rx` neighbors on `DUT1` again,
+    remove `transport/config/passive-mode` from them, restart OTG protocols with
+    all ATE BGP peers in passive mode (OTG requires all BGP peers on a port to
+    be either passive or active), advertise the `Feeder` prefixes again and wait
+    until `DUT1` reports 2000 received prefixes from each `Feeder` neighbor,
+    then run the capture steps below. `DUT1` must send a SYN and no SYN-ACK.
+*   Capture steps for each pass: start a packet capture on `ATE:port1`,
+    re-enable the four `Rx` BGP neighbors on `DUT1`, and verify:
     *   All four `Rx` sessions reach `ESTABLISHED`, and
         `transport/state/tcp-mss` reports 4096 (`ON_CHANGE`) for all four `Rx`
         neighbors.
     *   All four `Rx` peers receive all 2000 IPv4 or 2000 IPv6 prefixes from
         `DUT1`, and all six sessions remain `ESTABLISHED` with no extra resets
         during route transfer.
-*   Stop the capture and verify for each of the four `Rx` neighbors:
-    *   For each `DUT1` active neighbor, at least one TCP SYN from `DUT1` is
-        captured and `DUT1` sends no SYN-ACK. For each `DUT1` passive neighbor,
-        at least one TCP SYN-ACK from `DUT1` is captured and `DUT1` sends no
-        SYN. Every TCP SYN or SYN-ACK from `DUT1` carries MSS option 4096.
-    *   The captured TCP segments from `DUT1` carry at least the bulk NLRI bytes
-        of the 2000 prefixes.
-    *   No BGP TCP segment between `DUT1` and the ATE peer, in either direction,
-        has more than 4096 bytes of payload, and zero IPv4 or IPv6 fragments are
-        sent by `DUT1`.
+    *   After stopping the capture, for each of the four `Rx` neighbors:
+        *   At least one TCP segment of the expected handshake kind for the pass
+            (SYN-ACK in pass 1, SYN in pass 2) from `DUT1` is captured, `DUT1`
+            sends none of the other kind, and every TCP SYN or SYN-ACK from
+            `DUT1` carries MSS option 4096.
+        *   The captured TCP segments from `DUT1` carry at least the bulk NLRI
+            bytes of the 2000 prefixes.
+        *   No BGP TCP segment between `DUT1` and the ATE peer, in either
+            direction, has more than 4096 bytes of payload, and zero IPv4 or
+            IPv6 fragments are sent by `DUT1`.
 *   Withdraw the prefixes, remove `transport/config/tcp-mss` from the four `Rx`
     neighbors, remove the 5040-byte MTU configuration from `DUT1:port1` (waiting
     for default MTU state), stop OTG protocols, and remove BGP and `ACCEPT-ALL`
@@ -208,7 +209,7 @@ rpcs:
 
 The block below illustrates the neighbor-level leaves validated across
 `RT-1.21.1` (`tcp-mss: 4096` on `DUT1` at port MTU 5040, with
-`passive-mode: true` on `2001:db8:1::3` and `192.0.2.4`) and `RT-1.21.2`
+`passive-mode: true` during the `DUT1` passive pass) and `RT-1.21.2`
 (`mtu-discovery: true` on `DUT2` with `ebgp-multihop` TTL 2). Each subtest
 configures only its own transport leaves on the four `Rx` neighbors.
 
@@ -278,7 +279,8 @@ configures only its own transport leaves on the four `Rx` neighbors.
                       "transport": {
                         "config": {
                           "tcp-mss": 4096,
-                          "mtu-discovery": true
+                          "mtu-discovery": true,
+                          "passive-mode": true
                         }
                       }
                     },
@@ -331,7 +333,8 @@ configures only its own transport leaves on the four `Rx` neighbors.
                       "transport": {
                         "config": {
                           "tcp-mss": 4096,
-                          "mtu-discovery": true
+                          "mtu-discovery": true,
+                          "passive-mode": true
                         }
                       }
                     }
