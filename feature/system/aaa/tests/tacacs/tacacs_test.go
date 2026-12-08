@@ -160,6 +160,10 @@ const (
 
 const stateTimeout = 2 * time.Minute
 
+// tacacsSourceIPv4 is the loopback IPv4 address used as the TACACS+ source
+// address in SYS-3.1.2, set by setupEnvironment.
+var tacacsSourceIPv4 string
+
 // Platform-specific core dump directories and file name patterns, matching
 // the featureprofiles core file validator (internal/core).
 var (
@@ -192,7 +196,10 @@ func TestTacacs(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 
 	// Test environment setup.
-	setupEnvironment(t, dut)
+	tacacsSourceIPv4 = setupEnvironment(t, dut)
+	// SYS-3.1.2's server-group is shared by SYS-3.1.2 to SYS-3.1.5; make sure
+	// it is removed when the test ends.
+	t.Cleanup(func() { removeServerGroup(t, dut, serverGroupName) })
 
 	// The local user password is generated so that it satisfies password
 	// complexity rules on every vendor and is safe to embed in a native CLI
@@ -219,15 +226,31 @@ func TestTacacs(t *testing.T) {
 // 3. Test environment setup
 // =============================================================================
 
-// setupEnvironment configures the loopback interface with IPv4 /32 and IPv6
-// /64 addresses. The loopback IPv4 address is used as the TACACS+ source
-// address in SYS-3.1.2. Only what this test adds is removed on cleanup, so a
-// pre-existing loopback interface is left intact.
-func setupEnvironment(t *testing.T, dut *ondatra.DUTDevice) {
+// setupEnvironment ensures the loopback interface has IPv4 and IPv6
+// addresses and returns the loopback IPv4 address used as the TACACS+ source
+// address in SYS-3.1.2. Addresses already configured on the loopback (for
+// example lab management addresses) are reused, because some platforms allow
+// only one primary IPv4 address per interface; only missing address families
+// are added (IPv4 /32, IPv6 /64), and only what this test adds is removed on
+// cleanup.
+func setupEnvironment(t *testing.T, dut *ondatra.DUTDevice) string {
 	t.Helper()
 	lbName := netutil.LoopbackInterface(t, dut, 0)
 	lbPath := gnmi.OC().Interface(lbName)
-	_, lbExisted := gnmi.LookupConfig(t, dut, lbPath.Config()).Val()
+	orig, lbExisted := gnmi.LookupConfig(t, dut, lbPath.Config()).Val()
+	var existingV4, existingV6 string
+	if si := orig.GetSubinterface(0); si != nil {
+		if v4 := si.GetIpv4(); v4 != nil {
+			existingV4 = firstAddress(v4.Address)
+		}
+		if v6 := si.GetIpv6(); v6 != nil {
+			existingV6 = firstAddress(v6.Address)
+		}
+	}
+	if existingV4 != "" && existingV6 != "" {
+		t.Logf("Test environment setup: reusing %s addresses %s and %s", lbName, existingV4, existingV6)
+		return existingV4
+	}
 
 	lb := &oc.Interface{
 		Name:        ygot.String(lbName),
@@ -238,30 +261,58 @@ func setupEnvironment(t *testing.T, dut *ondatra.DUTDevice) {
 		lb.Enabled = ygot.Bool(true)
 	}
 	si := lb.GetOrCreateSubinterface(0)
-	v4 := si.GetOrCreateIpv4()
-	if deviations.InterfaceEnabled(dut) && !deviations.IPv4MissingEnabled(dut) {
-		v4.Enabled = ygot.Bool(true)
+	if existingV4 == "" {
+		v4 := si.GetOrCreateIpv4()
+		if deviations.InterfaceEnabled(dut) && !deviations.IPv4MissingEnabled(dut) {
+			v4.Enabled = ygot.Bool(true)
+		}
+		v4.GetOrCreateAddress(loopbackIPv4).PrefixLength = ygot.Uint8(loopbackIPv4Len)
 	}
-	v4.GetOrCreateAddress(loopbackIPv4).PrefixLength = ygot.Uint8(loopbackIPv4Len)
-	v6 := si.GetOrCreateIpv6()
-	if deviations.InterfaceEnabled(dut) {
-		v6.Enabled = ygot.Bool(true)
+	if existingV6 == "" {
+		v6 := si.GetOrCreateIpv6()
+		if deviations.InterfaceEnabled(dut) {
+			v6.Enabled = ygot.Bool(true)
+		}
+		v6.GetOrCreateAddress(loopbackIPv6).PrefixLength = ygot.Uint8(loopbackIPv6Len)
 	}
-	v6.GetOrCreateAddress(loopbackIPv6).PrefixLength = ygot.Uint8(loopbackIPv6Len)
 
 	t.Cleanup(func() {
 		if !lbExisted {
 			gnmi.Delete(t, dut, lbPath.Config())
 			return
 		}
-		gnmi.Delete(t, dut, lbPath.Subinterface(0).Ipv4().Address(loopbackIPv4).Config())
-		gnmi.Delete(t, dut, lbPath.Subinterface(0).Ipv6().Address(loopbackIPv6).Config())
+		if existingV4 == "" {
+			gnmi.Delete(t, dut, lbPath.Subinterface(0).Ipv4().Address(loopbackIPv4).Config())
+		}
+		if existingV6 == "" {
+			gnmi.Delete(t, dut, lbPath.Subinterface(0).Ipv6().Address(loopbackIPv6).Config())
+		}
 	})
 	gnmi.Update(t, dut, lbPath.Config(), lb)
 
-	// Wait for the addresses to be reported in state before use.
-	gnmi.Await(t, dut, lbPath.Subinterface(0).Ipv4().Address(loopbackIPv4).Ip().State(), stateTimeout, loopbackIPv4)
-	gnmi.Await(t, dut, lbPath.Subinterface(0).Ipv6().Address(loopbackIPv6).Ip().State(), stateTimeout, loopbackIPv6)
+	// Wait for added addresses to be reported in state before use.
+	if existingV4 == "" {
+		gnmi.Await(t, dut, lbPath.Subinterface(0).Ipv4().Address(loopbackIPv4).Ip().State(), stateTimeout, loopbackIPv4)
+		existingV4 = loopbackIPv4
+	}
+	if existingV6 == "" {
+		gnmi.Await(t, dut, lbPath.Subinterface(0).Ipv6().Address(loopbackIPv6).Ip().State(), stateTimeout, loopbackIPv6)
+	}
+	return existingV4
+}
+
+// firstAddress returns the lowest address key of an OC address map, or "" if
+// it is empty.
+func firstAddress[T any](addrs map[string]T) string {
+	keys := make([]string, 0, len(addrs))
+	for k := range addrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) == 0 {
+		return ""
+	}
+	return keys[0]
 }
 
 // =============================================================================
@@ -276,11 +327,15 @@ func testUserConfiguration(t *testing.T, dut *ondatra.DUTDevice, password string
 	// SYS-3.1.1 verification: the user exists with the expected role.
 	userPath := gnmi.OC().System().Aaa().Authentication().User(testUser)
 	gnmi.Await(t, dut, userPath.Username().State(), stateTimeout, testUser)
+	// The role is a union of an identity and a string; implementations may
+	// report the admin role in either form.
+	var lastRole oc.System_Aaa_Authentication_User_Role_Union
 	if _, ok := gnmi.Watch(t, dut, userPath.Role().State(), stateTimeout, func(v *ygnmi.Value[oc.System_Aaa_Authentication_User_Role_Union]) bool {
 		role, ok := v.Val()
-		return ok && role == oc.AaaTypes_SYSTEM_DEFINED_ROLES_SYSTEM_ROLE_ADMIN
+		lastRole = role
+		return ok && isAdminRole(role)
 	}).Await(t); !ok {
-		t.Errorf("SYS-3.1.1: %s state/role is not SYSTEM_ROLE_ADMIN", testUser)
+		t.Errorf("SYS-3.1.1: %s state/role = %v, want SYSTEM_ROLE_ADMIN", testUser, lastRole)
 	}
 
 	// SYS-3.1.1 verification: a hashed password is reported in state. Only
@@ -292,20 +347,24 @@ func testUserConfiguration(t *testing.T, dut *ondatra.DUTDevice, password string
 	}
 }
 
+// isAdminRole reports whether a user role union is SYSTEM_ROLE_ADMIN, in
+// either its identity or string form.
+func isAdminRole(role oc.System_Aaa_Authentication_User_Role_Union) bool {
+	switch r := role.(type) {
+	case oc.E_AaaTypes_SYSTEM_DEFINED_ROLES:
+		return r == oc.AaaTypes_SYSTEM_DEFINED_ROLES_SYSTEM_ROLE_ADMIN
+	case oc.UnionString:
+		return strings.HasSuffix(string(r), "SYSTEM_ROLE_ADMIN")
+	}
+	return false
+}
+
 // testTacacsServerConfiguration implements SYS-3.1.2 TACACS+ Server
-// Configuration Test.
+// Configuration Test. The server-group is kept for SYS-3.1.3 to SYS-3.1.5,
+// which use TACACS+ as a method; it is removed by removeServerGroup at the
+// start of SYS-3.1.6 and at the end of TestTacacs.
 func testTacacsServerConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
 	sgPath := gnmi.OC().System().Aaa().ServerGroup(serverGroupName)
-	t.Cleanup(func() {
-		gnmi.Delete(t, dut, sgPath.Config())
-		// Wait until the group is gone from state so that the SYS-3.1.6
-		// precondition check does not see it.
-		if _, ok := gnmi.Watch(t, dut, sgPath.Name().State(), stateTimeout, func(v *ygnmi.Value[string]) bool {
-			return !v.IsPresent()
-		}).Await(t); !ok {
-			t.Errorf("SYS-3.1.2 cleanup: server-group %s still present in state after deletion", serverGroupName)
-		}
-	})
 
 	// SYS-3.1.2: TACACS+ server (address, port 49, key, timeout 4) with the
 	// loopback IPv4 address as the source address of outgoing TACACS+ packets.
@@ -315,7 +374,7 @@ func testTacacsServerConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ strin
 		port:          tacacsPort,
 		secretKey:     tacacsKey,
 		timeout:       tacacsTimeout,
-		sourceAddress: loopbackIPv4,
+		sourceAddress: tacacsSourceIPv4,
 	}))
 
 	// SYS-3.1.2 verification.
@@ -325,14 +384,25 @@ func testTacacsServerConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ strin
 	gnmi.Await(t, dut, srv.Address().State(), stateTimeout, tacacsServerIP)
 	gnmi.Await(t, dut, srv.Timeout().State(), stateTimeout, uint16(tacacsTimeout))
 	gnmi.Await(t, dut, srv.Tacacs().Port().State(), stateTimeout, uint16(tacacsPort))
-	gnmi.Await(t, dut, srv.Tacacs().SourceAddress().State(), stateTimeout, loopbackIPv4)
+	gnmi.Await(t, dut, srv.Tacacs().SourceAddress().State(), stateTimeout, tacacsSourceIPv4)
+	// The secret key is not verified in state: platforms either omit it,
+	// report it hashed in a platform-specific form, or reject the path.
+}
 
-	// SYS-3.1.2 verification: the secret is reported in state (plaintext or
-	// hashed), where the platform exposes it.
-	_, plain := gnmi.Lookup(t, dut, srv.Tacacs().SecretKey().State()).Val()
-	_, hashed := gnmi.Lookup(t, dut, srv.Tacacs().SecretKeyHashed().State()).Val()
-	if !plain && !hashed {
-		t.Log("SYS-3.1.2: TACACS+ secret-key / secret-key-hashed not reported in state on this platform")
+// removeServerGroup deletes a server-group configured by this test and
+// verifies it is no longer present in configuration. A one-time read is used
+// rather than a watch, because some implementations reject streaming
+// subscriptions on configuration paths; gNMI Set is synchronous for
+// configuration, so no wait is needed.
+func removeServerGroup(t *testing.T, dut *ondatra.DUTDevice, name string) {
+	t.Helper()
+	sgPath := gnmi.OC().System().Aaa().ServerGroup(name)
+	if _, ok := gnmi.LookupConfig(t, dut, sgPath.Config()).Val(); !ok {
+		return
+	}
+	gnmi.Delete(t, dut, sgPath.Config())
+	if _, ok := gnmi.LookupConfig(t, dut, sgPath.Config()).Val(); ok {
+		t.Errorf("server-group %s still present in configuration after deletion", name)
 	}
 }
 
@@ -501,6 +571,7 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 	// SYS-3.1.6 Topology precondition: the EOF server must be the only TACACS+
 	// server the DUT contacts, otherwise a pre-existing TACACS+ server may
 	// answer first and the EOF condition is never exercised.
+	removeServerGroup(t, dut, serverGroupName)
 	verifyNoOtherTacacsServerGroups(t, dut)
 
 	// SYS-3.1.6 Cleanup order (README): restore/delete authentication-method,
@@ -559,7 +630,9 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 func verifyNoOtherTacacsServerGroups(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	var others []string
-	for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().System().Aaa().ServerGroupAny().State()) {
+	// Configuration is checked rather than state, because some
+	// implementations keep reporting a deleted server-group in state.
+	for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().System().Aaa().ServerGroupAny().Config()) {
 		sg, ok := v.Val()
 		if !ok || sg.GetName() == eofGroupName || sg.GetType() != oc.AaaTypes_AAA_SERVER_TYPE_TACACS {
 			continue
