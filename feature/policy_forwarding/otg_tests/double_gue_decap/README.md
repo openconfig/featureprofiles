@@ -225,4 +225,12 @@ rpcs:
 * FFF 
 * MFF
 
+### Cleanup
 
+* Stop traffic on the ATE.
+* Delete the outer and middle decap policies and any network instance created
+  for them (e.g. `DECAP_VRF`).
+* Disable the soft-loop on DUT Port 3 and remove the decap aggregate addresses
+  and any static routes added for the test.
+* Restore DUT Ports 1, 2 and 3 to their original configuration, so the DUT is
+  returned to its baseline operational state.
