@@ -174,14 +174,17 @@ user must succeed, and the SSH server process on the DUT must remain stable
     *   Exposes the number of accepted connections (for example through a log
         or a simple status endpoint) so the test can confirm that the DUT
         actually attempted TACACS+ authentication. The count must include
-        every accepted TCP connection, including connections that close
-        without sending any TACACS+ data (the test confirms the server is
-        listening with a bare TCP connection and waits for it to be counted).
-        Where the EOF server is shared by several DUTs, it should expose the
-        count per source address, and the status endpoint passed to the test
-        (for example `--tacacs_eof_server_status_url`) should return the count
-        for the DUT under test only, so that connections from other devices
-        are not credited to it.
+        only connections on which a TACACS+ authentication START (header type
+        `0x01`, authentication) was received, so that TACACS+ accounting or
+        authorization traffic from the DUT cannot inflate it.
+        The test first confirms the server is listening with a bare TCP
+        connection from the test runner; the count may or may not include
+        that probe, and the test handles both cases. Where the EOF server is
+        shared by several DUTs, it should expose the count per source
+        address, and the status endpoint passed to the test (for example
+        `--tacacs_eof_server_status_url`) should return the count for the DUT
+        under test only, so that connections from other devices are not
+        credited to it.
 *   TACACS+ server reachability on the DUT: the EOF server must be the only
     TACACS+ server the DUT contacts during this subtest, otherwise a
     pre-existing TACACS+ server may answer (for example with a REJECT) before
@@ -318,6 +321,11 @@ user must succeed, and the SSH server process on the DUT must remain stable
         `/system/aaa/authentication/state/authentication-method` to verify the
         method list is exactly `["tacacs_eof_group", LOCAL]` in that order.
 *   Step 2 - Record baseline state
+    *   Before recording the baseline, confirm the EOF server is listening on
+        `192.0.2.10` at the configured port (for example with a TCP
+        connection from the test runner). This is done before the baseline so
+        that the probe connection can never be counted as one of the DUT's
+        connections in Step 4.
     *   Record `/system/state/boot-time`.
     *   Record a snapshot of all processes using
         `/system/processes/process/state/name`,
@@ -337,16 +345,14 @@ user must succeed, and the SSH server process on the DUT must remain stable
         traversing it recursively (calling `File.Stat` on each returned
         subdirectory, as `internal/core/core.go` does) so that cores stored in
         subdirectories such as `re0/` or `coredumps/` are included. Match
-        files using the same per-vendor directory and file name pattern used
-        by the featureprofiles core file validator. The baseline ensures that
+        files using the same per-vendor directory and an equivalent file name
+        pattern to the one used by the featureprofiles core file validator. The baseline ensures that
         pre-existing core files are not attributed to this test.
     *   Record the EOF server's current accepted connection count as the
         baseline. The EOF server is persistent across the IPv4 and IPv6 cases
         (and may serve other tests), so its count is cumulative; the baseline
         ensures each case is validated only on the connections it generates.
 *   Step 3 - Trigger the TACACS+ EOF condition
-    *   Confirm the EOF server is listening on `192.0.2.10` at the configured
-        port.
     *   Sequentially open 5 SSH sessions to the DUT using the standard Ondatra
         SSH target, as `testuser` with the fallback password. For each
         session, open a session channel, wait for the session to be
@@ -372,8 +378,10 @@ user must succeed, and the SSH server process on the DUT must remain stable
         by at least 5 relative to the baseline;
         `/system/ssh-server/state/counters/access-rejects` must not increase.
     *   Where supported, the TACACS+ server counters reflect the aborted
-        sessions (`connection-opens` increases, and `connection-aborts` or
-        `errors-received` increases).
+        sessions (`connection-opens` increases, and at least one of
+        `connection-aborts`, `connection-closes`, `connection-failures` or
+        `errors-received` increases, since implementations may account a
+        server-side EOF under any of them).
     *   The DUT remains responsive to gNMI, and `/system/state/boot-time` is
         unchanged.
     *   Compare the process snapshot against the baseline: no long-running
@@ -411,11 +419,12 @@ user must succeed, and the SSH server process on the DUT must remain stable
 *   Skip this case with an explicit log message if no IPv6 EOF server address
     is provided for the testbed.
 *   Because `servers/server` is keyed by `address`, switch the server-group to
-    the IPv6 EOF server by deleting the existing server entry
-    `/system/aaa/server-groups/server-group[name=tacacs_eof_group]/servers/server[address=192.0.2.10]`
-    and then adding a new server entry with address `2001:db8::10` (name
-    `tacacs_eof_server`, the configured EOF server port, timeout `5`, same
-    secret key). Alternatively, REPLACE only the
+    the IPv6 EOF server by first adding a new server entry with address
+    `2001:db8::10` (name `tacacs_eof_server`, the configured EOF server port,
+    timeout `5`, same secret key) and then deleting the existing server entry
+    `/system/aaa/server-groups/server-group[name=tacacs_eof_group]/servers/server[address=192.0.2.10]`.
+    Adding before deleting ensures the server-group referenced by
+    `authentication-method` is never empty. Alternatively, REPLACE only the
     `server-group[name=tacacs_eof_group]/servers` container with the single
     IPv6 server entry.
 *   Verify with gNMI Get on the server entry keyed by server-group
@@ -423,9 +432,8 @@ user must succeed, and the SSH server process on the DUT must remain stable
     (`/system/aaa/server-groups/server-group/servers/server/state/address`),
     and verify that no server entry with address `192.0.2.10` remains in
     `tacacs_eof_group`.
-*   Confirm the EOF server is listening on `2001:db8::10` at the configured
-    port.
-*   Repeat Steps 2 through 4, re-recording every baseline in Step 2
+*   Repeat Steps 2 through 4 (confirming in Step 2 that the EOF server is
+    listening on `2001:db8::10` at the configured port), re-recording every baseline in Step 2
     (including the EOF server's accepted connection count and the core dump
     listing) so that the IPv6 case cannot pass on connections or state from
     the IPv4 case. The SSH sessions still use the standard Ondatra SSH target
@@ -512,6 +520,8 @@ paths:
   /system/aaa/authentication/state/authentication-method:
   /system/aaa/server-groups/server-group/servers/server/state/connection-opens:
   /system/aaa/server-groups/server-group/servers/server/state/connection-aborts:
+  /system/aaa/server-groups/server-group/servers/server/state/connection-closes:
+  /system/aaa/server-groups/server-group/servers/server/state/connection-failures:
   /system/aaa/server-groups/server-group/servers/server/state/errors-received:
   /system/ssh-server/state/counters/access-accepts:
   /system/ssh-server/state/counters/access-rejects:
