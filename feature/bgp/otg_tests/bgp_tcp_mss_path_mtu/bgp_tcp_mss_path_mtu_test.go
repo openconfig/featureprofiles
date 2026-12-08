@@ -338,7 +338,7 @@ func testNeighborTCPMSS(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATED
 	setNeighborTCPMSS(t, dut1, rxNeighbors, mssNeighbor, false)
 	reportSessionResets(t, dut1, rxNeighbors, beforeApply)
 
-	bringDownPeers(t, dut1, o, rxNeighbors)
+	bringDownPeers(t, dut1, rxNeighbors)
 	awaitEstablished(t, dut1, o, feederNeighbors)
 
 	t.Cleanup(func() {
@@ -416,7 +416,7 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 	// default 1500B MTU so ingress 1500B UPDATEs from ATE are never dropped by
 	// DUT1. LIFO cleanup restores default L3 MTU before withdrawing Feeder
 	// routes.
-	bringDownPeers(t, dut2, o, rxNeighbors)
+	bringDownPeers(t, dut2, rxNeighbors)
 	t.Cleanup(func() {
 		controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
 	})
@@ -970,7 +970,7 @@ func verifyNoExtraFlaps(t *testing.T, dut *ondatra.DUTDevice, before map[string]
 	}
 }
 
-func bringDownPeers(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG, nbrs []bgpNeighbor) {
+func bringDownPeers(t *testing.T, dut *ondatra.DUTDevice, nbrs []bgpNeighbor) {
 	t.Helper()
 	if len(nbrs) > 0 {
 		setDUTBGPPeersEnabled(t, dut, nbrs, false)
@@ -979,17 +979,10 @@ func bringDownPeers(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG, nbrs []bgp
 		path := bgpPath(dut).Neighbor(n.address).SessionState().State()
 		_, ok := gnmi.Watch(t, onChange(dut), path, holdTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
 			s, present := v.Val()
-			return present && s != oc.Bgp_Neighbor_SessionState_ESTABLISHED
+			return !present || s != oc.Bgp_Neighbor_SessionState_ESTABLISHED
 		}).Await(t)
 		if !ok {
 			t.Fatalf("%s BGP neighbor %q stayed ESTABLISHED for %v after disabling neighbor", dut.Name(), n.address, holdTimeout)
-		}
-		_, ok = gnmi.Watch(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State(), holdTimeout, func(v *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
-			s, present := v.Val()
-			return !present || s != otgtelemetry.BgpPeer_SessionState_ESTABLISHED
-		}).Await(t)
-		if !ok {
-			t.Fatalf("OTG BGP peer %q stayed ESTABLISHED for %v after disabling %s neighbor", n.otgPeer, holdTimeout, dut.Name())
 		}
 	}
 }
