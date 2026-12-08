@@ -87,8 +87,10 @@ flowchart LR
 ### RT-2.20.3 - L1-only router installs dual-stack default routes when peer sets ATT bit
 
 *   Configuration:
-    *   Ensure no pre-existing `0.0.0.0/0` or `::/0` routes exist in the DUT AFT
-        (temporarily remove any static default route and restore on cleanup).
+    *   Verify no pre-existing `0.0.0.0/0` or `::/0` routes exist in the DUT AFT
+        (fail fast if a baseline static default route is present in the default
+        network instance rather than deleting it, to avoid disrupting management
+        connectivity).
     *   Configure DUT as `LEVEL_1`-only (delta from Canonical OC: `LEVEL_1`,
         Level 1 enabled globally and on port-1, IS-IS disabled on port-2).
     *   Start ATE port-1 as a same-area `LEVEL_1_2` router with
@@ -122,8 +124,8 @@ flowchart LR
 ### Cleanup
 
 *   After each subtest (including on early failure), stop ATE traffic and
-    protocols, restore any stopped ATE session or link state, delete DUT IS-IS
-    config, and restore any temporarily removed static default route.
+    protocols, restore any stopped ATE session or link state, and delete DUT
+    IS-IS config.
 
 ## Canonical OC
 

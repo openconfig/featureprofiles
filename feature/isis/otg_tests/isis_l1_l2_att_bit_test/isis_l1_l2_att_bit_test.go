@@ -769,10 +769,12 @@ func runOTGFlowsAndWait(t *testing.T, otgClient *otg.OTG, flowNames []string, mi
 	otgClient.StopTraffic(t)
 	stopped = true
 	for _, flowName := range flowNames {
-		gnmi.Watch(t, otgClient, gnmi.OTG().Flow(flowName).Transmit().State(), time.Minute, func(v *ygnmi.Value[bool]) bool {
+		if _, ok := gnmi.Watch(t, otgClient, gnmi.OTG().Flow(flowName).Transmit().State(), time.Minute, func(v *ygnmi.Value[bool]) bool {
 			tx, present := v.Val()
 			return present && !tx
-		}).Await(t)
+		}).Await(t); !ok {
+			t.Errorf("Flow %s did not stop transmitting within 1 minute", flowName)
+		}
 	}
 }
 
@@ -895,11 +897,11 @@ func TestISISL1L2ATTBitSignaling(t *testing.T) {
 		t.Log("RT-2.20.2: Stopping ATE port 2 IS-IS Level-2 session and verifying ATTACHED_DEFAULT clears")
 		setOTGISISRouterState(t, otgClient, atePort2ISISName, gosnappi.StateProtocolIsisRoutersState.DOWN)
 		l2Restored := false
-		defer func() {
+		t.Cleanup(func() {
 			if !l2Restored {
 				setOTGISISRouterState(t, otgClient, atePort2ISISName, gosnappi.StateProtocolIsisRoutersState.UP)
 			}
-		}()
+		})
 
 		// Verify L2 adjacency transitions out of UP while L1 adjacency stays continuously UP.
 		if _, ok := gnmi.Watch(t, dut, port2ISIS.Level(2).Adjacency(l2SysID).AdjacencyState().State(), 2*time.Minute, func(v *ygnmi.Value[oc.E_Isis_IsisInterfaceAdjState]) bool {
@@ -970,48 +972,30 @@ func TestISISL1DefaultRouteFromATTBit(t *testing.T) {
 		t.Fatalf("Unable to create ygnmi client for %v: %v", dut, err)
 	}
 
-	// Ensure no pre-existing static or IS-IS default routes exist before starting IS-IS; restore any removed static route on parent cleanup.
+	// Ensure no pre-existing baseline static or IS-IS default routes exist before starting IS-IS.
+	// Baseline static default routes are never deleted to avoid disrupting management connectivity.
 	t.Log("RT-2.20.3: Inspecting pre-existing 0.0.0.0/0 and ::/0 default routes in DUT AFT")
 	afts := gnmi.OC().NetworkInstance(dni).Afts()
-	staticProt := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut))
-	clearStaticDefault := func(prefix string) bool {
-		staticQuery := staticProt.Static(prefix).Config()
-		if saved, lookupErr := ygnmi.Lookup(context.Background(), dutClient, staticQuery); lookupErr == nil && saved.IsPresent() {
-			savedCfg, _ := saved.Val()
-			t.Logf("Temporarily removing pre-existing static default route %s (will restore on cleanup)", prefix)
-			gnmi.Delete(t, dut, staticQuery)
-			t.Cleanup(func() {
-				root := &oc.Root{}
-				prot := root.GetOrCreateNetworkInstance(dni).GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut))
-				prot.Static = map[string]*oc.NetworkInstance_Protocol_Static{prefix: savedCfg}
-				gnmi.Update(t, dut, staticProt.Config(), prot)
-			})
-			return true
-		}
-		return false
-	}
-	v4StaticDeleted := false
 	if v4Def := gnmi.Lookup(t, dut, afts.Ipv4Entry(ipv4DefaultPrefix).State()); v4Def.IsPresent() {
 		if entry, _ := v4Def.Val(); entry != nil {
 			nhIPs := aftNextHopIPs(t, dut, entry.GetNextHopGroup())
 			t.Logf("Pre-existing IPv4 default route %s in DUT AFT: origin-protocol=%v next-hop-group=%d next-hops=%v", ipv4DefaultPrefix, entry.GetOriginProtocol(), entry.GetNextHopGroup(), nhIPs)
 			switch entry.GetOriginProtocol() {
 			case oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC:
-				v4StaticDeleted = clearStaticDefault(ipv4DefaultPrefix)
+				t.Fatalf("Pre-existing baseline static IPv4 default route %s (next-hops=%v) is present in default network-instance %q AFT; not deleting to avoid disrupting management connectivity", ipv4DefaultPrefix, nhIPs, dni)
 			case oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS:
 				t.Logf("Pre-existing ISIS-originated IPv4 default route found; deleting prior IS-IS config")
 				gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isisInstance).Config())
 			}
 		}
 	}
-	v6StaticDeleted := false
 	if v6Def := gnmi.Lookup(t, dut, afts.Ipv6Entry(ipv6DefaultPrefix).State()); v6Def.IsPresent() {
 		if entry, _ := v6Def.Val(); entry != nil {
 			nhIPs := aftNextHopIPs(t, dut, entry.GetNextHopGroup())
 			t.Logf("Pre-existing IPv6 default route %s in DUT AFT: origin-protocol=%v next-hop-group=%d next-hops=%v", ipv6DefaultPrefix, entry.GetOriginProtocol(), entry.GetNextHopGroup(), nhIPs)
 			switch entry.GetOriginProtocol() {
 			case oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC:
-				v6StaticDeleted = clearStaticDefault(ipv6DefaultPrefix)
+				t.Fatalf("Pre-existing baseline static IPv6 default route %s (next-hops=%v) is present in default network-instance %q AFT; not deleting to avoid disrupting management connectivity", ipv6DefaultPrefix, nhIPs, dni)
 			case oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS:
 				t.Logf("Pre-existing ISIS-originated IPv6 default route found; deleting prior IS-IS config")
 				gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isisInstance).Config())
@@ -1023,24 +1007,18 @@ func TestISISL1DefaultRouteFromATTBit(t *testing.T) {
 		if !present || entry == nil {
 			return true
 		}
-		if v4StaticDeleted && entry.GetOriginProtocol() == oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC {
-			return false
-		}
 		return entry.GetOriginProtocol() != oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS
 	}).Await(t); !ok {
-		t.Fatalf("Pre-existing IPv4 default route %s is still present in DUT AFT before starting IS-IS", ipv4DefaultPrefix)
+		t.Fatalf("Pre-existing ISIS-originated IPv4 default route %s is still present in DUT AFT before starting IS-IS", ipv4DefaultPrefix)
 	}
 	if _, ok := gnmi.Watch(t, dut, afts.Ipv6Entry(ipv6DefaultPrefix).State(), 30*time.Second, func(v *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
 		entry, present := v.Val()
 		if !present || entry == nil {
 			return true
 		}
-		if v6StaticDeleted && entry.GetOriginProtocol() == oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC {
-			return false
-		}
 		return entry.GetOriginProtocol() != oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS
 	}).Await(t); !ok {
-		t.Fatalf("Pre-existing IPv6 default route %s is still present in DUT AFT before starting IS-IS", ipv6DefaultPrefix)
+		t.Fatalf("Pre-existing ISIS-originated IPv6 default route %s is still present in DUT AFT before starting IS-IS", ipv6DefaultPrefix)
 	}
 
 	configureDUTISISRoleB(t, dut)
