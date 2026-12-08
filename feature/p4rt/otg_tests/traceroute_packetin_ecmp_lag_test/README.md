@@ -25,10 +25,17 @@ deployments:
    the same aggregate interface (for example, defaulting to the first member).
 
 The test validates per-flow `target_egress_port` accuracy across both normal
-routed dual-stack traffic (IPv4 and IPv6 eBGP ECMP in the `DEFAULT` network
-instance) and tunneled transit traffic (`4in4` and `6in4` IP-in-IP packets
-steered via an OpenConfig VRF selection policy into a transit VRF resolved by a
-recursive gRIBI Next-Hop Group over the egress LAGs).
+routed dual-stack traffic (IPv4 and IPv6 prefixes in the `DEFAULT` network
+instance that resolve through a recursive next hop whose route is ECMP across
+the egress LAGs) and tunneled transit traffic (`4in4` and `6in4` IP-in-IP
+packets steered via an OpenConfig VRF selection policy into a transit VRF that
+resolves through a hierarchical gRIBI Next-Hop Group, where the ECMP split
+across the egress LAGs happens at the recursively resolved level). In both
+cases the ECMP decision is taken at the resolved level of a recursive lookup,
+which is where incorrect egress port reporting has been observed.
+
+The test also validates `ingress_port` accuracy when traceroute packets arrive
+on individual members of a LAG.
 
 ## Testbed type
 
@@ -124,24 +131,36 @@ recursive gRIBI Next-Hop Group over the egress LAGs).
      `/components/component[name=P4RT_NODE]/integrated-circuit/state/node-id`
      equals `1` and `/interfaces/interface/state/id` reflects `10`, `11`, `12`,
      and `13` on `port1`, `port2`, `port3`, and `port4`, respectively.
-5. Configure dual-stack eBGP ECMP in the `DEFAULT` network instance:
-   * DUT local AS: `64500`, router-id: `192.0.2.1`, eBGP multipath
-     `maximum-paths = 2` for both `IPV4_UNICAST` and `IPV6_UNICAST`.
-   * Establish IPv4 eBGP sessions with `ATE LAG-1` (`192.0.2.6`, AS `64501`)
-     and `ATE LAG-2` (`192.0.2.10`, AS `64501`), and IPv6 eBGP sessions with
-     `ATE LAG-1` (`2001:db8:2::2`, AS `64501`) and `ATE LAG-2`
-     (`2001:db8:3::2`, AS `64501`).
-   * Advertise IPv4 prefix `198.51.100.0/24` and IPv6 prefix
-     `2001:db8:100::/64` with equal MED and AS-path length from both
-     `ATE LAG-1` and `ATE LAG-2`.
+5. Configure recursive static routes in the `DEFAULT` network instance so that
+   normal routed traffic resolves in two steps, with the ECMP split across the
+   egress LAGs taken at the resolved level:
+   * Resolving routes (ECMP across both LAGs):
+     * `198.18.255.1/32` with two next hops: index `0` -> `192.0.2.6`
+       (`ATE LAG-1`) and index `1` -> `192.0.2.10` (`ATE LAG-2`).
+     * `2001:db8:18f::1/128` with two next hops: index `0` ->
+       `2001:db8:2::2` (`ATE LAG-1`) and index `1` -> `2001:db8:3::2`
+       (`ATE LAG-2`).
+   * Recursive destination routes (single, non-connected next hop):
+     * `198.18.0.0/24` -> next hop `198.18.255.1`.
+     * `2001:db8:180::/64` -> next hop `2001:db8:18f::1`.
+   * Reverse-direction routes toward `ATE port 1` (used by `P4RT-5.4.5`):
+     * `198.18.2.0/24` -> next hop `192.0.2.2` (`ATE port 1`).
+     * `2001:db8:182::/64` -> next hop `2001:db8:1::2` (`ATE port 1`).
+   * The test destinations (`198.18.0.0/24`, `2001:db8:180::/64`,
+     `198.18.2.0/24`, and `2001:db8:182::/64`) do not overlap any tunnel
+     source address used by the tunneled transit subtests (`198.51.100.111`),
+     so reverse-path checks on `port1` cannot drop tunneled probes.
    * Start OTG protocols and wait for IPv4 ARP and IPv6 ND resolution on all
      ATE links before sending traffic.
-   * Confirm all four BGP neighbors reach `ESTABLISHED` via
-     `/network-instances/network-instance[name=DEFAULT]/protocols/protocol[identifier=BGP][name=BGP]/bgp/neighbors/neighbor/state/session-state`,
-     and verify ECMP route installation via
-     `/network-instances/network-instance[name=DEFAULT]/afts/ipv4-unicast/ipv4-entry[prefix=198.51.100.0/24]/state/prefix`
-     and
-     `/network-instances/network-instance[name=DEFAULT]/afts/ipv6-unicast/ipv6-entry[prefix=2001:db8:100::/64]/state/prefix`.
+   * Verify route installation via `gNMI.Subscribe` (`ON_CHANGE`) on
+     `/network-instances/network-instance[name=DEFAULT]/afts/ipv4-unicast/ipv4-entry[prefix=198.18.0.0/24]/state/prefix`,
+     `/network-instances/network-instance[name=DEFAULT]/afts/ipv6-unicast/ipv6-entry[prefix=2001:db8:180::/64]/state/prefix`,
+     and confirm that the next-hop-group of
+     `/network-instances/network-instance[name=DEFAULT]/afts/ipv4-unicast/ipv4-entry[prefix=198.18.255.1/32]/state/next-hop-group`
+     contains two next hops whose
+     `/network-instances/network-instance/afts/next-hops/next-hop/interface-ref/state/interface`
+     values are `Port-Channel1` and `Port-Channel2` (and likewise for
+     `2001:db8:18f::1/128`).
 6. Configure the non-default transit network instance:
    * Create network instance `TE_VRF_111` (`type = L3VRF`) via
      `/network-instances/network-instance[name=TE_VRF_111]/config/name` and
@@ -175,19 +194,47 @@ recursive gRIBI Next-Hop Group over the egress LAGs).
      `gRIBI.Flush` on `DEFAULT` and `TE_VRF_111` to start from a clean AFT
      state.
 
+### PacketIn validation rules
+
+The following rules apply to every subtest below.
+
+* **Flow correlation:** Decode the payload of every `PacketIn` message and
+  identify the probe flow it belongs to using the flow key defined by the
+  subtest (for example, destination IP, TCP source port, and IPv6 Flow Label;
+  or outer destination IP and inner TCP source port for tunneled probes).
+  Compare the `ingress_port` and `target_egress_port` metadata of each
+  `PacketIn` against the expected values **for that specific flow**, never
+  against the set of ports seen across all flows.
+* **Unmatched messages:** A `PacketIn` whose payload carries a probe source
+  address but does not match any defined flow key fails the subtest.
+  `PacketIn` messages from unrelated traffic (for example, protocol packets
+  with other source addresses) are ignored.
+* **Delivery tolerance:** Control-plane rate limiting can drop a small number
+  of punted packets. A subtest meets the delivery requirement when at least
+  `99%` of the transmitted `TTL = 1` / `HopLimit = 1` probes are received as
+  `PacketIn` messages (`158` of `160` for subtests with `32` flows) **and** at
+  least `3` of the `5` probes of every individual flow are received.
+* **Strict metadata:** Every received `PacketIn` that matches a flow must
+  carry both `ingress_port` (`metadata_id = 1`) and `target_egress_port`
+  (`metadata_id = 2`), and both values must equal the expected values for its
+  flow. A single mismatching `PacketIn` fails the subtest, regardless of the
+  delivery tolerance.
+
 ### P4RT-5.4.1 - Per-Flow Traceroute PacketIn Egress Port Validation for Normal Routed IPv4 ECMP over LAGs
 
 This subtest validates that P4RT `PacketIn` metadata accurately reports the
 exact physical egress port for normal IPv4 unicast packets routed in the
-`DEFAULT` network instance across an ECMP group of two LAGs (`Port-Channel1`
-with 2 members and `Port-Channel2` with 1 member).
+`DEFAULT` network instance to `198.18.0.0/24`, whose recursive next hop
+(`198.18.255.1`) resolves to an ECMP group of two LAGs (`Port-Channel1` with 2
+members and `Port-Channel2` with 1 member).
 
 * Step 1 - Define deterministic IPv4 probe flows
   * Construct `32` distinct IPv4 TCP flows `f_1 .. f_32` from `ATE port 1`
-    with source IP `192.0.2.2`, DSCP `0`, TCP destination port `3896`, a
-    unique destination IP `198.51.100.i` (`198.51.100.1 .. 198.51.100.32`,
-    all within the ECMP prefix `198.51.100.0/24`), and a unique TCP source
-    port `3888 + i` (`3889 .. 3920`).
+    with source IP `192.0.2.2`, DSCP `19` (TOS `0x4C`, the traffic class used
+    by production traceroute probes), TCP destination port `3896`, a unique
+    destination IP `198.18.0.i` (`198.18.0.1 .. 198.18.0.32`, all within
+    `198.18.0.0/24`), and a unique TCP source port `3888 + i`
+    (`3889 .. 3920`).
   * Varying both the destination IP (L3) and the TCP source port (L4) keeps
     each flow uniquely identifiable by its 5-tuple and provides hash entropy
     for implementations whose default ECMP or LAG hash excludes L4 fields, and
@@ -214,42 +261,44 @@ with 2 members and `Port-Channel2` with 1 member).
   * Start OTG packet capture on `ATE port 2`, `ATE port 3`, and `ATE port 4`.
   * Transmit `5` packets per flow `f_i` (`160` packets total, frame size `256`
     bytes, rate `50 pps`) from `ATE port 1` using the **exact same L2/L3/L4
-    headers** as Step 2 (`src IP = 192.0.2.2`, `dst IP = 198.51.100.i`,
-    `DSCP = 0`, `TCP dst port = 3896`, `TCP src port = 3888 + i`), changing
+    headers** as Step 2 (`src IP = 192.0.2.2`, `dst IP = 198.18.0.i`,
+    `DSCP = 19`, `TCP dst port = 3896`, `TCP src port = 3888 + i`), changing
     only **`IPv4 TTL = 1`**.
   * Stop traffic and capture, and collect all `PacketIn` messages received on
     the primary P4RT stream channel.
-* Step 4 - Validation with pass/fail criteria
+* Step 4 - Validation with pass/fail criteria (see
+  [PacketIn validation rules](#packetin-validation-rules); flow key:
+  destination IP and TCP source port)
   * **Pass**:
-    * `100%` of the `160` transmitted `TTL = 1` probe packets are received as
-      P4RT `PacketIn` messages with `IPv4 TTL == 1` preserved in the payload.
+    * The delivery requirement is met, and every received probe `PacketIn`
+      carries `IPv4 TTL == 1` in its payload.
     * `0` `TTL = 1` probe packets are forwarded out of `ATE port 2`,
       `ATE port 3`, or `ATE port 4`.
-    * Every received `PacketIn` message contains both `ingress_port`
-      (`metadata_id = 1`) and `target_egress_port` (`metadata_id = 2`)
-      metadata fields, with `ingress_port == "10"`.
-    * For **every flow `f_i` (`i = 1 .. 32`)**, the reported
-      `target_egress_port` metadata strictly equals the P4RT port ID of
+    * Every received probe `PacketIn` reports `ingress_port == "10"`.
+    * For **every flow `f_i` (`i = 1 .. 32`)**, every received `PacketIn` of
+      that flow reports a `target_egress_port` equal to the P4RT port ID of
       `P_actual(f_i)` recorded in Step 2 (exact match on both LAG selection
       and physical member port within `Port-Channel1`).
   * **Fail**:
-    * Any flow `f_i` reports a `target_egress_port` that differs from
-      `P_actual(f_i)` (either wrong LAG or wrong member port within
-      `Port-Channel1`), any `PacketIn` is dropped or missing metadata, or any
-      `TTL = 1` packet leaks out an egress port.
+    * Any `PacketIn` of flow `f_i` reports a `target_egress_port` that differs
+      from `P_actual(f_i)` (either wrong LAG or wrong member port within
+      `Port-Channel1`), any probe `PacketIn` is missing metadata or matches no
+      flow, the delivery requirement is not met, or any `TTL = 1` packet leaks
+      out an egress port.
 
 ### P4RT-5.4.2 - Per-Flow Traceroute PacketIn Egress Port Validation for Normal Routed IPv6 ECMP over LAGs
 
 This subtest is the IPv6 counterpart to `P4RT-5.4.1`, verifying per-flow
-`target_egress_port` accuracy for normal IPv6 unicast flows routed over ECMP
-and multi-member LAGs when `HopLimit = 1`.
+`target_egress_port` accuracy for normal IPv6 unicast flows to
+`2001:db8:180::/64`, whose recursive next hop (`2001:db8:18f::1`) resolves to
+an ECMP group across the two LAGs, when `HopLimit = 1`.
 
 * Step 1 - Define deterministic IPv6 probe flows
   * Construct `32` distinct IPv6 TCP flows `g_1 .. g_32` from `ATE port 1`
-    with source IPv6 `2001:db8:1::2`, Traffic Class `0x00`, TCP destination
-    port `3896`, a unique destination IPv6 `2001:db8:100::<i in hex>`
-    (`2001:db8:100::1 .. 2001:db8:100::20`, all within the ECMP prefix
-    `2001:db8:100::/64`), a unique TCP source port `3888 + i`
+    with source IPv6 `2001:db8:1::2`, Traffic Class `0x4C`, TCP destination
+    port `3896`, a unique destination IPv6 `2001:db8:180::<i in hex>`
+    (`2001:db8:180::1 .. 2001:db8:180::20`, all within
+    `2001:db8:180::/64`), a unique TCP source port `3888 + i`
     (`3889 .. 3920`), and a unique IPv6 Flow Label `48800 + i`
     (`48801 .. 48832`).
   * Varying the destination IPv6 address, TCP source port, and Flow Label
@@ -274,20 +323,24 @@ and multi-member LAGs when `HopLimit = 1`.
     Label `48800 + i`), changing only **`IPv6 HopLimit = 1`**.
   * Stop traffic and capture, and collect all `PacketIn` messages on the
     primary P4RT stream channel.
-* Step 4 - Validation with pass/fail criteria
+* Step 4 - Validation with pass/fail criteria (see
+  [PacketIn validation rules](#packetin-validation-rules); flow key:
+  destination IPv6, TCP source port, and IPv6 Flow Label)
   * **Pass**:
-    * `100%` of the `160` transmitted `HopLimit = 1` probe packets are received
-      via P4RT `PacketIn` with `IPv6 HopLimit == 1` in the payload.
+    * The delivery requirement is met, and every received probe `PacketIn`
+      carries `IPv6 HopLimit == 1` in its payload.
     * `0` `HopLimit = 1` probe packets leak to `ATE port 2`, `ATE port 3`, or
       `ATE port 4`.
-    * Every received `PacketIn` reports `ingress_port == "10"` and, for
-      **every flow `g_i` (`i = 1 .. 32`)**, `target_egress_port` strictly
-      equals the P4RT port ID of `P_actual(g_i)` recorded in Step 2.
+    * Every received probe `PacketIn` reports `ingress_port == "10"` and, for
+      **every flow `g_i` (`i = 1 .. 32`)**, every received `PacketIn` of that
+      flow reports a `target_egress_port` equal to the P4RT port ID of
+      `P_actual(g_i)` recorded in Step 2.
   * **Fail**:
-    * Any flow `g_i` reports a `target_egress_port` mismatching `P_actual(g_i)`
-      (wrong LAG or wrong member port within `Port-Channel1`), any `PacketIn`
-      is missing or lacks metadata, or any `HopLimit = 1` packet leaks to the
-      ATE egress ports.
+    * Any `PacketIn` of flow `g_i` reports a `target_egress_port` mismatching
+      `P_actual(g_i)` (wrong LAG or wrong member port within
+      `Port-Channel1`), any probe `PacketIn` lacks metadata or matches no flow,
+      the delivery requirement is not met, or any `HopLimit = 1` packet leaks
+      to the ATE egress ports.
 
 ### Tunneled transit prerequisites
 
@@ -322,23 +375,30 @@ without depending on state left behind by the other subtest.
      implicit default network instance fallback), provided that unmatched
      traffic is still forwarded in the `DEFAULT` network instance. The intent
      of the test does not change.
-2. Program recursive gRIBI AFT entries for `TE_VRF_111` using `gRIBI.Modify`
-   (`ADD`, requesting `FIB_PROGRAMMED` ACK):
-   * `DEFAULT` VRF:
+2. Program hierarchical gRIBI AFT entries for `TE_VRF_111` using
+   `gRIBI.Modify` (`ADD`, requesting `FIB_PROGRAMMED` ACK), bottom-up. The
+   top-level entry has a single recursive next hop (with a backup Next-Hop
+   Group), and the ECMP split across the two LAGs happens in the Next-Hop
+   Group of the recursively resolved address:
+   * `DEFAULT` VRF, resolved level (ECMP across both LAGs):
      * `NextHop(index = 11)`: `ip-address = 192.0.2.6`,
        `interface-ref = Port-Channel1`, `subinterface = 0`.
-     * `NextHopGroup(id = 11)`: `{NextHop(index = 11), weight = 1}`.
-     * `IPv4Entry(prefix = 192.0.2.101/32)` -> `NextHopGroup(id = 11)`.
      * `NextHop(index = 12)`: `ip-address = 192.0.2.10`,
        `interface-ref = Port-Channel2`, `subinterface = 0`.
-     * `NextHopGroup(id = 12)`: `{NextHop(index = 12), weight = 1}`.
-     * `IPv4Entry(prefix = 192.0.2.102/32)` -> `NextHopGroup(id = 12)`.
+     * `NextHopGroup(id = 11)`: `{NextHop(index = 11), weight = 1}` and
+       `{NextHop(index = 12), weight = 1}`.
+     * `IPv4Entry(prefix = 192.0.2.101/32)` -> `NextHopGroup(id = 11)`.
+   * `DEFAULT` VRF, backup:
+     * `NextHop(index = 1000)`: `network-instance = DEFAULT` (look up the
+       packet in the `DEFAULT` network instance).
+     * `NextHopGroup(id = 1000)`: `{NextHop(index = 1000), weight = 1}`.
+   * `DEFAULT` VRF, top level:
      * `NextHop(index = 1)`: `ip-address = 192.0.2.101` (recursive lookup in
        `DEFAULT`).
-     * `NextHop(index = 2)`: `ip-address = 192.0.2.102` (recursive lookup in
-       `DEFAULT`).
-     * `NextHopGroup(id = 1)`: `{NextHop(index = 1, weight = 1),
-       NextHop(index = 2, weight = 1)}`.
+     * `NextHopGroup(id = 1)`: `{NextHop(index = 1), weight = 1}`,
+       `backup-next-hop-group = 1000`. The backup is never activated during
+       the test because the primary path stays viable; it is present so that
+       the programmed hierarchy matches deployed traceroute paths.
    * `TE_VRF_111`:
      * `IPv4Entry(prefix = 203.0.113.0/24)` -> `NextHopGroup(id = 1)`
        (`next-hop-group-network-instance = DEFAULT`). A `/24` tunnel
@@ -350,16 +410,20 @@ without depending on state left behind by the other subtest.
    * `/network-instances/network-instance[name=TE_VRF_111]/afts/ipv4-unicast/ipv4-entry[prefix=203.0.113.0/24]/state/prefix`
    * `/network-instances/network-instance[name=TE_VRF_111]/afts/ipv4-unicast/ipv4-entry[prefix=203.0.113.0/24]/state/next-hop-group`
    * `/network-instances/network-instance[name=DEFAULT]/afts/ipv4-unicast/ipv4-entry[prefix=192.0.2.101/32]/state/prefix`
-   * `/network-instances/network-instance[name=DEFAULT]/afts/ipv4-unicast/ipv4-entry[prefix=192.0.2.102/32]/state/prefix`
-   * `/network-instances/network-instance[name=DEFAULT]/afts/next-hop-groups/next-hop-group[id=1]/state/id`
-   * `/network-instances/network-instance[name=DEFAULT]/afts/next-hops/next-hop/state/index`
+   * `/network-instances/network-instance[name=DEFAULT]/afts/next-hop-groups/next-hop-group[id=1]/state/backup-next-hop-group`
+     (equals `1000`)
+   * `/network-instances/network-instance[name=DEFAULT]/afts/next-hop-groups/next-hop-group[id=11]/state/id`,
+     with exactly two next hops whose
+     `/network-instances/network-instance/afts/next-hops/next-hop/interface-ref/state/interface`
+     values are `Port-Channel1` and `Port-Channel2`.
 
 ### P4RT-5.4.3 - Per-Flow Traceroute PacketIn Egress Port Validation for Tunneled 4in4 Transit Traffic via gRIBI Recursive NHG over LAGs
 
 This subtest validates per-flow P4RT `PacketIn` `target_egress_port` accuracy
 for IPv4-in-IPv4 (`4in4`, IP protocol `4`) transit packets steered by the VRF
-selection policy into `TE_VRF_111` and resolved through a hierarchical
-recursive gRIBI Next-Hop Group spanning `Port-Channel1` and `Port-Channel2`.
+selection policy into `TE_VRF_111` and resolved through the hierarchical gRIBI
+chain, where the ECMP split across `Port-Channel1` and `Port-Channel2` happens
+in the Next-Hop Group of the recursively resolved address (`192.0.2.101`).
 
 * Step 1 - Apply the tunneled transit prerequisites
   * Apply all steps in
@@ -395,25 +459,30 @@ recursive gRIBI Next-Hop Group spanning `Port-Channel1` and `Port-Channel2`.
     headers** to Step 2 except **`outer IPv4 TTL = 1`**.
   * Stop traffic and capture, and collect all `PacketIn` messages on the
     primary P4RT stream channel.
-* Step 4 - Validation with pass/fail criteria
+* Step 4 - Validation with pass/fail criteria (see
+  [PacketIn validation rules](#packetin-validation-rules); flow key: outer
+  destination IP and inner TCP source port)
   * **Pass**:
-    * `100%` of the `160` `4in4` probe packets are punted to the primary P4RT
-      controller with `outer IPv4 TTL == 1` preserved, and `0` probe packets
+    * The delivery requirement is met, every received probe `PacketIn`
+      carries `outer IPv4 TTL == 1` in its payload, and `0` probe packets
       leak out `ATE port 2`, `ATE port 3`, or `ATE port 4`.
-    * Every received `PacketIn` reports `ingress_port == "10"` and, for
-      **every flow `t4_i` (`i = 1 .. 32`)**, `target_egress_port` strictly
-      equals the P4RT port ID of `P_actual(t4_i)` recorded in Step 2.
+    * Every received probe `PacketIn` reports `ingress_port == "10"` and, for
+      **every flow `t4_i` (`i = 1 .. 32`)**, every received `PacketIn` of that
+      flow reports a `target_egress_port` equal to the P4RT port ID of
+      `P_actual(t4_i)` recorded in Step 2.
   * **Fail**:
-    * Any `4in4` flow reports a `target_egress_port` mismatching
-      `P_actual(t4_i)`, fails to punt to the P4RT controller, or leaks out an
-      egress interface.
+    * Any `PacketIn` of a `4in4` flow reports a `target_egress_port`
+      mismatching `P_actual(t4_i)`, any probe `PacketIn` lacks metadata or
+      matches no flow, the delivery requirement is not met, or any probe leaks
+      out an egress interface.
 
 ### P4RT-5.4.4 - Per-Flow Traceroute PacketIn Egress Port Validation for Tunneled 6in4 Transit Traffic via gRIBI Recursive NHG over LAGs
 
 This subtest is the IPv6-payload counterpart to `P4RT-5.4.3`, validating
 per-flow `target_egress_port` accuracy for IPv6-in-IPv4 (`6in4`, IP protocol
-`41`) transit packets steered into `TE_VRF_111` and resolved through the
-recursive gRIBI Next-Hop Group over `Port-Channel1` and `Port-Channel2`.
+`41`) transit packets steered into `TE_VRF_111` and resolved through the same
+hierarchical gRIBI chain, with the ECMP split across `Port-Channel1` and
+`Port-Channel2` at the recursively resolved level.
 
 * Step 1 - Apply the tunneled transit prerequisites
   * Apply all steps in
@@ -448,18 +517,70 @@ recursive gRIBI Next-Hop Group over `Port-Channel1` and `Port-Channel2`.
     headers** to Step 2 except **`outer IPv4 TTL = 1`**.
   * Stop traffic and capture, and collect all `PacketIn` messages on the
     primary P4RT stream channel.
-* Step 4 - Validation with pass/fail criteria
+* Step 4 - Validation with pass/fail criteria (see
+  [PacketIn validation rules](#packetin-validation-rules); flow key: outer
+  destination IP, inner TCP source port, and inner IPv6 Flow Label)
   * **Pass**:
-    * `100%` of the `160` `6in4` probe packets are punted to the primary P4RT
-      controller with `outer IPv4 TTL == 1` preserved, and `0` probe packets
+    * The delivery requirement is met, every received probe `PacketIn`
+      carries `outer IPv4 TTL == 1` in its payload, and `0` probe packets
       leak out `ATE port 2`, `ATE port 3`, or `ATE port 4`.
-    * Every received `PacketIn` reports `ingress_port == "10"` and, for
-      **every flow `t6_i` (`i = 1 .. 32`)**, `target_egress_port` strictly
-      equals the P4RT port ID of `P_actual(t6_i)` recorded in Step 2.
+    * Every received probe `PacketIn` reports `ingress_port == "10"` and, for
+      **every flow `t6_i` (`i = 1 .. 32`)**, every received `PacketIn` of that
+      flow reports a `target_egress_port` equal to the P4RT port ID of
+      `P_actual(t6_i)` recorded in Step 2.
   * **Fail**:
-    * Any `6in4` flow reports a `target_egress_port` mismatching
-      `P_actual(t6_i)`, fails to punt to the P4RT controller, or leaks out an
-      egress interface.
+    * Any `PacketIn` of a `6in4` flow reports a `target_egress_port`
+      mismatching `P_actual(t6_i)`, any probe `PacketIn` lacks metadata or
+      matches no flow, the delivery requirement is not met, or any probe leaks
+      out an egress interface.
+
+### P4RT-5.4.5 - Traceroute PacketIn Ingress Port Validation for Traffic Arriving on LAG Members
+
+The previous subtests only send probes into the DUT on the singleton port
+`port1`. This subtest reverses the direction so that probes arrive on each
+individual member of `Port-Channel1`, and verifies that `ingress_port`
+identifies the exact physical member port, not the aggregate interface or a
+different member.
+
+* Step 1 - Define probe flows per LAG member
+  * For each of `ATE port 2` and `ATE port 3`, define port-level (not
+    LAG-level) OTG flows transmitted only on that physical port, with
+    destination MAC equal to the MAC address of `Port-Channel1`, so that the
+    ATE does not select the member:
+    * IPv4: `src IP = 192.0.2.6`, unique `dst IP = 198.18.2.i`
+      (`198.18.2.1 .. 198.18.2.8`), TCP destination port `3896`, unique TCP
+      source port `3888 + i`.
+    * IPv6: `src IPv6 = 2001:db8:2::2`, unique
+      `dst IPv6 = 2001:db8:182::<i in hex>` (`2001:db8:182::1 .. ::8`), TCP
+      destination port `3896`, unique TCP source port `3888 + i`, unique
+      Flow Label `48800 + i`.
+  * This gives `8` IPv4 and `8` IPv6 flows per member port (`32` flows in
+    total). Both destination ranges route out `port1` via the reverse-direction
+    static routes configured during setup.
+* Step 2 - Confirm forwarding with `TTL = 64` / `HopLimit = 64`
+  * Transmit `10` packets per flow from its member port and verify `0%` loss
+    with all packets received on `ATE port 1`.
+* Step 3 - Transmit traceroute probes (`TTL = 1` / `HopLimit = 1`)
+  * Drain stale `PacketIn` messages, then transmit `5` packets per flow with
+    identical headers except `IPv4 TTL = 1` / `IPv6 HopLimit = 1`, and collect
+    all `PacketIn` messages.
+* Step 4 - Validation with pass/fail criteria (see
+  [PacketIn validation rules](#packetin-validation-rules); flow key:
+  destination IP, TCP source port, and IPv6 Flow Label where applicable)
+  * **Pass**:
+    * The delivery requirement is met (at least `99%` of the `160` probes, and
+      at least `3` of `5` probes per flow), and `0` probes are forwarded to
+      `ATE port 1`.
+    * Every `PacketIn` for a flow sent on `ATE port 2` reports
+      `ingress_port == "11"`, and every `PacketIn` for a flow sent on
+      `ATE port 3` reports `ingress_port == "12"`.
+    * Every probe `PacketIn` reports `target_egress_port == "10"`.
+  * **Fail**:
+    * Any `PacketIn` reports an `ingress_port` other than the physical member
+      the probe was sent on (including the aggregate interface or the other
+      member), any `target_egress_port` other than `"10"`, missing metadata,
+      a probe that matches no flow, unmet delivery, or a probe leaked to
+      `ATE port 1`.
 
 ### Cleanup
 
@@ -473,10 +594,9 @@ and ATE to their baseline operational states:
 3. Flush all gRIBI AFT entries in `TE_VRF_111` and `DEFAULT` via `gRIBI.Flush`
    and close the gRIBI client session.
 4. Remove the `vrf_selection_policy_transit` interface binding, policy
-   forwarding configuration, `TE_VRF_111` network instance, BGP neighbor
-   configurations, LACP and aggregate interfaces (`Port-Channel1`,
-   `Port-Channel2`), and re-enable LLDP (`/lldp/config/enabled = true`) via
-   `gNMI.Set`.
+   forwarding configuration, `TE_VRF_111` network instance, static routes,
+   LACP and aggregate interfaces (`Port-Channel1`, `Port-Channel2`), and
+   re-enable LLDP (`/lldp/config/enabled = true`) via `gNMI.Set`.
 
 ## Canonical OC
 
@@ -859,132 +979,132 @@ described in [Tunneled transit prerequisites](#tunneled-transit-prerequisites).
         "protocols": {
           "protocol": [
             {
-              "bgp": {
-                "global": {
-                  "afi-safis": {
-                    "afi-safi": [
-                      {
-                        "afi-safi-name": "IPV4_UNICAST",
-                        "config": {
-                          "afi-safi-name": "IPV4_UNICAST",
-                          "enabled": true
-                        },
-                        "use-multiple-paths": {
-                          "ebgp": {
-                            "config": {
-                              "maximum-paths": 2
-                            }
-                          }
-                        }
-                      },
-                      {
-                        "afi-safi-name": "IPV6_UNICAST",
-                        "config": {
-                          "afi-safi-name": "IPV6_UNICAST",
-                          "enabled": true
-                        },
-                        "use-multiple-paths": {
-                          "ebgp": {
-                            "config": {
-                              "maximum-paths": 2
-                            }
-                          }
-                        }
-                      }
-                    ]
-                  },
-                  "config": {
-                    "as": 64500,
-                    "router-id": "192.0.2.1"
-                  }
-                },
-                "neighbors": {
-                  "neighbor": [
-                    {
-                      "afi-safis": {
-                        "afi-safi": [
-                          {
-                            "afi-safi-name": "IPV4_UNICAST",
-                            "config": {
-                              "afi-safi-name": "IPV4_UNICAST",
-                              "enabled": true
-                            }
-                          }
-                        ]
-                      },
-                      "config": {
-                        "enabled": true,
-                        "neighbor-address": "192.0.2.6",
-                        "peer-as": 64501
-                      },
-                      "neighbor-address": "192.0.2.6"
-                    },
-                    {
-                      "afi-safis": {
-                        "afi-safi": [
-                          {
-                            "afi-safi-name": "IPV4_UNICAST",
-                            "config": {
-                              "afi-safi-name": "IPV4_UNICAST",
-                              "enabled": true
-                            }
-                          }
-                        ]
-                      },
-                      "config": {
-                        "enabled": true,
-                        "neighbor-address": "192.0.2.10",
-                        "peer-as": 64501
-                      },
-                      "neighbor-address": "192.0.2.10"
-                    },
-                    {
-                      "afi-safis": {
-                        "afi-safi": [
-                          {
-                            "afi-safi-name": "IPV6_UNICAST",
-                            "config": {
-                              "afi-safi-name": "IPV6_UNICAST",
-                              "enabled": true
-                            }
-                          }
-                        ]
-                      },
-                      "config": {
-                        "enabled": true,
-                        "neighbor-address": "2001:db8:2::2",
-                        "peer-as": 64501
-                      },
-                      "neighbor-address": "2001:db8:2::2"
-                    },
-                    {
-                      "afi-safis": {
-                        "afi-safi": [
-                          {
-                            "afi-safi-name": "IPV6_UNICAST",
-                            "config": {
-                              "afi-safi-name": "IPV6_UNICAST",
-                              "enabled": true
-                            }
-                          }
-                        ]
-                      },
-                      "config": {
-                        "enabled": true,
-                        "neighbor-address": "2001:db8:3::2",
-                        "peer-as": 64501
-                      },
-                      "neighbor-address": "2001:db8:3::2"
-                    }
-                  ]
-                }
-              },
               "config": {
-                "identifier": "BGP",
-                "name": "BGP"
+                "identifier": "STATIC",
+                "name": "STATIC"
               },
-              "identifier": "BGP",
-              "name": "BGP"
+              "identifier": "STATIC",
+              "name": "STATIC",
+              "static-routes": {
+                "static": [
+                  {
+                    "config": {
+                      "prefix": "198.18.255.1/32"
+                    },
+                    "next-hops": {
+                      "next-hop": [
+                        {
+                          "config": {
+                            "index": "0",
+                            "next-hop": "192.0.2.6"
+                          },
+                          "index": "0"
+                        },
+                        {
+                          "config": {
+                            "index": "1",
+                            "next-hop": "192.0.2.10"
+                          },
+                          "index": "1"
+                        }
+                      ]
+                    },
+                    "prefix": "198.18.255.1/32"
+                  },
+                  {
+                    "config": {
+                      "prefix": "198.18.0.0/24"
+                    },
+                    "next-hops": {
+                      "next-hop": [
+                        {
+                          "config": {
+                            "index": "0",
+                            "next-hop": "198.18.255.1"
+                          },
+                          "index": "0"
+                        }
+                      ]
+                    },
+                    "prefix": "198.18.0.0/24"
+                  },
+                  {
+                    "config": {
+                      "prefix": "198.18.2.0/24"
+                    },
+                    "next-hops": {
+                      "next-hop": [
+                        {
+                          "config": {
+                            "index": "0",
+                            "next-hop": "192.0.2.2"
+                          },
+                          "index": "0"
+                        }
+                      ]
+                    },
+                    "prefix": "198.18.2.0/24"
+                  },
+                  {
+                    "config": {
+                      "prefix": "2001:db8:18f::1/128"
+                    },
+                    "next-hops": {
+                      "next-hop": [
+                        {
+                          "config": {
+                            "index": "0",
+                            "next-hop": "2001:db8:2::2"
+                          },
+                          "index": "0"
+                        },
+                        {
+                          "config": {
+                            "index": "1",
+                            "next-hop": "2001:db8:3::2"
+                          },
+                          "index": "1"
+                        }
+                      ]
+                    },
+                    "prefix": "2001:db8:18f::1/128"
+                  },
+                  {
+                    "config": {
+                      "prefix": "2001:db8:180::/64"
+                    },
+                    "next-hops": {
+                      "next-hop": [
+                        {
+                          "config": {
+                            "index": "0",
+                            "next-hop": "2001:db8:18f::1"
+                          },
+                          "index": "0"
+                        }
+                      ]
+                    },
+                    "prefix": "2001:db8:180::/64"
+                  },
+                  {
+                    "config": {
+                      "prefix": "2001:db8:182::/64"
+                    },
+                    "next-hops": {
+                      "next-hop": [
+                        {
+                          "config": {
+                            "index": "0",
+                            "next-hop": "2001:db8:1::2"
+                          },
+                          "index": "0"
+                        }
+                      ]
+                    },
+                    "prefix": "2001:db8:182::/64"
+                  }
+                ]
+              }
             }
           ]
         }
@@ -1039,6 +1159,7 @@ paths:
   /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/prefix:
   /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/next-hop-group:
   /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/prefix:
+  /network-instances/network-instance/afts/next-hop-groups/next-hop-group/state/backup-next-hop-group:
   /network-instances/network-instance/afts/next-hop-groups/next-hop-group/state/id:
   /network-instances/network-instance/afts/next-hops/next-hop/interface-ref/state/interface:
   /network-instances/network-instance/afts/next-hops/next-hop/state/index:
@@ -1057,19 +1178,11 @@ paths:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/config/sequence-id:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv4/config/protocol:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv4/config/source-address:
-  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/afi-safi-name:
-  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/enabled:
-  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/ebgp/config/maximum-paths:
-  /network-instances/network-instance/protocols/protocol/bgp/global/config/as:
-  /network-instances/network-instance/protocols/protocol/bgp/global/config/router-id:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/afi-safi-name:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/enabled:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/enabled:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/neighbor-address:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/peer-as:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
   /network-instances/network-instance/protocols/protocol/config/identifier:
   /network-instances/network-instance/protocols/protocol/config/name:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/config/prefix:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/index:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/next-hop:
 
 rpcs:
   gnmi:
