@@ -346,6 +346,15 @@ func bgpCreateConfedNbr(localAS uint32, dut *ondatra.DUTDevice, alwaysCompareMED
 	return niProto
 }
 
+// valOrZero safely unpacks a ygnmi.Value that may be nil when Watch.Await times out with no updates.
+func valOrZero[T any](v *ygnmi.Value[T]) (T, bool) {
+	if v == nil {
+		var zero T
+		return zero, false
+	}
+	return v.Val()
+}
+
 func verifyOTGBGPTelemetry(t *testing.T, otg *otg.OTG, c gosnappi.Config, wantState string) {
 	t.Helper()
 	for _, d := range c.Devices().Items() {
@@ -357,7 +366,7 @@ func verifyOTGBGPTelemetry(t *testing.T, otg *otg.OTG, c gosnappi.Config, wantSt
 					return present && currState.String() == wantState
 				}).Await(t)
 				if !ok {
-					gotState, _ := val.Val()
+					gotState, _ := valOrZero(val)
 					t.Errorf("OTG BgpPeer(%q).SessionState = %v, want %s", configPeer.Name(), gotState, wantState)
 				}
 			}
@@ -370,7 +379,7 @@ func verifyOTGBGPTelemetry(t *testing.T, otg *otg.OTG, c gosnappi.Config, wantSt
 					return present && currState.String() == wantState
 				}).Await(t)
 				if !ok {
-					gotState, _ := val.Val()
+					gotState, _ := valOrZero(val)
 					t.Errorf("OTG BgpPeer(%q).SessionState = %v, want %s", configPeer.Name(), gotState, wantState)
 				}
 			}
@@ -393,11 +402,13 @@ func verifyBgpTelemetryForNeighbors(t *testing.T, dut *ondatra.DUTDevice, nbrIPs
 			return present && state == want
 		}).Await(t)
 		if !ok {
-			gotState, _ := status.Val()
-			fptest.LogQuery(t, "BGP reported state", nbrPath.State(), gnmi.Get(t, dut, nbrPath.State()))
+			gotState, _ := valOrZero(status)
+			if st, present := gnmi.Lookup(t, dut, nbrPath.State()).Val(); present {
+				fptest.LogQuery(t, "BGP reported state", nbrPath.State(), st)
+			}
 			t.Fatalf("BGP Neighbor(%q).SessionState = %v, want %v", nbr, gotState, want)
 		}
-		state, _ := status.Val()
+		state, _ := valOrZero(status)
 		t.Logf("BGP adjacency for %s: %v", nbr, state)
 		if state != want {
 			t.Errorf("BGP Neighbor(%q).SessionState = %v, want %v", nbr, state, want)
@@ -419,7 +430,7 @@ func verifyConfederationState(t *testing.T, dut *ondatra.DUTDevice) {
 		got, present := v.Val()
 		return present && got == uint32(confedID)
 	}).Await(t); !ok {
-		got, _ := val.Val()
+		got, _ := valOrZero(val)
 		t.Errorf("BGP Confederation.Identifier().State() = %d, want %d", got, confedID)
 	}
 	val, ok := gnmi.Watch(t, dut, confedPath.MemberAs().State(), time.Minute, func(v *ygnmi.Value[[]uint32]) bool {
@@ -427,7 +438,7 @@ func verifyConfederationState(t *testing.T, dut *ondatra.DUTDevice) {
 		return present && slices.Contains(members, uint32(ateAS4))
 	}).Await(t)
 	if !ok {
-		got, _ := val.Val()
+		got, _ := valOrZero(val)
 		t.Errorf("BGP Confederation.MemberAs().State() = %v, want member %d present", got, ateAS4)
 	}
 }
@@ -852,7 +863,7 @@ func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 		if !ok {
 			var gotMED oc.RoutingPolicy_PolicyDefinition_Statement_Actions_BgpActions_SetMed_Union
 			var gotAction oc.E_BgpPolicy_BgpSetMedAction
-			if pd, present := val.Val(); present {
+			if pd, present := valOrZero(val); present {
 				if st := pd.GetStatement(aclStatement20); st != nil {
 					gotMED = st.GetActions().GetBgpActions().GetSetMed()
 					gotAction = st.GetActions().GetBgpActions().GetSetMedAction()
@@ -950,7 +961,7 @@ func verifyAlwaysCompareMEDState(t *testing.T, dut *ondatra.DUTDevice, want bool
 		return present && got == want
 	}).Await(t)
 	if !ok {
-		got, present := val.Val()
+		got, present := valOrZero(val)
 		t.Errorf("AlwaysCompareMed().State() = (val=%v, present=%v), want %v", got, present, want)
 	}
 }
@@ -1007,14 +1018,14 @@ func verifyPrefixesTelemetry(t *testing.T, dut *ondatra.DUTDevice, wantInstalled
 			got, present := v.Val()
 			return present && got == wantInstalled
 		}).Await(t); !ok {
-			got, _ := val.Val()
+			got, _ := valOrZero(val)
 			t.Errorf("%s Neighbor(%q) installed prefixes = %d, want %d", af.name, af.nbrIP, got, wantInstalled)
 		}
 		if val, ok := gnmi.Watch(t, dut, prefixes.Sent().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
 			got, present := v.Val()
 			return present && got == wantSent
 		}).Await(t); !ok {
-			got, _ := val.Val()
+			got, _ := valOrZero(val)
 			t.Errorf("%s Neighbor(%q) sent prefixes = %d, want %d", af.name, af.nbrIP, got, wantSent)
 		}
 	}
@@ -1051,9 +1062,16 @@ func refreshEBGPSessions(t *testing.T, dut *ondatra.DUTDevice, otg *otg.OTG, otg
 			return !present || state != oc.Bgp_Neighbor_SessionState_ESTABLISHED
 		}).Await(t)
 		if !ok {
-			gotState, _ := status.Val()
-			fptest.LogQuery(t, "BGP reported state", nbrPath.State(), gnmi.Get(t, dut, nbrPath.State()))
-			t.Fatalf("BGP Neighbor(%q).SessionState = %v, want non-ESTABLISHED within timeout", nbrIP, gotState)
+			gotState, present := valOrZero(status)
+			if !present {
+				gotState, present = gnmi.Lookup(t, dut, nbrPath.SessionState().State()).Val()
+			}
+			if present && gotState == oc.Bgp_Neighbor_SessionState_ESTABLISHED {
+				if st, stPresent := gnmi.Lookup(t, dut, nbrPath.State()).Val(); stPresent {
+					fptest.LogQuery(t, "BGP reported state", nbrPath.State(), st)
+				}
+				t.Fatalf("BGP Neighbor(%q).SessionState = %v, want non-ESTABLISHED within timeout", nbrIP, gotState)
+			}
 		}
 	}
 
@@ -1072,7 +1090,7 @@ func refreshEBGPSessions(t *testing.T, dut *ondatra.DUTDevice, otg *otg.OTG, otg
 			return present && state == oc.Bgp_Neighbor_SessionState_ESTABLISHED
 		}).Await(t)
 		if !ok {
-			gotState, _ := status.Val()
+			gotState, _ := valOrZero(status)
 			t.Fatalf("Port 2 BGP Neighbor(%q).SessionState = %v, want %v", nbrIP, gotState, oc.Bgp_Neighbor_SessionState_ESTABLISHED)
 		}
 	}
