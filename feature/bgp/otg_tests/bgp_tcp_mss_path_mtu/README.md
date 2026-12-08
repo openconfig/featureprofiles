@@ -81,13 +81,13 @@ graph LR
     configure `transport/config/tcp-mss` to 4096 on all four `Rx` neighbors, and
     record (informational only, not pass/fail) whether any `Rx` session resets
     within 30 seconds of the change.
-*   Bring down the four `Rx` BGP peers on `ATE:port1`, verify the two `Feeder`
-    sessions are `ESTABLISHED`, advertise 2000 IPv4 prefixes (`100.64.0.0/24`
-    onwards) and 2000 IPv6 prefixes (`2001:db8:100::/64` onwards) from `Feeder`
-    (all with the same path attributes), and verify `DUT1` reports 2000 received
-    prefixes from each `Feeder` neighbor.
-*   Start a packet capture on `ATE:port1`, bring up the four `Rx` BGP peers, and
-    verify:
+*   Administratively disable the four `Rx` BGP neighbors on `DUT1`, verify the
+    two `Feeder` sessions are `ESTABLISHED`, advertise 2000 IPv4 prefixes
+    (`100.64.0.0/24` onwards) and 2000 IPv6 prefixes (`2001:db8:100::/64`
+    onwards) from `Feeder` (all with the same path attributes), and verify
+    `DUT1` reports 2000 received prefixes from each `Feeder` neighbor.
+*   Start a packet capture on `ATE:port1`, re-enable the four `Rx` BGP neighbors
+    on `DUT1`, and verify:
     *   All four `Rx` sessions reach `ESTABLISHED`, and
         `transport/state/tcp-mss` reports 4096 (`ON_CHANGE`) for all four `Rx`
         neighbors.
@@ -118,19 +118,19 @@ graph LR
 *   Configure the three emulated ATE devices on `ATE:port1` (default MTU 1500,
     gateway `DUT1:port1`) peering with `DUT2:port1` (`192.0.2.10` /
     `2001:db8:2::2`) and verify all six sessions reach `ESTABLISHED`.
-*   Bring down the four `Rx` peers on `ATE:port1`. While `DUT1:port1` is still
-    at default 1500-byte MTU, advertise 2000 IPv4 prefixes (`100.64.0.0/24`
-    onwards) and 2000 IPv6 prefixes (`2001:db8:100::/64` onwards) from `Feeder`
-    and wait until `DUT2` reports 2000 received prefixes from each `Feeder`
-    peer.
+*   Administratively disable the four `Rx` BGP neighbors on `DUT2`. While
+    `DUT1:port1` is still at default 1500-byte MTU, advertise 2000 IPv4 prefixes
+    (`100.64.0.0/24` onwards) and 2000 IPv6 prefixes (`2001:db8:100::/64`
+    onwards) from `Feeder` and wait until `DUT2` reports 2000 received prefixes
+    from each `Feeder` peer.
 *   Set IPv4 and IPv6 L3 MTU symmetrically to 1440 bytes on `DUT1:port1`
     (`subinterface 0` `ipv4/config/mtu` and `ipv6/config/mtu`, leaving L2 MTU
     and all other ports at defaults) and wait for `ipv4/state/mtu` and
     `ipv6/state/mtu` to report 1440.
 *   Configure `transport/config/mtu-discovery: true` on all four `Rx` neighbors
     on `DUT2` (`192.0.2.3`, `2001:db8:1::3`, `192.0.2.4`, `2001:db8:1::4`).
-*   Start a packet capture on `ATE:port1`, bring up the four `Rx` BGP peers, and
-    verify:
+*   Start a packet capture on `ATE:port1`, re-enable the four `Rx` BGP neighbors
+    on `DUT2`, and verify:
     *   All four `Rx` sessions reach `ESTABLISHED` and report
         `transport/state/mtu-discovery: true`.
     *   All four `Rx` peers receive all 2000 IPv4 or 2000 IPv6 prefixes, and all

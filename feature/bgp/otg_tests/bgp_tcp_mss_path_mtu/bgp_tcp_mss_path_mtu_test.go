@@ -352,7 +352,7 @@ func testNeighborTCPMSS(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATED
 	beforeTransfer := establishedTransitions(t, dut1, allNeighbors)
 	cs := otgutils.StartCapture(t, o)
 
-	setOTGBGPPeersState(t, o, rxNeighbors, gosnappi.StateProtocolBgpPeersState.UP)
+	setDUTBGPPeersEnabled(t, dut1, rxNeighbors, true)
 	awaitEstablished(t, dut1, o, rxNeighbors)
 	stopMonitor := monitorSessions(t, dut1)
 
@@ -437,7 +437,7 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 	before := establishedTransitions(t, dut2, allNeighbors)
 	cs := otgutils.StartCapture(t, o)
 
-	setOTGBGPPeersState(t, o, rxNeighbors, gosnappi.StateProtocolBgpPeersState.UP)
+	setDUTBGPPeersEnabled(t, dut2, rxNeighbors, true)
 	awaitEstablished(t, dut2, o, rxNeighbors)
 	stopMonitor := monitorSessions(t, dut2)
 
@@ -799,15 +799,13 @@ func controlRoutes(t *testing.T, o *otg.OTG, state gosnappi.StateProtocolRouteSt
 	o.SetControlState(t, cs)
 }
 
-func setOTGBGPPeersState(t *testing.T, o *otg.OTG, nbrs []bgpNeighbor, state gosnappi.StateProtocolBgpPeersStateEnum) {
+func setDUTBGPPeersEnabled(t *testing.T, dut *ondatra.DUTDevice, nbrs []bgpNeighbor, enabled bool) {
 	t.Helper()
-	peers := make([]string, 0, len(nbrs))
+	b := &gnmi.SetBatch{}
 	for _, n := range nbrs {
-		peers = append(peers, n.otgPeer)
+		gnmi.BatchReplace(b, bgpPath(dut).Neighbor(n.address).Enabled().Config(), enabled)
 	}
-	cs := gosnappi.NewControlState()
-	cs.Protocol().Bgp().Peers().SetPeerNames(peers).SetState(state)
-	o.SetControlState(t, cs)
+	b.Set(t, dut)
 }
 
 func setNeighborTCPMSS(t *testing.T, dut *ondatra.DUTDevice, nbrs []bgpNeighbor, mss uint16, isDelete bool) {
@@ -975,23 +973,23 @@ func verifyNoExtraFlaps(t *testing.T, dut *ondatra.DUTDevice, before map[string]
 func bringDownPeers(t *testing.T, dut *ondatra.DUTDevice, o *otg.OTG, nbrs []bgpNeighbor) {
 	t.Helper()
 	if len(nbrs) > 0 {
-		setOTGBGPPeersState(t, o, nbrs, gosnappi.StateProtocolBgpPeersState.DOWN)
+		setDUTBGPPeersEnabled(t, dut, nbrs, false)
 	}
 	for _, n := range nbrs {
-		_, ok := gnmi.Watch(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State(), holdTimeout, func(v *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
-			s, present := v.Val()
-			return !present || s != otgtelemetry.BgpPeer_SessionState_ESTABLISHED
-		}).Await(t)
-		if !ok {
-			t.Fatalf("OTG BGP peer %q stayed ESTABLISHED for %v after DOWN", n.otgPeer, holdTimeout)
-		}
 		path := bgpPath(dut).Neighbor(n.address).SessionState().State()
-		_, ok = gnmi.Watch(t, onChange(dut), path, holdTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+		_, ok := gnmi.Watch(t, onChange(dut), path, holdTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
 			s, present := v.Val()
 			return present && s != oc.Bgp_Neighbor_SessionState_ESTABLISHED
 		}).Await(t)
 		if !ok {
-			t.Fatalf("%s BGP neighbor %q stayed ESTABLISHED for %v after OTG peer DOWN", dut.Name(), n.address, holdTimeout)
+			t.Fatalf("%s BGP neighbor %q stayed ESTABLISHED for %v after disabling neighbor", dut.Name(), n.address, holdTimeout)
+		}
+		_, ok = gnmi.Watch(t, o, gnmi.OTG().BgpPeer(n.otgPeer).SessionState().State(), holdTimeout, func(v *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
+			s, present := v.Val()
+			return !present || s != otgtelemetry.BgpPeer_SessionState_ESTABLISHED
+		}).Await(t)
+		if !ok {
+			t.Fatalf("OTG BGP peer %q stayed ESTABLISHED for %v after disabling %s neighbor", n.otgPeer, holdTimeout, dut.Name())
 		}
 	}
 }
