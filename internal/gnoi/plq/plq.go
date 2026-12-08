@@ -64,12 +64,19 @@ func Run(t *testing.T, cfg Config) {
 	pairs := DiscoverLinkPairs(t, cfg.TargetSpeed)
 	t.Logf("Discovered %d link pair(s) for targetSpeed=%v", len(pairs), cfg.TargetSpeed)
 
+	numPairs := max(cfg.NumLinkPairs, 1)
+	if numPairs > len(pairs) {
+		t.Fatalf("Config.NumLinkPairs=%d, but only %d link pair(s) were discovered", cfg.NumLinkPairs, len(pairs))
+	}
+	targetPairs := pairs[:numPairs]
+
 	targetSpeedBPS := SpeedToBPS(cfg.TargetSpeed)
 	if targetSpeedBPS == 0 {
-		targetSpeedBPS = pairs[0].SpeedBPS
+		// Capabilities describe the whole DUT, so the fastest link under test sets the bar.
+		for _, pair := range targetPairs {
+			targetSpeedBPS = max(targetSpeedBPS, pair.SpeedBPS)
+		}
 	}
-
-	targetPairs := pairs[:1]
 
 	t.Run("Capabilities", func(t *testing.T) {
 		TestCapabilitiesResponse(t, duts, targetSpeedBPS)
@@ -78,13 +85,13 @@ func Run(t *testing.T, cfg Config) {
 		TestNonexistingID(t, duts)
 	})
 	t.Run("ListDelete", func(t *testing.T) {
-		ConfigureSingletonLinks(t, targetPairs)
+		ConfigureSingletonLinks(t, targetPairs[:1])
 		TestListDelete(t, targetPairs[0])
 	})
 
 	if cfg.RunMaxPPSSubtest {
 		t.Run("MaxPPS", func(t *testing.T) {
-			ConfigureSingletonLinks(t, targetPairs)
+			ConfigureSingletonLinks(t, targetPairs[:1])
 			TestMaxPPS(t, targetPairs[0], cfg.TestDuration)
 		})
 	}
@@ -96,7 +103,7 @@ func Run(t *testing.T, cfg Config) {
 
 	if cfg.RunLAGSubtest {
 		t.Run("MemberLinkLAG", func(t *testing.T) {
-			if !ConfigureLAGLinks(t, targetPairs) {
+			if !ConfigureLAGLinksPerPair(t, targetPairs) {
 				t.Skip("Skipping Member-Link LAG subtest on incompatible topology")
 			}
 			TestLinkPairs(t, "lag", targetPairs, cfg.TestDuration)

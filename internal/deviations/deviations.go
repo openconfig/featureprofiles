@@ -2618,8 +2618,6 @@ func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // PLQGeneratorCapabilitiesMaxBPS returns supported max_bps for devices that do not support packet link qualification(PLQ) Generator max_bps at the port line rate (https://issuetracker.google.com/issues/508691244).
-// Cisco: https://partnerissuetracker.corp.google.com/issues/591011478
-// Nokia: https://partnerissuetracker.corp.google.com/issues/591013428
 func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
 }

@@ -56,13 +56,18 @@ const (
 // Config configures packet link qualification test execution.
 type Config struct {
 	// TargetSpeed filters link discovery to ports of the given Ondatra speed.
-	// If zero, all linked DUT port pairs in the testbed are qualified.
+	// If zero, linked DUT port pairs of every speed are discovered.
 	TargetSpeed ondatra.Speed
+	// NumLinkPairs is the number of discovered link pairs qualified concurrently in the
+	// Singleton and Member-Link LAG subtests. Values <= 1 qualify only the first pair. Run fails
+	// if fewer pairs are discovered. When TargetSpeed is zero, the fastest qualified pair sets
+	// the expected minimum generator max_bps.
+	NumLinkPairs int
 	// TestDuration overrides the active traffic qualification duration when > 0.
 	TestDuration time.Duration
 	// RunMaxPPSSubtest controls whether single-link Max-PPS qualification runs.
 	RunMaxPPSSubtest bool
-	// RunLAGSubtest controls whether single-pair static Member-Link LAG qualification runs.
+	// RunLAGSubtest controls whether static Member-Link LAG qualification runs.
 	RunLAGSubtest bool
 }
 
