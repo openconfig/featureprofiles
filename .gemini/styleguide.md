@@ -134,6 +134,23 @@
     *   **ASNs:** Use RFC 5398 (`64496-64511` or `65536-65551`).
     *   **Do not use:** `1.1.1.1`, `8.8.8.8`, or common local private ranges
         like `192.168.0.0/16`.
+    *   **IS-IS IPv6 Next-Hop and Link-Local Derivation:**
+        *   **Anti-pattern:** Expecting IS-IS IPv6 routes to resolve to the peer's global IPv6 address, or hardcoding EUI-64 link-local addresses in tests.
+        *   **Correction:** Per RFC 5308 Section 5, IS-IS IPv6 routes resolve to the peer's link-local next hop. Derive the link-local address dynamically from the peer's MAC address using the modified EUI-64 format (RFC 4291 Appendix A).
+        *   **BAD (Do not do this):**
+            ```go
+            // Expecting global IPv6 address for IS-IS next hop
+            isisStoppingCondition := aftcache.InitialSyncStoppingCondition(t, dut, wantISISPrefixes, map[string]bool{ateP1.IPv4: true}, map[string]bool{ateP1.IPv6: true})
+
+            // Hardcoding link-local address
+            const linkLocalAddress = "fe80::200:2ff:fe02:202"
+            ```
+        *   **GOOD (Do this instead):**
+            ```go
+            // Derive link-local address dynamically from MAC using modified EUI-64 (RFC 4291 Appendix A)
+            linkLocalAddress := mustLinkLocalFromMAC(port1MAC)
+            isisStoppingCondition := aftcache.InitialSyncStoppingCondition(t, dut, wantISISPrefixes, map[string]bool{ateP1.IPv4: true}, map[string]bool{linkLocalAddress: true})
+            ```
 
 *   **Configuration & Cleanup**
     *   **Mandatory State Reversion:** Tests must always leave the system in the exact original state it was in prior to the test execution, regardless of whether the test passes or fails. This requirement applies to both standard gNMI `Set` configurations and raw/native CLI commands (e.g., using `helpers.GnmiCLIConfig`). The PR MUST include corresponding cleanup operations to revert any changes made during the test.
