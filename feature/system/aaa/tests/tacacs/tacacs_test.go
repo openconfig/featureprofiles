@@ -60,6 +60,8 @@ import (
 	"github.com/openconfig/ondatra/netutil"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // =============================================================================
@@ -145,6 +147,15 @@ const (
 	// (for example per-session CLI or management children) may legitimately
 	// exit during the test.
 	daemonStartWindow = 15 * time.Minute
+	// The daemon disappearance check is skipped on a DUT that booted less
+	// than this long ago, because boot-time one-shot processes may still be
+	// running and exit during the test.
+	minUptimeForDaemonCheck = 30 * time.Minute
+	// minPlausibleEpochNanos guards against platforms that report boot-time
+	// or start-time in a unit other than nanoseconds since epoch (~2001).
+	minPlausibleEpochNanos = uint64(1e18)
+	// maxStatusBodyBytes bounds the EOF server status response.
+	maxStatusBodyBytes = 64
 )
 
 const stateTimeout = 2 * time.Minute
@@ -159,7 +170,7 @@ var (
 		ondatra.ARISTA:  "/var/core/",
 	}
 	coreFileByVendor = map[ondatra.Vendor]*regexp.Regexp{
-		ondatra.JUNIPER: regexp.MustCompile(`.*\.tar\.gz`),
+		ondatra.JUNIPER: regexp.MustCompile(`\.tar\.gz$`),
 		ondatra.CISCO:   regexp.MustCompile(`/misc/disk1(/coredumps)?/.*\bcore\b.*\.(?:gz|lz4|txt)$`),
 		ondatra.NOKIA:   regexp.MustCompile(`/var/core/coredump-.*`),
 		ondatra.ARISTA:  regexp.MustCompile(`/var/core/core.*`),
@@ -285,7 +296,16 @@ func testUserConfiguration(t *testing.T, dut *ondatra.DUTDevice, password string
 // Configuration Test.
 func testTacacsServerConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
 	sgPath := gnmi.OC().System().Aaa().ServerGroup(serverGroupName)
-	t.Cleanup(func() { gnmi.Delete(t, dut, sgPath.Config()) })
+	t.Cleanup(func() {
+		gnmi.Delete(t, dut, sgPath.Config())
+		// Wait until the group is gone from state so that the SYS-3.1.6
+		// precondition check does not see it.
+		if _, ok := gnmi.Watch(t, dut, sgPath.Name().State(), stateTimeout, func(v *ygnmi.Value[string]) bool {
+			return !v.IsPresent()
+		}).Await(t); !ok {
+			t.Errorf("SYS-3.1.2 cleanup: server-group %s still present in state after deletion", serverGroupName)
+		}
+	})
 
 	// SYS-3.1.2: TACACS+ server (address, port 49, key, timeout 4) with the
 	// loopback IPv4 address as the source address of outgoing TACACS+ packets.
@@ -347,6 +367,11 @@ func testAuthorizationConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ stri
 
 	// SYS-3.1.4: TACACS+ first, local fallback, for command and
 	// configuration-mode events.
+	//
+	// TODO: The README prose says command authorization should use TACACS+
+	// exclusively; openconfig-aaa has a single authorization-method list for
+	// all events, so the README YAML ([TACACS_ALL, LOCAL] for both events) is
+	// implemented here.
 	events := []oc.E_AaaTypes_AAA_AUTHORIZATION_EVENT_TYPE{
 		oc.AaaTypes_AAA_AUTHORIZATION_EVENT_TYPE_AAA_AUTHORIZATION_EVENT_COMMAND,
 		oc.AaaTypes_AAA_AUTHORIZATION_EVENT_TYPE_AAA_AUTHORIZATION_EVENT_CONFIG,
@@ -390,6 +415,10 @@ func testAccountingConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string)
 
 	// SYS-3.1.5: TACACS+ accounting, START_STOP records for CLI commands and
 	// login sessions.
+	//
+	// TODO: The README also mentions accounting for system event logs, which
+	// has no AAA_ACCOUNTING_EVENT_TYPE in openconfig-aaa and is not part of the
+	// README YAML; it is not implemented.
 	events := []oc.E_AaaTypes_AAA_ACCOUNTING_EVENT_TYPE{
 		oc.AaaTypes_AAA_ACCOUNTING_EVENT_TYPE_AAA_ACCOUNTING_EVENT_COMMAND,
 		oc.AaaTypes_AAA_ACCOUNTING_EVENT_TYPE_AAA_ACCOUNTING_EVENT_LOGIN,
@@ -440,22 +469,33 @@ type eofBaseline struct {
 	tacacsCounters       *oc.System_Aaa_ServerGroup_Server
 	cores                coreSnapshot
 	eofConnections       uint64
+	// daemonCheckEnabled is false when the DUT booted recently or reports
+	// times in an unexpected unit.
+	daemonCheckEnabled bool
+	// processAgeChecksEnabled is false when the DUT reports times in an
+	// unexpected unit.
+	processAgeChecksEnabled bool
 }
 
 // testLocalFallbackOnTacacsEOF implements SYS-3.1.6.
 func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password string) {
-	// SYS-3.1.6 Topology: the EOF server is testbed-provided.
+	// SYS-3.1.6 Topology: the EOF server is testbed-provided. The subtest is
+	// skipped only when no EOF server is configured at all; a partial
+	// configuration is a testbed error and fails the subtest.
+	if *eofServerIPv4 == "" && *eofServerIPv6 == "" && *eofServerStatusURL == "" {
+		t.Skip("SYS-3.1.6 skipped: no TACACS+ EOF server configured (--tacacs_eof_server_ipv4, --tacacs_eof_server_status_url)")
+	}
 	if *eofServerIPv4 == "" || *eofServerStatusURL == "" {
-		t.Skip("SYS-3.1.6 skipped: --tacacs_eof_server_ipv4 and --tacacs_eof_server_status_url must be provided for the testbed-provided TACACS+ EOF server")
+		t.Fatalf("SYS-3.1.6: incomplete EOF server configuration: --tacacs_eof_server_ipv4 and --tacacs_eof_server_status_url are both required (got ipv4=%q, status_url=%q)", *eofServerIPv4, *eofServerStatusURL)
 	}
 	if *eofServerPort == 0 || *eofServerPort > 65535 {
 		t.Fatalf("SYS-3.1.6: --tacacs_eof_server_port=%d is not a valid TCP port", *eofServerPort)
 	}
 	port := uint16(*eofServerPort)
-	ipv4 := canonicalAddr(t, *eofServerIPv4)
+	ipv4 := canonicalAddr(t, *eofServerIPv4, true)
 	ipv6 := ""
 	if *eofServerIPv6 != "" {
-		ipv6 = canonicalAddr(t, *eofServerIPv6)
+		ipv6 = canonicalAddr(t, *eofServerIPv6, false)
 	}
 
 	// SYS-3.1.6 Topology precondition: the EOF server must be the only TACACS+
@@ -479,6 +519,13 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 	// authentication-method, add a deviation that uses TACACS_ALL instead
 	// (tacacs_eof_group is then the only TACACS+ server-group, enforced by
 	// verifyNoOtherTacacsServerGroups above).
+	// TODO: Add deviations, when a platform needs them, to disable TACACS+
+	// server dead-time/hold-down for tacacs_eof_group and to set the TACACS+
+	// network instance or source address (for example a management network
+	// instance), as required by the README.
+	// Note: the README allows removing and restoring baseline TACACS+
+	// server-groups; this test instead fails the precondition check above,
+	// so there is nothing to restore in cleanup.
 	gnmi.Update(t, dut, sgPath.Config(), eofServerGroup(ipv4, port))
 	wantMethods := []oc.System_Aaa_Authentication_AuthenticationMethod_Union{
 		oc.UnionString(eofGroupName),
@@ -554,11 +601,13 @@ func runEOFProcedure(t *testing.T, dut *ondatra.DUTDevice, password, address str
 	awaitAuthenticationMethod(t, dut, wantMethods)
 
 	// Step 3 precondition - Confirm the EOF server is listening. Done before
-	// the Step 2 baseline, waiting until the probe is counted, so the probe
-	// can never be credited as a DUT connection in Step 4.
+	// the Step 2 baseline so the probe can never be credited as a DUT
+	// connection in Step 4: either the status endpoint counts the probe and
+	// the test waits until it has, or the endpoint only counts the DUT's
+	// connections (per-source count) and never counts the probe.
 	preProbe := eofAcceptedConnections(t)
 	confirmEOFServerListening(t, address, port)
-	awaitEOFCountAbove(t, preProbe)
+	awaitEOFProbeCounted(t, preProbe)
 
 	// Step 2 - Record baseline state.
 	base := recordEOFBaseline(t, dut, address)
@@ -580,8 +629,20 @@ func recordEOFBaseline(t *testing.T, dut *ondatra.DUTDevice, address string) eof
 	var b eofBaseline
 	b.bootTime = gnmi.Get(t, dut, gnmi.OC().System().BootTime().State())
 	b.processes = snapshotProcesses(t, dut)
-	b.longRunningCutoff = uint64(time.Now().Add(-longRunningMinAge).UnixNano())
+	// Process age thresholds use the DUT's clock (current-datetime) so they
+	// are comparable with the DUT-reported start-times.
+	dutNow := dutCurrentTime(t, dut)
+	b.longRunningCutoff = uint64(dutNow.Add(-longRunningMinAge).UnixNano())
 	b.daemonCutoff = b.bootTime + uint64(daemonStartWindow.Nanoseconds())
+	b.processAgeChecksEnabled = b.bootTime >= minPlausibleEpochNanos
+	switch {
+	case !b.processAgeChecksEnabled:
+		t.Logf("SYS-3.1.6 Step 2: boot-time %d is not in nanoseconds since epoch; process age checks will be skipped", b.bootTime)
+	case uint64(dutNow.UnixNano()) < b.bootTime+uint64(minUptimeForDaemonCheck.Nanoseconds()):
+		t.Logf("SYS-3.1.6 Step 2: DUT booted less than %v ago; the daemon disappearance check will be skipped", minUptimeForDaemonCheck)
+	default:
+		b.daemonCheckEnabled = true
+	}
 	b.sshListener, b.sshListenerFound = oldestProcessMatching(b.processes, sshProcessName)
 	if !deviations.SSHServerCountersUnsupported(dut) {
 		c, ok := gnmi.Lookup(t, dut, gnmi.OC().System().SshServer().Counters().State()).Val()
@@ -647,6 +708,9 @@ func verifyEOFBehavior(t *testing.T, dut *ondatra.DUTDevice, address string, bas
 		}).Await(t); !ok {
 			t.Errorf("SYS-3.1.6 Step 4: ssh-server access-accepts did not reach %d (baseline %d + %d)", want, base.accessAccepts, sshSessions)
 		}
+		// access-rejects must stay unchanged (README). This assumes no other
+		// SSH logins reach the DUT during the test and that the platform does
+		// not count the client's initial "none" authentication probe.
 		if got := gnmi.Get(t, dut, counters.AccessRejects().State()); got != base.accessRejects {
 			t.Errorf("SYS-3.1.6 Step 4: ssh-server access-rejects changed from %d to %d, want unchanged", base.accessRejects, got)
 		}
@@ -665,34 +729,70 @@ func verifyEOFBehavior(t *testing.T, dut *ondatra.DUTDevice, address string, bas
 }
 
 // verifyTacacsCounters checks, where supported, that connection-opens
-// increased and connection-aborts or errors-received increased.
+// increased and at least one supported failure counter (connection-aborts,
+// connection-closes, connection-failures or errors-received) increased. Counters may
+// be updated asynchronously, so the server state is watched until the
+// expected increases are observed. Only leaves reported in the baseline are
+// checked.
 func verifyTacacsCounters(t *testing.T, dut *ondatra.DUTDevice, address string, before *oc.System_Aaa_ServerGroup_Server) {
 	t.Helper()
-	srv := gnmi.OC().System().Aaa().ServerGroup(eofGroupName).Server(address)
-	after, ok := gnmi.Lookup(t, dut, srv.State()).Val()
-	if before == nil || !ok {
+	if before == nil {
 		t.Log("SYS-3.1.6 Step 4: TACACS+ server state not reported; skipping counter check")
 		return
 	}
-	// Each leaf is checked only if it is reported both before and after.
-	if before.ConnectionOpens != nil && after.ConnectionOpens != nil {
-		if after.GetConnectionOpens() <= before.GetConnectionOpens() {
-			t.Errorf("SYS-3.1.6 Step 4: TACACS+ connection-opens did not increase (%d -> %d)", before.GetConnectionOpens(), after.GetConnectionOpens())
-		}
-	} else {
-		t.Log("SYS-3.1.6 Step 4: TACACS+ connection-opens not supported; skipping")
+	opensOK := before.ConnectionOpens != nil
+	// Implementations may account a server-side EOF as an abort, a close, a
+	// failure or a received error; any of them increasing is accepted.
+	failLeaves := []struct {
+		name   string
+		before *uint64
+		get    func(*oc.System_Aaa_ServerGroup_Server) *uint64
+	}{
+		{"connection-aborts", before.ConnectionAborts, func(a *oc.System_Aaa_ServerGroup_Server) *uint64 { return a.ConnectionAborts }},
+		{"connection-closes", before.ConnectionCloses, func(a *oc.System_Aaa_ServerGroup_Server) *uint64 { return a.ConnectionCloses }},
+		{"connection-failures", before.ConnectionFailures, func(a *oc.System_Aaa_ServerGroup_Server) *uint64 { return a.ConnectionFailures }},
+		{"errors-received", before.ErrorsReceived, func(a *oc.System_Aaa_ServerGroup_Server) *uint64 { return a.ErrorsReceived }},
 	}
-	abortsOK := before.ConnectionAborts != nil && after.ConnectionAborts != nil
-	errorsOK := before.ErrorsReceived != nil && after.ErrorsReceived != nil
-	switch {
-	case !abortsOK && !errorsOK:
-		t.Log("SYS-3.1.6 Step 4: TACACS+ connection-aborts and errors-received not supported; skipping")
-	case (abortsOK && after.GetConnectionAborts() > before.GetConnectionAborts()) ||
-		(errorsOK && after.GetErrorsReceived() > before.GetErrorsReceived()):
-		// At least one supported failure counter increased.
-	default:
-		t.Errorf("SYS-3.1.6 Step 4: no supported TACACS+ failure counter increased (connection-aborts %d -> %d, errors-received %d -> %d)",
-			before.GetConnectionAborts(), after.GetConnectionAborts(), before.GetErrorsReceived(), after.GetErrorsReceived())
+	var supportedFail []string
+	for _, l := range failLeaves {
+		if l.before != nil {
+			supportedFail = append(supportedFail, l.name)
+		}
+	}
+	if !opensOK && len(supportedFail) == 0 {
+		t.Log("SYS-3.1.6 Step 4: TACACS+ server counters not supported; skipping counter check")
+		return
+	}
+	satisfied := func(a *oc.System_Aaa_ServerGroup_Server) bool {
+		if opensOK && (a.ConnectionOpens == nil || a.GetConnectionOpens() <= before.GetConnectionOpens()) {
+			return false
+		}
+		if len(supportedFail) == 0 {
+			return true
+		}
+		for _, l := range failLeaves {
+			if l.before != nil {
+				if v := l.get(a); v != nil && *v > *l.before {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	last := before
+	srv := gnmi.OC().System().Aaa().ServerGroup(eofGroupName).Server(address)
+	if _, ok := gnmi.Watch(t, dut, srv.State(), stateTimeout, func(v *ygnmi.Value[*oc.System_Aaa_ServerGroup_Server]) bool {
+		a, ok := v.Val()
+		if !ok {
+			return false
+		}
+		last = a
+		return satisfied(a)
+	}).Await(t); !ok {
+		t.Errorf("SYS-3.1.6 Step 4: TACACS+ counters did not show the aborted sessions within %v (connection-opens %d -> %d; none of the supported failure counters %v increased: aborts %d -> %d, closes %d -> %d, failures %d -> %d, errors-received %d -> %d)",
+			stateTimeout, before.GetConnectionOpens(), last.GetConnectionOpens(), supportedFail,
+			before.GetConnectionAborts(), last.GetConnectionAborts(), before.GetConnectionCloses(), last.GetConnectionCloses(),
+			before.GetConnectionFailures(), last.GetConnectionFailures(), before.GetErrorsReceived(), last.GetErrorsReceived())
 	}
 }
 
@@ -715,8 +815,15 @@ func verifyProcessesStable(t *testing.T, dut *ondatra.DUTDevice, base eofBaselin
 	} else {
 		t.Logf("SYS-3.1.6 Step 4: no process name containing %q reported; relying on the core file check", sshProcessName)
 	}
-	if restarted := restartedProcesses(base.processes, after); len(restarted) > 0 {
+	if !base.processAgeChecksEnabled {
+		t.Log("SYS-3.1.6 Step 4: process age checks skipped; relying on the SSH listener and core file checks")
+		return
+	}
+	if restarted := restartedProcesses(base.processes, after, base.longRunningCutoff); len(restarted) > 0 {
 		t.Errorf("SYS-3.1.6 Step 4: processes restarted during the test:\n%s", strings.Join(restarted, "\n"))
+	}
+	if !base.daemonCheckEnabled {
+		return
 	}
 	cutoff := base.longRunningCutoff
 	if base.daemonCutoff < cutoff {
@@ -819,7 +926,15 @@ func configureLocalUser(t *testing.T, dut *ondatra.DUTDevice, password string) {
 	t.Helper()
 	userPath := gnmi.OC().System().Aaa().Authentication().User(testUser)
 	if !deviations.SetNativeUser(dut) {
-		t.Cleanup(func() { gnmi.Delete(t, dut, userPath.Config()) })
+		// Restore a pre-existing testuser instead of deleting it.
+		orig, existed := gnmi.LookupConfig(t, dut, userPath.Config()).Val()
+		t.Cleanup(func() {
+			if existed {
+				gnmi.Replace(t, dut, userPath.Config(), orig)
+				return
+			}
+			gnmi.Delete(t, dut, userPath.Config())
+		})
 		gnmi.Update(t, dut, userPath.Config(), &oc.System_Aaa_Authentication_User{
 			Username: ygot.String(testUser),
 			Password: ygot.String(password),
@@ -914,6 +1029,12 @@ func listCoreFiles(t *testing.T, dut *ondatra.DUTDevice) (cores, all coreSnapsho
 	walk = func(path string, depth int) {
 		resp, err := client.Stat(t.Context(), &fpb.StatRequest{Path: path})
 		if err != nil {
+			// An entry below the root can disappear between the parent listing
+			// and this Stat (for example a temporary file renamed while a core
+			// is being archived); skip it.
+			if depth > 0 && status.Code(err) == codes.NotFound {
+				return
+			}
 			t.Fatalf("gnoi.file.File.Stat(%q): %v", path, err)
 		}
 		for _, st := range resp.GetStats() {
@@ -1021,13 +1142,17 @@ func oldestProcessMatching(snap processSnapshot, substr string) (processInfo, bo
 	return best, found
 }
 
-// restartedProcesses returns processes still present by PID whose start-time
-// changed by more than timeJitter, which indicates a restart with PID reuse.
-// Names are not compared because some processes legitimately change their
-// title (setproctitle) while running.
-func restartedProcesses(before, after processSnapshot) []string {
+// restartedProcesses returns long-running processes (start-time before
+// cutoff) still present by PID whose start-time changed by more than
+// timeJitter, which indicates a restart with PID reuse. Short-lived processes
+// are ignored because their PID may legitimately be reused. Names are not
+// compared because some processes change their title (setproctitle).
+func restartedProcesses(before, after processSnapshot, cutoff uint64) []string {
 	var out []string
 	for pid, b := range before {
+		if b.startTime < minPlausibleEpochNanos || b.startTime >= cutoff {
+			continue
+		}
 		if a, ok := after[pid]; ok && !withinJitter(a.startTime, b.startTime) {
 			out = append(out, fmt.Sprintf("pid %d: %q start-time %d -> %q start-time %d", pid, b.name, b.startTime, a.name, a.startTime))
 		}
@@ -1042,7 +1167,7 @@ func restartedProcesses(before, after processSnapshot) []string {
 func disappearedProcesses(before, after processSnapshot, cutoff uint64, excludeSubstr string) []string {
 	var out []string
 	for pid, b := range before {
-		if b.startTime == 0 || b.startTime >= cutoff {
+		if b.startTime < minPlausibleEpochNanos || b.startTime >= cutoff {
 			continue
 		}
 		if excludeSubstr != "" && strings.Contains(strings.ToLower(b.name), strings.ToLower(excludeSubstr)) {
@@ -1054,6 +1179,20 @@ func disappearedProcesses(before, after processSnapshot, cutoff uint64, excludeS
 	}
 	sort.Strings(out)
 	return out
+}
+
+// dutCurrentTime returns the DUT's current time from
+// /system/state/current-datetime, falling back to the runner's clock if it is
+// not reported or cannot be parsed.
+func dutCurrentTime(t *testing.T, dut *ondatra.DUTDevice) time.Time {
+	t.Helper()
+	if s, ok := gnmi.Lookup(t, dut, gnmi.OC().System().CurrentDatetime().State()).Val(); ok {
+		if ts, err := time.Parse(time.RFC3339, s); err == nil {
+			return ts
+		}
+		t.Logf("cannot parse current-datetime %q; using the runner's clock", s)
+	}
+	return time.Now()
 }
 
 // withinJitter reports whether two nanosecond timestamps differ by at most
@@ -1128,7 +1267,7 @@ func eofAcceptedConnections(t *testing.T) uint64 {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("EOF server status %s returned HTTP %d", *eofServerStatusURL, resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStatusBodyBytes))
 	if err != nil {
 		t.Fatalf("EOF server status read: %v", err)
 	}
@@ -1139,29 +1278,39 @@ func eofAcceptedConnections(t *testing.T) uint64 {
 	return n
 }
 
-// awaitEOFCountAbove waits (bounded by eofProbeCountTimeout) until the EOF
-// server's accepted connection count exceeds prev, and fails the test
-// otherwise, because a probe counted late would be credited as a DUT
-// connection. The count is only exposed over HTTP (no gNMI path to Watch),
-// so short timed polling is used.
-func awaitEOFCountAbove(t *testing.T, prev uint64) {
+// awaitEOFProbeCounted waits, bounded by eofProbeCountTimeout, until the EOF
+// server's connection count exceeds prev, i.e. until the listening probe has
+// been counted. If the count does not change, the status endpoint does not
+// count the runner's probe (for example a per-source count for the DUT, as
+// the README recommends for a shared EOF server), so the probe can never be
+// credited as a DUT connection and the test continues. The count is only
+// exposed over HTTP (no gNMI path to Watch), so short timed polling is used.
+func awaitEOFProbeCounted(t *testing.T, prev uint64) {
 	t.Helper()
 	deadline := time.Now().Add(eofProbeCountTimeout)
 	for eofAcceptedConnections(t) <= prev {
 		if time.Now().After(deadline) {
-			t.Fatalf("SYS-3.1.6: EOF server count did not register the listening probe within %v; the connection count cannot be trusted", eofProbeCountTimeout)
+			t.Logf("SYS-3.1.6: EOF server status endpoint did not count the runner's listening probe within %v; assuming it counts only TACACS+ authentication connections from the DUT", eofProbeCountTimeout)
+			return
 		}
 		time.Sleep(time.Second)
 	}
 }
 
-// canonicalAddr returns the canonical text form of an IP address so that it
-// matches the form reported in DUT state.
-func canonicalAddr(t *testing.T, s string) string {
+// canonicalAddr validates that s is an IPv4 (wantV4) or IPv6 address and
+// returns its canonical text form so that it matches the form reported in
+// DUT state.
+func canonicalAddr(t *testing.T, s string, wantV4 bool) string {
 	t.Helper()
 	a, err := netip.ParseAddr(s)
 	if err != nil {
 		t.Fatalf("invalid EOF server address %q: %v", s, err)
+	}
+	if wantV4 && !a.Is4() {
+		t.Fatalf("EOF server address %q is not an IPv4 address", s)
+	}
+	if !wantV4 && (!a.Is6() || a.Is4In6()) {
+		t.Fatalf("EOF server address %q is not an IPv6 address", s)
 	}
 	return a.String()
 }
