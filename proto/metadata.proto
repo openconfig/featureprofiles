@@ -1654,11 +1654,20 @@ message Metadata {
     // Arista: https://issuetracker.google.com/573499782
     bool p4rt_device_down_rpc_not_found_unsupported = 493;
 
+    // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
+    // multicast packets at the subinterface state level.
+    // Nokia: b/513402739
+    bool subintf_counters_inmulticastpkts_unsupported = 494;
+
+    // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
+    // in-fcs-errors counters at the subinterface state level.
+    bool subinterface_counters_in_fcs_errors_unsupported = 495;
+
     // Device does not support a P4RT interface ID
     // (/interfaces/interface/config/id) on an aggregate (LAG) interface and
     // only accepts P4RT interface IDs on physical interfaces.
-    bool p4rt_interface_id_on_aggregate_unsupported = 494;
-
+    bool p4rt_interface_id_on_aggregate_unsupported = 496;
+    
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
