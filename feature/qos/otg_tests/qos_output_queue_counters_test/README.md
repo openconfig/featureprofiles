@@ -6,11 +6,15 @@
 *   Validate that the output queue counters (`transmit-pkts`,
     `transmit-octets`, `dropped-pkts`, and `dropped-octets`) for IPv4 and IPv6
     traffic are streamed at the subscribed gNMI `SAMPLE` interval with fresh
-    timestamps and fresh values, both without congestion and under egress
-    congestion. Telemetry collectors build rate graphs and alerts from
-    consecutive samples of these counters; late, skipped, or stale updates
-    produce false flat lines and spikes even when traffic is forwarded
+    timestamps and fresh values. Telemetry collectors build rate graphs and
+    alerts from consecutive samples of these counters; late, skipped, or stale
+    updates produce false flat lines and spikes even when traffic is forwarded
     correctly, and a single gNMI `Get` cannot detect this.
+*   Streaming of `dropped-pkts` and `dropped-octets` while they are actively
+    incrementing requires egress oversubscription from 2 or more ingress
+    ports, which `atedut_2.testbed` cannot provide. That scenario is out of
+    scope for this test and is to be covered by an oversubscribed
+    `atedut_4.testbed` QoS test.
 
 ## Testbed type
 
@@ -56,6 +60,7 @@ the DUT in one `gnmi.Set` using the `replace` option.
     *   `/interfaces/interface/config/enabled`
     *   `/interfaces/interface/config/name`
     *   `/interfaces/interface/config/description`
+    *   `/interfaces/interface/config/type`
     *   `/interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/ip`
     *   `/interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/prefix-length`
     *   `/interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/ip`
@@ -90,7 +95,10 @@ the DUT in one `gnmi.Set` using the `replace` option.
     *   `/qos/classifiers/classifier/terms/term/conditions/ipv4/config/dscp-set`
     *   `/qos/classifiers/classifier/terms/term/conditions/ipv6/config/dscp-set`
     *   `/qos/classifiers/classifier/terms/term/actions/config/target-group`
+    *   `/qos/interfaces/interface/config/interface-id`
+    *   `/qos/interfaces/interface/interface-ref/config/interface`
     *   `/qos/interfaces/interface/input/classifiers/classifier/config/name`
+    *   `/qos/interfaces/interface/input/classifiers/classifier/config/type`
 *   Configure scheduler-policy `scheduler` with sequence `0` (`STRICT`: `NC1`
     weight `200`, `AF4` weight `100`) and sequence `1` (weighted round robin:
     `AF3` weight `32`, `AF2` weight `16`, `AF1` weight `8`, `BE0` weight `4`,
@@ -99,7 +107,6 @@ the DUT in one `gnmi.Set` using the `replace` option.
     *   `/qos/scheduler-policies/scheduler-policy/config/name`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/sequence`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/priority`
-    *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/type`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/id`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/input-type`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/queue`
@@ -109,8 +116,8 @@ the DUT in one `gnmi.Set` using the `replace` option.
 
 ##### Configure Streaming Subscription and Standard Streaming Cadence Verification
 
-Subtests `DP-1.4.2` and `DP-1.4.3` reference the following subscription and
-verification criteria:
+Subtest `DP-1.4.2` references the following subscription and verification
+criteria:
 
 *   **Streaming Subscription**: Open a gNMI `Subscribe` RPC with
     `mode = STREAM`, subscription `mode = SAMPLE`,
@@ -121,20 +128,44 @@ verification criteria:
     *   `/qos/interfaces/interface/output/queues/queue/state/dropped-pkts`
     *   `/qos/interfaces/interface/output/queues/queue/state/dropped-octets`
 
-    Run the subscription twice: once with `sample_interval = 10s` collecting
-    for `110` seconds, and once with `sample_interval = 30s` collecting for
-    `330` seconds (`11 x sample_interval`), recording the gNMI
-    `Notification.timestamp` and value of every update.
+    Because `suppress_redundant = false`, the DUT must send every leaf on
+    every sample interval even when its value has not changed. For example,
+    `dropped-pkts` and `dropped-octets` that stay at `0` (or any constant
+    value) must still be streamed on every interval.
+
+    Run the subscription twice: once with `sample_interval = 10s` and once
+    with `sample_interval = 30s`. For each run:
+    *   Start timing only after the `sync_response` is received; the updates
+        before `sync_response` are the initial synchronization and are not
+        counted.
+    *   Collect until **`10` post-sync updates** are received for every
+        (queue, leaf) pair, with a timeout of `16 x sample_interval`
+        (`160s` for `10s`, `480s` for `30s`).
+    *   For every update, record the gNMI `Notification.timestamp`, the
+        client receive time (`recv_time`, taken when the test client reads
+        the `SubscribeResponse`), and the value.
 *   **Standard Streaming Cadence Verification**: For each queue under test and
-    each of the 4 leaves:
-    *   **`>= 10` updates** are received after the initial synchronization.
+    each of the 4 leaves, using only the post-sync updates (the first gap is
+    measured between the 1st and 2nd post-sync updates):
+    *   **`10` post-sync updates** are received before the
+        `16 x sample_interval` timeout.
     *   `Notification.timestamp` **strictly increases** between consecutive
         updates (no repeated or decreasing timestamps).
-    *   The gap between consecutive timestamps is within
+    *   The gap between consecutive `Notification.timestamp` values is within
         `sample_interval +/- 50%` (**`5s`–`15s`** for `10s`, **`15s`–`45s`**
         for `30s`). A larger gap means an interval was skipped or delivered
         late; a smaller gap means the update does not follow the requested
         interval.
+    *   The gap between consecutive `recv_time` values is also within
+        `sample_interval +/- 50%`. This catches a DUT that stalls and then
+        sends a burst of buffered updates whose `Notification.timestamp`
+        values still look evenly spaced.
+    *   The delivery lag drift is bounded: for each update compute
+        `lag = recv_time - Notification.timestamp`, and verify that
+        `lag - min(lag)` across the run stays **`<= 50%` of
+        `sample_interval`**. Using the drift from the minimum lag, rather
+        than the absolute lag, removes any constant clock offset between the
+        DUT and the test client.
     *   No counter value decreases between consecutive updates.
 
 ### DP-1.4.1
@@ -160,11 +191,14 @@ verification criteria:
 ---
 
 *   For each forwarding class (`NC1` `DSCP 56`, `AF4` `DSCP 32`, `AF3`
-    `DSCP 24`, `AF2` `DSCP 16`, `AF1` `DSCP 8`, `BE1` `DSCP 0`, and `BE0`
-    `DSCP 4` on platforms that support a `BE0` queue), create one IPv4 flow to
-    `198.51.100.3` and one IPv6 flow to `2001:db8::6` from `<ATE_PORT1>` to
-    `<ATE_PORT2>`, keeping the combined offered load **`<= 50%`** of the
-    `<DUT_PORT2>` line rate so that no queue is congested.
+    `DSCP 24`, `AF2` `DSCP 16`, `AF1` `DSCP 8`, `BE0` `DSCP 4`, and `BE1`
+    `DSCP 0`), create one IPv4 flow to `198.51.100.3` and one IPv6 flow to
+    `2001:db8::6` from `<ATE_PORT1>` to `<ATE_PORT2>`, keeping the combined
+    offered load **`<= 50%`** of the `<DUT_PORT2>` line rate so that no queue
+    is congested.
+*   Before starting traffic, take a baseline `gNMI.Get` of `transmit-pkts`,
+    `transmit-octets`, `dropped-pkts`, and `dropped-octets` for every output
+    queue on `<DUT_PORT2>`.
 *   Wait for ARP (IPv4) and neighbor discovery (IPv6) to resolve on
     `<ATE_PORT1>` and `<ATE_PORT2>`, then start traffic and keep it running
     for both subscription windows.
@@ -174,52 +208,33 @@ verification criteria:
     queue on `<DUT_PORT2>`, and that for queues carrying traffic,
     `transmit-pkts` and `transmit-octets` **strictly increase** between every
     pair of consecutive updates (an unchanged value means a stale update).
-*   Stop traffic and validate that every IPv4 and IPv6 flow has **0% packet
-    loss**, and that for each queue the `transmit-pkts` delta over the test is
-    **`>=`** the sum of packets received on `<ATE_PORT2>` for the IPv4 and
-    IPv6 flows mapped to that queue.
-
-### DP-1.4.3
-#### Testing dropped counters stream fresh values at the subscribed sample interval under congestion (IPv4 and IPv6)
----
-
-*   In `DP-1.4.2` the dropped counters stay constant, so a stale dropped value
-    cannot be told apart from a correct one. Reuse the `DP-1.4.2`
-    configuration (no new configuration is introduced) and congest the `BE1`
-    queue on `<DUT_PORT2>`, keeping `NC1` uncongested as a control:
-    *   **`BE1` congestion flows**: one IPv4 flow to `198.51.100.3` and one
-        IPv6 flow to `2001:db8::6` marked `DSCP 0`, each at `60%` of the
-        `<DUT_PORT2>` line rate (`120%` combined), with a `512`-byte frame
-        size.
-    *   **`NC1` control flows**: one IPv4 flow to `198.51.100.3` and one IPv6
-        flow to `2001:db8::6` marked `DSCP 56`, each at `0.5%` of line rate.
-*   Wait for ARP and neighbor discovery to resolve, then start traffic and keep
-    it running for both subscription windows.
-*   Run the **Streaming Subscription** for the `BE1` and `NC1` queues on
-    `<DUT_PORT2>` at `sample_interval = 10s` and `30s`.
-*   Validate the **Standard Streaming Cadence Verification** for `BE1` and
-    `NC1`, and that:
-    *   `BE1` `dropped-pkts`, `dropped-octets`, `transmit-pkts`, and
-        `transmit-octets` **strictly increase** between every pair of
-        consecutive updates.
-    *   `NC1` `transmit-pkts` and `transmit-octets` **strictly increase**
-        between every pair of consecutive updates, while `NC1` `dropped-pkts`
-        and `dropped-octets` do not change.
-*   Stop traffic and validate that the `NC1` IPv4 and IPv6 flows have **0%
-    packet loss**, and that the `BE1` `dropped-pkts` delta over the test is
-    within **2%** of the ATE loss (transmitted minus received packets) for the
-    `BE1` IPv4 and IPv6 flows combined.
+*   Stop traffic. Use `gnmi.Watch` to wait until `transmit-pkts` for every
+    output queue on `<DUT_PORT2>` stops changing (the same value is returned
+    on two consecutive reads) before reading the final counter values.
+*   Validate that every IPv4 and IPv6 flow has **0% packet loss**, and that
+    for each queue the `transmit-pkts` delta (final value minus pre-traffic
+    baseline) is **`>=`** the sum of packets received on `<ATE_PORT2>` for the
+    IPv4 and IPv6 flows mapped to that queue, and the `dropped-pkts` delta is
+    `0`.
 
 ### Cleanup
 
 *   **ATE Cleanup**: Stop all active OTG traffic flows on `<ATE_PORT1>` and
     `<ATE_PORT2>`, and close all gNMI subscriptions.
-*   **DUT Configuration Teardown**: Remove the QoS configuration (`scheduler`
-    scheduler-policy, `dscp_based_classifier_ipv4` and
-    `dscp_based_classifier_ipv6` classifiers, and forwarding-groups and queues
-    on `<DUT_PORT1>` and `<DUT_PORT2>`) and the IPv4 and IPv6 interface
-    configuration on `<DUT_PORT1>` and `<DUT_PORT2>` to restore the DUT to its
-    pre-test baseline state.
+*   **DUT Configuration Teardown**: Using `gNMI.Set` with `delete`, remove the
+    configuration in the following order so that no object is deleted while
+    it is still referenced:
+    1.  Detach the QoS interface bindings: the input classifiers on
+        `<DUT_PORT1>` and the output queues and `scheduler` scheduler-policy on
+        `<DUT_PORT2>` (`/qos/interfaces/interface`).
+    2.  Delete the `scheduler` scheduler-policy, the
+        `dscp_based_classifier_ipv4` and `dscp_based_classifier_ipv6`
+        classifiers, the forwarding-groups, and the queues.
+    3.  Remove only the IPv4 and IPv6 addresses on subinterface `0` of
+        `<DUT_PORT1>` and `<DUT_PORT2>`. Do not delete the physical
+        interfaces.
+
+    This restores the DUT to its pre-test baseline state.
 
 ## Canonical OC
 
@@ -229,7 +244,7 @@ verification criteria:
     "interface": [
       {
         "name": "port1",
-        "config": {"enabled": true, "name": "port1", "type": "iana-if-type:ethernetCsmacd"},
+        "config": {"description": "DUT port 1 to ATE port 1", "enabled": true, "name": "port1", "type": "iana-if-type:ethernetCsmacd"},
         "subinterfaces": {
           "subinterface": [
             {
@@ -243,7 +258,7 @@ verification criteria:
       },
       {
         "name": "port2",
-        "config": {"enabled": true, "name": "port2", "type": "iana-if-type:ethernetCsmacd"},
+        "config": {"description": "DUT port 2 to ATE port 2", "enabled": true, "name": "port2", "type": "iana-if-type:ethernetCsmacd"},
         "subinterfaces": {
           "subinterface": [
             {
@@ -308,6 +323,7 @@ verification criteria:
         {
           "interface-id": "port1",
           "config": {"interface-id": "port1"},
+          "interface-ref": {"config": {"interface": "port1"}},
           "input": {
             "classifiers": {
               "classifier": [
@@ -320,6 +336,7 @@ verification criteria:
         {
           "interface-id": "port2",
           "config": {"interface-id": "port2"},
+          "interface-ref": {"config": {"interface": "port2"}},
           "output": {
             "queues": {
               "queue": [
@@ -389,8 +406,7 @@ verification criteria:
 
 ## OpenConfig Path and RPC Coverage
 
-The below yaml defines the OC paths intended to be covered by this test. OC
-paths used for test setup are not listed here.
+The below yaml defines the OC paths intended to be covered by this test.
 
 ```yaml
 paths:
@@ -398,6 +414,11 @@ paths:
   /interfaces/interface/config/description:
   /interfaces/interface/config/enabled:
   /interfaces/interface/config/name:
+  /interfaces/interface/config/type:
+  /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/ip:
+  /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/prefix-length:
+  /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/ip:
+  /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/prefix-length:
   /qos/classifiers/classifier/config/name:
   /qos/classifiers/classifier/config/type:
   /qos/classifiers/classifier/terms/term/actions/config/target-group:
@@ -406,14 +427,16 @@ paths:
   /qos/classifiers/classifier/terms/term/config/id:
   /qos/forwarding-groups/forwarding-group/config/name:
   /qos/forwarding-groups/forwarding-group/config/output-queue:
+  /qos/interfaces/interface/config/interface-id:
   /qos/interfaces/interface/input/classifiers/classifier/config/name:
+  /qos/interfaces/interface/input/classifiers/classifier/config/type:
+  /qos/interfaces/interface/interface-ref/config/interface:
   /qos/interfaces/interface/output/queues/queue/config/name:
   /qos/interfaces/interface/output/scheduler-policy/config/name:
   /qos/queues/queue/config/name:
   /qos/scheduler-policies/scheduler-policy/config/name:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/priority:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/sequence:
-  /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/type:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/id:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/input-type:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/queue:
@@ -442,7 +465,6 @@ paths:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/state/weight:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/state/priority:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/state/sequence:
-  /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/state/type:
   /qos/scheduler-policies/scheduler-policy/state/name:
 
 rpcs:
@@ -450,6 +472,7 @@ rpcs:
     gNMI.Get:
     gNMI.Set:
       Replace:
+      Delete:
     gNMI.Subscribe:
       sample: true
 ```
