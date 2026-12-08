@@ -252,6 +252,10 @@ func TestBGPTCPMSSAndPMTUD(t *testing.T) {
 	t.Log("Initial Setup: configure DUT1 and DUT2 interfaces at default MTU")
 	configureDUTInterfaces(t, dut1, []*attrs.Attributes{&dut1Port1, &dut1Port2})
 	configureDUTInterfaces(t, dut2, []*attrs.Attributes{&dut2Port1})
+	// Await the inter-DUT link after both DUTs are configured; dut1:port1 faces
+	// the ATE and only comes up after OTG pushes config.
+	gnmi.Await(t, dut1, gnmi.OC().Interface(dut1.Port(t, dut1Port2.Name).Name()).OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
+	gnmi.Await(t, dut2, gnmi.OC().Interface(dut2.Port(t, dut2Port1.Name).Name()).OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
 
 	t.Run("RT-1.21.1: Neighbor-level TCP MSS", func(t *testing.T) {
 		testNeighborTCPMSS(t, dut1, ate)
@@ -289,6 +293,7 @@ func testNeighborTCPMSS(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATED
 	o.PushConfig(t, cfg)
 	otgConfigured = true
 	o.StartProtocols(t)
+	gnmi.Await(t, dut1, gnmi.OC().Interface(port1Name).OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
 	controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
 	awaitEstablished(t, dut1, o, allNeighbors)
 
@@ -403,6 +408,7 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 	o.PushConfig(t, cfg)
 	otgConfigured = true
 	o.StartProtocols(t)
+	gnmi.Await(t, dut1, gnmi.OC().Interface(dut1.Port(t, dut1Port1.Name).Name()).OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
 	controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
 	awaitEstablished(t, dut2, o, allNeighbors)
 
@@ -470,6 +476,16 @@ func onChange(dut *ondatra.DUTDevice) *gnmi.Opts {
 	return dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_ON_CHANGE))
 }
 
+func applyFrBreakoutFix(dut *ondatra.DUTDevice, p *ondatra.Port, intf *oc.Interface) {
+	if !deviations.FrBreakoutFix(dut) || p.PMD() != ondatra.PMD100GBASEFR || intf == nil {
+		return
+	}
+	e := intf.GetOrCreateEthernet()
+	e.SetAutoNegotiate(false)
+	e.SetDuplexMode(oc.Ethernet_DuplexMode_FULL)
+	e.SetPortSpeed(oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB)
+}
+
 func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice, ports []*attrs.Attributes) {
 	t.Helper()
 	ni := deviations.DefaultNetworkInstance(dut)
@@ -478,6 +494,12 @@ func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice, ports []*attrs
 		names = append(names, dut.Port(t, a.Name).Name())
 	}
 	snapshot := cfgplugins.SnapshotInterfacesConfig(t, dut, names)
+	for _, a := range ports {
+		p := dut.Port(t, a.Name)
+		if snap := snapshot[p.Name()]; snap != nil && snap.GetEthernet().GetPortSpeed() == oc.IfEthernet_ETHERNET_SPEED_UNSET {
+			applyFrBreakoutFix(dut, p, snap)
+		}
+	}
 	restore := cfgplugins.RestoreInterfacesConfig(t, dut, &gnmi.SetBatch{}, snapshot)
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 		for _, name := range names {
@@ -496,12 +518,7 @@ func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice, ports []*attrs
 	for _, a := range ports {
 		p := dut.Port(t, a.Name)
 		intf := a.NewOCInterface(p.Name(), dut)
-		if deviations.FrBreakoutFix(dut) && p.PMD() == ondatra.PMD100GBASEFR {
-			e := intf.GetOrCreateEthernet()
-			e.SetAutoNegotiate(false)
-			e.SetDuplexMode(oc.Ethernet_DuplexMode_FULL)
-			e.SetPortSpeed(oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB)
-		}
+		applyFrBreakoutFix(dut, p, intf)
 		gnmi.BatchReplace(b, gnmi.OC().Interface(p.Name()).Config(), intf)
 	}
 	b.Set(t, dut)
@@ -518,9 +535,7 @@ func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice, ports []*attrs
 	}
 	for _, a := range ports {
 		p := dut.Port(t, a.Name)
-		intf := gnmi.OC().Interface(p.Name())
-		gnmi.Await(t, dut, intf.OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
-		sub := intf.Subinterface(0)
+		sub := gnmi.OC().Interface(p.Name()).Subinterface(0)
 		gnmi.Await(t, dut, sub.Ipv4().Address(a.IPv4).PrefixLength().State(), stateTimeout, a.IPv4Len)
 		gnmi.Await(t, dut, sub.Ipv6().Address(a.IPv6).PrefixLength().State(), stateTimeout, a.IPv6Len)
 	}
