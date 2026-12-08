@@ -329,18 +329,25 @@ func drainPort1(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGPSession)
 	p1 := bs.OndatraDUTPorts[0]
 
 	gnmi.Update(t, dut, gnmi.OC().Interface(p1.Name()).Enabled().Config(), false)
-
-	enabled := gnmi.OC().Interface(p1.Name()).Enabled()
-	if got := gnmi.Get(t, dut, enabled.Config()); got {
-		t.Fatalf("Interface %s enabled config is still true after admin-down", p1.Name())
-	}
+	verifyEnabledConfig(t, dut, p1.Name(), false)
 	if !deviations.MissingValueForDefaults(dut) {
+		enabled := gnmi.OC().Interface(p1.Name()).Enabled()
 		if got, ok := gnmi.Await(t, dut, enabled.State(), ifaceStatusTimeout, false).Val(); !ok || got {
 			t.Fatalf("Interface %s enabled state did not reach false within %v", p1.Name(), ifaceStatusTimeout)
 		}
 	}
 	waitForAdminStatus(t, dut, p1.Name(), oc.Interface_AdminStatus_DOWN, ifaceStatusTimeout)
 	waitForOperStatus(t, dut, p1.Name(), oc.Interface_OperStatus_DOWN, ifaceStatusTimeout)
+}
+
+func verifyEnabledConfig(t *testing.T, dut *ondatra.DUTDevice, portName string, want bool) {
+	t.Helper()
+	got, present := gnmi.Lookup(t, dut, gnmi.OC().Interface(portName).Enabled().Config()).Val()
+	absentIsWant := !present && deviations.MissingValueForDefaults(dut) && want
+	if (present && got == want) || absentIsWant {
+		return
+	}
+	t.Fatalf("Interface %s enabled config: got %v (present=%t), want %v", portName, got, present, want)
 }
 
 // waitForAdminStatus and waitForOperStatus are small, one-off gnmi.Watch
@@ -614,11 +621,9 @@ func testUnDrainRestore(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGP
 	cfgplugins.VerifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), p1.Name(), false, isisConvergeTimeout)
 	streamTwoStart := snapshotFlowCounters(t, bs.ATE, streamTwoFlows)
 	gnmi.Update(t, dut, gnmi.OC().Interface(p1.Name()).Enabled().Config(), true)
-	enabled := gnmi.OC().Interface(p1.Name()).Enabled()
-	if got := gnmi.Get(t, dut, enabled.Config()); !got {
-		t.Fatalf("Interface %s enabled config is still false after un-drain", p1.Name())
-	}
+	verifyEnabledConfig(t, dut, p1.Name(), true)
 	if !deviations.MissingValueForDefaults(dut) {
+		enabled := gnmi.OC().Interface(p1.Name()).Enabled()
 		if got, ok := gnmi.Await(t, dut, enabled.State(), ifaceUpTimeout, true).Val(); !ok || !got {
 			t.Fatalf("Interface %s enabled state did not reach true within %v", p1.Name(), ifaceUpTimeout)
 		}
