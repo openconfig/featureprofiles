@@ -349,19 +349,20 @@ func testNeighborTCPMSS(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATED
 	controlRoutes(t, o, gosnappi.StateProtocolRouteState.ADVERTISE)
 	awaitDUTReceivedPrefixes(t, dut1, feederNeighbors, routeCount)
 
-	beforeTransfer := establishedTransitions(t, dut1, allNeighbors)
+	before := establishedTransitions(t, dut1, allNeighbors)
 	cs := otgutils.StartCapture(t, o)
 
+	stopMonitor := monitorSessions(t, dut1)
 	setDUTBGPPeersEnabled(t, dut1, rxNeighbors, true)
 	awaitEstablished(t, dut1, o, rxNeighbors)
-	stopMonitor := monitorSessions(t, dut1)
+	base := transitionsBaseline(t, dut1, before)
 
 	t.Run("Neighbor TCP MSS state", func(t *testing.T) {
 		verifyNeighborTCPMSS(t, dut1, rxNeighbors, mssNeighbor)
 	})
 	t.Run("Received prefixes", func(t *testing.T) {
 		awaitReceivedPrefixes(t, dut1, o, rxNeighbors)
-		verifyNoExtraFlaps(t, dut1, beforeTransfer, rxNeighbors, stopMonitor(t))
+		verifyNoExtraFlaps(t, dut1, base, stopMonitor(t))
 	})
 
 	otgutils.StopCapture(t, o, cs)
@@ -437,16 +438,17 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 	before := establishedTransitions(t, dut2, allNeighbors)
 	cs := otgutils.StartCapture(t, o)
 
+	stopMonitor := monitorSessions(t, dut2)
 	setDUTBGPPeersEnabled(t, dut2, rxNeighbors, true)
 	awaitEstablished(t, dut2, o, rxNeighbors)
-	stopMonitor := monitorSessions(t, dut2)
+	base := transitionsBaseline(t, dut2, before)
 
 	t.Run("Neighbor PMTUD state", func(t *testing.T) {
 		verifyNeighborPMTUD(t, dut2, rxNeighbors)
 	})
 	t.Run("Received prefixes", func(t *testing.T) {
 		awaitReceivedPrefixes(t, dut2, o, rxNeighbors)
-		verifyNoExtraFlaps(t, dut2, before, rxNeighbors, stopMonitor(t))
+		verifyNoExtraFlaps(t, dut2, base, stopMonitor(t))
 	})
 
 	otgutils.StopCapture(t, o, cs)
@@ -914,14 +916,24 @@ func reportSessionResets(t *testing.T, dut *ondatra.DUTDevice, nbrs []bgpNeighbo
 	}
 }
 
+// monitorSessions records every neighbor whose session-state leaves
+// ESTABLISHED after it has been seen ESTABLISHED. It can be started while some
+// neighbors are still down: their initial non-ESTABLISHED states are not
+// counted, so sessions are watched from the moment they first come up.
 func monitorSessions(t *testing.T, dut *ondatra.DUTDevice) func(*testing.T) []bgpNeighbor {
 	t.Helper()
+	start := time.Now()
+	up := map[string]bool{}
 	left := map[string]bool{}
 	w := gnmi.WatchAll(t, onChange(dut), bgpPath(dut).NeighborAny().SessionState().State(), monitorTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
-		if s, ok := v.Val(); ok && s != oc.Bgp_Neighbor_SessionState_ESTABLISHED {
-			if n, ok := neighborOfPath(v.Path, allNeighbors); ok {
-				left[n.address] = true
-			}
+		n, ok := neighborOfPath(v.Path, allNeighbors)
+		if !ok {
+			return false
+		}
+		if s, present := v.Val(); present && s == oc.Bgp_Neighbor_SessionState_ESTABLISHED {
+			up[n.address] = true
+		} else if up[n.address] {
+			left[n.address] = true
 		}
 		return false
 	})
@@ -930,6 +942,9 @@ func monitorSessions(t *testing.T, dut *ondatra.DUTDevice) func(*testing.T) []bg
 		t.Helper()
 		w.Cancel()
 		w.Await(t)
+		if elapsed := time.Since(start); elapsed >= monitorTimeout {
+			t.Errorf("%s session-state monitor expired after %v (limit %v), flaps after expiry were not observed", dut.Name(), elapsed, monitorTimeout)
+		}
 		var out []bgpNeighbor
 		for _, n := range allNeighbors {
 			if left[n.address] {
@@ -940,12 +955,41 @@ func monitorSessions(t *testing.T, dut *ondatra.DUTDevice) func(*testing.T) []bg
 	}
 }
 
-func verifyNoExtraFlaps(t *testing.T, dut *ondatra.DUTDevice, before map[string]uint64, bounced, left []bgpNeighbor) {
+// transitionsBaseline returns the established-transitions baseline for all
+// neighbors, given counters read before the Rx neighbors were re-enabled.
+// Feeder neighbors stay up, so their earlier values are kept. Rx counters are
+// read again once the Rx sessions are ESTABLISHED, waiting for each counter to
+// be reported, because some targets do not report it while a neighbor is
+// disabled. Where an Rx counter was reported before re-enable, it must have
+// grown by exactly one, so a flap while the session was coming up is caught.
+func transitionsBaseline(t *testing.T, dut *ondatra.DUTDevice, before map[string]uint64) map[string]uint64 {
 	t.Helper()
-	isBounced := make(map[string]bool, len(bounced))
-	for _, n := range bounced {
-		isBounced[n.address] = true
+	base := make(map[string]uint64, len(allNeighbors))
+	for _, n := range feederNeighbors {
+		if c, ok := before[n.address]; ok {
+			base[n.address] = c
+		}
 	}
+	for _, n := range rxNeighbors {
+		b, hadBefore := before[n.address]
+		got, ok := gnmi.Watch(t, dut, bgpPath(dut).Neighbor(n.address).EstablishedTransitions().State(), stateTimeout, func(v *ygnmi.Value[uint64]) bool {
+			c, present := v.Val()
+			return present && (!hadBefore || c > b)
+		}).Await(t)
+		if !ok || got == nil {
+			t.Fatalf("%s %v: established-transitions = %s after session ESTABLISHED, want reported (before re-enable: present=%t, value=%d)", dut.Name(), n, valueString(got), hadBefore, b)
+		}
+		c, _ := got.Val()
+		if hadBefore && c != b+1 {
+			t.Errorf("%s %v: established-transitions = %d after re-enable, want %d (no flaps while the session came up)", dut.Name(), n, c, b+1)
+		}
+		base[n.address] = c
+	}
+	return base
+}
+
+func verifyNoExtraFlaps(t *testing.T, dut *ondatra.DUTDevice, before map[string]uint64, left []bgpNeighbor) {
+	t.Helper()
 	for _, n := range left {
 		t.Errorf("%s %v: session-state left ESTABLISHED during prefix transfer, want no flaps", dut.Name(), n)
 	}
@@ -955,14 +999,8 @@ func verifyNoExtraFlaps(t *testing.T, dut *ondatra.DUTDevice, before map[string]
 		a, okA := after[n.address]
 		if !okB || !okA {
 			t.Errorf("%s %v: established-transitions presence (before=%t, after=%t), want (true, true)", dut.Name(), n, okB, okA)
-		} else {
-			want := b
-			if isBounced[n.address] {
-				want++
-			}
-			if a != want {
-				t.Errorf("%s %v: established-transitions = %d, want %d (no extra flaps during route transfer)", dut.Name(), n, a, want)
-			}
+		} else if a != b {
+			t.Errorf("%s %v: established-transitions = %d, want %d (no extra flaps during route transfer)", dut.Name(), n, a, b)
 		}
 		if got, ok := gnmi.Lookup(t, dut, bgpPath(dut).Neighbor(n.address).SessionState().State()).Val(); !ok || got != oc.Bgp_Neighbor_SessionState_ESTABLISHED {
 			t.Errorf("%s %v: session-state = (%v, present=%t), want ESTABLISHED", dut.Name(), n, got, ok)
