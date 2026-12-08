@@ -12,9 +12,10 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
-	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
+
+const isisAdjacencyPollInterval = time.Second
 
 // ISISConfigBasic holds all parameters needed for configuring ISIS on the DUT.
 type ISISConfigBasic struct {
@@ -294,63 +295,63 @@ func ISISInterfaceName(dut *ondatra.DUTDevice, ifaceName string) string {
 	return ifaceName
 }
 
-// VerifyISISAdjacencyState waits until the IS-IS Level-2 adjacency on ifaceName
-// reaches the desired state: an UP adjacency when wantUp is true, or no UP
-// adjacency (the adjacency down or removed from the table) when wantUp is
-// false. It fails the test if the desired state is not reached within timeout.
-func VerifyISISAdjacencyState(t *testing.T, dut *ondatra.DUTDevice, ifaceName string, wantUp bool, timeout time.Duration) {
+// isisLevelHasAdjacency reports whether level has an UP adjacency; conservative also counts nil/UNSET entries.
+func isisLevelHasAdjacency(level *oc.NetworkInstance_Protocol_Isis_Interface_Level, conservative bool) bool {
+	for _, adj := range level.Adjacency {
+		if adj == nil {
+			if conservative {
+				return true
+			}
+			continue
+		}
+		switch adj.GetAdjacencyState() {
+		case oc.Isis_IsisInterfaceAdjState_UP:
+			return true
+		case oc.Isis_IsisInterfaceAdjState_UNSET:
+			if conservative {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// VerifyISISAdjacencyState waits, using fresh lookups, until the L2 adjacency on ifaceName is UP (wantUp)
+// or absent/not UP with the interface and level still present (!wantUp), else fails after timeout.
+// instanceName is the configured OpenConfig protocol name, not necessarily the network-instance name.
+func VerifyISISAdjacencyState(t *testing.T, dut *ondatra.DUTDevice, instanceName, ifaceName string, wantUp bool, timeout time.Duration) {
 	t.Helper()
 
 	ifaceName = ISISInterfaceName(dut, ifaceName)
 
 	dni := deviations.DefaultNetworkInstance(dut)
-	adjPath := gnmi.OC().
+	ifacePath := gnmi.OC().
 		NetworkInstance(dni).
-		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, dni).
+		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, instanceName).
 		Isis().
-		Interface(ifaceName).
-		Level(2).
-		AdjacencyAny().
-		AdjacencyState().
-		State()
-
-	if wantUp {
-		watch := gnmi.WatchAll(t, dut, adjPath, timeout, func(val *ygnmi.Value[oc.E_Isis_IsisInterfaceAdjState]) bool {
-			state, ok := val.Val()
-			return ok && state == oc.Isis_IsisInterfaceAdjState_UP
-		})
-		if val, ok := watch.Await(t); !ok {
-			t.Fatalf("IS-IS L2 adjacency on %s: got %v, want UP within %v", ifaceName, val, timeout)
-		}
-		t.Logf("IS-IS L2 adjacency on %s reached wantUp=true", ifaceName)
-		return
-	}
-
-	// For wantUp=false the adjacency either transitions to a non-UP state or,
-	// as many implementations do, is removed from the table entirely. A wildcard
-	// WatchAll stops yielding samples once the list entry is deleted, so watch
-	// the persistent Level-2 container and succeed once none of its adjacencies
-	// are UP.
-	levelPath := gnmi.OC().
-		NetworkInstance(dni).
-		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, dni).
-		Isis().
-		Interface(ifaceName).
-		Level(2)
-	watch := gnmi.Watch(t, dut, levelPath.State(), timeout, func(val *ygnmi.Value[*oc.NetworkInstance_Protocol_Isis_Interface_Level]) bool {
-		level, ok := val.Val()
-		if !ok || level == nil {
-			return true
-		}
-		for _, adj := range level.Adjacency {
-			if adj.AdjacencyState == oc.Isis_IsisInterfaceAdjState_UP {
-				return false
+		Interface(ifaceName)
+	levelPath := ifacePath.Level(2)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(isisAdjacencyPollInterval)
+	defer ticker.Stop()
+	for {
+		_, ifaceOK := gnmi.Lookup(t, dut, ifacePath.Enabled().Config()).Val()
+		level, levelOK := gnmi.Lookup(t, dut, levelPath.State()).Val()
+		if ifaceOK && levelOK && level != nil {
+			if wantUp && isisLevelHasAdjacency(level, false) {
+				t.Logf("IS-IS L2 adjacency on %s reached wantUp=true", ifaceName)
+				return
+			}
+			if !wantUp && !isisLevelHasAdjacency(level, true) {
+				t.Logf("IS-IS L2 adjacency on %s reached wantUp=false", ifaceName)
+				return
 			}
 		}
-		return true
-	})
-	if _, ok := watch.Await(t); !ok {
-		t.Fatalf("IS-IS L2 adjacency on %s: still UP, want not UP within %v", ifaceName, timeout)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("IS-IS L2 adjacency on %s: wantUp=%v not reached within %v", ifaceName, wantUp, timeout)
+		}
 	}
-	t.Logf("IS-IS L2 adjacency on %s reached wantUp=false", ifaceName)
 }

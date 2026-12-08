@@ -1891,6 +1891,37 @@ func DeleteExtendedRouteRetention(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi
 	return sb
 }
 
+// VerifyBGPNeighborSessionState waits (SAMPLE mode, so no stale cache) for ESTABLISHED, or a present IDLE/ACTIVE
+// when !wantEstablished; empty syncs and transient OPENSENT/OPENCONFIRM never pass.
+func VerifyBGPNeighborSessionState(t *testing.T, dut *ondatra.DUTDevice, neighborAddress string, wantEstablished bool, timeout time.Duration) {
+	t.Helper()
+	dni := deviations.DefaultNetworkInstance(dut)
+	nSessionState := gnmi.OC().NetworkInstance(dni).Protocol(PTBGP, BGPName).Bgp().Neighbor(neighborAddress).SessionState().State()
+
+	opts := dut.GNMIOpts().WithYGNMIOpts(
+		ygnmi.WithSubscriptionMode(gnmipb.SubscriptionMode_SAMPLE),
+		ygnmi.WithSampleInterval(time.Second),
+	)
+	watch := gnmi.Watch(t, opts, nSessionState, timeout, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+		state, ok := val.Val()
+		if !ok {
+			return false
+		}
+		if wantEstablished {
+			return state == oc.Bgp_Neighbor_SessionState_ESTABLISHED
+		}
+		return state == oc.Bgp_Neighbor_SessionState_IDLE || state == oc.Bgp_Neighbor_SessionState_ACTIVE
+	})
+	if val, ok := watch.Await(t); !ok {
+		wantDesc := bgpSessionEstablished
+		if !wantEstablished {
+			wantDesc = bgpSessionNotEstablished
+		}
+		t.Fatalf("BGP neighbor %s session-state: got %v, want %s within %v", neighborAddress, val, wantDesc, timeout)
+	}
+	t.Logf("BGP neighbor %s session-state reached wantEstablished=%v", neighborAddress, wantEstablished)
+}
+
 // bgpPathKey returns the value of key on the first path element named elemName in p.
 func bgpPathKey(p *gnmipb.Path, elemName, key string) string {
 	for _, e := range p.GetElem() {
@@ -1984,7 +2015,7 @@ func AwaitBGPNeighborsPrefixCounts(t *testing.T, dut *ondatra.DUTDevice, dni str
 
 // AwaitBGPNeighborsNotEstablished uses a single wildcard ygnmi.WatchAll subscription on
 // /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state
-// and returns true once every neighbor in nbrIPs reports a session-state other than ESTABLISHED.
+// and returns true once every neighbor in nbrIPs reports IDLE or ACTIVE.
 // It returns false (without failing the test) if the subscription is rejected or this does not
 // happen within timeout.
 func AwaitBGPNeighborsNotEstablished(t *testing.T, dut *ondatra.DUTDevice, dni string, nbrIPs []string, timeout time.Duration) bool {
@@ -2014,7 +2045,7 @@ func AwaitBGPNeighborsNotEstablished(t *testing.T, dut *ondatra.DUTDevice, dni s
 			return ygnmi.Continue
 		}
 		state, present := v.Val()
-		down[nbr] = present && state != oc.Bgp_Neighbor_SessionState_ESTABLISHED
+		down[nbr] = present && (state == oc.Bgp_Neighbor_SessionState_IDLE || state == oc.Bgp_Neighbor_SessionState_ACTIVE)
 		for ip := range wanted {
 			if !down[ip] {
 				return ygnmi.Continue
@@ -2041,8 +2072,7 @@ type BGPNeighborPrefixLimitCfg struct {
 // ConfigureBGPNeighborPrefixLimit appends BGP prefix-limit configuration (max-prefixes and
 // warning-threshold-pct, under prefix-limit-received when the BGPExplicitPrefixLimitReceived
 // deviation is set) for a neighbor in the default network instance to sb, and returns sb. Nothing
-// is sent to the DUT until the caller applies sb. Use ConfigureBGPNeighborRestartTime after sb is
-// applied to set timers/config/restart-time.
+// is sent to the DUT until the caller applies sb.
 func ConfigureBGPNeighborPrefixLimit(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, cfg BGPNeighborPrefixLimitCfg) *gnmi.SetBatch {
 	t.Helper()
 	dni := deviations.DefaultNetworkInstance(dut)
@@ -2186,27 +2216,4 @@ func DeleteBGPNeighborRestartTime(t *testing.T, dut *ondatra.DUTDevice, neighbor
 	defer cancel()
 	_, err = ygnmi.Delete(ctx, c, q)
 	return err
-}
-
-// VerifyBGPNeighborSessionState checks if the BGP neighbor session state matches the expected state within the specified timeout.
-func VerifyBGPNeighborSessionState(t *testing.T, dut *ondatra.DUTDevice, neighborAddress string, wantEstablished bool, timeout time.Duration) {
-	t.Helper()
-	dni := deviations.DefaultNetworkInstance(dut)
-	nSessionState := gnmi.OC().NetworkInstance(dni).Protocol(PTBGP, BGPName).Bgp().Neighbor(neighborAddress).SessionState().State()
-
-	watch := gnmi.Watch(t, dut, nSessionState, timeout, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
-		state, ok := val.Val()
-		if !ok {
-			return !wantEstablished
-		}
-		return (state == oc.Bgp_Neighbor_SessionState_ESTABLISHED) == wantEstablished
-	})
-	if val, ok := watch.Await(t); !ok {
-		wantDesc := bgpSessionEstablished
-		if !wantEstablished {
-			wantDesc = bgpSessionNotEstablished
-		}
-		t.Fatalf("BGP neighbor %s session-state: got %v, want %s within %v", neighborAddress, val, wantDesc, timeout)
-	}
-	t.Logf("BGP neighbor %s session-state reached wantEstablished=%v", neighborAddress, wantEstablished)
 }
