@@ -983,10 +983,12 @@ func runOTGFlowsAndWaitL1(t *testing.T, otgClient *otg.OTG, flowNames []string, 
 	otgClient.StopTraffic(t)
 	stopped = true
 	for _, flowName := range flowNames {
-		gnmi.Watch(t, otgClient, gnmi.OTG().Flow(flowName).Transmit().State(), time.Minute, func(v *ygnmi.Value[bool]) bool {
+		if _, ok := gnmi.Watch(t, otgClient, gnmi.OTG().Flow(flowName).Transmit().State(), time.Minute, func(v *ygnmi.Value[bool]) bool {
 			tx, present := v.Val()
 			return present && !tx
-		}).Await(t)
+		}).Await(t); !ok {
+			t.Errorf("Flow %s did not stop transmitting within 1 minute", flowName)
+		}
 	}
 }
 
