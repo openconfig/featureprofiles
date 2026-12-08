@@ -118,6 +118,11 @@ type bgpNeighbor struct {
 	otgPeer   string
 	isV4      bool
 	isEBGP    bool
+	// dutPassive fixes which side opens the TCP connection in RT-1.21.1: when
+	// true the DUT neighbor is passive and answers the ATE's SYN with a
+	// SYN-ACK; when false the ATE peer is passive and the DUT sends the SYN.
+	// It only applies to Rx neighbors.
+	dutPassive bool
 }
 
 func (n bgpNeighbor) afiSafi() oc.E_BgpTypes_AFI_SAFI_TYPE {
@@ -137,6 +142,16 @@ func (n bgpNeighbor) String() string {
 		fam = "IPv4"
 	}
 	return fmt.Sprintf("%s %s neighbor %s", kind, fam, n.address)
+}
+
+// dutSYNKind returns the TCP handshake segment DUT1 must send to this Rx
+// neighbor in RT-1.21.1: a SYN when DUT1 opens the connection, or a SYN-ACK
+// when DUT1 is passive.
+func (n bgpNeighbor) dutSYNKind() string {
+	if n.dutPassive {
+		return "SYN-ACK"
+	}
+	return "SYN"
 }
 
 type ateDeviceSpec struct {
@@ -228,10 +243,12 @@ var (
 
 	feederV4 = bgpNeighbor{address: ateFeeder.IPv4, peerGroup: feederPG, peerAS: ateFeederAS, otgPeer: "ateFeeder.v4.bgp", isV4: true, isEBGP: true}
 	feederV6 = bgpNeighbor{address: ateFeeder.IPv6, peerGroup: feederPG, peerAS: ateFeederAS, otgPeer: "ateFeeder.v6.bgp", isEBGP: true}
-	ibgpV4   = bgpNeighbor{address: ateIBGPRx.IPv4, peerGroup: ibgpPG, peerAS: dutAS, otgPeer: "ateIBGPRx.v4.bgp", isV4: true}
-	ibgpV6   = bgpNeighbor{address: ateIBGPRx.IPv6, peerGroup: ibgpPG, peerAS: dutAS, otgPeer: "ateIBGPRx.v6.bgp"}
-	ebgpV4   = bgpNeighbor{address: ateEBGPRx.IPv4, peerGroup: ebgpPG, peerAS: ateEBGPAS, otgPeer: "ateEBGPRx.v4.bgp", isV4: true, isEBGP: true}
-	ebgpV6   = bgpNeighbor{address: ateEBGPRx.IPv6, peerGroup: ebgpPG, peerAS: ateEBGPAS, otgPeer: "ateEBGPRx.v6.bgp", isEBGP: true}
+	// Each address family and each of iBGP and eBGP has one Rx neighbor where
+	// DUT1 opens the TCP connection and one where DUT1 is passive.
+	ibgpV4 = bgpNeighbor{address: ateIBGPRx.IPv4, peerGroup: ibgpPG, peerAS: dutAS, otgPeer: "ateIBGPRx.v4.bgp", isV4: true}
+	ibgpV6 = bgpNeighbor{address: ateIBGPRx.IPv6, peerGroup: ibgpPG, peerAS: dutAS, otgPeer: "ateIBGPRx.v6.bgp", dutPassive: true}
+	ebgpV4 = bgpNeighbor{address: ateEBGPRx.IPv4, peerGroup: ebgpPG, peerAS: ateEBGPAS, otgPeer: "ateEBGPRx.v4.bgp", isV4: true, isEBGP: true, dutPassive: true}
+	ebgpV6 = bgpNeighbor{address: ateEBGPRx.IPv6, peerGroup: ebgpPG, peerAS: ateEBGPAS, otgPeer: "ateEBGPRx.v6.bgp", isEBGP: true}
 
 	allNeighbors    = []bgpNeighbor{feederV4, feederV6, ibgpV4, ibgpV6, ebgpV4, ebgpV6}
 	feederNeighbors = []bgpNeighbor{feederV4, feederV6}
@@ -279,7 +296,7 @@ func testNeighborTCPMSS(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATED
 		t.Log("Cleanup: delete DUT1 BGP configuration")
 		gnmi.Delete(t, dut1, bgpProtoPath(dut1).Config())
 	})
-	gnmi.Replace(t, dut1, bgpProtoPath(dut1).Config(), buildBGPConfig(dut1, dut1Port1.IPv4, false))
+	gnmi.Replace(t, dut1, bgpProtoPath(dut1).Config(), buildBGPConfig(dut1, dut1Port1.IPv4, false /* multihop */, true /* pinTCPOpen */))
 
 	var otgConfigured bool
 	t.Cleanup(func() {
@@ -289,7 +306,7 @@ func testNeighborTCPMSS(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATED
 		t.Log("Cleanup: stop OTG protocols after RT-1.21.1")
 		o.StopProtocols(t)
 	})
-	cfg, eths := buildOTGConfig(t, ate, dut1Port1.IPv4, dut1Port1.IPv6, uint32(mtuDefault))
+	cfg, eths := buildOTGConfig(t, ate, dut1Port1.IPv4, dut1Port1.IPv6, uint32(mtuDefault), true /* pinTCPOpen */)
 	o.PushConfig(t, cfg)
 	otgConfigured = true
 	o.StartProtocols(t)
@@ -395,7 +412,7 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 	t.Cleanup(func() {
 		gnmi.Delete(t, dut2, bgpProtoPath(dut2).Config())
 	})
-	gnmi.Replace(t, dut2, bgpProtoPath(dut2).Config(), buildBGPConfig(dut2, dut2Port1.IPv4, true))
+	gnmi.Replace(t, dut2, bgpProtoPath(dut2).Config(), buildBGPConfig(dut2, dut2Port1.IPv4, true /* multihop */, false /* pinTCPOpen */))
 
 	var otgConfigured bool
 	t.Cleanup(func() {
@@ -405,7 +422,7 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 		t.Log("Cleanup: stop OTG protocols after RT-1.21.2")
 		o.StopProtocols(t)
 	})
-	cfg, _ := buildOTGConfig(t, ate, dut2Port1.IPv4, dut2Port1.IPv6, uint32(mtuDefault))
+	cfg, _ := buildOTGConfig(t, ate, dut2Port1.IPv4, dut2Port1.IPv6, uint32(mtuDefault), false /* pinTCPOpen */)
 	o.PushConfig(t, cfg)
 	otgConfigured = true
 	o.StartProtocols(t)
@@ -702,7 +719,9 @@ func configureRoutingPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 
 // buildBGPConfig constructs the DUT BGP config with per-neighbor AFI-SAFI and
 // policy activation (avoiding dual-stack peer-group AFI leakage on IOS-XR).
-func buildBGPConfig(dut *ondatra.DUTDevice, routerID string, multihop bool) *oc.NetworkInstance_Protocol {
+// When pinTCPOpen is set, Rx neighbors with dutPassive are configured with
+// transport/config/passive-mode so the ATE opens their TCP connections.
+func buildBGPConfig(dut *ondatra.DUTDevice, routerID string, multihop, pinTCPOpen bool) *oc.NetworkInstance_Protocol {
 	d := &oc.Root{}
 	proto := d.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut)).GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpName)
 	bgp := proto.GetOrCreateBgp()
@@ -739,11 +758,17 @@ func buildBGPConfig(dut *ondatra.DUTDevice, routerID string, multihop bool) *oc.
 			mh.Enabled = ygot.Bool(true)
 			mh.MultihopTtl = ygot.Uint8(ebgpHopTTL)
 		}
+		if pinTCPOpen && n.dutPassive {
+			nbr.GetOrCreateTransport().PassiveMode = ygot.Bool(true)
+		}
 	}
 	return proto
 }
 
-func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, peerV4, peerV6 string, mtu uint32) (gosnappi.Config, []gosnappi.DeviceEthernet) {
+// buildOTGConfig builds the three emulated ATE devices on ATE port1. When
+// pinTCPOpen is set, the ATE peer of each Rx neighbor without dutPassive is
+// passive so DUT1 opens that TCP connection.
+func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, peerV4, peerV6 string, mtu uint32, pinTCPOpen bool) (gosnappi.Config, []gosnappi.DeviceEthernet) {
 	t.Helper()
 	cfg := gosnappi.NewConfig()
 	port1 := cfg.Ports().Add().SetName(ate.Port(t, "port1").ID())
@@ -775,6 +800,20 @@ func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, peerV4, peerV6 string,
 		if !d.feeder {
 			p4.LearnedInformationFilter().SetUnicastIpv4Prefix(true)
 			p6.LearnedInformationFilter().SetUnicastIpv6Prefix(true)
+			if pinTCPOpen {
+				for _, p := range []struct {
+					name string
+					adv  gosnappi.BgpAdvanced
+				}{{d.v4Peer, p4.Advanced()}, {d.v6Peer, p6.Advanced()}} {
+					n, ok := rxNeighborByOTGPeer(p.name)
+					if !ok {
+						t.Fatalf("buildOTGConfig: no Rx neighbor for OTG peer %q", p.name)
+					}
+					if !n.dutPassive {
+						p.adv.SetPassiveMode(true)
+					}
+				}
+			}
 			continue
 		}
 		v4Start := netip.MustParsePrefix(v4RouteStart)
@@ -792,6 +831,16 @@ func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, peerV4, peerV6 string,
 
 	cfg.Captures().Add().SetName(port1.Name() + ".capture").SetPortNames([]string{port1.Name()}).SetFormat(gosnappi.CaptureFormat.PCAP)
 	return cfg, eths
+}
+
+// rxNeighborByOTGPeer returns the Rx neighbor whose ATE peer is named name.
+func rxNeighborByOTGPeer(name string) (bgpNeighbor, bool) {
+	for _, n := range rxNeighbors {
+		if n.otgPeer == name {
+			return n, true
+		}
+	}
+	return bgpNeighbor{}, false
 }
 
 func controlRoutes(t *testing.T, o *otg.OTG, state gosnappi.StateProtocolRouteStateEnum) {
@@ -1167,28 +1216,36 @@ func verifyMSSCapture(t *testing.T, stats map[string]*captureStats, nbrs []bgpNe
 	for _, n := range nbrs {
 		s := stats[n.address]
 		if s == nil {
-			t.Errorf("Capture(%s): found 0 BGP TCP segments, want SYN/SYN-ACK with MSS %d and bulk UPDATE payload", n, wantMSS)
+			t.Errorf("Capture(%s): found 0 BGP TCP segments, want %s with MSS %d and bulk UPDATE payload", n, n.dutSYNKind(), wantMSS)
 			continue
 		}
 		totalToDUT += s.toDUTSegments
 		opts := make([]string, 0, len(s.syns))
-		if len(s.syns) == 0 {
-			t.Errorf("Capture(%s): no TCP SYN or SYN-ACK from DUT1, want MSS option %d", n, wantMSS)
-		} else {
-			for _, syn := range s.syns {
-				if !syn.hasMSS {
-					opts = append(opts, syn.kind+":none")
-					t.Errorf("Capture(%s): TCP %s (%s) has no MSS option, want %d", n, syn.kind, syn.desc, wantMSS)
-					continue
-				}
-				opts = append(opts, fmt.Sprintf("%s:%d", syn.kind, syn.mss))
-				if syn.mss != wantMSS {
-					t.Errorf("Capture(%s): TCP %s (%s) MSS option = %d, want %d", n, syn.kind, syn.desc, syn.mss, wantMSS)
-				}
+		wantKind := n.dutSYNKind()
+		var gotWant int
+		for _, syn := range s.syns {
+			if syn.kind == wantKind {
+				gotWant++
+			} else {
+				t.Errorf("Capture(%s): DUT1 sent TCP %s (%s), want only %s (DUT1 passive-mode = %t for this neighbor)", n, syn.kind, syn.desc, wantKind, n.dutPassive)
 			}
 		}
-		t.Logf("Capture DUT1 -> %s: segments=%d payloadBytes=%d maxPayload=%d toDUTSegments=%d toDUTMaxPayload=%d synMSS=[%s] v4Fragments=%d v6Fragments=%d",
-			n.address, s.payloadSegments, s.tcpPayloadBytes, s.maxPayloadBytes, s.toDUTSegments, s.toDUTMaxPayload, strings.Join(opts, ", "), s.v4Fragments, s.v6Fragments)
+		if gotWant == 0 {
+			t.Errorf("Capture(%s): no TCP %s from DUT1, want %s with MSS option %d (DUT1 passive-mode = %t for this neighbor)", n, wantKind, wantKind, wantMSS, n.dutPassive)
+		}
+		for _, syn := range s.syns {
+			if !syn.hasMSS {
+				opts = append(opts, syn.kind+":none")
+				t.Errorf("Capture(%s): TCP %s (%s) has no MSS option, want %d", n, syn.kind, syn.desc, wantMSS)
+				continue
+			}
+			opts = append(opts, fmt.Sprintf("%s:%d", syn.kind, syn.mss))
+			if syn.mss != wantMSS {
+				t.Errorf("Capture(%s): TCP %s (%s) MSS option = %d, want %d", n, syn.kind, syn.desc, syn.mss, wantMSS)
+			}
+		}
+		t.Logf("Capture DUT1 -> %s (want %s): segments=%d payloadBytes=%d maxPayload=%d toDUTSegments=%d toDUTMaxPayload=%d synMSS=[%s] v4Fragments=%d v6Fragments=%d",
+			n.address, wantKind, s.payloadSegments, s.tcpPayloadBytes, s.maxPayloadBytes, s.toDUTSegments, s.toDUTMaxPayload, strings.Join(opts, ", "), s.v4Fragments, s.v6Fragments)
 		wantNLRI := minNLRIBytes(n.isV4)
 		if s.tcpPayloadBytes < wantNLRI {
 			t.Errorf("Capture(%s): tcpPayloadBytes = %d, want >= %d (NLRI for %d prefixes)", n, s.tcpPayloadBytes, wantNLRI, routeCount)
