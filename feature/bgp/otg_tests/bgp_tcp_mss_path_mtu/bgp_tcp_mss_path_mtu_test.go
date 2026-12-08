@@ -789,17 +789,6 @@ func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, peerV4, peerV6 string,
 	}
 
 	cfg.Captures().Add().SetName(port1.Name() + ".capture").SetPortNames([]string{port1.Name()}).SetFormat(gosnappi.CaptureFormat.PCAP)
-	// Hardware ATEs require at least one flow when packet capture is enabled.
-	// This dummy flow is never started.
-	flow := cfg.Flows().Add().SetName("dummy")
-	flow.Metrics().SetEnable(true)
-	flow.TxRx().Device().SetTxNames([]string{ateFeeder.Name + ".IPv4"}).SetRxNames([]string{ateIBGPRx.Name + ".IPv4"})
-	flow.Size().SetFixed(512)
-	flow.Rate().SetPps(1)
-	flow.Packet().Add().Ethernet().Src().SetValue(ateFeeder.MAC)
-	v4 := flow.Packet().Add().Ipv4()
-	v4.Src().SetValue(ateFeeder.IPv4)
-	v4.Dst().SetValue(ateIBGPRx.IPv4)
 	return cfg, eths
 }
 
