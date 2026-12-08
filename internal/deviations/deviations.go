@@ -2578,6 +2578,19 @@ func MountPointStorageComponentUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetMountPointStorageComponentUnsupported()
 }
 
+// SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
+// multicast packets at the subinterface state level.
+// Nokia: b/513402739
+func SubintfCountersInMulticastPktsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubintfCountersInmulticastpktsUnsupported()
+}
+
+// SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
+// in-fcs-errors counters at the subinterface state level.
+func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
+}
+
 // BgpGrHelperHoldTimerExpiryRequiresStalePolicy returns true if the device requires
 // explicit GR helper stale-route policy configuration for hold-timer-expiry to trigger
 // GR helper mode (RFC 8538 Section 4).
@@ -2607,6 +2620,15 @@ func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
 // PLQGeneratorCapabilitiesMaxBPS returns supported max_bps for devices that do not support packet link qualification(PLQ) Generator max_bps at the port line rate (https://issuetracker.google.com/issues/508691244).
 func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
+}
+
+// P4rtDeviceDownRpcNotFoundUnsupported returns true if the device does not
+// return NOT_FOUND for P4RT MasterArbitrationUpdate, SetForwardingPipelineConfig,
+// Write and Read RPCs targeting a device_id whose integrated circuit/linecard is
+// powered down, nor for Write and Read RPCs targeting an unconfigured device_id.
+// Arista: https://issuetracker.google.com/573499782
+func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
 
 // GNMIExpandWildcardPathsInGetResponsesRequired returns true if the device requires
