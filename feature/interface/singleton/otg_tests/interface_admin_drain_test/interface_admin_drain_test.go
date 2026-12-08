@@ -519,12 +519,11 @@ func verifyNoISISFlap(t *testing.T, dut *ondatra.DUTDevice, ifaceName string, ba
 		t.Errorf("IS-IS adjacency on %s flap telemetry became unavailable", name)
 		return
 	}
-	delta := baseline.value
-	if now > baseline.value {
-		delta = now - baseline.value
-	} else {
-		delta = baseline.value - now
+	lower, upper := now, baseline.value
+	if lower > upper {
+		lower, upper = upper, lower
 	}
+	delta := upper - lower
 	if (!baseline.timestamp && delta != 0) || (baseline.timestamp && delta > isisFlapToleranceNs) {
 		t.Errorf("IS-IS adjacency on %s flapped during drain: %d -> %d", name, baseline.value, now)
 		return
