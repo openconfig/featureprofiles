@@ -90,7 +90,7 @@ func testNextHopRemaining(
 	})
 }
 
-const portFlapDesc = "With NHG 10 containing 8 next-hops, with a weight of 1 assigned to each, sequentially remove each next-hop by turning down the port at the ATE (invalidates nexthop), ensure that traffic is rebalanced across remaining NHs until only one NH remains"
+const portFlapDesc = "With NHG 10 containing 3 next-hops, with a weight of 1 assigned to each, sequentially remove each next-hop by turning down the port at the ATE (invalidates nexthop), ensure that traffic is rebalanced across remaining NHs until only one NH remains"
 
 func TestPortFlap(t *testing.T) {
 	// Dial gRIBI
