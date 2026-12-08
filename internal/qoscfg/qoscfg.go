@@ -445,6 +445,24 @@ func BuildECNQueueManagementProfile(dut *ondatra.DUTDevice, qos *oc.Qos, cfg ECN
 	}
 }
 
+// BuildRequiredECNProfile defines the egress queue profile for scheduler tests
+// and returns its name, or leaves qos unchanged and returns "" if not required.
+func BuildRequiredECNProfile(dut *ondatra.DUTDevice, qos *oc.Qos) string {
+	if !deviations.ECNProfileRequiredDefinition(dut) {
+		return ""
+	}
+	const name = "ECNProfile"
+	BuildECNQueueManagementProfile(dut, qos, ECNProfileConfig{
+		Name:                      name,
+		MinThreshold:              3276800,
+		MaxThreshold:              6553600,
+		EnableECN:                 true,
+		Drop:                      false,
+		MaxDropProbabilityPercent: 100,
+	})
+	return name
+}
+
 // VerifyECNQueueManagementProfile verifies the state (or config on DUTs
 // without QoS state support) of a WRED uniform queue management profile.
 func VerifyECNQueueManagementProfile(t testing.TB, dut *ondatra.DUTDevice, cfg ECNProfileConfig, timeout time.Duration) {
