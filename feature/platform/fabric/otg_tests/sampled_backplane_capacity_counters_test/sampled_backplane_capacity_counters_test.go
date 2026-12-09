@@ -38,6 +38,16 @@ import (
 //        |
 //       ATE port 2
 
+const (
+	// capacityRecoveryTimeout bounds the wait for backplane capacity to return
+	// to baseline after re-enabling fabric cards.
+	capacityRecoveryTimeout = 5 * time.Minute
+	// capacitySampleInterval is the SAMPLE interval used while waiting.
+	capacitySampleInterval = 10 * time.Second
+	// minCounterWait is the minimum time allowed for each counter read.
+	minCounterWait = 30 * time.Second
+)
+
 var (
 	icPattern = map[ondatra.Vendor]string{
 		ondatra.ARISTA:  `^SwitchChip\d+/\d+$`,
@@ -204,8 +214,8 @@ func TestOnChangeBackplaneCapacityCounters(t *testing.T) {
 		}
 	}
 	fabricsRestored = true
-	t.Logf("Waiting for 90s after power enable...")
-	time.Sleep(90 * time.Second)
+	t.Logf("Waiting up to %v for backplane capacity to recover after power enable...", capacityRecoveryTimeout)
+	awaitBackplaneCapacityRecovery(t, dut, ics, tocs1, apct1)
 	ts3, tocs3, apct3 := getBackplaneCapacityCounters(t, dut, ics)
 
 	for _, ic := range ics {
@@ -248,6 +258,45 @@ func TestOnChangeBackplaneCapacityCounters(t *testing.T) {
 				t.Errorf("BackplaneFacingCapacity AvailablePct are not valid: v1 %d, v2 %d, v3 %d", v1, v2, v3)
 			}
 		})
+	}
+}
+
+// awaitBackplaneCapacityRecovery waits, sharing a single capacityRecoveryTimeout
+// budget across all integrated circuits, until each one's
+// TotalOperationalCapacity and AvailablePct return to their baseline values.
+// It only logs on timeout; the caller's counter checks report the failure.
+func awaitBackplaneCapacityRecovery(t *testing.T, dut *ondatra.DUTDevice, ics []string, wantTocs, wantApcts map[string]uint64) {
+	t.Helper()
+	start := time.Now()
+	deadline := start.Add(capacityRecoveryTimeout)
+	for _, ic := range ics {
+		if !isCompNameExpected(t, ic, dut.Vendor()) {
+			continue
+		}
+		bfc := gnmi.OC().Component(ic).IntegratedCircuit().BackplaneFacingCapacity()
+		if want, ok := wantTocs[ic]; ok {
+			awaitCapacityCounter(t, dut, ic, "TotalOperationalCapacity", bfc.TotalOperationalCapacity().State(), want, deadline)
+		}
+		if want, ok := wantApcts[ic]; ok && want != 0 {
+			awaitCapacityCounter(t, dut, ic, "AvailablePct", bfc.AvailablePct().State(), uint16(want), deadline)
+		}
+	}
+	t.Logf("Backplane capacity recovery wait took %v", time.Since(start).Round(time.Second))
+}
+
+// awaitCapacityCounter watches a backplane capacity counter using SAMPLE
+// subscriptions until it equals want or the deadline expires. At least
+// minCounterWait is allowed per counter so a late counter still gets a read.
+func awaitCapacityCounter[T uint64 | uint16](t *testing.T, dut *ondatra.DUTDevice, ic, name string, q ygnmi.SingletonQuery[T], want T, deadline time.Time) {
+	t.Helper()
+	timeout := max(time.Until(deadline), minCounterWait)
+	got, ok := gnmi.Watch(t, gnmiOptsForSample(t, dut, capacitySampleInterval), q, timeout, func(v *ygnmi.Value[T]) bool {
+		val, present := v.Val()
+		return present && val == want
+	}).Await(t)
+	if !ok {
+		last, _ := got.Val()
+		t.Logf("%s %s did not recover to %d within %v, last value: %d", ic, name, want, timeout, last)
 	}
 }
 
