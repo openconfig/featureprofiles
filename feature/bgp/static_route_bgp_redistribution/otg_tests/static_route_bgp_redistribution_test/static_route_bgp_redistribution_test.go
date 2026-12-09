@@ -26,8 +26,12 @@ package static_route_bgp_redistribution_test
 import (
 	"context"
 	"fmt"
+	"math"
+	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,13 +40,17 @@ import (
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
+	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/ondatra/gnmi/oc/netinstbgp"
 	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
+	"github.com/openconfig/ondatra/netutil"
 	"github.com/openconfig/ondatra/otg"
+	"github.com/openconfig/testt"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
@@ -297,16 +305,7 @@ func configureDUTBGP(t *testing.T, dut *ondatra.DUTDevice) {
 	ateIBGPNeighborThreeIPv4AFPolicy.SetImportPolicy([]string{"permit-all"})
 	ateIBGPNeighborThreeIPv4AFPolicy.SetExportPolicy([]string{"permit-all"})
 
-	ateIBGPNeighborFour := bgp.GetOrCreateNeighbor(atePort3.IPv6)
-	ateIBGPNeighborFour.PeerGroup = ygot.String(peerGroupName)
-	ateIBGPNeighborFour.PeerAs = ygot.Uint32(atePeer2Asn)
-	ateIBGPNeighborFour.Enabled = ygot.Bool(true)
-
-	ateIBGPNeighborFourIPv6AF := ateIBGPNeighborFour.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST)
-	ateIBGPNeighborFourIPv6AF.SetEnabled(true)
-	ateIBGPNeighborFourIPv6AFPolicy := ateIBGPNeighborFourIPv6AF.GetOrCreateApplyPolicy()
-	ateIBGPNeighborFourIPv6AFPolicy.SetImportPolicy([]string{"permit-all"})
-	ateIBGPNeighborFourIPv6AFPolicy.SetExportPolicy([]string{"permit-all"})
+	populateBaselineAP3V6Neighbor(bgp)
 
 	gnmi.Replace(t, dut, bgpPath.Config(), networkInstanceProtocolBgp)
 
@@ -1850,6 +1849,32 @@ func TestBGPStaticRouteRedistribution(t *testing.T) {
 			tc.validate()
 		})
 	}
+
+	var xafStarted bool
+	var xafOTGConfig gosnappi.Config
+	xafState := &xafCLIState{}
+	t.Cleanup(func() {
+		if !xafStarted {
+			return
+		}
+		cleanupXAFSubtests(t, dut, ate, xafState)
+	})
+
+	t.Run("RT-1.27.23 redistribute-ipv4-static-route-with-ipv6-nexthop-enh", func(t *testing.T) {
+		xafStarted = true
+		xafOTGConfig = testXAFRedistribute(t, dut, ate, xafState)
+	})
+	t.Run("RT-1.27.24 withdraw-redistributed-ipv4-route-on-nexthop-down-or-static-delete", func(t *testing.T) {
+		xafStarted = true
+		if xafOTGConfig == nil {
+			xafOTGConfig = configureXAFOTG(t, ate, true)
+		}
+		testXAFWithdrawal(t, dut, ate, xafOTGConfig)
+	})
+	t.Run("RT-1.27.25 do-not-advertise-ipv4-route-with-ipv6-nexthop-when-enh-disabled", func(t *testing.T) {
+		xafStarted = true
+		testXAFEncodingDisabled(t, dut, ate, xafState)
+	})
 }
 
 // Configure default reject route-policy with no entries
@@ -1865,4 +1890,1065 @@ func configureRejectRedistributionPolicy(t *testing.T, dut *ondatra.DUTDevice, i
 	}
 	rpConfPath := gnmi.OC().RoutingPolicy()
 	gnmi.Replace(t, dut, rpConfPath.PolicyDefinition(redistributeStaticPolicyName).Config(), rp.GetOrCreatePolicyDefinition(redistributeStaticPolicyName))
+}
+
+const (
+	xafStaticPrefix        = "198.51.100.0/24"
+	xafTrafficDst          = "198.51.100.1"
+	xafPrefixSetName       = "prefix-set-xaf-v4"
+	xafPolicyName          = "route-policy-xaf-v4"
+	xafPolicyStatementName = "statement-xaf-v4"
+	xafFlowName            = "RT-1.27.23-IPv4"
+	xafPermitAllPolicy     = "permit-all"
+
+	xafTrafficSeconds = 30
+	xafTrafficPPS     = 1000
+	xafTrafficPackets = xafTrafficSeconds * xafTrafficPPS
+	xafFrameSize      = 512
+	xafMaxLossPct     = 2.0
+	xafMinRxPct       = 98.0
+
+	xafStateTimeout      = 2 * time.Minute
+	xafSessionTimeout    = 4 * time.Minute
+	xafRouteTimeout      = 2 * time.Minute
+	xafFlowTimeout       = xafTrafficSeconds*time.Second + time.Minute
+	xafCounterTimeout    = time.Minute
+	xafRxSettleTimeout   = 15 * time.Second
+	xafPortSettleTimeout = 5 * time.Second
+	xafAbsenceWindow     = 30 * time.Second
+)
+
+type xafCLIState struct {
+	ciscoENHSuppressed  bool
+	juniperCLITouched   bool
+	juniperLocalIPv4Set bool
+}
+
+const (
+	juniperSetLocalIPv4Tmpl = `protocols {
+    bgp {
+        group %s {
+            neighbor %s {
+                family {
+                    inet {
+                        unicast {
+                            local-ipv4-address %s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}`
+	juniperDeleteLocalIPv4Tmpl = `protocols {
+    bgp {
+        group %s {
+            neighbor %s {
+                family {
+                    inet {
+                        unicast {
+                            extended-nexthop;
+                            delete: local-ipv4-address;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}`
+	juniperDeleteNeighborTmpl = `protocols {
+    bgp {
+        group %s {
+            delete: neighbor %s;
+        }
+    }
+}`
+)
+
+// populateBaselineAP3V6Neighbor populates the baseline IPv6-only iBGP neighbor
+// config for ap3-v6 (atePort3.IPv6) on bgp and returns it.
+func populateBaselineAP3V6Neighbor(bgp *oc.NetworkInstance_Protocol_Bgp) *oc.NetworkInstance_Protocol_Bgp_Neighbor {
+	nbr := bgp.GetOrCreateNeighbor(atePort3.IPv6)
+	nbr.PeerGroup = ygot.String(peerGroupName)
+	nbr.PeerAs = ygot.Uint32(atePeer2Asn)
+	nbr.Enabled = ygot.Bool(true)
+
+	ipv6AF := nbr.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST)
+	ipv6AF.SetEnabled(true)
+	ipv6AFPolicy := ipv6AF.GetOrCreateApplyPolicy()
+	ipv6AFPolicy.SetImportPolicy([]string{xafPermitAllPolicy})
+	ipv6AFPolicy.SetExportPolicy([]string{xafPermitAllPolicy})
+	return nbr
+}
+
+func dutBGPInstanceName(dut *ondatra.DUTDevice) string {
+	if name := deviations.DefaultBgpInstanceName(dut); name != "" {
+		return name
+	}
+	return "BGP"
+}
+
+func dutBGPPath(dut *ondatra.DUTDevice) *netinstbgp.NetworkInstance_Protocol_BgpPath {
+	return gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
+		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, dutBGPInstanceName(dut)).
+		Bgp()
+}
+
+func pushAndStartXAFOTG(t *testing.T, ate *ondatra.ATEDevice, otgConfig gosnappi.Config) {
+	t.Helper()
+	otgClient := ate.OTG()
+	otgClient.PushConfig(t, otgConfig)
+	otgClient.StartProtocols(t)
+	otgutils.WaitForARP(t, otgClient, otgConfig, "IPv4")
+	otgutils.WaitForARP(t, otgClient, otgConfig, "IPv6")
+}
+
+// testXAFRedistribute implements RT-1.27.23: Redistribute an IPv4 static route
+// with an IPv6 next-hop into iBGP using extended next-hop encoding.
+func testXAFRedistribute(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, state *xafCLIState) gosnappi.Config {
+	t.Logf("RT-1.27.23: Configure IPv4 static route %s on DUT with IPv6 next-hop %s (ap2-v6).", xafStaticPrefix, atePort2.IPv6)
+	configureXAFStaticRoute(t, dut, false)
+
+	t.Logf("RT-1.27.23: Configure prefix-set %s, route-policy %s, and set IPV4 STATIC-to-BGP table-connection import-policy to %s.", xafPrefixSetName, xafPolicyName, xafPolicyName)
+	configureXAFPolicyAndTableConnection(t, dut)
+
+	t.Logf("RT-1.27.23: Enable IPV4_UNICAST with extended-next-hop-encoding and accept-all policy on DUT neighbor %s (ap3-v6) and ATE port-3 IPv6 peer.", atePort3.IPv6)
+	configureDUTAP3V6IPv4UnicastENH(t, dut, state)
+	otgConfig := configureXAFOTG(t, ate, true)
+	pushAndStartXAFOTG(t, ate, otgConfig)
+
+	t.Logf("RT-1.27.23: Reset ap3-v6 (%s), wait until ESTABLISHED with IPV4_UNICAST active, and wait until all BGP sessions are ESTABLISHED.", atePort3.IPv6)
+	resetAndAwaitAP3V6Session(t, dut)
+
+	t.Logf("RT-1.27.23: Verify DUT IPV4_UNICAST Loc-RIB contains %s.", xafStaticPrefix)
+	verifyDUTLocRIBPrefix(t, dut, xafStaticPrefix, true)
+
+	peerName := atePort3.Name + ".BGP6.peer"
+	t.Logf("RT-1.27.23: Verify ATE port-3 (%s) receives %s over IPv6 iBGP with next-hop %s (dp3-v6) or %s (ap2-v6).", peerName, xafStaticPrefix, dutPort3.IPv6, atePort2.IPv6)
+	verifyATEIPv4PrefixOverIPv6(t, ate, peerName, xafStaticPrefix)
+
+	t.Logf("RT-1.27.23: Send IPv4 traffic from ATE port-3 to %s and verify ATE port-2 receives it with < %.0f%% loss.", xafTrafficDst, xafMaxLossPct)
+	verifyXAFTraffic(t, ate, otgConfig)
+
+	return otgConfig
+}
+
+// testXAFWithdrawal implements RT-1.27.24: Withdraw the redistributed IPv4
+// route when its IPv6 next-hop becomes unreachable or the static route is
+// removed.
+func testXAFWithdrawal(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, otgConfig gosnappi.Config) {
+	port2Name := dut.Port(t, "port2").Name()
+	peerName := atePort3.Name + ".BGP6.peer"
+
+	port2Restored := false
+	t.Cleanup(func() {
+		if port2Restored {
+			return
+		}
+		enableDUTPort2ForCleanup(t, dut, port2Name)
+	})
+
+	t.Logf("RT-1.27.24: Disable DUT port-2 (%s) and wait until oper-status is DOWN.", port2Name)
+	gnmi.Replace(t, dut, gnmi.OC().Interface(port2Name).Enabled().Config(), false)
+	awaitDUTPortOperStatus(t, dut, port2Name, oc.Interface_OperStatus_DOWN)
+
+	t.Logf("RT-1.27.24: Verify %s is withdrawn from DUT Loc-RIB and from ATE port-3 (%s).", xafStaticPrefix, peerName)
+	verifyDUTLocRIBPrefix(t, dut, xafStaticPrefix, false)
+	verifyATEPrefixWithdrawn(t, ate, peerName, xafStaticPrefix)
+
+	t.Logf("RT-1.27.24: Re-enable DUT port-2 (%s), wait until oper-status is UP, and verify ATE port-3 receives %s again.", port2Name, xafStaticPrefix)
+	gnmi.Replace(t, dut, gnmi.OC().Interface(port2Name).Enabled().Config(), true)
+	awaitDUTPortOperStatus(t, dut, port2Name, oc.Interface_OperStatus_UP)
+	port2Restored = true
+	verifyATEIPv4PrefixOverIPv6(t, ate, peerName, xafStaticPrefix)
+
+	staticRouteRestored := false
+	t.Cleanup(func() {
+		if staticRouteRestored {
+			return
+		}
+		b := &gnmi.SetBatch{}
+		cfg := &cfgplugins.StaticRouteCfg{
+			NetworkInstance: deviations.DefaultNetworkInstance(dut),
+			Prefix:          xafStaticPrefix,
+			NextHops: map[string]oc.NetworkInstance_Protocol_Static_NextHop_NextHop_Union{
+				"0": oc.UnionString(atePort2.IPv6),
+			},
+		}
+		if _, err := cfgplugins.NewStaticRouteCfg(b, cfg, dut); err == nil {
+			setForCleanup(t, dut, b, "restore static route after early failure")
+		}
+	})
+
+	t.Logf("RT-1.27.24: Delete static route %s and verify withdrawal from DUT Loc-RIB and ATE port-3.", xafStaticPrefix)
+	configureXAFStaticRoute(t, dut, true)
+	verifyDUTLocRIBPrefix(t, dut, xafStaticPrefix, false)
+	verifyATEPrefixWithdrawn(t, ate, peerName, xafStaticPrefix)
+
+	t.Logf("RT-1.27.24: Re-configure static route %s and verify re-advertisement on ATE port-3.", xafStaticPrefix)
+	configureXAFStaticRoute(t, dut, false)
+	staticRouteRestored = true
+	verifyATEIPv4PrefixOverIPv6(t, ate, peerName, xafStaticPrefix)
+
+	// Re-push OTG config so physical KENG resets the FixedPackets flow cleanly
+	// after RT-1.27.23 and refreshes ARP/NDP after port-2 flapped, then confirm
+	// BGP re-converged before sending traffic.
+	pushAndStartXAFOTG(t, ate, otgConfig)
+	if notEst := watchAllBGPSessionsEstablished(t, dut); len(notEst) > 0 {
+		t.Fatalf("DUT BGP sessions not ESTABLISHED after OTG re-push within %v: %s", xafSessionTimeout, strings.Join(notEst, "; "))
+	}
+	verifyDUTLocRIBPrefix(t, dut, xafStaticPrefix, true)
+	verifyATEIPv4PrefixOverIPv6(t, ate, peerName, xafStaticPrefix)
+	t.Logf("RT-1.27.24: Verify IPv4 traffic to %s as in RT-1.27.23.", xafTrafficDst)
+	verifyXAFTraffic(t, ate, otgConfig)
+}
+
+// testXAFEncodingDisabled implements RT-1.27.25: Do not advertise the IPv4
+// route with an IPv6 next-hop when extended next-hop encoding is disabled.
+func testXAFEncodingDisabled(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, state *xafCLIState) {
+	peerName := atePort3.Name + ".BGP6.peer"
+
+	t.Logf("RT-1.27.25: Disable extended-next-hop-encoding for IPV4_UNICAST on both DUT neighbor ap3-v6 (%s) and ATE port-3 (%s), then reset the session.", atePort3.IPv6, peerName)
+	setAP3V6ENH(t, dut, state, false)
+	pushAndStartXAFOTG(t, ate, configureXAFOTG(t, ate, false))
+	resetAP3V6Neighbor(t, dut)
+
+	t.Logf("RT-1.27.25: Verify ap3-v6 (%s) session is ESTABLISHED and DUT Loc-RIB still contains %s.", atePort3.IPv6, xafStaticPrefix)
+	awaitNeighborEstablished(t, dut, atePort3.IPv6)
+	verifyDUTLocRIBPrefix(t, dut, xafStaticPrefix, true)
+
+	t.Logf("RT-1.27.25: For %v, verify ATE port-3 (%s) has no route for %s with an IPv6 next-hop (including IPv4-mapped).", xafAbsenceWindow, peerName, xafStaticPrefix)
+	if v, found := gnmi.WatchAll(t, ate.OTG(), gnmi.OTG().BgpPeer(peerName).UnicastIpv4PrefixAny().State(), xafAbsenceWindow, func(v *ygnmi.Value[*otgtelemetry.BgpPeer_UnicastIpv4Prefix]) bool {
+		r, present := v.Val()
+		if !present || r == nil || !samePrefix(fmt.Sprintf("%s/%d", r.GetAddress(), r.GetPrefixLength()), xafStaticPrefix) {
+			return false
+		}
+		return hasIPv6NextHop(r)
+	}).Await(t); found {
+		r, _ := v.Val()
+		t.Errorf("ATE peer %s received %s/%d with IPv6 next-hop %q while extended-next-hop-encoding is disabled", peerName, r.GetAddress(), r.GetPrefixLength(), r.GetNextHopIpv6Address())
+	}
+
+	t.Logf("RT-1.27.25: Re-enable extended-next-hop-encoding for IPV4_UNICAST on both DUT neighbor ap3-v6 (%s) and ATE port-3 (%s), reset the session, and verify route and next-hop.", atePort3.IPv6, peerName)
+	setAP3V6ENH(t, dut, state, true)
+	pushAndStartXAFOTG(t, ate, configureXAFOTG(t, ate, true))
+	resetAndAwaitAP3V6Session(t, dut)
+	verifyDUTLocRIBPrefix(t, dut, xafStaticPrefix, true)
+	verifyATEIPv4PrefixOverIPv6(t, ate, peerName, xafStaticPrefix)
+}
+
+// cleanupXAFSubtests implements Cleanup for RT-1.27.23 to RT-1.27.25.
+func cleanupXAFSubtests(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, state *xafCLIState) {
+	t.Helper()
+	t.Log("Cleanup for RT-1.27.23 to RT-1.27.25: restoring DUT and ATE baseline state.")
+
+	// 1. Enable DUT port-2 and wait until oper-status is UP.
+	enableDUTPort2ForCleanup(t, dut, dut.Port(t, "port2").Name())
+
+	// 2. Set IPV4 STATIC-to-BGP table-connection import-policy back to route-policy-v4
+	// (and IPV6 on SamePolicyAttachedToAllAfis devices so route-policy-xaf-v4 has no references).
+	// Precondition when running with --test_filter skipping 1.27.1-1.27.22: ensure route-policy-v4
+	// exists before referencing it in table-connection import-policy.
+	runCleanupStep(t, "ensure route-policy-v4 exists before restoring table-connection", func(tb testing.TB) {
+		pdefPath := gnmi.OC().RoutingPolicy().PolicyDefinition(redistributeStaticPolicyNameV4)
+		existing, present := gnmi.Lookup(tb, dut, pdefPath.Config()).Val()
+		if !present || existing == nil || len(existing.GetOrCreateStatementMap().Values()) == 0 {
+			pdef := (&oc.Root{}).GetOrCreateRoutingPolicy().GetOrCreatePolicyDefinition(redistributeStaticPolicyNameV4)
+			stmt, err := pdef.AppendNewStatement(policyStatementNameV4)
+			if err != nil {
+				tb.Fatalf("AppendNewStatement(%q) failed: %v", policyStatementNameV4, err)
+			}
+			stmt.GetOrCreateActions().SetPolicyResult(oc.RoutingPolicy_PolicyResultType_REJECT_ROUTE)
+			gnmi.Replace(tb, dut, pdefPath.Config(), pdef)
+		}
+	})
+	runCleanupStep(t, "restore STATIC-to-BGP table-connection import-policy to route-policy-v4", func(tb testing.TB) {
+		setStaticToBGPImportPolicy(tb, dut, redistributeStaticPolicyNameV4)
+	})
+
+	// 3. Delete static route 198.51.100.0/24, route-policy-xaf-v4, and prefix-set-xaf-v4.
+	b := &gnmi.SetBatch{}
+	if _, err := cfgplugins.NewStaticRouteCfg(b, &cfgplugins.StaticRouteCfg{
+		NetworkInstance:   deviations.DefaultNetworkInstance(dut),
+		Prefix:            xafStaticPrefix,
+		RemoveStaticRoute: true,
+	}, dut); err != nil {
+		t.Errorf("Cleanup: NewStaticRouteCfg(%s, remove=true) failed: %v", xafStaticPrefix, err)
+	} else {
+		setForCleanup(t, dut, b, "delete static route "+xafStaticPrefix)
+	}
+
+	b = &gnmi.SetBatch{}
+	gnmi.BatchDelete(b, gnmi.OC().RoutingPolicy().PolicyDefinition(xafPolicyName).Config())
+	setForCleanup(t, dut, b, "delete route-policy "+xafPolicyName)
+
+	b = &gnmi.SetBatch{}
+	gnmi.BatchDelete(b, gnmi.OC().RoutingPolicy().DefinedSets().PrefixSet(xafPrefixSetName).Config())
+	setForCleanup(t, dut, b, "delete prefix-set "+xafPrefixSetName)
+
+	// 4. Remove IPV4_UNICAST from ap3-v6 on DUT and ATE, reset ap3-v6, and wait for all BGP sessions ESTABLISHED.
+	if state.ciscoENHSuppressed {
+		runCleanupStep(t, "clear Cisco extended-nexthop-encoding suppression on "+atePort3.IPv6, func(tb testing.TB) {
+			ciscoAP3V6ENHCLI(tb, dut, true)
+		})
+		state.ciscoENHSuppressed = false
+	}
+	nbrPath := dutBGPPath(dut).Neighbor(atePort3.IPv6)
+	if dut.Vendor() == ondatra.JUNIPER && state.juniperCLITouched {
+		cliForCleanup(t, dut, fmt.Sprintf(juniperDeleteNeighborTmpl, peerGroupName, atePort3.IPv6), "delete juniper CLI BGP neighbor "+atePort3.IPv6)
+		state.juniperCLITouched = false
+		state.juniperLocalIPv4Set = false
+
+		b = &gnmi.SetBatch{}
+		gnmi.BatchDelete(b, nbrPath.Config())
+		setForCleanup(t, dut, b, "delete OpenConfig BGP neighbor "+atePort3.IPv6)
+
+		b = &gnmi.SetBatch{}
+		gnmi.BatchReplace(b, nbrPath.Config(), populateBaselineAP3V6Neighbor(&oc.NetworkInstance_Protocol_Bgp{}))
+		setForCleanup(t, dut, b, "restore baseline OpenConfig BGP neighbor "+atePort3.IPv6)
+	} else {
+		b = &gnmi.SetBatch{}
+		gnmi.BatchDelete(b, nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Config())
+		setForCleanup(t, dut, b, "delete IPV4_UNICAST from DUT neighbor "+atePort3.IPv6)
+	}
+
+	baselineOTG := configureOTG(t, ate)
+	runCleanupStep(t, "restore baseline OTG config and start protocols", func(tb testing.TB) {
+		ate.OTG().PushConfig(tb, baselineOTG)
+		ate.OTG().StartProtocols(tb)
+	})
+
+	b = &gnmi.SetBatch{}
+	gnmi.BatchReplace(b, nbrPath.Enabled().Config(), false)
+	setForCleanup(t, dut, b, "disable DUT neighbor "+atePort3.IPv6+" for session reset")
+
+	runCleanupStep(t, "wait for DUT neighbor "+atePort3.IPv6+" to leave ESTABLISHED", func(tb testing.TB) {
+		if _, ok := gnmi.Watch(tb, dut, nbrPath.SessionState().State(), xafStateTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+			state, present := v.Val()
+			return !present || state != oc.Bgp_Neighbor_SessionState_ESTABLISHED
+		}).Await(tb); !ok {
+			t.Errorf("Cleanup: DUT neighbor %s remained ESTABLISHED after %v", atePort3.IPv6, xafStateTimeout)
+		}
+	})
+
+	b = &gnmi.SetBatch{}
+	gnmi.BatchReplace(b, nbrPath.Enabled().Config(), true)
+	setForCleanup(t, dut, b, "re-enable DUT neighbor "+atePort3.IPv6)
+
+	runCleanupStep(t, "wait for all 4 DUT BGP sessions to reach ESTABLISHED", func(tb testing.TB) {
+		if notEst := watchAllBGPSessionsEstablished(tb, dut); len(notEst) > 0 {
+			t.Errorf("Cleanup: DUT BGP sessions not ESTABLISHED within %v: %s", xafSessionTimeout, strings.Join(notEst, "; "))
+		}
+	})
+}
+
+func enableDUTPort2ForCleanup(t *testing.T, dut *ondatra.DUTDevice, port2Name string) {
+	t.Helper()
+	b := &gnmi.SetBatch{}
+	gnmi.BatchReplace(b, gnmi.OC().Interface(port2Name).Enabled().Config(), true)
+	setForCleanup(t, dut, b, "enable DUT port-2 ("+port2Name+")")
+	runCleanupStep(t, "wait for DUT port-2 ("+port2Name+") oper-status UP", func(tb testing.TB) {
+		if _, ok := gnmi.Watch(tb, dut, gnmi.OC().Interface(port2Name).OperStatus().State(), xafStateTimeout, func(v *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+			s, present := v.Val()
+			return present && s == oc.Interface_OperStatus_UP
+		}).Await(tb); !ok {
+			t.Errorf("Cleanup: DUT port-2 (%s) oper-status did not reach UP within %v", port2Name, xafStateTimeout)
+		}
+	})
+}
+
+func setForCleanup(t *testing.T, dut *ondatra.DUTDevice, b *gnmi.SetBatch, step string) {
+	t.Helper()
+	if msg := testt.CaptureFatal(t, func(tb testing.TB) { b.Set(tb, dut) }); msg != nil {
+		t.Errorf("Cleanup: %s failed: %s", step, *msg)
+	}
+}
+
+func cliForCleanup(t *testing.T, dut *ondatra.DUTDevice, cli, step string) {
+	t.Helper()
+	if msg := testt.CaptureFatal(t, func(tb testing.TB) { helpers.GnmiCLIConfig(tb, dut, cli) }); msg != nil {
+		t.Errorf("Cleanup: %s failed: %s", step, *msg)
+	}
+}
+
+func runCleanupStep(t *testing.T, step string, fn func(testing.TB)) {
+	t.Helper()
+	if msg := testt.CaptureFatal(t, fn); msg != nil {
+		t.Errorf("Cleanup: %s failed: %s", step, *msg)
+	}
+}
+
+func configureXAFStaticRoute(t *testing.T, dut *ondatra.DUTDevice, remove bool) {
+	t.Helper()
+	b := &gnmi.SetBatch{}
+	cfg := &cfgplugins.StaticRouteCfg{
+		NetworkInstance:   deviations.DefaultNetworkInstance(dut),
+		Prefix:            xafStaticPrefix,
+		RemoveStaticRoute: remove,
+	}
+	if !remove {
+		cfg.NextHops = map[string]oc.NetworkInstance_Protocol_Static_NextHop_NextHop_Union{
+			"0": oc.UnionString(atePort2.IPv6),
+		}
+	}
+	if _, err := cfgplugins.NewStaticRouteCfg(b, cfg, dut); err != nil {
+		t.Fatalf("NewStaticRouteCfg(%s, remove=%t) failed: %v", xafStaticPrefix, remove, err)
+	}
+	b.Set(t, dut)
+}
+
+func configureXAFPolicyAndTableConnection(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	rp := (&oc.Root{}).GetOrCreateRoutingPolicy()
+	ps := rp.GetOrCreateDefinedSets().GetOrCreatePrefixSet(xafPrefixSetName)
+	ps.GetOrCreatePrefix(xafStaticPrefix, "exact")
+	if !deviations.SkipPrefixSetMode(dut) {
+		ps.SetMode(oc.PrefixSet_Mode_IPV4)
+	}
+	gnmi.Replace(t, dut, gnmi.OC().RoutingPolicy().DefinedSets().PrefixSet(xafPrefixSetName).Config(), ps)
+
+	pdef := rp.GetOrCreatePolicyDefinition(xafPolicyName)
+	stmt, err := pdef.AppendNewStatement(xafPolicyStatementName)
+	if err != nil {
+		t.Fatalf("AppendNewStatement(%q) failed: %v", xafPolicyStatementName, err)
+	}
+	cond := stmt.GetOrCreateConditions().GetOrCreateMatchPrefixSet()
+	cond.SetPrefixSet(xafPrefixSetName)
+	cond.SetMatchSetOptions(oc.RoutingPolicy_MatchSetOptionsRestrictedType_ANY)
+	stmt.GetOrCreateActions().SetPolicyResult(oc.RoutingPolicy_PolicyResultType_ACCEPT_ROUTE)
+	gnmi.Replace(t, dut, gnmi.OC().RoutingPolicy().PolicyDefinition(xafPolicyName).Config(), pdef)
+
+	setStaticToBGPImportPolicy(t, dut, xafPolicyName)
+}
+
+func setStaticToBGPImportPolicy(t testing.TB, dut *ondatra.DUTDevice, policyName string) {
+	t.Helper()
+	niName := deviations.DefaultNetworkInstance(dut)
+	niPath := gnmi.OC().NetworkInstance(niName)
+	ni := (&oc.Root{}).GetOrCreateNetworkInstance(niName)
+
+	tcV4Path := niPath.TableConnection(
+		oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC,
+		oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP,
+		oc.Types_ADDRESS_FAMILY_IPV4,
+	)
+	tcV4 := ni.GetOrCreateTableConnection(
+		oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC,
+		oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP,
+		oc.Types_ADDRESS_FAMILY_IPV4,
+	)
+	tcV4.SetImportPolicy([]string{policyName})
+	if !deviations.SkipSettingDisableMetricPropagation(dut) {
+		tcV4.SetDisableMetricPropagation(true)
+	}
+
+	if deviations.EnableTableConnections(dut) {
+		// When updating table-connections in place (to preserve native admin-state), delete any
+		// existing import-policy leaf-list first so the new policy replaces rather than appends.
+		if gnmi.Lookup(t, dut, tcV4Path.ImportPolicy().Config()).IsPresent() {
+			gnmi.Delete(t, dut, tcV4Path.ImportPolicy().Config())
+		}
+		fptest.ConfigEnableTbNative(t, dut)
+		gnmi.Update(t, dut, tcV4Path.Config(), tcV4)
+		return
+	}
+
+	b := &gnmi.SetBatch{}
+	gnmi.BatchReplace(b, tcV4Path.Config(), tcV4)
+	if deviations.SamePolicyAttachedToAllAfis(dut) {
+		tcV6Path := niPath.TableConnection(
+			oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC,
+			oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP,
+			oc.Types_ADDRESS_FAMILY_IPV6,
+		)
+		tcV6 := ni.GetOrCreateTableConnection(
+			oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC,
+			oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP,
+			oc.Types_ADDRESS_FAMILY_IPV6,
+		)
+		tcV6.SetImportPolicy([]string{policyName})
+		if !deviations.SkipSettingDisableMetricPropagation(dut) {
+			tcV6.SetDisableMetricPropagation(true)
+		}
+		gnmi.BatchReplace(b, tcV6Path.Config(), tcV6)
+	}
+	b.Set(t, dut)
+}
+
+func ciscoAP3V6ENHCLI(t testing.TB, dut *ondatra.DUTDevice, enabled bool) {
+	t.Helper()
+	cmd := "capability suppress extended-nexthop-encoding"
+	if enabled {
+		cmd = "no " + cmd
+	}
+	helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("router bgp %d instance %s\n neighbor %s\n  %s\n", dutAsn, dutBGPInstanceName(dut), atePort3.IPv6, cmd))
+}
+
+func juniperLocalIPv4(t *testing.T, dut *ondatra.DUTDevice) string {
+	t.Helper()
+	lb := netutil.LoopbackInterface(t, dut, 0)
+	var addrs []*ygnmi.Value[*oc.Interface_Subinterface_Ipv4_Address]
+	if msg := testt.CaptureFatal(t, func(tb testing.TB) {
+		addrs = gnmi.LookupAll(tb, dut, gnmi.OC().Interface(lb).Subinterface(0).Ipv4().AddressAny().State())
+	}); msg != nil {
+		t.Logf("juniperLocalIPv4(%s): %s", lb, *msg)
+	}
+	for _, v := range addrs {
+		a, ok := v.Val()
+		if !ok || a == nil {
+			continue
+		}
+		if addr, err := netip.ParseAddr(a.GetIp()); err == nil && addr.Is4() && !addr.IsLoopback() {
+			return addr.String()
+		}
+	}
+	return dutPort1.IPv4
+}
+
+func configureDUTAP3V6IPv4UnicastENH(t *testing.T, dut *ondatra.DUTDevice, state *xafCLIState) {
+	t.Helper()
+	af := (&oc.NetworkInstance_Protocol_Bgp_Neighbor{}).GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST)
+	af.SetEnabled(true)
+	if !deviations.BGPGlobalExtendedNextHopEncodingUnsupported(dut) {
+		af.GetOrCreateIpv4Unicast().SetExtendedNextHopEncoding(true)
+	}
+	policy := af.GetOrCreateApplyPolicy()
+	policy.SetImportPolicy([]string{xafPermitAllPolicy})
+	policy.SetExportPolicy([]string{xafPermitAllPolicy})
+	gnmi.Replace(t, dut, dutBGPPath(dut).Neighbor(atePort3.IPv6).AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Config(), af)
+	if deviations.BGPGlobalExtendedNextHopEncodingUnsupported(dut) {
+		switch dut.Vendor() {
+		case ondatra.CISCO:
+			ciscoAP3V6ENHCLI(t, dut, true)
+			state.ciscoENHSuppressed = false
+		default:
+			t.Fatalf("Unsupported vendor %s for deviation 'BGPGlobalExtendedNextHopEncodingUnsupported'", dut.Vendor())
+		}
+	}
+}
+
+func setAP3V6ENH(t *testing.T, dut *ondatra.DUTDevice, state *xafCLIState, enabled bool) {
+	t.Helper()
+	if deviations.BGPGlobalExtendedNextHopEncodingUnsupported(dut) {
+		switch dut.Vendor() {
+		case ondatra.CISCO:
+			ciscoAP3V6ENHCLI(t, dut, enabled)
+			state.ciscoENHSuppressed = !enabled
+		default:
+			t.Fatalf("Unsupported vendor %s for deviation 'BGPGlobalExtendedNextHopEncodingUnsupported'", dut.Vendor())
+		}
+		return
+	}
+	enhPath := dutBGPPath(dut).Neighbor(atePort3.IPv6).AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast().ExtendedNextHopEncoding()
+	if dut.Vendor() == ondatra.JUNIPER {
+		if !enabled {
+			state.juniperCLITouched = true
+			state.juniperLocalIPv4Set = true
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf(juniperSetLocalIPv4Tmpl, peerGroupName, atePort3.IPv6, juniperLocalIPv4(t, dut)))
+		} else if state.juniperLocalIPv4Set {
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf(juniperDeleteLocalIPv4Tmpl, peerGroupName, atePort3.IPv6))
+			state.juniperLocalIPv4Set = false
+		}
+	}
+	gnmi.Replace(t, dut, enhPath.Config(), enabled)
+}
+
+func configureXAFOTG(t *testing.T, ate *ondatra.ATEDevice, enableENH bool) gosnappi.Config {
+	t.Helper()
+	otgConfig := configureOTG(t, ate)
+
+	peerName := atePort3.Name + ".BGP6.peer"
+	var ap3Peer gosnappi.BgpV6Peer
+	for _, dev := range otgConfig.Devices().Items() {
+		if dev.Name() != atePort3.Name {
+			continue
+		}
+		for _, ipv6Intf := range dev.Bgp().Ipv6Interfaces().Items() {
+			for _, p := range ipv6Intf.Peers().Items() {
+				if p.Name() == peerName {
+					ap3Peer = p
+					break
+				}
+			}
+		}
+	}
+	if ap3Peer == nil {
+		t.Fatalf("OTG BGPv6 peer %q not found in baseline OTG config", peerName)
+	}
+	ap3Peer.Capability().SetIpv4Unicast(true).SetIpv6Unicast(true).SetExtendedNextHopEncoding(enableENH)
+	ap3Peer.LearnedInformationFilter().SetUnicastIpv4Prefix(true).SetUnicastIpv6Prefix(true)
+
+	otgConfig.Flows().Clear()
+	flow := otgConfig.Flows().Add().SetName(xafFlowName)
+	flow.Metrics().SetEnable(true)
+	flow.TxRx().Device().
+		SetTxNames([]string{atePort3.Name + ".IPv4"}).
+		SetRxNames([]string{atePort2.Name + ".IPv4"})
+	flow.Rate().SetPps(xafTrafficPPS)
+	flow.Duration().FixedPackets().SetPackets(xafTrafficPackets)
+	flow.Size().SetFixed(xafFrameSize)
+	flow.Packet().Add().Ethernet().Src().SetValue(atePort3.MAC)
+	v4 := flow.Packet().Add().Ipv4()
+	v4.Src().SetValue(atePort3.IPv4)
+	v4.Dst().SetValue(xafTrafficDst)
+
+	return otgConfig
+}
+
+func resetAP3V6Neighbor(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	nbr := dutBGPPath(dut).Neighbor(atePort3.IPv6)
+	gnmi.Replace(t, dut, nbr.Enabled().Config(), false)
+	defer gnmi.Replace(t, dut, nbr.Enabled().Config(), true)
+	if _, ok := gnmi.Watch(t, dut, nbr.SessionState().State(), xafStateTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+		state, present := v.Val()
+		return !present || state != oc.Bgp_Neighbor_SessionState_ESTABLISHED
+	}).Await(t); !ok {
+		t.Errorf("DUT neighbor %s: session remained ESTABLISHED %v after disabling neighbor", atePort3.IPv6, xafStateTimeout)
+	}
+}
+
+func awaitNeighborEstablished(t *testing.T, dut *ondatra.DUTDevice, neighbor string) {
+	t.Helper()
+	nbr := dutBGPPath(dut).Neighbor(neighbor)
+	last, ok := gnmi.Watch(t, dut, nbr.SessionState().State(), xafSessionTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+		state, present := v.Val()
+		return present && state == oc.Bgp_Neighbor_SessionState_ESTABLISHED
+	}).Await(t)
+	if !ok {
+		var got oc.E_Bgp_Neighbor_SessionState
+		if last != nil {
+			got, _ = last.Val()
+		}
+		t.Errorf("DUT neighbor %s session-state %v after %v, want ESTABLISHED", neighbor, got, xafSessionTimeout)
+	}
+}
+
+func resetAndAwaitAP3V6Session(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	resetAP3V6Neighbor(t, dut)
+	awaitNeighborEstablished(t, dut, atePort3.IPv6)
+
+	activePath := dutBGPPath(dut).Neighbor(atePort3.IPv6).AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Active().State()
+	if _, ok := gnmi.Watch(t, dut, activePath, xafStateTimeout, func(v *ygnmi.Value[bool]) bool {
+		active, present := v.Val()
+		return present && active
+	}).Await(t); !ok {
+		t.Errorf("DUT neighbor %s IPV4_UNICAST afi-safi did not become active within %v", atePort3.IPv6, xafStateTimeout)
+	}
+
+	if notEst := watchAllBGPSessionsEstablished(t, dut); len(notEst) > 0 {
+		t.Fatalf("DUT BGP sessions not ESTABLISHED within %v: %s", xafSessionTimeout, strings.Join(notEst, "; "))
+	}
+}
+
+func watchAllBGPSessionsEstablished(t testing.TB, dut *ondatra.DUTDevice) []string {
+	t.Helper()
+	neighbors := []string{atePort1.IPv4, atePort1.IPv6, atePort3.IPv4, atePort3.IPv6}
+	deadline := time.Now().Add(xafSessionTimeout)
+	var notEstablished []string
+	for _, nbr := range neighbors {
+		q := dutBGPPath(dut).Neighbor(nbr).SessionState().State()
+		remaining := time.Until(deadline)
+		if remaining > 0 {
+			last, ok := gnmi.Watch(t, dut, q, remaining, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+				s, present := v.Val()
+				return present && s == oc.Bgp_Neighbor_SessionState_ESTABLISHED
+			}).Await(t)
+			if !ok {
+				var got oc.E_Bgp_Neighbor_SessionState
+				if last != nil {
+					got, _ = last.Val()
+				}
+				notEstablished = append(notEstablished, fmt.Sprintf("%s (%v)", nbr, got))
+			}
+			continue
+		}
+		got, present := gnmi.Lookup(t, dut, q).Val()
+		if !present || got != oc.Bgp_Neighbor_SessionState_ESTABLISHED {
+			notEstablished = append(notEstablished, fmt.Sprintf("%s (%v)", nbr, got))
+		}
+	}
+	return notEstablished
+}
+
+func awaitDUTPortOperStatus(t *testing.T, dut *ondatra.DUTDevice, portName string, want oc.E_Interface_OperStatus) {
+	t.Helper()
+	last, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(portName).OperStatus().State(), xafStateTimeout, func(v *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+		s, present := v.Val()
+		return present && s == want
+	}).Await(t)
+	if !ok {
+		var got oc.E_Interface_OperStatus
+		if last != nil {
+			got, _ = last.Val()
+		}
+		t.Fatalf("DUT port %s oper-status %v after %v, want %v", portName, got, xafStateTimeout, want)
+	}
+}
+
+func verifyDUTLocRIBPrefix(t *testing.T, dut *ondatra.DUTDevice, prefix string, wantPresent bool) {
+	t.Helper()
+	if deviations.BGPRibOcPathUnsupported(dut) {
+		t.Logf("Skipping DUT BGP Loc-RIB OC path verification for %s because BGPRibOcPathUnsupported is set.", prefix)
+		return
+	}
+	locRibPath := dutBGPPath(dut).Rib().AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast().LocRib().State()
+	_, ok := gnmi.Watch(t, dut, locRibPath, xafRouteTimeout, func(v *ygnmi.Value[*oc.NetworkInstance_Protocol_Bgp_Rib_AfiSafi_Ipv4Unicast_LocRib]) bool {
+		locRib, present := v.Val()
+		found := false
+		if present && locRib != nil {
+			for _, route := range locRib.Route {
+				if samePrefix(route.GetPrefix(), prefix) {
+					found = true
+					break
+				}
+			}
+		}
+		return found == wantPresent
+	}).Await(t)
+	if !ok {
+		if wantPresent {
+			t.Errorf("DUT IPV4_UNICAST Loc-RIB does not contain %s after %v", prefix, xafRouteTimeout)
+		} else {
+			t.Errorf("DUT IPV4_UNICAST Loc-RIB still contains %s after %v", prefix, xafRouteTimeout)
+		}
+	}
+}
+
+func verifyATEIPv4PrefixOverIPv6(t *testing.T, ate *ondatra.ATEDevice, peerName, prefix string) {
+	t.Helper()
+	got := "prefix not received"
+	q := gnmi.OTG().BgpPeer(peerName).UnicastIpv4PrefixAny().State()
+	_, ok := gnmi.WatchAll(t, ate.OTG(), q, xafRouteTimeout, func(v *ygnmi.Value[*otgtelemetry.BgpPeer_UnicastIpv4Prefix]) bool {
+		r, present := v.Val()
+		if !present || r == nil || !samePrefix(fmt.Sprintf("%s/%d", r.GetAddress(), r.GetPrefixLength()), prefix) {
+			return false
+		}
+		nh := r.GetNextHopIpv6Address()
+		got = fmt.Sprintf("next-hop IPv6 %q, IPv4 %q", nh, r.GetNextHopIpv4Address())
+		return sameAddr(nh, dutPort3.IPv6) || sameAddr(nh, atePort2.IPv6)
+	}).Await(t)
+	if !ok {
+		t.Errorf("ATE peer %s route %s: got %s, want IPv6 next-hop %s or %s", peerName, prefix, got, dutPort3.IPv6, atePort2.IPv6)
+	}
+}
+
+func verifyATEPrefixWithdrawn(t *testing.T, ate *ondatra.ATEDevice, peerName, prefix string) {
+	t.Helper()
+	anyQuery := gnmi.OTG().BgpPeer(peerName).UnicastIpv4PrefixAny().State()
+	for _, entry := range gnmi.LookupAll(t, ate.OTG(), anyQuery) {
+		r, present := entry.Val()
+		if !present || r == nil || !samePrefix(fmt.Sprintf("%s/%d", r.GetAddress(), r.GetPrefixLength()), prefix) {
+			continue
+		}
+		keyed := gnmi.OTG().BgpPeer(peerName).UnicastIpv4Prefix(r.GetAddress(), r.GetPrefixLength(), r.GetOrigin(), r.GetPathId()).State()
+		if _, ok := gnmi.Watch(t, ate.OTG(), keyed, xafRouteTimeout, func(v *ygnmi.Value[*otgtelemetry.BgpPeer_UnicastIpv4Prefix]) bool {
+			return !v.IsPresent()
+		}).Await(t); !ok {
+			t.Errorf("ATE peer %s still has route %s after %v", peerName, prefix, xafRouteTimeout)
+			return
+		}
+	}
+	for _, entry := range gnmi.LookupAll(t, ate.OTG(), anyQuery) {
+		r, present := entry.Val()
+		if present && r != nil && samePrefix(fmt.Sprintf("%s/%d", r.GetAddress(), r.GetPrefixLength()), prefix) {
+			keyed := gnmi.OTG().BgpPeer(peerName).UnicastIpv4Prefix(r.GetAddress(), r.GetPrefixLength(), r.GetOrigin(), r.GetPathId()).State()
+			if _, ok := gnmi.Watch(t, ate.OTG(), keyed, xafRouteTimeout, func(v *ygnmi.Value[*otgtelemetry.BgpPeer_UnicastIpv4Prefix]) bool {
+				return !v.IsPresent()
+			}).Await(t); !ok {
+				t.Errorf("ATE peer %s still has route %s after %v", peerName, prefix, xafRouteTimeout)
+				return
+			}
+		}
+	}
+}
+
+// hasIPv6NextHop reports whether an OTG IPv4 route entry carries any IPv6
+// next-hop, including an IPv4-mapped IPv6 address.
+func hasIPv6NextHop(r *otgtelemetry.BgpPeer_UnicastIpv4Prefix) bool {
+	addr, err := netip.ParseAddr(r.GetNextHopIpv6Address())
+	return err == nil && addr.Is6() && !addr.IsUnspecified()
+}
+
+type xafFlowCounter struct {
+	outPkts uint64
+	inPkts  uint64
+}
+
+type xafFlowOutWatch struct {
+	before     xafFlowCounter
+	outCleared bool
+	watcher    *gnmi.Watcher[uint64]
+}
+
+func xafFlowCounters(t *testing.T, ate *ondatra.ATEDevice, flow string) xafFlowCounter {
+	t.Helper()
+	if c, ok := gnmi.Lookup(t, ate.OTG(), gnmi.OTG().Flow(flow).Counters().State()).Val(); ok {
+		return xafFlowCounter{outPkts: c.GetOutPkts(), inPkts: c.GetInPkts()}
+	}
+	return xafFlowCounter{}
+}
+
+func startXAFFlowOutWatch(t *testing.T, ate *ondatra.ATEDevice, flow string, before xafFlowCounter) *xafFlowOutWatch {
+	t.Helper()
+	w := &xafFlowOutWatch{before: before}
+	w.watcher = gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow(flow).Counters().OutPkts().State(), 2*xafFlowTimeout, func(v *ygnmi.Value[uint64]) bool {
+		count, present := v.Val()
+		if !present {
+			return false
+		}
+		if before.outPkts > 0 && count < before.outPkts {
+			w.outCleared = true
+		}
+		baseOut := before.outPkts
+		if w.outCleared {
+			baseOut = 0
+		}
+		return count >= baseOut && count-baseOut >= xafTrafficPackets
+	})
+	return w
+}
+
+func stopXAFFlow(t testing.TB, ate *ondatra.ATEDevice, flow string) {
+	t.Helper()
+	otgClient := ate.OTG()
+	stopCS := gosnappi.NewControlState()
+	stopCS.Traffic().FlowTransmit().SetFlowNames([]string{flow}).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
+	otgClient.SetControlState(t, stopCS)
+	if _, ok := gnmi.Watch(t, otgClient, gnmi.OTG().Flow(flow).Transmit().State(), xafCounterTimeout, func(v *ygnmi.Value[bool]) bool {
+		tx, present := v.Val()
+		return present && !tx
+	}).Await(t); !ok {
+		t.Logf("Flow %s transmit state did not become false within %v after STOP", flow, xafCounterTimeout)
+	}
+}
+
+func verifyXAFTraffic(t *testing.T, ate *ondatra.ATEDevice, otgConfig gosnappi.Config) {
+	t.Helper()
+	otgClient := ate.OTG()
+	rxPort := ate.Port(t, "port2").ID()
+	before := xafInFrames(t, ate)
+	if _, ok := before[rxPort]; !ok {
+		t.Fatalf("ATE port %s is missing from OTG port counters", rxPort)
+	}
+	beforeFlow := xafFlowCounters(t, ate, xafFlowName)
+	outWatch := startXAFFlowOutWatch(t, ate, xafFlowName, beforeFlow)
+	defer outWatch.watcher.Cancel()
+
+	cs := gosnappi.NewControlState()
+	cs.Traffic().FlowTransmit().SetFlowNames([]string{xafFlowName}).SetState(gosnappi.StateTrafficFlowTransmitState.START)
+	otgClient.SetControlState(t, cs)
+	stopped := false
+	defer func() {
+		if !stopped {
+			if msg := testt.CaptureFatal(t, func(tb testing.TB) {
+				stopXAFFlow(tb, ate, xafFlowName)
+			}); msg != nil {
+				t.Logf("Cleanup stopXAFFlow(%s): %s", xafFlowName, *msg)
+			}
+		}
+	}()
+	baseline := xafTrafficBaseline(t, ate, []string{rxPort}, before)
+
+	tx, rx := xafFlowStats(t, ate, xafFlowName, outWatch)
+	otgutils.LogFlowMetrics(t, otgClient, otgConfig)
+	if tx == 0 {
+		t.Errorf("Flow %s sent no packets", xafFlowName)
+		return
+	}
+	if rx > tx {
+		t.Errorf("Flow %s received more packets than transmitted: tx=%d rx=%d", xafFlowName, tx, rx)
+	} else {
+		lossPct := 100 * float64(tx-rx) / float64(tx)
+		if lossPct >= xafMaxLossPct {
+			t.Errorf("Flow %s loss %.2f%% (sent %d, received %d), want < %.0f%%", xafFlowName, lossPct, tx, rx, xafMaxLossPct)
+		} else {
+			t.Logf("Flow %s loss %.2f%% (sent %d, received %d)", xafFlowName, lossPct, tx, rx)
+		}
+	}
+
+	minWant := uint64(math.Ceil(float64(tx) * xafMinRxPct / 100.0))
+	increase := xafAwaitInFramesIncrease(t, ate, []string{rxPort}, baseline, rx, minWant)
+	stopXAFFlow(t, ate, xafFlowName)
+	stopped = true
+	gotRxPct := 100 * float64(increase[rxPort]) / float64(tx)
+	if gotRxPct < xafMinRxPct {
+		t.Errorf("ATE port-2 (%s) received %d frames (%.2f%% of %d sent packets), want >= %.0f%%", rxPort, increase[rxPort], gotRxPct, tx, xafMinRxPct)
+	} else {
+		t.Logf("ATE port-2 (%s) received %d frames (%.2f%% of %d sent packets)", rxPort, increase[rxPort], gotRxPct, tx)
+	}
+}
+
+func xafFlowStats(t *testing.T, ate *ondatra.ATEDevice, flow string, outWatch *xafFlowOutWatch) (tx, rx uint64) {
+	t.Helper()
+	otgClient := ate.OTG()
+	f := gnmi.OTG().Flow(flow)
+	before := outWatch.before
+	sent, ok := outWatch.watcher.Await(t)
+	outCleared := outWatch.outCleared
+	if sent != nil {
+		if rawTx, present := sent.Val(); present {
+			if rawTx < before.outPkts {
+				outCleared = true
+			}
+			baseOut := before.outPkts
+			if outCleared {
+				baseOut = 0
+			}
+			if rawTx >= baseOut {
+				tx = rawTx - baseOut
+			}
+		}
+	}
+	if !ok {
+		t.Errorf("Flow %s sent %d packets within %v, want %d", flow, tx, 2*xafFlowTimeout, xafTrafficPackets)
+	}
+	if _, ok := gnmi.Watch(t, otgClient, f.Transmit().State(), xafCounterTimeout, func(v *ygnmi.Value[bool]) bool {
+		transmit, present := v.Val()
+		return present && !transmit
+	}).Await(t); !ok {
+		t.Errorf("Flow %s did not stop within %v", flow, xafCounterTimeout)
+	}
+	inCleared := outCleared
+	received, _ := gnmi.Watch(t, otgClient, f.Counters().InPkts().State(), xafRxSettleTimeout, func(v *ygnmi.Value[uint64]) bool {
+		count, present := v.Val()
+		if !present {
+			return false
+		}
+		if before.inPkts > 0 && count < before.inPkts {
+			inCleared = true
+		}
+		baseIn := before.inPkts
+		if inCleared {
+			baseIn = 0
+		}
+		return count >= baseIn && count-baseIn >= tx
+	}).Await(t)
+	if received != nil {
+		if rawRx, present := received.Val(); present {
+			baseIn := before.inPkts
+			if inCleared || rawRx < baseIn {
+				baseIn = 0
+			}
+			rx = rawRx - baseIn
+		}
+	}
+	return tx, rx
+}
+
+func xafInFramesQuery() ygnmi.WildcardQuery[uint64] {
+	return gnmi.OTG().PortAny().Counters().InFrames().State()
+}
+
+func xafCounterPort(v *ygnmi.Value[uint64]) string {
+	for _, e := range v.Path.GetElem() {
+		if e.GetName() == "port" {
+			return e.GetKey()["name"]
+		}
+	}
+	return ""
+}
+
+func xafInFrames(t *testing.T, ate *ondatra.ATEDevice) map[string]uint64 {
+	t.Helper()
+	counters := make(map[string]uint64)
+	for _, v := range gnmi.LookupAll(t, ate.OTG(), xafInFramesQuery()) {
+		if count, present := v.Val(); present {
+			counters[xafCounterPort(v)] = count
+		}
+	}
+	return counters
+}
+
+func xafTrafficBaseline(t *testing.T, ate *ondatra.ATEDevice, ports []string, before map[string]uint64) map[string]uint64 {
+	t.Helper()
+	now := make(map[string]uint64)
+	cleared := false
+	_, ok := gnmi.WatchAll(t, ate.OTG(), xafInFramesQuery(), xafFlowTimeout, func(v *ygnmi.Value[uint64]) bool {
+		count, present := v.Val()
+		port := xafCounterPort(v)
+		if !present || !slices.Contains(ports, port) {
+			return false
+		}
+		if count < before[port] {
+			cleared = true
+			return true
+		}
+		now[port] = count
+		var total uint64
+		for p, n := range now {
+			total += n - before[p]
+		}
+		return total >= xafTrafficPPS
+	}).Await(t)
+	if cleared {
+		t.Log("ATE cleared its port counters on traffic start; counting received frames from 0.")
+		return make(map[string]uint64)
+	}
+	if !ok {
+		t.Errorf("ATE ports %v: in-frames counters did not grow by %d within %v after traffic start", ports, xafTrafficPPS, xafFlowTimeout)
+	}
+	return before
+}
+
+// xafAwaitInFramesIncrease waits up to xafCounterTimeout for the in-frames
+// counters of ports to reach at least min(rx, minWant) above baseline. When
+// rx is higher than the observed total (for example due to brief port-counter
+// lag or a few pre-run control-plane frames in baseline), it allows up to
+// xafPortSettleTimeout to catch up to rx without failing on minor skew; the
+// caller enforces the strict >= xafMinRxPct threshold.
+func xafAwaitInFramesIncrease(t *testing.T, ate *ondatra.ATEDevice, ports []string, baseline map[string]uint64, rx, minWant uint64) map[string]uint64 {
+	t.Helper()
+	now := make(map[string]uint64, len(ports))
+	increase := make(map[string]uint64, len(ports))
+	var total uint64
+	allRead := false
+	update := func(v *ygnmi.Value[uint64]) bool {
+		count, present := v.Val()
+		if !present {
+			return false
+		}
+		now[xafCounterPort(v)] = count
+		total = 0
+		allRead = false
+		for _, port := range ports {
+			current, read := now[port]
+			if !read {
+				return false
+			}
+			increase[port] = 0
+			if current > baseline[port] {
+				increase[port] = current - baseline[port]
+			}
+			total += increase[port]
+		}
+		allRead = true
+		return true
+	}
+	target := min(rx, minWant)
+	gnmi.WatchAll(t, ate.OTG(), xafInFramesQuery(), xafCounterTimeout, func(v *ygnmi.Value[uint64]) bool {
+		return update(v) && total >= target
+	}).Await(t)
+	if allRead && total >= target && total < rx {
+		gnmi.WatchAll(t, ate.OTG(), xafInFramesQuery(), xafPortSettleTimeout, func(v *ygnmi.Value[uint64]) bool {
+			return update(v) && total >= rx
+		}).Await(t)
+	}
+	if !allRead {
+		t.Logf("ATE ports %v: did not receive in-frames counters for all ports within %v (observed %v)", ports, xafCounterTimeout, increase)
+	}
+	return increase
+}
+
+func samePrefix(a, b string) bool {
+	pa, errA := netip.ParsePrefix(a)
+	pb, errB := netip.ParsePrefix(b)
+	return errA == nil && errB == nil && pa.Masked() == pb.Masked()
+}
+
+func sameAddr(a, b string) bool {
+	pa, errA := netip.ParseAddr(a)
+	pb, errB := netip.ParseAddr(b)
+	return errA == nil && errB == nil && pa == pb
 }
