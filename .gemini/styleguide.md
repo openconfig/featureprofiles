@@ -120,6 +120,29 @@
                 This prevents initial packets from being dropped due to unresolved
                 neighbor entries and makes traffic validation deterministic.
 
+*   **Handling Stale Process PID Telemetry Post-Reset:**
+    *   **Anti-pattern:** Querying a process PID from telemetry and immediately attempting to kill or restart it without retrying on failure. Telemetry may briefly report a stale PID right after a device startup or reset, leading to intermittent failures.
+    *   **Correction:** Implement a retry loop with a backoff when attempting to kill or restart a process based on telemetry-derived PIDs, allowing the telemetry state to refresh.
+    *   **BAD (Do not do this):**
+        ```go
+        pid := system.FindProcessIDByName(t, dut, "SandL3Unicast")
+        _, err := dut.RawAPIs().GNOI(t).System().KillProcess(ctx, &spb.KillProcessRequest{Pid: uint32(pid)})
+        if err != nil {
+            t.Fatalf("Failed to restart process: %v", err)
+        }
+        ```
+        **GOOD (Do this instead):**
+        ```go
+        for attempt := 1; attempt <= maxAttempts; attempt++ {
+            pid := system.FindProcessIDByName(t, dut, "SandL3Unicast")
+            _, err := dut.RawAPIs().GNOI(t).System().KillProcess(ctx, &spb.KillProcessRequest{Pid: uint32(pid)})
+            if err == nil {
+                return
+            }
+            time.Sleep(retryBackoff)
+        }
+        ```
+
 *   **Enums:**
 
     *   Do not use numerical enum values (e.g., `6`). Use the ygot-generated
@@ -372,7 +395,19 @@ To achieve high-velocity test execution and prevent pipeline bottlenecks, review
 
 **Source:** `topologies/`
 
-To preserve hardware device availability in lab pools and prevent scheduling bottlenecks, test authors MUST choose the simplest homogeneous single-DUT topology needed for the test, and reviewers MUST flag overly complex, high-link-count, DUT-DUT, or mixed-speed topologies in `README.md`, `metadata.textproto`, `testregistry.textproto`, and `topologies/*.testbed`:
+To preserve hardware device availability in lab pools and prevent scheduling bottlenecks, test authors MUST choose the simplest homogeneous single-DUT topology needed for the test, and reviewers MUST flag overly complex, high-link-count, DUT-DUT, mixed-speed, or unnecessarily ATE-backed topologies in `README.md`, `metadata.textproto`, `testregistry.textproto`, and `topologies/*.testbed`:
+
+*   **Require Active ATE Usage for `TESTBED_DUT_ATE_*` (No DUT-Only Tests in ATE Testbeds):**
+    *   **Anti-pattern:** Declaring `TESTBED_DUT_ATE_*` (such as `TESTBED_DUT_ATE_2LINKS` / `atedut_2.testbed` or `TESTBED_DUT_ATE_4LINKS` / `atedut_4.testbed`) in `metadata.textproto` when the test and its called helpers never actually use an ATE, or building an unused `gosnappi` config (for example, `ateSrc.AddToOTG(...)`) without pushing or starting it on an ATE, or referencing peer IP strings without an external peer. Under Central Reservation, `TESTBED_DUT_ATE_*` phases hold 2–4 Ixia + OCS ports idle for the test's full runtime.
+    *   **Correction:** Always set `testbed: TESTBED_DUT` (`dut.testbed`) for pure DUT tests (gNMI, gNOI, gNSI, attestz, health) that do not access `dut.Port(...)` or `dut.Ports()`. Use `TESTBED_DUT_2LINKS` (`dut_2links.testbed`) for DUT-only port-configuration, breakout, or switchover tests that access `dut.Port(...)` / `dut.Ports()` without requiring an ATE. Reserve `TESTBED_DUT_ATE_*` strictly for tests that actively acquire or drive an ATE outside comments via `ondatra.ATE(...)`, `ondatra.ATEs(...)`, `.OTG()`, or ATE-owning helpers (`isissession`, `isisscale`, `gribifullscale`, `cfgplugins.NewBGPSession`).
+
+*   **Use `TESTBED_DUT_2LINKS` (Not `TESTBED_DUT_ATE_*` or `TESTBED_DUT`) When DUT Ports Are Needed Without ATE:**
+    *   **Anti-pattern:** Selecting `TESTBED_DUT_ATE_2LINKS` only because a test configures `dut.Port(...)` or checks `OperStatus == UP`, `AdminStatus == UP`, or optical RX input power on `dut.Port(...)`, or assuming `TESTBED_DUT` (`dut.testbed`) provides DUT ports. `dut.testbed` (`TESTBED_DUT`) has 0 ports in its topology definition, while `atedut_2.testbed` consumes 2 Ixia ports solely to keep links up.
+    *   **Correction:** If a test does not access `dut.Port(...)` or `dut.Ports()`, use `TESTBED_DUT`. If a test touches `dut.Port(...)` or `dut.Ports()` (even for config/telemetry only without waiting for physical link-up), declare `TESTBED_DUT_2LINKS` (`dut_2links.testbed`) because `TESTBED_DUT` has 0 ports in its topology definition.
+
+*   **Match Declared Link & Topology Size to Minimum Code Requirements (No Oversized `4LINKS` / Split `8LINKS_LAG`):**
+    *   **Anti-pattern:** Declaring `TESTBED_DUT_ATE_4LINKS` when the Go test only configures `port1`–`port2` or iterates `dut.Ports()` without requiring 4+ physical links, declaring `TESTBED_DUT_ATE_8LINKS_LAG` (`atedut_8_lag.testbed`) separately when `TESTBED_DUT_ATE_8LINKS` (`atedut_8.testbed`) supports those LAG/aggregate tests, or leaving `metadata.textproto` `testbed` out of sync with the testbed specified in `README.md`.
+    *   **Correction:** Size `metadata.textproto` `testbed` strictly to the highest `portN` and peer requirement actually exercised in `.go` code (for example, use `TESTBED_DUT_2LINKS` when `dut.Port(...)` / `dut.Ports()` loops work with 2 ports and no ATE, and `TESTBED_DUT_ATE_2LINKS` when only `port1`–`port2` use ATE), prefer `TESTBED_DUT_ATE_8LINKS` over `TESTBED_DUT_ATE_8LINKS_LAG` unless `group: "lag"` ATE port constraints are strictly required, and ensure `metadata.textproto` matches `README.md`.
 
 *   **Avoid Complex and High-Link-Count Topologies (e.g., 8-Link+ Testbeds):**
     *   **Anti-pattern:** Selecting complex multi-device or high-link-count topologies (such as 8-link or larger testbeds like `atedut_8.testbed` / `TESTBED_DUT_ATE_8LINKS`, `atedut_8_lag.testbed` / `TESTBED_DUT_ATE_8LINKS_LAG`, `dut_8_loop_2_ate.testbed` / `TESTBED_DUT_8_LOOP_2_ATE`, `dutdutate_8.testbed` / `TESTBED_DUT_DUT_ATE_8LINKS`, `atedut_9.testbed`, `atedut_9_lag.testbed` / `TESTBED_DUT_ATE_9LINKS_LAG`, or `atedut_12.testbed`) for functional tests that do not strictly require that link or device count. High-link-count topologies severely limit matching testbed availability across labs, increase reservation contention, and cause avoidable scheduling failures.
