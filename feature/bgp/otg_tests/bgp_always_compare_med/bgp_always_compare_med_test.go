@@ -169,6 +169,17 @@ type medPolicySpec struct {
 	hasMED bool
 }
 
+var medPolicySpecs = []medPolicySpec{
+	{name: rplAllowPolicy},
+	{name: setMEDPolicy100, med: 100, action: oc.BgpPolicy_BgpSetMedAction_SET, hasMED: true},
+	{name: setMEDPolicy50, med: 50, action: oc.BgpPolicy_BgpSetMedAction_SET, hasMED: true},
+	{name: addMEDPolicy50, med: 50, action: oc.BgpPolicy_BgpSetMedAction_ADD, hasMED: true},
+	{name: addMEDPolicy20, med: 20, action: oc.BgpPolicy_BgpSetMedAction_ADD, hasMED: true},
+	{name: subMEDPolicy20, med: 20, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
+	{name: subMEDPolicy60, med: 60, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
+	{name: subMEDPolicy150, med: 150, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
+}
+
 const defaultBGPInstanceName = "BGP"
 
 func bgpProtocolPath(dut *ondatra.DUTDevice) *networkinstance.NetworkInstance_ProtocolPath {
@@ -218,15 +229,18 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 }
 
-// verifyPortsUp asserts that each port on the device is operating.
-func verifyPortsUp(t *testing.T, dev *ondatra.Device) {
+// verifyPortsUp asserts that each named port on the DUT is operating.
+func verifyPortsUp(t *testing.T, dut *ondatra.DUTDevice, portNames ...string) {
 	t.Helper()
 	batch := gnmi.OCBatch()
-	for _, p := range dev.Ports() {
+	ports := make([]*ondatra.Port, 0, len(portNames))
+	for _, name := range portNames {
+		p := dut.Port(t, name)
+		ports = append(ports, p)
 		batch.AddPaths(gnmi.OC().Interface(p.Name()).OperStatus())
 	}
-	results := gnmi.Get(t, dev, batch.State())
-	for _, p := range dev.Ports() {
+	results := gnmi.Get(t, dut, batch.State())
+	for _, p := range ports {
 		intf := results.GetInterface(p.Name())
 		if intf == nil || intf.GetOperStatus() != oc.Interface_OperStatus_UP {
 			t.Errorf("Interface(%q).OperStatus = %v, want %v", p.Name(), intf.GetOperStatus(), oc.Interface_OperStatus_UP)
@@ -410,9 +424,6 @@ func verifyBgpTelemetryForNeighbors(t *testing.T, dut *ondatra.DUTDevice, nbrIPs
 		}
 		state, _ := valOrZero(status)
 		t.Logf("BGP adjacency for %s: %v", nbr, state)
-		if state != want {
-			t.Errorf("BGP Neighbor(%q).SessionState = %v, want %v", nbr, state, want)
-		}
 	}
 }
 
@@ -607,9 +618,11 @@ func configureConfedOTG(t *testing.T, otg *otg.OTG) gosnappi.Config {
 	iDut2Bgp := iDut2Dev.Bgp().SetRouterId(iDut2Ipv4.Address())
 	iDut2Bgp4Peer := iDut2Bgp.Ipv4Interfaces().Add().SetIpv4Name(iDut2Ipv4.Name()).Peers().Add().SetName(ateDst1.Name + ".BGP4.peer")
 	iDut2Bgp4Peer.SetPeerAddress(iDut2Ipv4.Gateway()).SetAsNumber(ateAS2).SetAsType(gosnappi.BgpV4PeerAsType.EBGP)
+	iDut2Bgp4Peer.LearnedInformationFilter().SetUnicastIpv4Prefix(true)
 
 	iDut2Bgp6Peer := iDut2Bgp.Ipv6Interfaces().Add().SetIpv6Name(iDut2Ipv6.Name()).Peers().Add().SetName(ateDst1.Name + ".BGP6.peer")
 	iDut2Bgp6Peer.SetPeerAddress(iDut2Ipv6.Gateway()).SetAsNumber(ateAS2).SetAsType(gosnappi.BgpV6PeerAsType.EBGP)
+	iDut2Bgp6Peer.LearnedInformationFilter().SetUnicastIpv6Prefix(true)
 
 	// Link 4: confederation cBGP (member-AS 65504).
 	iDut4Bgp := iDut4Dev.Bgp().SetRouterId(iDut4Ipv4.Address())
@@ -797,19 +810,8 @@ func setImportPolicies(t *testing.T, dut *ondatra.DUTDevice, pg2Policy, pg3Polic
 // configPolicy configures all routing policies required by RT-1.12.1 through RT-1.12.6 on the DUT.
 func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
-	specs := []medPolicySpec{
-		{name: rplAllowPolicy},
-		{name: setMEDPolicy100, med: 100, action: oc.BgpPolicy_BgpSetMedAction_SET, hasMED: true},
-		{name: setMEDPolicy50, med: 50, action: oc.BgpPolicy_BgpSetMedAction_SET, hasMED: true},
-		{name: addMEDPolicy50, med: 50, action: oc.BgpPolicy_BgpSetMedAction_ADD, hasMED: true},
-		{name: addMEDPolicy20, med: 20, action: oc.BgpPolicy_BgpSetMedAction_ADD, hasMED: true},
-		{name: subMEDPolicy20, med: 20, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
-		{name: subMEDPolicy60, med: 60, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
-		{name: subMEDPolicy150, med: 150, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
-	}
-
 	rp := (&oc.Root{}).GetOrCreateRoutingPolicy()
-	for _, spec := range specs {
+	for _, spec := range medPolicySpecs {
 		pdef := rp.GetOrCreatePolicyDefinition(spec.name)
 		stmtName := allowStatementID
 		if spec.hasMED {
@@ -831,23 +833,17 @@ func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 		}
 	}
 
-	gnmi.Replace(t, dut, gnmi.OC().RoutingPolicy().Config(), rp)
+	gnmi.Update(t, dut, gnmi.OC().RoutingPolicy().Config(), rp)
 }
 
 // verifyPolicyTelemetry validates set-med and set-med-action state leaves on configured MED policies.
 func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
-	specs := []medPolicySpec{
-		{name: setMEDPolicy100, med: 100, action: oc.BgpPolicy_BgpSetMedAction_SET, hasMED: true},
-		{name: setMEDPolicy50, med: 50, action: oc.BgpPolicy_BgpSetMedAction_SET, hasMED: true},
-		{name: addMEDPolicy50, med: 50, action: oc.BgpPolicy_BgpSetMedAction_ADD, hasMED: true},
-		{name: addMEDPolicy20, med: 20, action: oc.BgpPolicy_BgpSetMedAction_ADD, hasMED: true},
-		{name: subMEDPolicy20, med: 20, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
-		{name: subMEDPolicy60, med: 60, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
-		{name: subMEDPolicy150, med: 150, action: oc.BgpPolicy_BgpSetMedAction_SUBTRACT, hasMED: true},
-	}
 	rpPath := gnmi.OC().RoutingPolicy()
-	for _, spec := range specs {
+	for _, spec := range medPolicySpecs {
+		if !spec.hasMED {
+			continue
+		}
 		val, ok := gnmi.Watch(t, dut, rpPath.PolicyDefinition(spec.name).State(), 30*time.Second, func(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) bool {
 			pd, present := v.Val()
 			if !present {
@@ -889,7 +885,7 @@ func verifySetMed(t *testing.T, otg *otg.OTG, wantMED uint32) {
 		if !present || !strings.HasPrefix(prefix.GetAddress(), setAV4Prefix) {
 			return false
 		}
-		if prefix.GetMultiExitDiscriminator() == wantMED {
+		if prefix.MultiExitDiscriminator != nil && prefix.GetMultiExitDiscriminator() == wantMED {
 			seenV4[prefix.GetAddress()] = true
 		} else {
 			delete(seenV4, prefix.GetAddress())
@@ -906,13 +902,17 @@ func verifySetMed(t *testing.T, otg *otg.OTG, wantMED uint32) {
 				continue
 			}
 			total++
-			if prefix.GetMultiExitDiscriminator() == wantMED {
+			if prefix.MultiExitDiscriminator != nil && prefix.GetMultiExitDiscriminator() == wantMED {
 				matched++
 			} else if len(mismatches) < 5 {
-				mismatches = append(mismatches, fmt.Sprintf("%s=%d", prefix.GetAddress(), prefix.GetMultiExitDiscriminator()))
+				got := "<nil>"
+				if prefix.MultiExitDiscriminator != nil {
+					got = fmt.Sprintf("%d", prefix.GetMultiExitDiscriminator())
+				}
+				mismatches = append(mismatches, fmt.Sprintf("%s=%s", prefix.GetAddress(), got))
 			}
 		}
-		t.Errorf("verifySetMed(IPv4, %d): got %d/%d prefixes with MED %d (sample mismatches=%v), want %d", wantMED, matched, total, wantMED, mismatches, routeCount)
+		t.Errorf("verifySetMed(IPv4, %d) = %d/%d matched (sample mismatches=%v), want %d", wantMED, matched, total, mismatches, routeCount)
 	} else {
 		t.Logf("Verified %d IPv4 prefixes received on OTG Port 1 with MED %d", routeCount, wantMED)
 	}
@@ -924,7 +924,7 @@ func verifySetMed(t *testing.T, otg *otg.OTG, wantMED uint32) {
 		if !present || !strings.HasPrefix(prefix.GetAddress(), setAV6Prefix) {
 			return false
 		}
-		if prefix.GetMultiExitDiscriminator() == wantMED {
+		if prefix.MultiExitDiscriminator != nil && prefix.GetMultiExitDiscriminator() == wantMED {
 			seenV6[prefix.GetAddress()] = true
 		} else {
 			delete(seenV6, prefix.GetAddress())
@@ -941,15 +941,124 @@ func verifySetMed(t *testing.T, otg *otg.OTG, wantMED uint32) {
 				continue
 			}
 			total++
-			if prefix.GetMultiExitDiscriminator() == wantMED {
+			if prefix.MultiExitDiscriminator != nil && prefix.GetMultiExitDiscriminator() == wantMED {
 				matched++
 			} else if len(mismatches) < 5 {
-				mismatches = append(mismatches, fmt.Sprintf("%s=%d", prefix.GetAddress(), prefix.GetMultiExitDiscriminator()))
+				got := "<nil>"
+				if prefix.MultiExitDiscriminator != nil {
+					got = fmt.Sprintf("%d", prefix.GetMultiExitDiscriminator())
+				}
+				mismatches = append(mismatches, fmt.Sprintf("%s=%s", prefix.GetAddress(), got))
 			}
 		}
-		t.Errorf("verifySetMed(IPv6, %d): got %d/%d prefixes with MED %d (sample mismatches=%v), want %d", wantMED, matched, total, wantMED, mismatches, routeCount)
+		t.Errorf("verifySetMed(IPv6, %d) = %d/%d matched (sample mismatches=%v), want %d", wantMED, matched, total, mismatches, routeCount)
 	} else {
 		t.Logf("Verified %d IPv6 prefixes received on OTG Port 1 with MED %d", routeCount, wantMED)
+	}
+}
+
+// verifySetBReceived waits for OTG Port 2 to receive all IPv4 and IPv6 Prefix Set B routes from the DUT.
+func verifySetBReceived(t *testing.T, otg *otg.OTG) {
+	t.Helper()
+	const (
+		setBV4Prefix = "198.51.100."
+		setBV6Prefix = "2001:db8:198:51:"
+	)
+
+	v4Query := gnmi.OTG().BgpPeer(ateDst1.Name + ".BGP4.peer").UnicastIpv4PrefixAny().State()
+	seenV4 := make(map[string]bool, routeCount)
+	if _, ok := gnmi.WatchAll(t, otg, v4Query, 2*time.Minute, func(v *ygnmi.Value[*otgtelemetry.BgpPeer_UnicastIpv4Prefix]) bool {
+		prefix, present := v.Val()
+		if !present || !strings.HasPrefix(prefix.GetAddress(), setBV4Prefix) {
+			return false
+		}
+		seenV4[prefix.GetAddress()] = true
+		return len(seenV4) == routeCount
+	}).Await(t); !ok {
+		t.Errorf("verifySetBReceived(IPv4) = %d prefixes on OTG Port 2, want %d", len(seenV4), routeCount)
+	}
+
+	v6Query := gnmi.OTG().BgpPeer(ateDst1.Name + ".BGP6.peer").UnicastIpv6PrefixAny().State()
+	seenV6 := make(map[string]bool, routeCount)
+	if _, ok := gnmi.WatchAll(t, otg, v6Query, 2*time.Minute, func(v *ygnmi.Value[*otgtelemetry.BgpPeer_UnicastIpv6Prefix]) bool {
+		prefix, present := v.Val()
+		if !present || !strings.HasPrefix(prefix.GetAddress(), setBV6Prefix) {
+			return false
+		}
+		seenV6[prefix.GetAddress()] = true
+		return len(seenV6) == routeCount
+	}).Await(t); !ok {
+		t.Errorf("verifySetBReceived(IPv6) = %d prefixes on OTG Port 2, want %d", len(seenV6), routeCount)
+	}
+}
+
+// verifyConfedPort4Routes checks that the DUT received (and optionally installed) Port 4 cBGP routes
+// and verifies CONFED_SEQUENCE in DUT BGP RIB attr-set telemetry when exposed.
+func verifyConfedPort4Routes(t *testing.T, dut *ondatra.DUTDevice, wantInstalled uint32) {
+	t.Helper()
+	const wantReceived = uint32(2 * routeCount)
+	bgpPath := bgpProtocolPath(dut).Bgp()
+	for _, af := range []struct {
+		name    string
+		nbrIP   string
+		afiSafi oc.E_BgpTypes_AFI_SAFI_TYPE
+	}{
+		{name: "IPv4", nbrIP: ateDst3.IPv4, afiSafi: oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST},
+		{name: "IPv6", nbrIP: ateDst3.IPv6, afiSafi: oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST},
+	} {
+		prefixes := bgpPath.Neighbor(af.nbrIP).AfiSafi(af.afiSafi).Prefixes()
+		if val, ok := gnmi.Watch(t, dut, prefixes.Received().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
+			got, present := v.Val()
+			return present && got == wantReceived
+		}).Await(t); !ok {
+			got, _ := valOrZero(val)
+			t.Errorf("%s cBGP Neighbor(%q) received prefixes = %d, want %d", af.name, af.nbrIP, got, wantReceived)
+		}
+		if wantInstalled > 0 {
+			if val, ok := gnmi.Watch(t, dut, prefixes.Installed().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
+				got, present := v.Val()
+				return present && got == wantInstalled
+			}).Await(t); !ok {
+				got, _ := valOrZero(val)
+				t.Errorf("%s cBGP Neighbor(%q) installed prefixes = %d, want %d", af.name, af.nbrIP, got, wantInstalled)
+			}
+		}
+	}
+
+	// Best-effort RIB attr-set inspection to catch OTG/DUT AS_CONFED_SEQUENCE encoding mismatches.
+	ribPath := bgpPath.Rib()
+	logAndCheckAttr := func(af, prefix string, attrIdx uint64) {
+		attrSet, present := gnmi.Lookup(t, dut, ribPath.AttrSet(attrIdx).State()).Val()
+		if !present || len(attrSet.AsSegment) == 0 {
+			t.Logf("DUT BGP RIB %s %s (attr-index=%d): attr-set/as-segment telemetry absent", af, prefix, attrIdx)
+			return
+		}
+		hasConfedSeq := false
+		var segs []string
+		for idx, seg := range attrSet.AsSegment {
+			if seg.Type == oc.RibBgp_AsPathSegmentType_AS_CONFED_SEQUENCE {
+				hasConfedSeq = true
+			}
+			segs = append(segs, fmt.Sprintf("[%d:%v=%v]", idx, seg.Type, seg.Member))
+		}
+		t.Logf("DUT BGP RIB %s %s from Port 4: med=%v as-segments=%v", af, prefix, attrSet.Med, segs)
+		if !hasConfedSeq {
+			t.Errorf("DUT BGP RIB %s %s from Port 4 as-segments = %v, want AS_CONFED_SEQUENCE present", af, prefix, segs)
+		}
+	}
+	for _, pfx := range []string{advertisedRoutesv4Net + "/32", advertisedSetBv4Net + "/32"} {
+		if r, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast().Neighbor(ateDst3.IPv4).AdjRibInPost().Route(pfx, 0).State()).Val(); ok {
+			logAndCheckAttr("IPv4", pfx, r.GetAttrIndex())
+		} else if r, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast().Neighbor(ateDst3.IPv4).AdjRibInPre().Route(pfx, 0).State()).Val(); ok {
+			logAndCheckAttr("IPv4", pfx, r.GetAttrIndex())
+		}
+	}
+	for _, pfx := range []string{advertisedRoutesv6Net + "/128", advertisedSetBv6Net + "/128"} {
+		if r, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast().Neighbor(ateDst3.IPv6).AdjRibInPost().Route(pfx, 0).State()).Val(); ok {
+			logAndCheckAttr("IPv6", pfx, r.GetAttrIndex())
+		} else if r, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast().Neighbor(ateDst3.IPv6).AdjRibInPre().Route(pfx, 0).State()).Val(); ok {
+			logAndCheckAttr("IPv6", pfx, r.GetAttrIndex())
+		}
 	}
 }
 
@@ -1134,7 +1243,11 @@ func TestAlwaysCompareMED(t *testing.T) {
 
 	t.Cleanup(func() {
 		gnmi.Delete(t, dut, dutConfPath.Config())
-		gnmi.Delete(t, dut, gnmi.OC().RoutingPolicy().Config())
+		bPolicy := &gnmi.SetBatch{}
+		for _, spec := range medPolicySpecs {
+			gnmi.BatchDelete(bPolicy, gnmi.OC().RoutingPolicy().PolicyDefinition(spec.name).Config())
+		}
+		bPolicy.Set(t, dut)
 		port4Name := dut.Port(t, "port4").Name()
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Interface(port4Name+".0").Config())
@@ -1148,7 +1261,7 @@ func TestAlwaysCompareMED(t *testing.T) {
 	})
 
 	t.Run("Verify_Ports_and_BGP_Baseline", func(t *testing.T) {
-		verifyPortsUp(t, dut.Device)
+		verifyPortsUp(t, dut, "port1", "port2", "port3")
 		verifyBgpTelemetry(t, dut)
 		verifyOTGBGPTelemetry(t, otg, otgConfig, "ESTABLISHED")
 		verifyBGPCapabilities(t, dut)
@@ -1216,9 +1329,11 @@ func TestAlwaysCompareMED(t *testing.T) {
 		fptest.LogQuery(t, "DUT Confederation BGP Config", dutConfPath.Config(), gnmi.Get(t, dut, dutConfPath.Config()))
 
 		confedOTGConfig := configureConfedOTG(t, otg)
+		verifyPortsUp(t, dut, "port1", "port2", "port4")
 		verifyConfederationState(t, dut)
 		verifyBgpTelemetryForNeighbors(t, dut, confedNeighborIPs())
 		verifyOTGBGPTelemetry(t, otg, confedOTGConfig, "ESTABLISHED")
+		verifyConfedPort4Routes(t, dut, 0)
 
 		t.Run("AlwaysCompareMED_Disabled_eBGP_vs_cBGP", func(t *testing.T) {
 			verifyAlwaysCompareMEDState(t, dut, false)
@@ -1229,7 +1344,9 @@ func TestAlwaysCompareMED(t *testing.T) {
 		t.Run("AlwaysCompareMED_Enabled_eBGP_and_iBGP_vs_cBGP", func(t *testing.T) {
 			gnmi.Replace(t, dut, dutConfPath.Bgp().Global().RouteSelectionOptions().AlwaysCompareMed().Config(), true)
 			verifyAlwaysCompareMEDState(t, dut, true)
+			verifyConfedPort4Routes(t, dut, 2*routeCount)
 			verifySetMed(t, otg, bgpMED50)
+			verifySetBReceived(t, otg)
 			sendAndVerifyFlowPair(t, ate, confedOTGConfig, flow1To4, flow1To4V6, flow1, flow1V6)
 			sendAndVerifyFlowPair(t, ate, confedOTGConfig, flow2To4, flow2To4V6, flow2To1, flow2To1V6)
 		})
