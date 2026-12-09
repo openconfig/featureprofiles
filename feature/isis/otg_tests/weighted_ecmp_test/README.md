@@ -143,6 +143,11 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
 
         *   /interfaces/interface/state/counters/in-pkts
 
+### Cleanup
+
+*   Stop all ATE traffic flows and OTG protocols.
+*   Restore the disabled member interface (`port3`) in `LAG1` to `UP` state and revert the modified weighted-ECMP configurations so the DUT is returned to its baseline operational state.
+
 ## OpenConfig Path and RPC Coverage
 
 ```yaml

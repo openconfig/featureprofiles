@@ -221,7 +221,7 @@ func TestWeightedECMPForISIS(t *testing.T) {
 	}()
 
 	gnmi.Await(t, dut, gnmi.OC().Interface(p3.Name()).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_DOWN)
-	time.Sleep(10 * time.Second)
+	awaitOTGLagUp(t, ate, agg1.ateAggName, 1)
 	VerifyISISTelemetry(t, dut, aggIDs, aggs)
 
 	startTraffic(t, ate, top)
