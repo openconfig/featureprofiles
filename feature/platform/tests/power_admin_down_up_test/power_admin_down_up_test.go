@@ -84,11 +84,27 @@ func TestMain(m *testing.M) {
 	fptest.RunTests(m)
 }
 
+// skipIfFixedFormFactor skips the test on fixed form factor (FFF) devices.
+// FP-1.1 requires a modular form factor (MFF) device. A device is treated as
+// FFF only if it reports no LINECARD and no FABRIC components, including empty
+// positions. Every MFF device reports linecards or fabrics, so on MFF a missing
+// controller card or a card of an unexpected type still fails the test instead
+// of skipping it.
+func skipIfFixedFormFactor(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	linecards := components.FindComponentsByType(t, dut, oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_LINECARD)
+	fabrics := components.FindComponentsByType(t, dut, oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_FABRIC)
+	if len(linecards) == 0 && len(fabrics) == 0 {
+		t.Skip("FP-1.1 requires a modular form factor (MFF) DUT; DUT reports no LINECARD or FABRIC components")
+	}
+}
+
 // TestFP111PowerAdminLinecardFabric implements FP-1.1.1: Powering down
 // Linecard and Fabric Card. Each card type is exercised independently and
 // sequentially (table driven, not parallel).
 func TestFP111PowerAdminLinecardFabric(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
+	skipIfFixedFormFactor(t, dut)
 	cases := []struct {
 		desc    string
 		cType   oc.E_PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT
@@ -249,6 +265,7 @@ func TestFP112ControllerCardPowerAdmin(t *testing.T) {
 	if deviations.SkipControllerCardPowerAdmin(dut) {
 		t.Skip("FP-1.1.2: skip_controller_card_power_admin deviation is set; device does not support /components/component/controller-card/config/power-admin-state")
 	}
+	skipIfFixedFormFactor(t, dut)
 
 	var cards []string
 
