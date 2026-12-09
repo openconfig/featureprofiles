@@ -14,6 +14,7 @@ platform_exceptions:  {
     interface_ref_interface_id_format: true
     pf_require_match_default_rule: true
     pf_require_sequential_order_pbr_rules: true
+    decap_nh_without_nexthop_ni_unsupported: true
   }
 }
 platform_exceptions:  {
@@ -24,8 +25,6 @@ platform_exceptions:  {
     no_mix_of_tagged_and_untagged_subinterfaces:  true
     explicit_interface_in_default_vrf:  true
     interface_enabled:  true
-    override_default_nh_scale: true
-    decap_nh_with_nexthop_ni_unsupported: true
   }
 }
 platform_exceptions:  {
@@ -35,6 +34,7 @@ platform_exceptions:  {
   deviations:  {
     no_mix_of_tagged_and_untagged_subinterfaces:  true
     gribi_decap_mixed_plen_unsupported:  true
+    decap_nh_without_nexthop_ni_unsupported: true
   }
 }
 platform_exceptions:  {
@@ -42,9 +42,9 @@ platform_exceptions:  {
     vendor:  ARISTA
   }
   deviations:  {
+    vendor_pre_config_required: true
     interface_enabled:  true
     default_network_instance:  "default"
     omit_l2_mtu: true
-    decap_nh_with_nexthop_ni_unsupported: true
   }
 }

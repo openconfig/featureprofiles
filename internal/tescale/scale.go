@@ -215,26 +215,29 @@ func BuildVRFConfig(dut *ondatra.DUTDevice, egressIPs []string, param Param) []*
 	// * Each NH has one entry for decap and encap
 	// * All NHG has a backup for decap then goto default VRF.
 	allTunnelIPs := v4TunnelIPAddrs.AllIPs()
-	var nhgIndex int = -1
-	for idx, ip := range allTunnelIPs {
-		currentNHGIndex := (idx * param.V4ReEncapNHGCount) / param.V4TunnelCount
-		if currentNHGIndex != nhgIndex {
-			nhgIndex = currentNHGIndex
-			nhgID = idPool.NextNHGID()
-			nhgEntry := fluent.NextHopGroupEntry().WithID(nhgID).WithNetworkInstance(defaultVRF).WithBackupNHG(nhgDecapToDefault)
-			nhID := idPool.NextNHID()
-			// Use same NHG and DecapEncap tunnel for a group of prefixes
-			destinationTunnelIP := allTunnelIPs[nhgIndex%len(allTunnelIPs)]
-			vrfDefault.NHs = append(vrfDefault.NHs,
-				fluent.NextHopEntry().WithIndex(nhID).WithDecapsulateHeader(fluent.IPinIP).WithEncapsulateHeader(fluent.IPinIP).
-					WithNetworkInstance(defaultVRF).WithIPinIP(tunnelSrcIP, destinationTunnelIP),
+	tunnelCount := len(allTunnelIPs)
+	reEncapNHGCount := min(param.V4ReEncapNHGCount, tunnelCount)
+	if tunnelCount > 0 && reEncapNHGCount > 0 {
+		nhgIndex := int64(-1)
+		for idx, ip := range allTunnelIPs {
+			// Distribute prefixes evenly across groups, each with its own tunnel.
+			currentNHGIndex := int64(idx) * int64(reEncapNHGCount) / int64(tunnelCount)
+			if currentNHGIndex != nhgIndex {
+				nhgIndex = currentNHGIndex
+				nhgID = idPool.NextNHGID()
+				nhID := idPool.NextNHID()
+				vrfDefault.NHs = append(vrfDefault.NHs,
+					fluent.NextHopEntry().WithIndex(nhID).WithDecapsulateHeader(fluent.IPinIP).WithEncapsulateHeader(fluent.IPinIP).
+						WithNetworkInstance(defaultVRF).WithIPinIP(tunnelSrcIP, allTunnelIPs[nhgIndex]),
+				)
+				vrfDefault.NHGs = append(vrfDefault.NHGs,
+					fluent.NextHopGroupEntry().WithID(nhgID).WithNetworkInstance(defaultVRF).WithBackupNHG(nhgDecapToDefault).AddNextHop(nhID, 1),
+				)
+			}
+			vrfRConf.V4Entries = append(vrfRConf.V4Entries,
+				fluent.IPv4Entry().WithPrefix(ip+"/32").WithNextHopGroup(nhgID).WithNetworkInstance(VRFR).WithNextHopGroupNetworkInstance(defaultVRF),
 			)
-			nhgEntry = nhgEntry.AddNextHop(nhID, 1)
-			vrfDefault.NHGs = append(vrfDefault.NHGs, nhgEntry)
 		}
-		vrfRConf.V4Entries = append(vrfRConf.V4Entries,
-			fluent.IPv4Entry().WithPrefix(ip+"/32").WithNextHopGroup(nhgID).WithNetworkInstance(VRFR).WithNextHopGroupNetworkInstance(defaultVRF),
-		)
 	}
 
 	v4VIPAddrs = NewIPPool(iputil.GenerateIPs(V4VIPIPBlock, (param.V4TunnelNHGCount*param.V4TunnelNHGSplitCount)+2))
