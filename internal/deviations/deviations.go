@@ -258,6 +258,7 @@ func Ipv6DiscardedPktsUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // LinkQualWaitAfterDeleteRequired returns whether the device requires additional time to complete post delete link qualification cleanup.
+// Juniper: https://issuetracker.google.com/587248907
 func LinkQualWaitAfterDeleteRequired(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetLinkQualWaitAfterDeleteRequired()
 }
@@ -1631,11 +1632,6 @@ func NetworkInstanceImportExportPolicyOCUnsupported(dut *ondatra.DUTDevice) bool
 	return lookupDUTDeviations(dut).GetNetworkInstanceImportExportPolicyOcUnsupported()
 }
 
-// SkipOrigin returns true if the device does not support the 'origin' field in gNMI/gNOI RPC paths.
-func SkipOrigin(dut *ondatra.DUTDevice) bool {
-	return lookupDUTDeviations(dut).GetSkipOrigin()
-}
-
 // PredefinedMaxEcmpPaths returns true if max ecmp paths are predefined.
 func PredefinedMaxEcmpPaths(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetPredefinedMaxEcmpPaths()
@@ -1765,11 +1761,6 @@ func AutoLinkBandwidthUnsupported(dut *ondatra.DUTDevice) bool {
 // AdvertisedCumulativeLBwOCUnsupported returns true if device does not support oc state path for advertised cumulative link bandwidth.
 func AdvertisedCumulativeLBwOCUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAdvertisedCumulativeLbwOcUnsupported()
-}
-
-// DisableHardwareNexthopProxy returns true if the device requires disabling hardware nexthop proxying
-func DisableHardwareNexthopProxy(dut *ondatra.DUTDevice) bool {
-	return lookupDUTDeviations(dut).GetDisableHardwareNexthopProxy()
 }
 
 // URPFConfigOCUnsupported returns true if OC does not support configuring uRPF.
@@ -2542,8 +2533,106 @@ func MaxSupportedDecapEntries(dut *ondatra.DUTDevice) uint32 {
 	return lookupDUTDeviations(dut).GetMaxSupportedDecapEntries()
 }
 
+// NegotiatedPortSpeedUnsupported returns true if the device does not support
+// /interfaces/interface/ethernet/state/negotiated-port-speed telemetry path.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/572214470
+func NegotiatedPortSpeedUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetNegotiatedPortSpeedUnsupported()
+}
+
+// SubinterfaceIfindexUnsupported returns true if the device does not support
+// /interfaces/interface/subinterfaces/subinterface/state/ifindex telemetry path.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/572208368
+func SubinterfaceIfindexUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceIfindexUnsupported()
+}
+
+// SyslogUniformSelectorRequired returns true if the device requires all remote
+// syslog servers to use the same facility and severity selector when configured
+// via OpenConfig.
+// Arista: https://partnerissuetracker.corp.google.com/issues/574820175
+func SyslogUniformSelectorRequired(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSyslogUniformSelectorRequired()
+}
+
+// SyslogDefaultNIStateUnsupported returns true if the device omits
+// /system/logging/remote-servers/remote-server/state/network-instance when the
+// remote syslog server is configured in the default network instance.
+// Arista: https://partnerissuetracker.corp.google.com/issues/574820175
+// Juniper: https://partnerissuetracker.corp.google.com/issues/574811352
+func SyslogDefaultNIStateUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSyslogDefaultNiStateUnsupported()
+}
+
+// SyslogDebugSeverityUnsupported returns true if the device does not support
+// configuring DEBUG severity for remote syslog selectors via OpenConfig.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/574811352
+func SyslogDebugSeverityUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSyslogDebugSeverityUnsupported()
+}
+
+// MountPointStorageComponentUnsupported returns true if the device does not
+// support /system/mount-points/mount-point/state/storage-component telemetry.
+// Cisco: https://partnerissuetracker.corp.google.com/issues/429234456
+func MountPointStorageComponentUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMountPointStorageComponentUnsupported()
+}
+
+// SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
+// multicast packets at the subinterface state level.
+// Nokia: b/513402739
+func SubintfCountersInMulticastPktsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubintfCountersInmulticastpktsUnsupported()
+}
+
+// SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
+// in-fcs-errors counters at the subinterface state level.
+func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
+}
+
+// BgpGrHelperHoldTimerExpiryRequiresStalePolicy returns true if the device requires
+// explicit GR helper stale-route policy configuration for hold-timer-expiry to trigger
+// GR helper mode (RFC 8538 Section 4).
+// https://issuetracker.google.com/581463773
+func BgpGrHelperHoldTimerExpiryRequiresStalePolicy(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpGrHelperHoldTimerExpiryRequiresStalePolicy()
+}
+
+// DecapNHWithoutNextHopNIUnsupported returns true if Decap NH without NextHopNetworkInstance is not supported
+// Nokia: https://partnerissuetracker.corp.google.com/issues/529388485
+func DecapNHWithoutNextHopNIUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetDecapNhWithoutNexthopNiUnsupported()
+}
+
+// ControllerCardPrimaryPowerDisableUnsupported returns true if the device
+// rejects setting controller-card power-admin-state to POWER_DISABLED on the
+// PRIMARY controller card and only accepts it on the SECONDARY. Rule 1 of
+// https://github.com/openconfig/public/blob/master/doc/controller-card_poweroff.md
+// instead requires the configuration to be accepted on the PRIMARY and the
+// power-off to be deferred until the card is SECONDARY or reboots.
+// Arista: https://issuetracker.google.com/issues/582304398
+// Cisco: https://issuetracker.google.com/issues/372605838
+func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetControllerCardPrimaryPowerDisableUnsupported()
+}
+
+// PLQGeneratorCapabilitiesMaxBPS returns supported max_bps for devices that do not support packet link qualification(PLQ) Generator max_bps at the port line rate (https://issuetracker.google.com/issues/508691244).
+func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
+	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
+}
+
+// P4rtDeviceDownRpcNotFoundUnsupported returns true if the device does not
+// return NOT_FOUND for P4RT MasterArbitrationUpdate, SetForwardingPipelineConfig,
+// Write and Read RPCs targeting a device_id whose integrated circuit/linecard is
+// powered down, nor for Write and Read RPCs targeting an unconfigured device_id.
+// Arista: https://issuetracker.google.com/573499782
+func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
+}
+
 // Devices that do not support RPD restart while LLGR is in progress.
 // Juniper :  b/567579406
 func BgpRpdRestartDuringLlgrNotSupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpRpdRestartDuringLlgrNotSupported()
-}
+}  
