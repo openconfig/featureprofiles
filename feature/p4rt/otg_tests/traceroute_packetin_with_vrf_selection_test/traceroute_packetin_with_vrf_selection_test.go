@@ -18,6 +18,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"testing"
@@ -30,7 +31,6 @@ import (
 	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
-	baseScenario "github.com/openconfig/featureprofiles/internal/encapfrr"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gribi"
 	"github.com/openconfig/featureprofiles/internal/helpers"
@@ -41,25 +41,23 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/ondatra/netutil"
 	"github.com/openconfig/ondatra/otg"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
-// Settings for configuring the baseline testbed with the test
-// topology.
+// Settings for configuring the baseline testbed with the 4-link test
+// topology (TESTBED_DUT_ATE_4LINKS).
 //
-// ATE port-1 <------> port-1 DUT
-// DUT port-2 <------> port-2 ATE
-// DUT port-3 <------> port-3 ATE
-// DUT port-4 <------> port-4 ATE
-// DUT port-5 <------> port-5 ATE
-// DUT port-6 <------> port-6 ATE
-// DUT port-7 <------> port-7 ATE
-// DUT port-8 <------> port-8 ATE
+// ATE port-1 <------> port-1 DUT (test ingress + NH#15)
+// DUT port-2 <------> port-2 ATE (NH#11)
+// DUT port-3 <------> port-3 ATE (NH#12)
+// DUT port-4 <------> port-4 ATE (NH#13 + backup NH#14, NH#16 + IS-IS/iBGP + DEFAULT VRF egress)
 
 const (
 	plenIPv4                = 30
+	plenIPv48               = 29
 	plenIPv6                = 126
 	dscpEncapA1             = 10
 	dscpEncapB1             = 20
@@ -99,12 +97,22 @@ const (
 	gribiIPv4EntryVRF2221   = "203.0.113.100"
 	gribiIPv4EntryVRF2222   = "203.0.113.101"
 
+	magicMAC1   = "02:00:00:00:00:01"
+	magicMAC2   = "02:00:00:00:00:02"
+	magicMAC3   = "02:00:00:00:00:03"
+	magicNH11IP = "198.18.192.1"
+	magicNH12IP = "198.18.192.2"
+	magicNH13IP = "198.18.192.3"
+	magicNH14IP = "198.18.192.4"
+	magicNH15IP = "198.18.192.5"
+	magicNH16IP = "198.18.192.6"
+
 	dutAreaAddress     = "49.0001"
 	dutSysID           = "1920.0000.2001"
 	otgSysID1          = "640000000001"
 	isisInstance       = "DEFAULT"
-	otgIsisPort8LoopV4 = "203.0.113.10"
-	otgIsisPort8LoopV6 = "2001:db8::203:0:113:10"
+	otgIsisPort4LoopV4 = "203.0.113.10"
+	otgIsisPort4LoopV6 = "2001:db8::203:0:113:10"
 	dutAS              = 65501
 	peerGrpName1       = "BGP-PEER-GROUP1"
 	ipOverIPProtocol   = 4
@@ -182,66 +190,17 @@ var (
 		IPv4Len: plenIPv4,
 		IPv6Len: plenIPv6,
 	}
-	dutPort5 = attrs.Attributes{
-		Desc:    "dutPort5",
-		IPv4:    "192.0.2.17",
-		IPv6:    "2001:db8::192:0:2:11",
-		IPv4Len: plenIPv4,
-		IPv6Len: plenIPv6,
-	}
-	atePort5 = attrs.Attributes{
-		Name:    "atePort5",
-		IPv4:    "192.0.2.18",
-		MAC:     "02:00:01:01:01:05",
-		IPv6:    "2001:db8::192:0:2:12",
-		IPv4Len: plenIPv4,
-		IPv6Len: plenIPv6,
-	}
-	dutPort6 = attrs.Attributes{
-		Desc:    "dutPort6",
-		IPv4:    "192.0.2.21",
-		IPv6:    "2001:db8::192:0:2:15",
-		IPv4Len: plenIPv4,
-		IPv6Len: plenIPv6,
-	}
-	atePort6 = attrs.Attributes{
-		Name:    "atePort6",
-		IPv4:    "192.0.2.22",
-		MAC:     "02:00:01:01:01:06",
-		IPv6:    "2001:db8::192:0:2:16",
-		IPv4Len: plenIPv4,
-		IPv6Len: plenIPv6,
-	}
-	dutPort7 = attrs.Attributes{
-		Desc:    "dutPort7",
-		IPv4:    "192.0.2.25",
-		IPv6:    "2001:db8::192:0:2:19",
-		IPv4Len: plenIPv4,
-		IPv6Len: plenIPv6,
-	}
-	atePort7 = attrs.Attributes{
-		Name:    "atePort7",
-		IPv4:    "192.0.2.26",
-		MAC:     "02:00:01:01:01:07",
-		IPv6:    "2001:db8::192:0:2:1a",
-		IPv4Len: plenIPv4,
-		IPv6Len: plenIPv6,
-	}
-	dutPort8 = attrs.Attributes{
-		Desc:    "dutPort8",
-		IPv4:    "192.0.2.29",
-		IPv6:    "2001:db8::192:0:2:1d",
-		IPv4Len: plenIPv4,
-		IPv6Len: plenIPv6,
-	}
-	atePort8 = attrs.Attributes{
-		Name:    "atePort8",
-		IPv4:    "192.0.2.30",
-		MAC:     "02:00:01:01:01:08",
-		IPv6:    "2001:db8::192:0:2:1e",
-		IPv4Len: plenIPv4,
-		IPv6Len: plenIPv6,
-	}
+
+	dutPort1Sec4Links = attrs.Attributes{Desc: "dutPort1Sec", IPv4Sec: "192.0.2.49", IPv4LenSec: plenIPv4}
+	nh15DummyIP4Links = "192.0.2.50"
+	dutPort2Sec4Links = attrs.Attributes{Desc: "dutPort2Sec", IPv4Sec: "192.0.2.33", IPv4LenSec: plenIPv4}
+	nh11DummyIP4Links = "192.0.2.34"
+	dutPort3Sec4Links = attrs.Attributes{Desc: "dutPort3Sec", IPv4Sec: "192.0.2.37", IPv4LenSec: plenIPv4}
+	nh12DummyIP4Links = "192.0.2.38"
+	dutPort4Sec4Links = attrs.Attributes{Desc: "dutPort4Sec", IPv4Sec: "192.0.2.41", IPv4LenSec: plenIPv48}
+	nh13DummyIP4Links = "192.0.2.42"
+	nh14DummyIP4Links = "192.0.2.43"
+	nh16DummyIP4Links = "192.0.2.44"
 
 	// loopbackIntfName string
 	// TODO : https://github.com/open-traffic-generator/fp-testbed-juniper/issues/42
@@ -257,14 +216,6 @@ var (
 		"atePort3": atePort3,
 		"dutPort4": dutPort4,
 		"atePort4": atePort4,
-		"dutPort5": dutPort5,
-		"atePort5": atePort5,
-		"dutPort6": dutPort6,
-		"atePort6": atePort6,
-		"dutPort7": dutPort7,
-		"atePort7": atePort7,
-		"dutPort8": dutPort8,
-		"atePort8": atePort8,
 	}
 	portsIPv4 = map[string]string{
 		"dut:port1": "192.0.2.1",
@@ -278,18 +229,6 @@ var (
 
 		"dut:port4": "192.0.2.13",
 		"ate:port4": "192.0.2.14",
-
-		"dut:port5": "192.0.2.17",
-		"ate:port5": "192.0.2.18",
-
-		"dut:port6": "192.0.2.21",
-		"ate:port6": "192.0.2.22",
-
-		"dut:port7": "192.0.2.25",
-		"ate:port7": "192.0.2.26",
-
-		"dut:port8": "192.0.2.29",
-		"ate:port8": "192.0.2.30",
 	}
 	portsIPv6 = map[string]string{
 		"dut:port1": "2001:db8::192:0:2:1",
@@ -303,18 +242,6 @@ var (
 
 		"dut:port4": "2001:db8::192:0:2:d",
 		"ate:port4": "2001:db8::192:0:2:e",
-
-		"dut:port5": "2001:db8::192:0:2:11",
-		"ate:port5": "2001:db8::192:0:2:12",
-
-		"dut:port6": "2001:db8::192:0:2:15",
-		"ate:port6": "2001:db8::192:0:2:16",
-
-		"dut:port7": "2001:db8::192:0:2:19",
-		"ate:port7": "2001:db8::192:0:2:1a",
-
-		"dut:port8": "2001:db8::192:0:2:1d",
-		"ate:port8": "2001:db8::192:0:2:1e",
 	}
 	otgPortDevices []gosnappi.Device
 	dutlo0Attrs    = attrs.Attributes{
@@ -325,7 +252,6 @@ var (
 		IPv6Len: 128,
 	}
 	loopbackIntfName string
-	atePortNamelist  []string
 )
 
 // awaitTimeout calls a fluent client Await, adding a timeout to the context.
@@ -427,9 +353,6 @@ func dutInterface(p *ondatra.Port, dut *ondatra.DUTDevice, portIDx uint32) *oc.I
 
 // configureDUT configures all the interfaces on the DUT.
 func configureDUT(t *testing.T, dut *ondatra.DUTDevice, dutPortList []*ondatra.Port) {
-	if deviations.VendorPreConfigRequired(dut) {
-		cfgplugins.ConfigureDecapVrfSelection(t, dut)
-	}
 	dc := gnmi.OC()
 	for idx, dp := range dutPortList {
 		portIDx := portID + uint32(idx)
@@ -440,19 +363,218 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, dutPortList []*ondatra.P
 		}
 	}
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-		for _, dp := range dut.Ports() {
+		for _, dp := range dutPortList {
 			fptest.AssignToNetworkInstance(t, dut, dp.Name(), deviations.DefaultNetworkInstance(dut), 0)
 		}
 	}
 	if deviations.ExplicitPortSpeed(dut) {
-		for _, dp := range dut.Ports() {
+		for _, dp := range dutPortList {
 			fptest.SetPortSpeed(t, dp)
 		}
 	}
 
-	loopbackIntfName = helpers.GetOrCreateLoopback(t, dut, 0, 0, &dutlo0Attrs)
+	loopbackIntfName = configureDUTLoopback(t, dut)
+	if deviations.VendorPreConfigRequired(dut) {
+		cfgplugins.ConfigureDecapVrfSelection(t, dut)
+	}
+}
+
+// configureDUTLoopback selects an existing usable default-VRF loopback subinterface (e.g., lo0.100 on
+// Juniper when use_mgmt_vrf=false) before falling back to subinterface 0, avoiding multiple loopback units
+// in Juniper's master instance.
+func configureDUTLoopback(t *testing.T, dut *ondatra.DUTDevice) string {
+	t.Helper()
+	lbName := netutil.LoopbackInterface(t, dut, 0)
+	subintIdx := uint32(0)
+
+	if !hasNonLoopbackIPv4(t, dut, lbName, 0) {
+		for _, s := range gnmi.LookupAll(t, dut, gnmi.OC().Interface(lbName).SubinterfaceAny().Index().State()) {
+			idx, ok := s.Val()
+			if !ok || idx == 0 {
+				continue
+			}
+			if gnmi.Lookup(t, dut, gnmi.OC().NetworkInstance("mgmtVrf").Interface(fmt.Sprintf("%s.%d", lbName, idx)).State()).IsPresent() {
+				continue
+			}
+			if hasNonLoopbackIPv4(t, dut, lbName, idx) {
+				subintIdx = idx
+				break
+			}
+		}
+	}
+
+	lbName = helpers.GetOrCreateLoopback(t, dut, 0, subintIdx, &dutlo0Attrs)
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-		fptest.AssignToNetworkInstance(t, dut, loopbackIntfName, deviations.DefaultNetworkInstance(dut), 0)
+		fptest.AssignToNetworkInstance(t, dut, lbName, deviations.DefaultNetworkInstance(dut), subintIdx)
+	}
+	return lbName
+}
+
+func hasNonLoopbackIPv4(t *testing.T, dut *ondatra.DUTDevice, intfName string, subint uint32) bool {
+	t.Helper()
+	for _, addr := range gnmi.LookupAll(t, dut, gnmi.OC().Interface(intfName).Subinterface(subint).Ipv4().AddressAny().State()) {
+		v4, ok := addr.Val()
+		if !ok || v4.Ip == nil {
+			continue
+		}
+		if ip := net.ParseIP(v4.GetIp()); ip != nil && !ip.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
+func configStaticArps(p string, ipToMAC map[string]string) *oc.Interface {
+	i := &oc.Interface{Name: ygot.String(p), Type: oc.IETFInterfaces_InterfaceType_ethernetCsmacd}
+	s4 := i.GetOrCreateSubinterface(0).GetOrCreateIpv4()
+	for ipv4Addr, macAddr := range ipToMAC {
+		s4.GetOrCreateNeighbor(ipv4Addr).LinkLayerAddress = ygot.String(macAddr)
+	}
+	return i
+}
+
+// staticARPWithSpecificIP4Links configures secondary subnets and static ARP entries across port1..port4.
+func staticARPWithSpecificIP4Links(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	p1 := dut.Port(t, "port1").Name()
+	p2 := dut.Port(t, "port2").Name()
+	p3 := dut.Port(t, "port3").Name()
+	p4 := dut.Port(t, "port4").Name()
+
+	gnmi.Update(t, dut, gnmi.OC().Interface(p1).Config(), dutPort1Sec4Links.NewOCInterface(p1, dut))
+	gnmi.Update(t, dut, gnmi.OC().Interface(p2).Config(), dutPort2Sec4Links.NewOCInterface(p2, dut))
+	gnmi.Update(t, dut, gnmi.OC().Interface(p3).Config(), dutPort3Sec4Links.NewOCInterface(p3, dut))
+	gnmi.Update(t, dut, gnmi.OC().Interface(p4).Config(), dutPort4Sec4Links.NewOCInterface(p4, dut))
+
+	gnmi.Update(t, dut, gnmi.OC().Interface(p1).Config(), configStaticArps(p1, map[string]string{nh15DummyIP4Links: magicMAC1}))
+	gnmi.Update(t, dut, gnmi.OC().Interface(p2).Config(), configStaticArps(p2, map[string]string{nh11DummyIP4Links: magicMAC1}))
+	gnmi.Update(t, dut, gnmi.OC().Interface(p3).Config(), configStaticArps(p3, map[string]string{nh12DummyIP4Links: magicMAC2}))
+	gnmi.Update(t, dut, gnmi.OC().Interface(p4).Config(), configStaticArps(p4, map[string]string{
+		nh13DummyIP4Links: magicMAC3,
+		nh14DummyIP4Links: magicMAC1,
+		nh16DummyIP4Links: magicMAC2,
+	}))
+}
+
+// staticARPWithMagicUniversalIP4Links programs 6 dedicated /32 interface static routes and static ARP entries across port1..port4.
+func staticARPWithMagicUniversalIP4Links(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	p1 := dut.Port(t, "port1").Name()
+	p2 := dut.Port(t, "port2").Name()
+	p3 := dut.Port(t, "port3").Name()
+	p4 := dut.Port(t, "port4").Name()
+
+	bindings := []struct {
+		ip   string
+		port string
+		mac  string
+	}{
+		{ip: magicNH11IP, port: p2, mac: magicMAC1},
+		{ip: magicNH12IP, port: p3, mac: magicMAC2},
+		{ip: magicNH13IP, port: p4, mac: magicMAC3},
+		{ip: magicNH14IP, port: p4, mac: magicMAC1},
+		{ip: magicNH15IP, port: p1, mac: magicMAC1},
+		{ip: magicNH16IP, port: p4, mac: magicMAC2},
+	}
+
+	sb := &gnmi.SetBatch{}
+	sp := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(
+		oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut),
+	)
+	arpsByPort := make(map[string]map[string]string)
+	for _, b := range bindings {
+		pfx := b.ip + "/32"
+		s := &oc.NetworkInstance_Protocol_Static{
+			Prefix: ygot.String(pfx),
+			NextHop: map[string]*oc.NetworkInstance_Protocol_Static_NextHop{
+				"0": {
+					Index: ygot.String("0"),
+					InterfaceRef: &oc.NetworkInstance_Protocol_Static_NextHop_InterfaceRef{
+						Interface: ygot.String(b.port),
+					},
+				},
+			},
+		}
+		gnmi.BatchUpdate(sb, sp.Static(pfx).Config(), s)
+		if arpsByPort[b.port] == nil {
+			arpsByPort[b.port] = make(map[string]string)
+		}
+		arpsByPort[b.port][b.ip] = b.mac
+	}
+	for _, portName := range []string{p1, p2, p3, p4} {
+		gnmi.BatchUpdate(sb, gnmi.OC().Interface(portName).Config(), configStaticArps(portName, arpsByPort[portName]))
+	}
+	sb.Set(t, dut)
+}
+
+// configureBaseGribiRoutes4Links installs NH#11..NH#16, NHG#11..NHG#15, and 192.0.2.101..105/32 in DEFAULT VRF across port1..port4.
+func configureBaseGribiRoutes4Links(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, client *fluent.GRIBIClient) {
+	t.Helper()
+	defNI := deviations.DefaultNetworkInstance(dut)
+	p1 := dut.Port(t, "port1").Name()
+	p2 := dut.Port(t, "port2").Name()
+	p3 := dut.Port(t, "port3").Name()
+	p4 := dut.Port(t, "port4").Name()
+
+	type nhSpec struct {
+		idx     uint64
+		mac     string
+		intf    string
+		magicIP string
+		dummyIP string
+	}
+	nhSpecs := []nhSpec{
+		{idx: 11, mac: magicMAC1, intf: p2, magicIP: magicNH11IP, dummyIP: nh11DummyIP4Links},
+		{idx: 12, mac: magicMAC2, intf: p3, magicIP: magicNH12IP, dummyIP: nh12DummyIP4Links},
+		{idx: 13, mac: magicMAC3, intf: p4, magicIP: magicNH13IP, dummyIP: nh13DummyIP4Links},
+		{idx: 14, mac: magicMAC1, intf: p4, magicIP: magicNH14IP, dummyIP: nh14DummyIP4Links},
+		{idx: 15, mac: magicMAC1, intf: p1, magicIP: magicNH15IP, dummyIP: nh15DummyIP4Links},
+		{idx: 16, mac: magicMAC2, intf: p4, magicIP: magicNH16IP, dummyIP: nh16DummyIP4Links},
+	}
+
+	var entries []fluent.GRIBIEntry
+	for _, nh := range nhSpecs {
+		e := fluent.NextHopEntry().WithNetworkInstance(defNI).WithIndex(nh.idx).WithMacAddress(nh.mac).WithInterfaceRef(nh.intf)
+		if deviations.GRIBIMACOverrideStaticARPStaticRoute(dut) {
+			e = e.WithIPAddress(nh.magicIP)
+		} else if deviations.GRIBIMACOverrideWithStaticARP(dut) {
+			e = e.WithIPAddress(nh.dummyIP)
+		}
+		entries = append(entries, e)
+	}
+	entries = append(entries,
+		fluent.NextHopGroupEntry().WithNetworkInstance(defNI).WithID(11).AddNextHop(11, 1).AddNextHop(12, 3),
+		fluent.NextHopGroupEntry().WithNetworkInstance(defNI).WithID(12).AddNextHop(13, 2),
+		fluent.NextHopGroupEntry().WithNetworkInstance(defNI).WithID(13).AddNextHop(14, 1),
+		fluent.NextHopGroupEntry().WithNetworkInstance(defNI).WithID(14).AddNextHop(15, 1),
+		fluent.NextHopGroupEntry().WithNetworkInstance(defNI).WithID(15).AddNextHop(16, 1),
+	)
+	client.Modify().AddEntry(t, entries...)
+	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
+		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	}
+
+	client.Modify().AddEntry(t,
+		fluent.IPv4Entry().WithNetworkInstance(defNI).WithPrefix(gribiIPv4EntryDefVRF1+"/"+maskLen32).WithNextHopGroup(11),
+		fluent.IPv4Entry().WithNetworkInstance(defNI).WithPrefix(gribiIPv4EntryDefVRF2+"/"+maskLen32).WithNextHopGroup(12),
+		fluent.IPv4Entry().WithNetworkInstance(defNI).WithPrefix(gribiIPv4EntryDefVRF3+"/"+maskLen32).WithNextHopGroup(13),
+		fluent.IPv4Entry().WithNetworkInstance(defNI).WithPrefix(gribiIPv4EntryDefVRF4+"/"+maskLen32).WithNextHopGroup(14),
+		fluent.IPv4Entry().WithNetworkInstance(defNI).WithPrefix(gribiIPv4EntryDefVRF5+"/"+maskLen32).WithNextHopGroup(15),
+	)
+	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
+		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	}
+
+	defaultVRFIPList := []string{gribiIPv4EntryDefVRF1, gribiIPv4EntryDefVRF2, gribiIPv4EntryDefVRF3, gribiIPv4EntryDefVRF4, gribiIPv4EntryDefVRF5}
+	for ip := range defaultVRFIPList {
+		chk.HasResult(t, client.Results(t),
+			fluent.OperationResult().
+				WithIPv4Operation(defaultVRFIPList[ip]+"/32").
+				WithOperationType(constants.Add).
+				WithProgrammingResult(fluent.InstalledInFIB).
+				AsResult(),
+			chk.IgnoreOperationID(),
+		)
 	}
 }
 
@@ -793,7 +915,7 @@ func bgpCreateNbr(localAs uint32, dut *ondatra.DUTDevice) *oc.NetworkInstance_Pr
 	pg1 := bgp.GetOrCreatePeerGroup(peerGrpName1)
 	pg1.PeerAs = ygot.Uint32(localAs)
 
-	bgpNbr := bgp.GetOrCreateNeighbor(otgIsisPort8LoopV4)
+	bgpNbr := bgp.GetOrCreateNeighbor(otgIsisPort4LoopV4)
 	bgpNbr.PeerGroup = ygot.String(peerGrpName1)
 	bgpNbr.PeerAs = ygot.Uint32(localAs)
 	bgpNbr.Enabled = ygot.Bool(true)
@@ -837,7 +959,7 @@ func verifyBgpTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Logf("Verifying BGP state.")
 	bgpPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp()
 
-	nbrPath := bgpPath.Neighbor(otgIsisPort8LoopV4)
+	nbrPath := bgpPath.Neighbor(otgIsisPort4LoopV4)
 	// Get BGP adjacency state.
 	t.Logf("Waiting for BGP neighbor to establish...")
 	var status *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]
@@ -850,9 +972,9 @@ func verifyBgpTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 		t.Fatal("No BGP neighbor formed")
 	}
 	state, _ := status.Val()
-	t.Logf("BGP adjacency for %s: %v", otgIsisPort8LoopV4, state)
+	t.Logf("BGP adjacency for %s: %v", otgIsisPort4LoopV4, state)
 	if want := oc.Bgp_Neighbor_SessionState_ESTABLISHED; state != want {
-		t.Errorf("BGP peer %s status got %d, want %d", otgIsisPort8LoopV4, state, want)
+		t.Errorf("BGP peer %s status got %d, want %d", otgIsisPort4LoopV4, state, want)
 	}
 }
 
@@ -860,12 +982,12 @@ func getDUTControlPlaneTimestamps(t *testing.T, args *testArgs) (prevBGPLastEsta
 	t.Helper()
 	dut := args.dut
 	bgpNbr := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
-		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(otgIsisPort8LoopV4)
+		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(otgIsisPort4LoopV4)
 	if val, present := gnmi.Lookup(t, dut, bgpNbr.LastEstablished().State()).Val(); present {
 		prevBGPLastEstablished = val
 	}
 
-	dutISISIntf := dut.Port(t, "port8").Name()
+	dutISISIntf := dut.Port(t, "port4").Name()
 	if deviations.InterfaceRefInterfaceIDFormat(dut) {
 		dutISISIntf += ".0"
 	}
@@ -890,7 +1012,7 @@ func awaitDUTControlPlaneConvergence(t *testing.T, args *testArgs, prevBGPLastEs
 
 	t.Log("Verify BGP telemetry")
 	bgpNbr := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
-		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(otgIsisPort8LoopV4)
+		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(otgIsisPort4LoopV4)
 	_, ok := gnmi.Watch(t, dut, bgpNbr.State(), time.Minute,
 		func(val *ygnmi.Value[*oc.NetworkInstance_Protocol_Bgp_Neighbor]) bool {
 			nbrState, present := val.Val()
@@ -903,7 +1025,7 @@ func awaitDUTControlPlaneConvergence(t *testing.T, args *testArgs, prevBGPLastEs
 	}
 
 	t.Log("Verify ISIS telemetry")
-	dutISISIntf := dut.Port(t, "port8").Name()
+	dutISISIntf := dut.Port(t, "port4").Name()
 	if deviations.InterfaceRefInterfaceIDFormat(dut) {
 		dutISISIntf += ".0"
 	}
@@ -922,11 +1044,12 @@ func awaitDUTControlPlaneConvergence(t *testing.T, args *testArgs, prevBGPLastEs
 	}
 }
 
-// configureOTG configures the topology of the ATE.
+// configureOTG configures the 4-link topology of the ATE (IS-IS + iBGP on port4).
 func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
 	t.Helper()
 	t.Logf("configureOTG")
 	config := gosnappi.NewConfig()
+	otgPortDevices = nil
 	pmd100GFRPorts := []string{}
 	for i, ap := range atePorts {
 		if ap.PMD() == ondatra.PMD100GBASEFR {
@@ -937,7 +1060,6 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 		ateid := fmt.Sprintf("ate:%s", ap.ID())
 
 		port := config.Ports().Add().SetName(ap.ID())
-		atePortNamelist = append(atePortNamelist, port.Name())
 		portName := fmt.Sprintf("atePort%s", strconv.Itoa(i+1))
 		dev := config.Devices().Add().SetName(portName)
 		macAddress := portsMap[portName].MAC
@@ -951,31 +1073,31 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 			SetPrefix(plenIPv6)
 
 		otgPortDevices = append(otgPortDevices, dev)
-		if i == 7 {
-			iDut8LoopV4 := dev.Ipv4Loopbacks().Add().SetName("Port8LoopV4").SetEthName(eth.Name())
-			iDut8LoopV4.SetAddress(otgIsisPort8LoopV4)
-			iDut8LoopV6 := dev.Ipv6Loopbacks().Add().SetName("Port8LoopV6").SetEthName(eth.Name())
-			iDut8LoopV6.SetAddress(otgIsisPort8LoopV6)
+		if ap.ID() == "port4" {
+			iDut4LoopV4 := dev.Ipv4Loopbacks().Add().SetName("Port4LoopV4").SetEthName(eth.Name())
+			iDut4LoopV4.SetAddress(otgIsisPort4LoopV4)
+			iDut4LoopV6 := dev.Ipv6Loopbacks().Add().SetName("Port4LoopV6").SetEthName(eth.Name())
+			iDut4LoopV6.SetAddress(otgIsisPort4LoopV6)
 			isisDut := dev.Isis().SetName("ISIS1").SetSystemId(otgSysID1)
 			isisDut.Basic().SetIpv4TeRouterId(portsIPv4[ateid]).SetHostname(isisDut.Name()).SetLearnedLspFilter(true)
 			isisDut.Interfaces().Add().SetEthName(dev.Ethernets().Items()[0].Name()).
-				SetName("devIsisInt1").
+				SetName("devIsisInt4").
 				SetLevelType(gosnappi.IsisInterfaceLevelType.LEVEL_2).
 				SetNetworkType(gosnappi.IsisInterfaceNetworkType.POINT_TO_POINT)
 
-			// Advertise OTG Port8 loopback address via ISIS.
-			isisPort2V4 := dev.Isis().V4Routes().Add().SetName("ISISPort8V4").SetLinkMetric(10)
-			isisPort2V4.Addresses().Add().SetAddress(otgIsisPort8LoopV4).SetPrefix(32)
-			isisPort2V6 := dev.Isis().V6Routes().Add().SetName("ISISPort8V6").SetLinkMetric(10)
-			isisPort2V6.Addresses().Add().SetAddress(otgIsisPort8LoopV6).SetPrefix(uint32(128))
-			iDutBgp := dev.Bgp().SetRouterId(otgIsisPort8LoopV4)
-			iDutBgp4Peer := iDutBgp.Ipv4Interfaces().Add().SetIpv4Name(iDut8LoopV4.Name()).Peers().Add().SetName(ap.ID() + ".BGP4.peer")
+			// Advertise OTG Port4 loopback address via ISIS on port4.
+			isisPort4V4 := dev.Isis().V4Routes().Add().SetName("ISISPort4V4").SetLinkMetric(10)
+			isisPort4V4.Addresses().Add().SetAddress(otgIsisPort4LoopV4).SetPrefix(32)
+			isisPort4V6 := dev.Isis().V6Routes().Add().SetName("ISISPort4V6").SetLinkMetric(10)
+			isisPort4V6.Addresses().Add().SetAddress(otgIsisPort4LoopV6).SetPrefix(uint32(128))
+			iDutBgp := dev.Bgp().SetRouterId(otgIsisPort4LoopV4)
+			iDutBgp4Peer := iDutBgp.Ipv4Interfaces().Add().SetIpv4Name(iDut4LoopV4.Name()).Peers().Add().SetName(ap.ID() + ".BGP4.peer")
 			iDutBgp4Peer.SetPeerAddress(dutlo0Attrs.IPv4).SetAsNumber(dutAS).SetAsType(gosnappi.BgpV4PeerAsType.IBGP)
 			iDutBgp4Peer.Capability().SetIpv4Unicast(true).SetIpv6Unicast(true)
 			iDutBgp4Peer.LearnedInformationFilter().SetUnicastIpv4Prefix(true).SetUnicastIpv6Prefix(true)
 
 			bgpNeti1Bgp4PeerRoutes := iDutBgp4Peer.V4Routes().Add().SetName(port.Name() + ".BGP4.Route")
-			bgpNeti1Bgp4PeerRoutes.SetNextHopIpv4Address(otgIsisPort8LoopV4).
+			bgpNeti1Bgp4PeerRoutes.SetNextHopIpv4Address(otgIsisPort4LoopV4).
 				SetNextHopAddressType(gosnappi.BgpV4RouteRangeNextHopAddressType.IPV4).
 				SetNextHopMode(gosnappi.BgpV4RouteRangeNextHopMode.MANUAL).
 				Advanced().SetLocalPreference(100).SetIncludeLocalPreference(true)
@@ -984,8 +1106,8 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 			bgpNeti1Bgp4PeerRoutes.Addresses().Add().SetAddress(noMatchEncapDest).SetPrefix(32).
 				SetCount(1).SetStep(1)
 
-			bgpNeti1Bgp6PeerRoutes := iDutBgp4Peer.V6Routes().Add().SetName(atePort8.Name + ".BGP6.Route")
-			bgpNeti1Bgp6PeerRoutes.SetNextHopIpv6Address(otgIsisPort8LoopV6).
+			bgpNeti1Bgp6PeerRoutes := iDutBgp4Peer.V6Routes().Add().SetName(atePort4.Name + ".BGP6.Route")
+			bgpNeti1Bgp6PeerRoutes.SetNextHopIpv6Address(otgIsisPort4LoopV6).
 				SetNextHopAddressType(gosnappi.BgpV6RouteRangeNextHopAddressType.IPV6).
 				SetNextHopMode(gosnappi.BgpV6RouteRangeNextHopMode.MANUAL).
 				Advanced().SetLocalPreference(100).SetIncludeLocalPreference(true)
@@ -993,15 +1115,8 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 				SetCount(1).SetStep(1)
 			bgpNeti1Bgp6PeerRoutes.Addresses().Add().SetAddress(ipv6InnerDstNoEncap).SetPrefix(128).
 				SetCount(1).SetStep(1)
-
 		}
-
 	}
-	config.Captures().Add().SetName("packetCapture").
-		SetPortNames([]string{atePortNamelist[1], atePortNamelist[2], atePortNamelist[3], atePortNamelist[4],
-			atePortNamelist[5], atePortNamelist[6], atePortNamelist[7]}).
-		SetFormat(gosnappi.CaptureFormat.PCAP)
-
 	// Disable FEC for 100G-FR ports because Novus does not support it.
 	if len(pmd100GFRPorts) > 0 {
 		l1Settings := config.Layer1().Add().SetName("L1").SetPortNames(pmd100GFRPorts)
@@ -1014,20 +1129,7 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 	time.Sleep(30 * time.Second)
 	otg.StartProtocols(t)
 	time.Sleep(30 * time.Second)
-	pb, _ := config.Marshal().ToProto()
-	t.Log(pb.GetCaptures())
 	return config
-}
-
-func startCapture(t *testing.T, args *testArgs, capturePortList []string) gosnappi.ControlState {
-	t.Helper()
-	args.otgConfig.Captures().Clear()
-	args.otgConfig.Captures().Add().SetName("packetCapture").
-		SetPortNames(capturePortList).
-		SetFormat(gosnappi.CaptureFormat.PCAP)
-	cs := gosnappi.NewControlState()
-	cs.Port().Capture().SetState(gosnappi.StatePortCaptureState.START)
-	return cs
 }
 
 func verifyPortStatus(t *testing.T, args *testArgs, portList []string, portStatus bool) {
@@ -1065,17 +1167,15 @@ func testGribiMatchNoSourceNoProtocolMacthDSCP(ctx context.Context, t *testing.T
 	}
 
 	// Configure GRIBi baseline AFTs.
-	baseScenario.ConfigureBaseGribiRoutes(ctx, t, dut, args.client)
+	configureBaseGribiRoutes4Links(ctx, t, dut, args.client)
 	configureAdditionalGribiAft(ctx, t, dut, args)
 
-	baseCapturePortList := []string{atePortNamelist[1], atePortNamelist[5]}
-	EgressPortMap := map[string]bool{"11": true, "12": true, "13": true, "14": false, "15": true, "16": false, "17": false}
-	LoadBalancePercent := []float64{0.0156, 0.0468, 0.1875, 0, 0.75, 0, 0}
+	EgressPortMap := map[string]bool{"10": true, "11": true, "12": true, "13": true}
+	LoadBalancePercent := []float64{0.75, 0.0156, 0.0468, 0.1875}
 	flow := []*flowArgs{{flowName: "flow4in4",
 		outHdrSrcIP: ipv4OuterSrcAddr, outHdrDstIP: ipv4InnerDst, outHdrDscp: []uint32{dscpEncapA1},
 		InnHdrSrcIP: ipv4OuterSrcAddr, InnHdrDstIP: ipv4InnerDst, isInnHdrV4: true, udp: true}}
-	captureState := startCapture(t, args, baseCapturePortList)
-	gotWeights := testPacket(t, args, captureState, flow, EgressPortMap)
+	gotWeights := testPacket(t, args, flow, EgressPortMap)
 	validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 }
 
@@ -1088,17 +1188,15 @@ func testTunnelTrafficMatchDefaultTerm(ctx context.Context, t *testing.T, dut *o
 	}
 
 	// Configure GRIBi baseline AFTs.
-	baseScenario.ConfigureBaseGribiRoutes(ctx, t, dut, args.client)
+	configureBaseGribiRoutes4Links(ctx, t, dut, args.client)
 	configureAdditionalGribiAft(ctx, t, dut, args)
 
-	baseCapturePortList := []string{atePortNamelist[1], atePortNamelist[5]}
-	EgressPortMap := map[string]bool{"11": false, "12": false, "13": false, "14": false, "15": false, "16": false, "17": true}
-	LoadBalancePercent := []float64{0, 0, 0, 0, 0, 0, 1}
+	EgressPortMap := map[string]bool{"10": false, "11": false, "12": false, "13": true}
+	LoadBalancePercent := []float64{0, 0, 0, 1}
 	flow := []*flowArgs{{flowName: "flow4in4",
 		outHdrSrcIP: ipv4OuterSrcAddr, outHdrDstIP: noMatchEncapDest,
 		InnHdrSrcIP: ipv4OuterSrcAddr, InnHdrDstIP: noMatchEncapDest, isInnHdrV4: true, udp: true}}
-	captureState := startCapture(t, args, baseCapturePortList)
-	gotWeights := testPacket(t, args, captureState, flow, EgressPortMap)
+	gotWeights := testPacket(t, args, flow, EgressPortMap)
 	validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 }
 
@@ -1111,16 +1209,14 @@ func testGribiDecapMatchSrcProtoDSCP(ctx context.Context, t *testing.T, dut *ond
 	}
 
 	// Configure GRIBi baseline AFTs.
-	baseScenario.ConfigureBaseGribiRoutes(ctx, t, dut, args.client)
+	configureBaseGribiRoutes4Links(ctx, t, dut, args.client)
 	configureAdditionalGribiAft(ctx, t, dut, args)
-	baseCapturePortList := []string{atePortNamelist[1], atePortNamelist[5]}
-	EgressPortMap := map[string]bool{"11": true, "12": true, "13": true, "14": false, "15": false, "16": false, "17": false}
-	LoadBalancePercent := []float64{0.0625, 0.1875, 0.75, 0, 0, 0, 0}
+	EgressPortMap := map[string]bool{"10": false, "11": true, "12": true, "13": true}
+	LoadBalancePercent := []float64{0, 0.0625, 0.1875, 0.75}
 	flow := []*flowArgs{{flowName: "flow4in4",
 		outHdrSrcIP: ipv4OuterSrc111Addr, outHdrDstIP: gribiIPv4EntryVRF1111, outHdrDscp: []uint32{dscpEncapA1},
 		InnHdrSrcIP: atePort1.IPv4, InnHdrDstIP: ipv4InnerDst, isInnHdrV4: true}}
-	captureState := startCapture(t, args, baseCapturePortList)
-	gotWeights := testPacket(t, args, captureState, flow, EgressPortMap)
+	gotWeights := testPacket(t, args, flow, EgressPortMap)
 	validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 }
 
@@ -1128,9 +1224,8 @@ func testGribiDecapMatchSrcProtoDSCP(ctx context.Context, t *testing.T, dut *ond
 // Test-6
 func testTunnelTrafficNoDecap(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, args *testArgs) {
 	t.Helper()
-	baseCapturePortList := []string{atePortNamelist[1], atePortNamelist[5]}
-	EgressPortMap := map[string]bool{"11": false, "12": false, "13": false, "14": false, "15": false, "16": false, "17": true}
-	LoadBalancePercent := []float64{0, 0, 0, 0, 0, 0, 1}
+	EgressPortMap := map[string]bool{"10": false, "11": false, "12": false, "13": true}
+	LoadBalancePercent := []float64{0, 0, 0, 1}
 
 	cases := []struct {
 		desc           string
@@ -1156,7 +1251,7 @@ func testTunnelTrafficNoDecap(ctx context.Context, t *testing.T, dut *ondatra.DU
 				t.Fatal(err)
 			}
 			// Configure GRIBi baseline AFTs.
-			baseScenario.ConfigureBaseGribiRoutes(ctx, t, dut, args.client)
+			configureBaseGribiRoutes4Links(ctx, t, dut, args.client)
 			configureAdditionalGribiAft(ctx, t, dut, args)
 
 			t.Run("Program gRIBi route for Prefix "+tc.prefixWithMask, func(t *testing.T) {
@@ -1173,8 +1268,7 @@ func testTunnelTrafficNoDecap(ctx context.Context, t *testing.T, dut *ondatra.DU
 						{flowName: "flow6in4",
 							outHdrSrcIP: ipv4OuterSrc111Addr, outHdrDstIP: ipv4OuterDst111, outHdrDscp: []uint32{dscpEncapNoMatch},
 							InnHdrSrcIPv6: atePort1.IPv6, InnHdrDstIPv6: ipv6InnerDst, isInnHdrV4: false}}
-					captureState := startCapture(t, args, baseCapturePortList)
-					gotWeights := testPacket(t, args, captureState, flow, EgressPortMap)
+					gotWeights := testPacket(t, args, flow, EgressPortMap)
 					validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 				})
 		})
@@ -1189,32 +1283,29 @@ func testTunnelTrafficDecapEncap(ctx context.Context, t *testing.T, dut *ondatra
 		t.Fatal(err)
 	}
 	// Configure GRIBi baseline AFTs.
-	baseScenario.ConfigureBaseGribiRoutes(ctx, t, dut, args.client)
+	configureBaseGribiRoutes4Links(ctx, t, dut, args.client)
 	configureAdditionalGribiAft(ctx, t, dut, args)
 	configureGribiRoute(ctx, t, dut, args, ipv4OuterDst111WithMask)
 
-	baseCapturePortList := []string{atePortNamelist[1], atePortNamelist[5]}
-	EgressPortMap := map[string]bool{"11": true, "12": true, "13": true, "14": false, "15": true, "16": false, "17": false}
-	LoadBalancePercent := []float64{0.0156, 0.0468, 0.1875, 0, 0.75, 0, 0}
+	EgressPortMap := map[string]bool{"10": true, "11": true, "12": true, "13": true}
+	LoadBalancePercent := []float64{0.75, 0.0156, 0.0468, 0.1875}
 	flow := []*flowArgs{{flowName: "flow4in4",
 		outHdrSrcIP: ipv4OuterSrc222Addr, outHdrDstIP: ipv4OuterDst111, outHdrDscp: []uint32{dscpEncapA1},
 		InnHdrSrcIP: atePort1.IPv4, InnHdrDstIP: ipv4InnerDst, innHdrDscp: dscpEncapA1, isInnHdrV4: true},
 		{flowName: "flow6in4",
 			outHdrSrcIP: ipv4OuterSrc111Addr, outHdrDstIP: ipv4OuterDst111, outHdrDscp: []uint32{dscpEncapA1},
 			InnHdrSrcIPv6: atePort1.IPv6, InnHdrDstIPv6: ipv6InnerDst, innHdrDscp: dscpEncapA1, isInnHdrV4: false}}
-	captureState := startCapture(t, args, baseCapturePortList)
-	gotWeights := testPacket(t, args, captureState, flow, EgressPortMap)
+	gotWeights := testPacket(t, args, flow, EgressPortMap)
 	validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 
-	LoadBalancePercent = []float64{0.0468, 0.1406, 0.5625, 0, 0.25, 0, 0}
+	LoadBalancePercent = []float64{0.25, 0.0468, 0.1406, 0.5625}
 	flow = []*flowArgs{{flowName: "flow4in4",
 		outHdrSrcIP: ipv4OuterSrc111Addr, outHdrDstIP: ipv4OuterDst111, outHdrDscp: []uint32{dscpEncapB1},
 		InnHdrSrcIP: atePort1.IPv4, InnHdrDstIP: ipv4InnerDst, innHdrDscp: dscpEncapB1, isInnHdrV4: true},
 		{flowName: "flow6in4",
 			outHdrSrcIP: ipv4OuterSrc222Addr, outHdrDstIP: ipv4OuterDst111, outHdrDscp: []uint32{dscpEncapB1},
 			InnHdrSrcIPv6: atePort1.IPv6, InnHdrDstIPv6: ipv6InnerDst, innHdrDscp: dscpEncapB1, isInnHdrV4: false}}
-	captureState = startCapture(t, args, baseCapturePortList)
-	gotWeights = testPacket(t, args, captureState, flow, EgressPortMap)
+	gotWeights = testPacket(t, args, flow, EgressPortMap)
 	validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 }
 
@@ -1226,8 +1317,8 @@ func TestTraceRoute(t *testing.T) {
 	otg := ate.OTG()
 	gribic := dut.RawAPIs().GRIBI(t)
 	top := gosnappi.NewConfig()
-	dutPorts := sortPorts(dut.Ports())[0:8]
-	atePorts := sortPorts(ate.Ports())[0:8]
+	dutPorts := sortPorts(dut.Ports())[0:4]
+	atePorts := sortPorts(ate.Ports())[0:4]
 
 	t.Log("Configure Default Network Instance")
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
@@ -1254,16 +1345,15 @@ func TestTraceRoute(t *testing.T) {
 	vrfpolicy.ConfigureVRFSelectionPolicy(t, dut, vrfpolicy.VRFPolicyC)
 
 	if deviations.GRIBIMACOverrideStaticARPStaticRoute(dut) {
-		// staticARPWithMagicUniversalIP(t, dut)
-		baseScenario.StaticARPWithMagicUniversalIP(t, dut)
+		staticARPWithMagicUniversalIP4Links(t, dut)
 	}
 	if deviations.GRIBIMACOverrideWithStaticARP(dut) {
-		baseScenario.StaticARPWithSpecificIP(t, dut)
+		staticARPWithSpecificIP4Links(t, dut)
 	}
 
 	t.Log("Install BGP route resolved by ISIS.")
 	t.Log("Configure ISIS on DUT")
-	configureISIS(t, dut, dut.Port(t, "port8").Name(), dutAreaAddress, dutSysID)
+	configureISIS(t, dut, dut.Port(t, "port4").Name(), dutAreaAddress, dutSysID)
 
 	dutConfPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP")
 	gnmi.Delete(t, dut, dutConfPath.Config())
@@ -1325,11 +1415,11 @@ func TestTraceRoute(t *testing.T) {
 	}
 
 	t.Log("Verify whether the ports are in up state")
-	portList := []string{"port2", "port3", "port4", "port5", "port6", "port7", "port8"}
+	portList := []string{"port1", "port2", "port3", "port4"}
 	verifyPortStatus(t, args, portList, true)
 
 	t.Log("Verify ISIS telemetry")
-	verifyISISTelemetry(t, dut, dut.Port(t, "port8").Name())
+	verifyISISTelemetry(t, dut, dut.Port(t, "port4").Name())
 	t.Log("Verify BGP telemetry")
 	verifyBgpTelemetry(t, dut)
 

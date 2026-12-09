@@ -6,20 +6,16 @@ Test FRR behaviors with VRF selection scenarios.
 
 ## Topology
 
-ATE port-1 <------> port-1 DUT
-DUT port-2 <------> port-2 ATE
-DUT port-3 <------> port-3 ATE
-DUT port-4 <------> port-4 ATE
-DUT port-5 <------> port-5 ATE
-DUT port-6 <------> port-6 ATE
-DUT port-7 <------> port-7 ATE
-DUT port-8 <------> port-8 ATE
+-   ATE port-1 <------> port-1 DUT (test ingress + NH#15 for 203.0.113.2)
+-   DUT port-2 <------> port-2 ATE (NH#11 for 203.0.113.1)
+-   DUT port-3 <------> port-3 ATE (NH#12 for 203.0.113.1)
+-   DUT port-4 <------> port-4 ATE (NH#13 for 203.0.113.1 + backup NH#14, NH#16 + IS-IS/iBGP + DEFAULT VRF egress)
 
 ## Baseline setup
 
-*   Setup equivalent to [TE-17.1 vrf_policy_driven_te](https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/vrf_policy_driven_te/README.md), including GRibi programming.
+*   Setup equivalent to [TE-17.1 vrf_policy_driven_te](https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/vrf_policy_driven_te/README.md) mapped onto 4 links (`NH#11` on port-2, `NH#12` on port-3, `NH#13`/`NH#14`/`NH#16` on port-4, `NH#15` on port-1), including gRIBI programming.
 
-*   Install a BGP route resolved by ISIS in default VRF to route traffic out of DUT port-8 for 203.0.113.0.
+*   Install a BGP route resolved by ISIS in default VRF to route traffic out of DUT port-4 for 203.0.113.0.
 
 *   Enable the P4RT server on the device.
 
@@ -49,7 +45,7 @@ encap VRF.
 *   Verify that the punted packets have both ingress_port and target_egress_port metadata set.
 
 The distribution of packets should have target_egress_port set with port2 1.56% of
-the time, port3 4.68%, port4 18.75% and port6 75%.
+the time, port3 4.68%, port4 18.75% and port1 75%.
 
 ### Test-2
 
@@ -60,7 +56,7 @@ default VRF.
 *   Send packets to DUT port-1 with packet TTL=1. The v4 header has the destination
     address 203.0.113.0.  Verify that packets with TTL=1 are received by the client.
 *   Verify that the packets have both ingress_port and target_egress_port metadata set.
-target_egress_port should be dut port 8.
+target_egress_port should be dut port 4.
 
 
 ### Test-3
@@ -128,7 +124,7 @@ Tests that traceroute respects decap rules.
 
 4.  Verify that all punted packets:
     *   Have ingress_port and target_egress_port metadata set
-    *   target_egress_port is set to DUT port-8 per the hierarchical weight.
+    *   target_egress_port is set to DUT port-4 per the hierarchical weight.
 
 6.  Change the subnet mask from /24 and repeat the test for the masks  /32, /22, and /28 and verify again that the packets are punted correctly.
 
@@ -182,7 +178,7 @@ Tests that traceroute for a packet with a route lookup miss has an unset target_
 
 4.  We should expect that all punted packets:
     *   Have ingress_port and target_egress_port metadata set
-    *   target_egress_port is set to DUT port-2, port-3, port-4 and port-6 per the hierarchical weight.
+    *   target_egress_port is set to DUT port-2, port-3, port-4 and port-1 per the hierarchical weight.
 
 5.  Send the following packets to DUT port -1
 
@@ -206,7 +202,7 @@ Tests that traceroute for a packet with a route lookup miss has an unset target_
 
 6.  Verify that all punted packets:
     *   Have ingress_port and target_egress_port metadata set
-    *   target_egress_port is set to DUT port-2, port-3, port-4 and port-6 per the hierarchical weight.
+    *   target_egress_port is set to DUT port-2, port-3, port-4 and port-1 per the hierarchical weight.
 
 ## Config Parameter Coverage
 
