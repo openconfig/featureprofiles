@@ -349,8 +349,9 @@ func mplsGlobalStaticLspAttributes(t *testing.T, ni *oc.NetworkInstance, params 
 const aristaMPLSPipeModeCLI = "mpls tunnel termination php model ttl pipe dscp pipe"
 
 // aristaJ3ModelRe matches Arista Jericho3 (R4 series) hardware models, such as
-// DCS-7808R4, DCS-7816R4, DCS-7816LR4, and DCS-7280R4K-32PE.
-var aristaJ3ModelRe = regexp.MustCompile(`(?i)^DCS-\d+[A-Z]*R4`)
+// DCS-7808R4, DCS-7816R4, DCS-7816LR4, and DCS-7280R4K-32PE. This model-based
+// check is temporary while StaticMplsUnsupported relies on native CLI.
+var aristaJ3ModelRe = regexp.MustCompile(`(?i)^DCS-\d+[A-Z-]*R4(?:$|[^0-9])`)
 
 // isAristaJ3Model reports whether the given Arista hardware model is a Jericho3
 // (R4 series) platform. On Jericho3, EOS rejects per-route `access-list bypass`
