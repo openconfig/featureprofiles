@@ -127,6 +127,13 @@ const (
 
 	// Hardware resource utilization monitoring parameters.
 	HWUtilizationSettleDuration = 10 * time.Second
+	// hwReportMinPctSwing is the minimum percentage-point swing across stages
+	// required for a changing HW resource to appear in the progression report.
+	// Filters out low-variation background jitter (e.g., LPTS punt slices).
+	hwReportMinPctSwing = 1.0
+	// hwReportHighUtilPct is the peak utilization percentage at or above which
+	// a changing HW resource is always included in the report regardless of swing.
+	hwReportHighUtilPct = 80.0
 
 	// gRIBI batch programming parameters.
 	DefaultGRIBIBatchSize = 2_000
@@ -2866,6 +2873,15 @@ type HWResourceMetric struct {
 	MaxLimit uint64
 }
 
+// hwResourceSummary holds aggregated progression statistics for a single HW resource
+// across recorded snapshots for sorting and formatting the utilization report.
+type hwResourceSummary struct {
+	key         HWResourceKey
+	maxLimit    uint64
+	lastPct     float64
+	absNetDelta uint64
+}
+
 // HWStageSnapshot captures the complete state of switch HW resources at a specific test stage.
 type HWStageSnapshot struct {
 	Stage     string
@@ -3006,14 +3022,19 @@ func RecordHWUtilization(t *testing.T, dut *ondatra.DUTDevice, tracker *HWUtiliz
 // of hardware resource utilization metrics across test stages.
 func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 	t.Helper()
-	if tracker == nil || len(tracker.snapshots) == 0 {
+	if tracker == nil {
 		t.Log("GenerateHWUtilizationReport: no hardware utilization snapshots recorded")
 		return
 	}
-	snapshots := tracker.snapshots
+	t.Log(formatHWUtilizationReport(tracker.snapshots))
+}
+
+func formatHWUtilizationReport(snapshots []HWStageSnapshot) string {
+	if len(snapshots) == 0 {
+		return "GenerateHWUtilizationReport: no hardware utilization snapshots recorded"
+	}
 	if len(snapshots) < 2 {
-		t.Logf("GenerateHWUtilizationReport: only %d snapshot recorded, progression requires at least 2 stages", len(snapshots))
-		return
+		return fmt.Sprintf("GenerateHWUtilizationReport: only %d snapshot recorded, progression requires at least 2 stages", len(snapshots))
 	}
 
 	// 1. Collect all unique HWResourceKeys across all snapshots.
@@ -3024,16 +3045,21 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 		}
 	}
 
-	// 2. Identify keys that changed (max(Used) > min(Used)).
-	var changingKeys []HWResourceKey
+	// 2. Identify changing keys that meet the swing or high-utilization threshold.
+	var summaries []hwResourceSummary
+	var omittedCount int
 	for k := range allKeysMap {
-		var minUsed, maxUsed uint64
+		var minUsed, maxUsed, firstUsed, lastUsed, latestMaxLimit uint64
+		var minPct, maxPct float64
+		lastPct := -1.0
 		hasData := false
+		hasPct := false
 		for _, snap := range snapshots {
 			if m, ok := snap.Resources[k]; ok {
 				if !hasData {
 					minUsed = m.Used
 					maxUsed = m.Used
+					firstUsed = m.Used
 					hasData = true
 				} else {
 					if m.Used < minUsed {
@@ -3043,24 +3069,69 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 						maxUsed = m.Used
 					}
 				}
+				lastUsed = m.Used
+				if m.MaxLimit > 0 {
+					latestMaxLimit = m.MaxLimit
+					pct := (float64(m.Used) / float64(m.MaxLimit)) * 100.0
+					if !hasPct {
+						minPct = pct
+						maxPct = pct
+						hasPct = true
+					} else {
+						if pct < minPct {
+							minPct = pct
+						}
+						if pct > maxPct {
+							maxPct = pct
+						}
+					}
+					lastPct = pct
+				}
 			}
 		}
-		if hasData && maxUsed > minUsed {
-			changingKeys = append(changingKeys, k)
+		if !hasData || maxUsed == minUsed {
+			continue
 		}
+		if hasPct && (maxPct-minPct) < hwReportMinPctSwing && maxPct < hwReportHighUtilPct {
+			omittedCount++
+			continue
+		}
+
+		var absNetDelta uint64
+		if lastUsed >= firstUsed {
+			absNetDelta = lastUsed - firstUsed
+		} else {
+			absNetDelta = firstUsed - lastUsed
+		}
+
+		summaries = append(summaries, hwResourceSummary{
+			key:         k,
+			maxLimit:    latestMaxLimit,
+			lastPct:     lastPct,
+			absNetDelta: absNetDelta,
+		})
 	}
 
-	if len(changingKeys) == 0 {
-		t.Log("GenerateHWUtilizationReport: no hardware resource utilization metrics changed across stages")
-		return
+	if len(summaries) == 0 {
+		if omittedCount > 0 {
+			return fmt.Sprintf("GenerateHWUtilizationReport: no hardware resource utilization metrics changed by >= %.1f%% or reached >= %.1f%% (%d low-variation rows omitted)", hwReportMinPctSwing, hwReportHighUtilPct, omittedCount)
+		}
+		return "GenerateHWUtilizationReport: no hardware resource utilization metrics changed across stages"
 	}
 
-	// 3. Sort changing keys deterministically by Component, then Name.
-	sort.Slice(changingKeys, func(i, j int) bool {
-		if changingKeys[i].Component != changingKeys[j].Component {
-			return changingKeys[i].Component < changingKeys[j].Component
+	// 3. Sort globally by last-seen Used % descending, then |net delta| descending,
+	// then Component and Name ascending for deterministic output.
+	sort.Slice(summaries, func(i, j int) bool {
+		if summaries[i].lastPct != summaries[j].lastPct {
+			return summaries[i].lastPct > summaries[j].lastPct
 		}
-		return changingKeys[i].Name < changingKeys[j].Name
+		if summaries[i].absNetDelta != summaries[j].absNetDelta {
+			return summaries[i].absNetDelta > summaries[j].absNetDelta
+		}
+		if summaries[i].key.Component != summaries[j].key.Component {
+			return summaries[i].key.Component < summaries[j].key.Component
+		}
+		return summaries[i].key.Name < summaries[j].key.Name
 	})
 
 	// 4. Build headers: COMPONENT, RESOURCE, MAX LIMIT, followed by each stage name.
@@ -3069,18 +3140,12 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 		headers = append(headers, snap.Stage)
 	}
 
-	// 5. Build 2D rows (one row per changing resource).
-	rows := make([][]string, 0, len(changingKeys))
-	for _, k := range changingKeys {
-		var maxLimit uint64
-		for _, snap := range snapshots {
-			if m, ok := snap.Resources[k]; ok {
-				maxLimit = m.MaxLimit
-				break
-			}
-		}
+	// 5. Build 2D rows (one row per kept resource).
+	rows := make([][]string, 0, len(summaries))
+	for _, s := range summaries {
+		k := s.key
 
-		row := []string{k.Component, k.Name, fmt.Sprintf("%d", maxLimit)}
+		row := []string{k.Component, k.Name, fmt.Sprintf("%d", s.maxLimit)}
 		var prevUsed uint64
 		hasPrev := false
 		for _, snap := range snapshots {
@@ -3091,8 +3156,8 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 				hasPrev = false
 			} else {
 				pctStr := "N/A"
-				if maxLimit > 0 {
-					pct := (float64(m.Used) / float64(maxLimit)) * 100.0
+				if m.MaxLimit > 0 {
+					pct := (float64(m.Used) / float64(m.MaxLimit)) * 100.0
 					pctStr = fmt.Sprintf("%.1f%%", pct)
 				}
 				if !hasPrev {
@@ -3150,8 +3215,11 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 		}
 		sb.WriteString("\n")
 	}
+	if omittedCount > 0 {
+		sb.WriteString(fmt.Sprintf("Omitted %d low-variation rows (used %% swing < %.1f%% and peak < %.1f%%).\n", omittedCount, hwReportMinPctSwing, hwReportHighUtilPct))
+	}
 
-	t.Log(sb.String())
+	return sb.String()
 }
 
 // RunTrafficTestCases iterates through the configured traffic test cases (fixed-size, IMIX, repair)
@@ -3208,10 +3276,6 @@ func RunFullScaleTest(t *testing.T, params ScaleParams, enablePacketCapture, com
 	tracker := &HWUtilizationTracker{}
 
 	t.Cleanup(func() {
-		if monitorHWUtilization {
-			t.Log("=== Final Hardware Utilization Progression Report (End of Test) ===")
-			GenerateHWUtilizationReport(t, tracker)
-		}
 		FlushGRIBIRoutes(t, dut)
 	})
 
