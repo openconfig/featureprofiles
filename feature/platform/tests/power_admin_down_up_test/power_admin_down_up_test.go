@@ -99,6 +99,13 @@ func TestFP111PowerAdminLinecardFabric(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("FP-1.1.1 %s", tc.desc), func(t *testing.T) {
+			// Components of this type, including empty positions, are the
+			// positions the platform has. A platform without any (e.g. a fixed
+			// chassis) has nothing to power down. Positions that exist but are
+			// not installed and removable still fail in Test Setup.
+			if positions := components.FindComponentsByType(t, dut, tc.cType); len(positions) == 0 {
+				t.Skipf("FP-1.1.1: DUT reports no %s components; nothing to power down", tc.desc)
+			}
 			testLinecardFabricPowerDownUp(t, dut, tc.desc, tc.cType, tc.timeout)
 		})
 	}
@@ -248,6 +255,13 @@ func TestFP112ControllerCardPowerAdmin(t *testing.T) {
 	// validated at all.
 	if deviations.SkipControllerCardPowerAdmin(dut) {
 		t.Skip("FP-1.1.2: skip_controller_card_power_admin deviation is set; device does not support /components/component/controller-card/config/power-admin-state")
+	}
+	// Controller card components, including empty positions, are the positions
+	// the platform has. With fewer than two (e.g. a fixed chassis) the dual
+	// controller card scenario does not apply. Two or more positions with fewer
+	// than two installed cards still fail in Test Setup.
+	if positions := components.FindComponentsByType(t, dut, cType); len(positions) < 2 {
+		t.Skipf("FP-1.1.2: DUT reports %d controller card components %v; at least 2 are required", len(positions), positions)
 	}
 
 	var cards []string
