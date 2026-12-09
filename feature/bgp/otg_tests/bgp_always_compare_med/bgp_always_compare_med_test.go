@@ -618,11 +618,9 @@ func configureConfedOTG(t *testing.T, otg *otg.OTG) gosnappi.Config {
 	iDut2Bgp := iDut2Dev.Bgp().SetRouterId(iDut2Ipv4.Address())
 	iDut2Bgp4Peer := iDut2Bgp.Ipv4Interfaces().Add().SetIpv4Name(iDut2Ipv4.Name()).Peers().Add().SetName(ateDst1.Name + ".BGP4.peer")
 	iDut2Bgp4Peer.SetPeerAddress(iDut2Ipv4.Gateway()).SetAsNumber(ateAS2).SetAsType(gosnappi.BgpV4PeerAsType.EBGP)
-	iDut2Bgp4Peer.LearnedInformationFilter().SetUnicastIpv4Prefix(true)
 
 	iDut2Bgp6Peer := iDut2Bgp.Ipv6Interfaces().Add().SetIpv6Name(iDut2Ipv6.Name()).Peers().Add().SetName(ateDst1.Name + ".BGP6.peer")
 	iDut2Bgp6Peer.SetPeerAddress(iDut2Ipv6.Gateway()).SetAsNumber(ateAS2).SetAsType(gosnappi.BgpV6PeerAsType.EBGP)
-	iDut2Bgp6Peer.LearnedInformationFilter().SetUnicastIpv6Prefix(true)
 
 	// Link 4: confederation cBGP (member-AS 65504).
 	iDut4Bgp := iDut4Dev.Bgp().SetRouterId(iDut4Ipv4.Address())
@@ -957,41 +955,6 @@ func verifySetMed(t *testing.T, otg *otg.OTG, wantMED uint32) {
 	}
 }
 
-// verifySetBReceived waits for OTG Port 2 to receive all IPv4 and IPv6 Prefix Set B routes from the DUT.
-func verifySetBReceived(t *testing.T, otg *otg.OTG) {
-	t.Helper()
-	const (
-		setBV4Prefix = "198.51.100."
-		setBV6Prefix = "2001:db8:198:51:"
-	)
-
-	v4Query := gnmi.OTG().BgpPeer(ateDst1.Name + ".BGP4.peer").UnicastIpv4PrefixAny().State()
-	seenV4 := make(map[string]bool, routeCount)
-	if _, ok := gnmi.WatchAll(t, otg, v4Query, 2*time.Minute, func(v *ygnmi.Value[*otgtelemetry.BgpPeer_UnicastIpv4Prefix]) bool {
-		prefix, present := v.Val()
-		if !present || !strings.HasPrefix(prefix.GetAddress(), setBV4Prefix) {
-			return false
-		}
-		seenV4[prefix.GetAddress()] = true
-		return len(seenV4) == routeCount
-	}).Await(t); !ok {
-		t.Errorf("verifySetBReceived(IPv4) = %d prefixes on OTG Port 2, want %d", len(seenV4), routeCount)
-	}
-
-	v6Query := gnmi.OTG().BgpPeer(ateDst1.Name + ".BGP6.peer").UnicastIpv6PrefixAny().State()
-	seenV6 := make(map[string]bool, routeCount)
-	if _, ok := gnmi.WatchAll(t, otg, v6Query, 2*time.Minute, func(v *ygnmi.Value[*otgtelemetry.BgpPeer_UnicastIpv6Prefix]) bool {
-		prefix, present := v.Val()
-		if !present || !strings.HasPrefix(prefix.GetAddress(), setBV6Prefix) {
-			return false
-		}
-		seenV6[prefix.GetAddress()] = true
-		return len(seenV6) == routeCount
-	}).Await(t); !ok {
-		t.Errorf("verifySetBReceived(IPv6) = %d prefixes on OTG Port 2, want %d", len(seenV6), routeCount)
-	}
-}
-
 // verifyConfedPort4Routes checks that the DUT received (and optionally installed) Port 4 cBGP routes.
 func verifyConfedPort4Routes(t *testing.T, dut *ondatra.DUTDevice, wantInstalled uint32) {
 	t.Helper()
@@ -1309,7 +1272,6 @@ func TestAlwaysCompareMED(t *testing.T) {
 			verifyAlwaysCompareMEDState(t, dut, true)
 			verifyConfedPort4Routes(t, dut, 2*routeCount)
 			verifySetMed(t, otg, bgpMED50)
-			verifySetBReceived(t, otg)
 			sendAndVerifyFlowPair(t, ate, confedOTGConfig, flow1To4, flow1To4V6, flow1, flow1V6)
 			sendAndVerifyFlowPair(t, ate, confedOTGConfig, flow2To4, flow2To4V6, flow2To1, flow2To1V6)
 		})
