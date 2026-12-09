@@ -253,9 +253,10 @@ func TestBGPTCPMSSAndPMTUD(t *testing.T) {
 	configureDUTInterfaces(t, dut1, []*attrs.Attributes{&dut1Port1, &dut1Port2})
 	configureDUTInterfaces(t, dut2, []*attrs.Attributes{&dut2Port1})
 	// Await the inter-DUT link after both DUTs are configured; dut1:port1 faces
-	// the ATE and only comes up after OTG pushes config.
-	gnmi.Await(t, dut1, gnmi.OC().Interface(dut1.Port(t, dut1Port2.Name).Name()).OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
-	gnmi.Await(t, dut2, gnmi.OC().Interface(dut2.Port(t, dut2Port1.Name).Name()).OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
+	// the ATE and only comes up (and populates address state on hardware) after
+	// OTG pushes config.
+	awaitInterfaceReady(t, dut1, &dut1Port2)
+	awaitInterfaceReady(t, dut2, &dut2Port1)
 
 	t.Run("RT-1.21.1: Neighbor-level TCP MSS", func(t *testing.T) {
 		testNeighborTCPMSS(t, dut1, ate)
@@ -293,7 +294,7 @@ func testNeighborTCPMSS(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATED
 	o.PushConfig(t, cfg)
 	otgConfigured = true
 	o.StartProtocols(t)
-	gnmi.Await(t, dut1, gnmi.OC().Interface(port1Name).OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
+	awaitInterfaceReady(t, dut1, &dut1Port1)
 	controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
 	awaitEstablished(t, dut1, o, allNeighbors)
 
@@ -452,7 +453,7 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 	o.PushConfig(t, cfg)
 	otgConfigured = true
 	o.StartProtocols(t)
-	gnmi.Await(t, dut1, gnmi.OC().Interface(dut1.Port(t, dut1Port1.Name).Name()).OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
+	awaitInterfaceReady(t, dut1, &dut1Port1)
 	controlRoutes(t, o, gosnappi.StateProtocolRouteState.WITHDRAW)
 	awaitEstablished(t, dut2, o, allNeighbors)
 
@@ -578,12 +579,16 @@ func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice, ports []*attrs
 			fptest.AssignToNetworkInstance(t, dut, p.Name(), ni, 0)
 		}
 	}
-	for _, a := range ports {
-		p := dut.Port(t, a.Name)
-		sub := gnmi.OC().Interface(p.Name()).Subinterface(0)
-		gnmi.Await(t, dut, sub.Ipv4().Address(a.IPv4).PrefixLength().State(), stateTimeout, a.IPv4Len)
-		gnmi.Await(t, dut, sub.Ipv6().Address(a.IPv6).PrefixLength().State(), stateTimeout, a.IPv6Len)
-	}
+}
+
+func awaitInterfaceReady(t *testing.T, dut *ondatra.DUTDevice, a *attrs.Attributes) {
+	t.Helper()
+	p := dut.Port(t, a.Name)
+	intf := gnmi.OC().Interface(p.Name())
+	gnmi.Await(t, dut, intf.OperStatus().State(), stateTimeout, oc.Interface_OperStatus_UP)
+	sub := intf.Subinterface(0)
+	gnmi.Await(t, dut, sub.Ipv4().Address(a.IPv4).PrefixLength().State(), stateTimeout, a.IPv4Len)
+	gnmi.Await(t, dut, sub.Ipv6().Address(a.IPv6).PrefixLength().State(), stateTimeout, a.IPv6Len)
 }
 
 func setDUTJumboMTU(t *testing.T, dut *ondatra.DUTDevice, port string) {
