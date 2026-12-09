@@ -1186,7 +1186,7 @@ func addMissingConfigForContainerReplace(t testing.TB, dev gnmi.DeviceOrOpts) ma
 			hwPort := intf.GetHardwarePort()
 			data, keyExists := breakoutPortsMap[hwPort]
 			trackspeed := data.breakoutSpeed
-			if !keyExists {
+			if !keyExists || trackspeed == oc.IfEthernet_ETHERNET_SPEED_UNSET {
 				if ethernet := intf.GetEthernet(); ethernet != nil {
 					switch ethernet.PortSpeed.String() {
 					case "SPEED_800GB":
