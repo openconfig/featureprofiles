@@ -1733,13 +1733,8 @@ type Metadata_Deviations struct {
 	// support a maximum of 3328 NHGs instead of the required 4000 NHGs.
 	// https://partnerissuetracker.corp.google.com/issues/590913230
 	MplsOverUdp_4000NhgUnsupported bool `protobuf:"varint,497,opt,name=mpls_over_udp_4000_nhg_unsupported,json=mplsOverUdp4000NhgUnsupported,proto3" json:"mpls_over_udp_4000_nhg_unsupported,omitempty"`
-	// Arista: MPLS-over-UDP multi-NHG profile (TE-18.3 Profile 8) forwards
-	// over a maximum of 25 next hops per NHG and 300 total MPLS-over-UDP
-	// next hops instead of the required 20 NHGs x 1024 next hops.
-	// https://partnerissuetracker.corp.google.com/issues/590913230
-	MplsOverUdpLargeNhgScaleUnsupported bool `protobuf:"varint,498,opt,name=mpls_over_udp_large_nhg_scale_unsupported,json=mplsOverUdpLargeNhgScaleUnsupported,proto3" json:"mpls_over_udp_large_nhg_scale_unsupported,omitempty"`
-	unknownFields                       protoimpl.UnknownFields
-	sizeCache                           protoimpl.SizeCache
+	unknownFields                  protoimpl.UnknownFields
+	sizeCache                      protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -4978,13 +4973,6 @@ func (x *Metadata_Deviations) GetMplsOverUdp_4000NhgUnsupported() bool {
 	return false
 }
 
-func (x *Metadata_Deviations) GetMplsOverUdpLargeNhgScaleUnsupported() bool {
-	if x != nil {
-		return x.MplsOverUdpLargeNhgScaleUnsupported
-	}
-	return false
-}
-
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5041,7 +5029,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"Λ\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xf5\x9a\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5053,7 +5041,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1aÏ\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xea\x8e\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5517,8 +5505,7 @@ const file_metadata_proto_rawDesc = "" +
 	",subintf_counters_inmulticastpkts_unsupported\x18\xee\x03 \x01(\bR)subintfCountersInmulticastpktsUnsupported\x12d\n" +
 	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupported\x12\\\n" +
 	",mpls_over_udp_nhg_1024_next_hops_unsupported\x18\xf0\x03 \x01(\bR%mplsOverUdpNhg1024NextHopsUnsupported\x12J\n" +
-	"\"mpls_over_udp_4000_nhg_unsupported\x18\xf1\x03 \x01(\bR\x1dmplsOverUdp4000NhgUnsupported\x12W\n" +
-	")mpls_over_udp_large_nhg_scale_unsupported\x18\xf2\x03 \x01(\bR#mplsOverUdpLargeNhgScaleUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"\"mpls_over_udp_4000_nhg_unsupported\x18\xf1\x03 \x01(\bR\x1dmplsOverUdp4000NhgUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +

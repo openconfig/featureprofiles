@@ -1479,7 +1479,7 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		t.Logf("%s vendor deviation: Profile 8 requested %d NH/NHG; reducing to supported limit of %d NH/NHG", dut.Vendor(), nhsPerNHG, maxNHCountSupport)
 		nhsPerNHG = maxNHCountSupport
 	}
-	if profile == profileMultiNHGIPv6 && deviations.MPLSOverUDPLargeNHGScaleUnsupported(dut) {
+	if profile == profileMultiNHGIPv6 && deviations.MPLSOverUDPNHG1024NextHopsUnsupported(dut) {
 		if nhsPerNHG > maxP8NHForwarding {
 			t.Logf("%s vendor deviation: Profile 8 requested %d NH/NHG; reducing to supported limit of %d NH/NHG", dut.Vendor(), nhsPerNHG, maxP8NHForwarding)
 			nhsPerNHG = maxP8NHForwarding
