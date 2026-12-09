@@ -1725,8 +1725,30 @@ type Metadata_Deviations struct {
 	// SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
 	// in-fcs-errors counters at the subinterface state level.
 	SubinterfaceCountersInFcsErrorsUnsupported bool `protobuf:"varint,495,opt,name=subinterface_counters_in_fcs_errors_unsupported,json=subinterfaceCountersInFcsErrorsUnsupported,proto3" json:"subinterface_counters_in_fcs_errors_unsupported,omitempty"`
-	unknownFields                              protoimpl.UnknownFields
-	sizeCache                                  protoimpl.SizeCache
+	// Devices that report /system/aaa/authentication/users/user/state/role as
+	// a native role name instead of the configured OpenConfig identity
+	// (for example SYSTEM_ROLE_ADMIN).
+	// TODO: Add partner issue tracker link for Juniper.
+	AaaUserRoleStateOcIdentityUnsupported bool `protobuf:"varint,496,opt,name=aaa_user_role_state_oc_identity_unsupported,json=aaaUserRoleStateOcIdentityUnsupported,proto3" json:"aaa_user_role_state_oc_identity_unsupported,omitempty"`
+	// Devices that do not support the TACACS+ server config/name and
+	// tacacs/config/source-address leaves under
+	// /system/aaa/server-groups/server-group/servers/server.
+	// TODO: Add partner issue tracker link for Arista.
+	AaaTacacsServerNameSourceAddressUnsupported bool `protobuf:"varint,497,opt,name=aaa_tacacs_server_name_source_address_unsupported,json=aaaTacacsServerNameSourceAddressUnsupported,proto3" json:"aaa_tacacs_server_name_source_address_unsupported,omitempty"`
+	// Devices that do not report a TACACS+ method in
+	// /system/aaa/authentication/state/authentication-method after it is
+	// configured.
+	// TODO: Add partner issue tracker link for Juniper.
+	AaaAuthenticationMethodTacacsStateUnsupported bool `protobuf:"varint,498,opt,name=aaa_authentication_method_tacacs_state_unsupported,json=aaaAuthenticationMethodTacacsStateUnsupported,proto3" json:"aaa_authentication_method_tacacs_state_unsupported,omitempty"`
+	// Devices that do not support /system/aaa/authorization configuration.
+	// TODO: Add partner issue tracker links for Juniper and Arista.
+	AaaAuthorizationUnsupported bool `protobuf:"varint,499,opt,name=aaa_authorization_unsupported,json=aaaAuthorizationUnsupported,proto3" json:"aaa_authorization_unsupported,omitempty"`
+	// Devices that do not support /system/aaa/accounting configuration,
+	// including accounting events and their record type.
+	// TODO: Add partner issue tracker links for Juniper and Arista.
+	AaaAccountingUnsupported bool `protobuf:"varint,500,opt,name=aaa_accounting_unsupported,json=aaaAccountingUnsupported,proto3" json:"aaa_accounting_unsupported,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -4951,6 +4973,41 @@ func (x *Metadata_Deviations) GetSubinterfaceCountersInFcsErrorsUnsupported() bo
 	return false
 }
 
+func (x *Metadata_Deviations) GetAaaUserRoleStateOcIdentityUnsupported() bool {
+	if x != nil {
+		return x.AaaUserRoleStateOcIdentityUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaTacacsServerNameSourceAddressUnsupported() bool {
+	if x != nil {
+		return x.AaaTacacsServerNameSourceAddressUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaAuthenticationMethodTacacsStateUnsupported() bool {
+	if x != nil {
+		return x.AaaAuthenticationMethodTacacsStateUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaAuthorizationUnsupported() bool {
+	if x != nil {
+		return x.AaaAuthorizationUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaAccountingUnsupported() bool {
+	if x != nil {
+		return x.AaaAccountingUnsupported
+	}
+	return false
+}
+
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5007,7 +5064,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"˙\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\x81\x9d\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5019,7 +5076,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xc0\x8d\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xf6\x90\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5481,7 +5538,12 @@ const file_metadata_proto_rawDesc = "" +
 	"\"plq_generator_capabilities_max_bps\x18\xec\x03 \x01(\x04R\x1eplqGeneratorCapabilitiesMaxBps\x12Y\n" +
 	"*p4rt_device_down_rpc_not_found_unsupported\x18\xed\x03 \x01(\bR$p4rtDeviceDownRpcNotFoundUnsupported\x12`\n" +
 	",subintf_counters_inmulticastpkts_unsupported\x18\xee\x03 \x01(\bR)subintfCountersInmulticastpktsUnsupported\x12d\n" +
-	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupported\x12[\n" +
+	"+aaa_user_role_state_oc_identity_unsupported\x18\xf0\x03 \x01(\bR%aaaUserRoleStateOcIdentityUnsupported\x12g\n" +
+	"1aaa_tacacs_server_name_source_address_unsupported\x18\xf1\x03 \x01(\bR+aaaTacacsServerNameSourceAddressUnsupported\x12j\n" +
+	"2aaa_authentication_method_tacacs_state_unsupported\x18\xf2\x03 \x01(\bR-aaaAuthenticationMethodTacacsStateUnsupported\x12C\n" +
+	"\x1daaa_authorization_unsupported\x18\xf3\x03 \x01(\bR\x1baaaAuthorizationUnsupported\x12=\n" +
+	"\x1aaaa_accounting_unsupported\x18\xf4\x03 \x01(\bR\x18aaaAccountingUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +

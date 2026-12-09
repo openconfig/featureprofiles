@@ -33,6 +33,8 @@ package tacacs_test
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -44,6 +46,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,7 +88,15 @@ var (
 		"TCP port of the TACACS+ EOF server. Defaults to an unprivileged port; 49 may be used where the deployment allows it.")
 	eofServerStatusURL = flag.String("tacacs_eof_server_status_url", "",
 		"HTTP URL returning the EOF server's cumulative accepted TCP connection count as a plain-text integer. SYS-3.1.6 is skipped if empty.")
+	eofServerEmbedded = flag.Bool("tacacs_eof_server_embedded", false,
+		"Run the TACACS+ EOF server inside the test runner on --tacacs_eof_server_port instead of using a testbed-provided one. "+
+			"--tacacs_eof_server_ipv4 (and optionally --tacacs_eof_server_ipv6) must then be the runner's addresses as reachable from the DUT; "+
+			"--tacacs_eof_server_status_url is not used.")
 )
+
+// embeddedEOF is the EOF server started by the test when
+// --tacacs_eof_server_embedded is set.
+var embeddedEOF *eofServer
 
 // Test environment setup: loopback addressing (RFC 5737 / RFC 3849).
 const (
@@ -333,9 +345,15 @@ func testUserConfiguration(t *testing.T, dut *ondatra.DUTDevice, password string
 	if _, ok := gnmi.Watch(t, dut, userPath.Role().State(), stateTimeout, func(v *ygnmi.Value[oc.System_Aaa_Authentication_User_Role_Union]) bool {
 		role, ok := v.Val()
 		lastRole = role
+		if deviations.AAAUserRoleStateOCIdentityUnsupported(dut) {
+			// The platform reports a native role name; only presence is checked.
+			return ok && role != nil
+		}
 		return ok && isAdminRole(role)
 	}).Await(t); !ok {
 		t.Errorf("SYS-3.1.1: %s state/role = %v, want SYSTEM_ROLE_ADMIN", testUser, lastRole)
+	} else if deviations.AAAUserRoleStateOCIdentityUnsupported(dut) {
+		t.Logf("SYS-3.1.1: aaa_user_role_state_oc_identity_unsupported: %s state/role reported as %v", testUser, lastRole)
 	}
 
 	// SYS-3.1.1 verification: a hashed password is reported in state. Only
@@ -368,23 +386,33 @@ func testTacacsServerConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ strin
 
 	// SYS-3.1.2: TACACS+ server (address, port 49, key, timeout 4) with the
 	// loopback IPv4 address as the source address of outgoing TACACS+ packets.
-	gnmi.Update(t, dut, sgPath.Config(), tacacsServerGroup(serverGroupName, tacacsServer{
-		name:          tacacsServer1,
-		address:       tacacsServerIP,
-		port:          tacacsPort,
-		secretKey:     tacacsKey,
-		timeout:       tacacsTimeout,
-		sourceAddress: tacacsSourceIPv4,
-	}))
+	// With aaa_tacacs_server_name_source_address_unsupported, the server name
+	// and source address leaves are not configured or verified.
+	nameAndSource := !deviations.AAATacacsServerNameSourceAddressUnsupported(dut)
+	server := tacacsServer{
+		address:   tacacsServerIP,
+		port:      tacacsPort,
+		secretKey: tacacsKey,
+		timeout:   tacacsTimeout,
+	}
+	if nameAndSource {
+		server.name = tacacsServer1
+		server.sourceAddress = tacacsSourceIPv4
+	} else {
+		t.Log("SYS-3.1.2: aaa_tacacs_server_name_source_address_unsupported: server name and source-address not configured")
+	}
+	gnmi.Update(t, dut, sgPath.Config(), tacacsServerGroup(serverGroupName, server))
 
 	// SYS-3.1.2 verification.
 	srv := sgPath.Server(tacacsServerIP)
 	gnmi.Await(t, dut, sgPath.Type().State(), stateTimeout, oc.AaaTypes_AAA_SERVER_TYPE_TACACS)
-	gnmi.Await(t, dut, srv.Name().State(), stateTimeout, tacacsServer1)
 	gnmi.Await(t, dut, srv.Address().State(), stateTimeout, tacacsServerIP)
 	gnmi.Await(t, dut, srv.Timeout().State(), stateTimeout, uint16(tacacsTimeout))
 	gnmi.Await(t, dut, srv.Tacacs().Port().State(), stateTimeout, uint16(tacacsPort))
-	gnmi.Await(t, dut, srv.Tacacs().SourceAddress().State(), stateTimeout, tacacsSourceIPv4)
+	if nameAndSource {
+		gnmi.Await(t, dut, srv.Name().State(), stateTimeout, tacacsServer1)
+		gnmi.Await(t, dut, srv.Tacacs().SourceAddress().State(), stateTimeout, tacacsSourceIPv4)
+	}
 	// The secret key is not verified in state: platforms either omit it,
 	// report it hashed in a platform-specific form, or reject the path.
 }
@@ -419,12 +447,18 @@ func testAuthenticationConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ str
 	setAuthenticationMethod(t, dut, want)
 
 	// SYS-3.1.3 verification.
+	if deviations.AAAAuthenticationMethodTacacsStateUnsupported(dut) {
+		t.Skip("SYS-3.1.3: aaa_authentication_method_tacacs_state_unsupported: the TACACS+ method is not reported in authentication-method state; configuration applied, state verification skipped")
+	}
 	awaitAuthenticationMethod(t, dut, want)
 }
 
 // testAuthorizationConfiguration implements SYS-3.1.4 AAA Authorization
 // Configuration Test.
 func testAuthorizationConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
+	if deviations.AAAAuthorizationUnsupported(dut) {
+		t.Skip("SYS-3.1.4: aaa_authorization_unsupported: /system/aaa/authorization is not supported on this platform")
+	}
 	authzPath := gnmi.OC().System().Aaa().Authorization()
 	orig, existed := gnmi.LookupConfig(t, dut, authzPath.Config()).Val()
 	t.Cleanup(func() {
@@ -473,6 +507,9 @@ func testAuthorizationConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ stri
 // testAccountingConfiguration implements SYS-3.1.5 AAA Accounting
 // Configuration Test.
 func testAccountingConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
+	if deviations.AAAAccountingUnsupported(dut) {
+		t.Skip("SYS-3.1.5: aaa_accounting_unsupported: /system/aaa/accounting is not supported on this platform")
+	}
 	acctPath := gnmi.OC().System().Aaa().Accounting()
 	orig, existed := gnmi.LookupConfig(t, dut, acctPath.Config()).Val()
 	t.Cleanup(func() {
@@ -552,16 +589,20 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 	// SYS-3.1.6 Topology: the EOF server is testbed-provided. The subtest is
 	// skipped only when no EOF server is configured at all; a partial
 	// configuration is a testbed error and fails the subtest.
-	if *eofServerIPv4 == "" && *eofServerIPv6 == "" && *eofServerStatusURL == "" {
-		t.Skip("SYS-3.1.6 skipped: no TACACS+ EOF server configured (--tacacs_eof_server_ipv4, --tacacs_eof_server_status_url)")
+	if !*eofServerEmbedded && *eofServerIPv4 == "" && *eofServerIPv6 == "" && *eofServerStatusURL == "" {
+		t.Skip("SYS-3.1.6 skipped: no TACACS+ EOF server configured (--tacacs_eof_server_ipv4 with --tacacs_eof_server_status_url, or --tacacs_eof_server_embedded)")
 	}
-	if *eofServerIPv4 == "" || *eofServerStatusURL == "" {
-		t.Fatalf("SYS-3.1.6: incomplete EOF server configuration: --tacacs_eof_server_ipv4 and --tacacs_eof_server_status_url are both required (got ipv4=%q, status_url=%q)", *eofServerIPv4, *eofServerStatusURL)
+	if *eofServerIPv4 == "" || (!*eofServerEmbedded && *eofServerStatusURL == "") {
+		t.Fatalf("SYS-3.1.6: incomplete EOF server configuration: --tacacs_eof_server_ipv4 is required, plus --tacacs_eof_server_status_url unless --tacacs_eof_server_embedded is set (got ipv4=%q, status_url=%q, embedded=%v)", *eofServerIPv4, *eofServerStatusURL, *eofServerEmbedded)
 	}
 	if *eofServerPort == 0 || *eofServerPort > 65535 {
 		t.Fatalf("SYS-3.1.6: --tacacs_eof_server_port=%d is not a valid TCP port", *eofServerPort)
 	}
 	port := uint16(*eofServerPort)
+	if *eofServerEmbedded {
+		embeddedEOF = startEOFServer(t, port)
+		t.Cleanup(func() { embeddedEOF.stop(); embeddedEOF = nil })
+	}
 	ipv4 := canonicalAddr(t, *eofServerIPv4, true)
 	ipv6 := ""
 	if *eofServerIPv6 != "" {
@@ -671,7 +712,11 @@ func runEOFProcedure(t *testing.T, dut *ondatra.DUTDevice, password, address str
 	gnmi.Await(t, dut, srv.Address().State(), stateTimeout, address)
 	gnmi.Await(t, dut, srv.Timeout().State(), stateTimeout, uint16(eofTimeout))
 	gnmi.Await(t, dut, srv.Tacacs().Port().State(), stateTimeout, port)
-	awaitAuthenticationMethod(t, dut, wantMethods)
+	if deviations.AAAAuthenticationMethodTacacsStateUnsupported(dut) {
+		t.Log("SYS-3.1.6 Step 1: aaa_authentication_method_tacacs_state_unsupported: authentication-method state not verified; the EOF server connection count verifies TACACS+ is used")
+	} else {
+		awaitAuthenticationMethod(t, dut, wantMethods)
+	}
 
 	// Step 3 precondition - Confirm the EOF server is listening. Done before
 	// the Step 2 baseline so the probe can never be credited as a DUT
@@ -941,7 +986,9 @@ func tacacsServerGroup(name string, servers ...tacacsServer) *oc.System_Aaa_Serv
 	sg.SetType(oc.AaaTypes_AAA_SERVER_TYPE_TACACS)
 	for _, s := range servers {
 		srv := sg.GetOrCreateServer(s.address)
-		srv.SetName(s.name)
+		if s.name != "" {
+			srv.SetName(s.name)
+		}
 		srv.SetTimeout(s.timeout)
 		tac := srv.GetOrCreateTacacs()
 		tac.SetPort(s.port)
@@ -1326,6 +1373,9 @@ func confirmEOFServerListening(t *testing.T, address string, port uint16) {
 // connection count from --tacacs_eof_server_status_url.
 func eofAcceptedConnections(t *testing.T) uint64 {
 	t.Helper()
+	if embeddedEOF != nil {
+		return embeddedEOF.authenStarts.Load()
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *eofServerStatusURL, nil)
@@ -1368,6 +1418,96 @@ func awaitEOFProbeCounted(t *testing.T, prev uint64) {
 		}
 		time.Sleep(time.Second)
 	}
+}
+
+// TACACS+ packet constants (RFC 8907).
+const (
+	tacacsHeaderLen        = 12
+	tacacsTypeAuthen       = 0x01
+	tacacsMaxBodyLen       = 64 * 1024
+	eofServerReadTimeout   = 30 * time.Second
+	eofServerListenNetwork = "tcp"
+)
+
+// eofServer is a TACACS+ "EOF server" run inside the test runner. For each
+// connection it reads one complete TACACS+ packet (12-byte header plus the
+// body length from the header, so no unread data remains), counts it if it
+// is an authentication START, and then closes the connection with an orderly
+// shutdown (TCP FIN) without sending any REPLY, producing an "unexpected EOF
+// from server" condition on the DUT.
+type eofServer struct {
+	ln           net.Listener
+	authenStarts atomic.Uint64
+	wg           sync.WaitGroup
+}
+
+// startEOFServer listens on all addresses of the runner at port and serves
+// connections until stop is called.
+func startEOFServer(t *testing.T, port uint16) *eofServer {
+	t.Helper()
+	ln, err := net.Listen(eofServerListenNetwork, net.JoinHostPort("", strconv.Itoa(int(port))))
+	if err != nil {
+		t.Fatalf("SYS-3.1.6: starting embedded EOF server on port %d: %v", port, err)
+	}
+	s := &eofServer{ln: ln}
+	s.wg.Add(1)
+	go s.serve(t)
+	t.Logf("SYS-3.1.6: embedded TACACS+ EOF server listening on %s", ln.Addr())
+	return s
+}
+
+func (s *eofServer) serve(t *testing.T) {
+	defer s.wg.Done()
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				t.Logf("SYS-3.1.6: embedded EOF server accept: %v", err)
+			}
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.handle(t, conn)
+		}()
+	}
+}
+
+// handle reads one TACACS+ packet and closes the connection cleanly.
+func (s *eofServer) handle(t *testing.T, conn net.Conn) {
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(eofServerReadTimeout)); err != nil {
+		return
+	}
+	hdr := make([]byte, tacacsHeaderLen)
+	if _, err := io.ReadFull(conn, hdr); err != nil {
+		// Bare TCP connections (for example the listening probe) send no
+		// TACACS+ data and are not counted.
+		return
+	}
+	bodyLen := binary.BigEndian.Uint32(hdr[8:12])
+	if bodyLen > tacacsMaxBodyLen {
+		t.Logf("SYS-3.1.6: embedded EOF server: TACACS+ body length %d too large from %s", bodyLen, conn.RemoteAddr())
+		return
+	}
+	if _, err := io.CopyN(io.Discard, conn, int64(bodyLen)); err != nil {
+		return
+	}
+	if hdr[1] == tacacsTypeAuthen {
+		n := s.authenStarts.Add(1)
+		t.Logf("SYS-3.1.6: embedded EOF server: authentication START #%d from %s; closing without REPLY", n, conn.RemoteAddr())
+	}
+	// Orderly shutdown so the DUT sees a FIN (end of file), not a reset.
+	if tc, ok := conn.(*net.TCPConn); ok {
+		tc.CloseWrite()
+	}
+}
+
+// stop closes the listener and waits for in-flight connections.
+func (s *eofServer) stop() {
+	s.ln.Close()
+	s.wg.Wait()
 }
 
 // canonicalAddr validates that s is an IPv4 (wantV4) or IPv6 address and

@@ -1662,6 +1662,33 @@ message Metadata {
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
+
+    // Devices that report /system/aaa/authentication/users/user/state/role as
+    // a native role name instead of the configured OpenConfig identity
+    // (for example SYSTEM_ROLE_ADMIN).
+    // TODO: Add partner issue tracker link for Juniper.
+    bool aaa_user_role_state_oc_identity_unsupported = 496;
+
+    // Devices that do not support the TACACS+ server config/name and
+    // tacacs/config/source-address leaves under
+    // /system/aaa/server-groups/server-group/servers/server.
+    // TODO: Add partner issue tracker link for Arista.
+    bool aaa_tacacs_server_name_source_address_unsupported = 497;
+
+    // Devices that do not report a TACACS+ method in
+    // /system/aaa/authentication/state/authentication-method after it is
+    // configured.
+    // TODO: Add partner issue tracker link for Juniper.
+    bool aaa_authentication_method_tacacs_state_unsupported = 498;
+
+    // Devices that do not support /system/aaa/authorization configuration.
+    // TODO: Add partner issue tracker links for Juniper and Arista.
+    bool aaa_authorization_unsupported = 499;
+
+    // Devices that do not support /system/aaa/accounting configuration,
+    // including accounting events and their record type.
+    // TODO: Add partner issue tracker links for Juniper and Arista.
+    bool aaa_accounting_unsupported = 500;
     
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;

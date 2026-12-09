@@ -2630,3 +2630,42 @@ func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
+
+// AAAUserRoleStateOCIdentityUnsupported returns true if the device reports
+// /system/aaa/authentication/users/user/state/role as a native role name
+// instead of the configured OpenConfig identity.
+// TODO: Add partner issue tracker link for Juniper.
+func AAAUserRoleStateOCIdentityUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAaaUserRoleStateOcIdentityUnsupported()
+}
+
+// AAATacacsServerNameSourceAddressUnsupported returns true if the device does
+// not support the TACACS+ server config/name and tacacs/config/source-address
+// leaves.
+// TODO: Add partner issue tracker link for Arista.
+func AAATacacsServerNameSourceAddressUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAaaTacacsServerNameSourceAddressUnsupported()
+}
+
+// AAAAuthenticationMethodTacacsStateUnsupported returns true if the device does
+// not report a configured TACACS+ method in
+// /system/aaa/authentication/state/authentication-method.
+// TODO: Add partner issue tracker link for Juniper.
+func AAAAuthenticationMethodTacacsStateUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAaaAuthenticationMethodTacacsStateUnsupported()
+}
+
+// AAAAuthorizationUnsupported returns true if the device does not support
+// /system/aaa/authorization configuration.
+// TODO: Add partner issue tracker links for Juniper and Arista.
+func AAAAuthorizationUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAaaAuthorizationUnsupported()
+}
+
+// AAAAccountingUnsupported returns true if the device does not support
+// /system/aaa/accounting configuration, including accounting events and their
+// record type.
+// TODO: Add partner issue tracker links for Juniper and Arista.
+func AAAAccountingUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAaaAccountingUnsupported()
+}

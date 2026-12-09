@@ -12,6 +12,21 @@ platform_exceptions: {
   }
   deviations: {
     ssh_server_counters_unsupported: true
+    aaa_tacacs_server_name_source_address_unsupported: true
+    aaa_authorization_unsupported: true
+    aaa_accounting_unsupported: true
+  }
+}
+
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
+  }
+  deviations: {
+    aaa_user_role_state_oc_identity_unsupported: true
+    aaa_authentication_method_tacacs_state_unsupported: true
+    aaa_authorization_unsupported: true
+    aaa_accounting_unsupported: true
   }
 }
 
