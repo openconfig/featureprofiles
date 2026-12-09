@@ -2634,7 +2634,7 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 // AAAUserRoleStateOCIdentityUnsupported returns true if the device reports
 // /system/aaa/authentication/users/user/state/role as a native role name
 // instead of the configured OpenConfig identity.
-// TODO: Add partner issue tracker link for Juniper.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 func AAAUserRoleStateOCIdentityUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaUserRoleStateOcIdentityUnsupported()
 }
@@ -2642,7 +2642,7 @@ func AAAUserRoleStateOCIdentityUnsupported(dut *ondatra.DUTDevice) bool {
 // AAATacacsServerNameSourceAddressUnsupported returns true if the device does
 // not support the TACACS+ server config/name and tacacs/config/source-address
 // leaves.
-// TODO: Add partner issue tracker link for Arista.
+// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 func AAATacacsServerNameSourceAddressUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaTacacsServerNameSourceAddressUnsupported()
 }
@@ -2650,14 +2650,15 @@ func AAATacacsServerNameSourceAddressUnsupported(dut *ondatra.DUTDevice) bool {
 // AAAAuthenticationMethodTacacsStateUnsupported returns true if the device does
 // not report a configured TACACS+ method in
 // /system/aaa/authentication/state/authentication-method.
-// TODO: Add partner issue tracker link for Juniper.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 func AAAAuthenticationMethodTacacsStateUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaAuthenticationMethodTacacsStateUnsupported()
 }
 
 // AAAAuthorizationUnsupported returns true if the device does not support
 // /system/aaa/authorization configuration.
-// TODO: Add partner issue tracker links for Juniper and Arista.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 func AAAAuthorizationUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaAuthorizationUnsupported()
 }
@@ -2665,7 +2666,8 @@ func AAAAuthorizationUnsupported(dut *ondatra.DUTDevice) bool {
 // AAAAccountingUnsupported returns true if the device does not support
 // /system/aaa/accounting configuration, including accounting events and their
 // record type.
-// TODO: Add partner issue tracker links for Juniper and Arista.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 func AAAAccountingUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaAccountingUnsupported()
 }

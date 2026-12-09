@@ -1728,24 +1728,26 @@ type Metadata_Deviations struct {
 	// Devices that report /system/aaa/authentication/users/user/state/role as
 	// a native role name instead of the configured OpenConfig identity
 	// (for example SYSTEM_ROLE_ADMIN).
-	// TODO: Add partner issue tracker link for Juniper.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 	AaaUserRoleStateOcIdentityUnsupported bool `protobuf:"varint,496,opt,name=aaa_user_role_state_oc_identity_unsupported,json=aaaUserRoleStateOcIdentityUnsupported,proto3" json:"aaa_user_role_state_oc_identity_unsupported,omitempty"`
 	// Devices that do not support the TACACS+ server config/name and
 	// tacacs/config/source-address leaves under
 	// /system/aaa/server-groups/server-group/servers/server.
-	// TODO: Add partner issue tracker link for Arista.
+	// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 	AaaTacacsServerNameSourceAddressUnsupported bool `protobuf:"varint,497,opt,name=aaa_tacacs_server_name_source_address_unsupported,json=aaaTacacsServerNameSourceAddressUnsupported,proto3" json:"aaa_tacacs_server_name_source_address_unsupported,omitempty"`
 	// Devices that do not report a TACACS+ method in
 	// /system/aaa/authentication/state/authentication-method after it is
 	// configured.
-	// TODO: Add partner issue tracker link for Juniper.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 	AaaAuthenticationMethodTacacsStateUnsupported bool `protobuf:"varint,498,opt,name=aaa_authentication_method_tacacs_state_unsupported,json=aaaAuthenticationMethodTacacsStateUnsupported,proto3" json:"aaa_authentication_method_tacacs_state_unsupported,omitempty"`
 	// Devices that do not support /system/aaa/authorization configuration.
-	// TODO: Add partner issue tracker links for Juniper and Arista.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+	// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 	AaaAuthorizationUnsupported bool `protobuf:"varint,499,opt,name=aaa_authorization_unsupported,json=aaaAuthorizationUnsupported,proto3" json:"aaa_authorization_unsupported,omitempty"`
 	// Devices that do not support /system/aaa/accounting configuration,
 	// including accounting events and their record type.
-	// TODO: Add partner issue tracker links for Juniper and Arista.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+	// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 	AaaAccountingUnsupported bool `protobuf:"varint,500,opt,name=aaa_accounting_unsupported,json=aaaAccountingUnsupported,proto3" json:"aaa_accounting_unsupported,omitempty"`
 	unknownFields            protoimpl.UnknownFields
 	sizeCache                protoimpl.SizeCache
