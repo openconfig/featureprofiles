@@ -55,7 +55,7 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
     should advertise these prefixes with ATE1
 
     *   Please use `IPv4 prefix = 100.0.1.0/24` and `IPv6 prefix =
-        2001:db8:64:64::/64`
+        2010:db8:64:64::/64`
 
 *   Similarly, attach a different network to ATE1 with IPv4 and IPv6 prefixes
     and advertise the same over ISIS with the DUT.
@@ -78,6 +78,50 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
 {
   "openconfig-interfaces:interfaces": {
     "interface": [
+      {
+        "config": {
+          "enabled": true,
+          "name": "port1",
+          "type": "iana-if-type:ethernetCsmacd"
+        },
+        "name": "port1",
+        "subinterfaces": {
+          "subinterface": [
+            {
+              "config": {
+                "index": 0
+              },
+              "index": 0,
+              "ipv4": {
+                "addresses": {
+                  "address": [
+                    {
+                      "config": {
+                        "ip": "192.0.2.1",
+                        "prefix-length": 30
+                      },
+                      "ip": "192.0.2.1"
+                    }
+                  ]
+                }
+              },
+              "ipv6": {
+                "addresses": {
+                  "address": [
+                    {
+                      "config": {
+                        "ip": "2000:db8::1",
+                        "prefix-length": 126
+                      },
+                      "ip": "2000:db8::1"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      },
       {
         "config": {
           "enabled": true,
@@ -148,6 +192,19 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
                     }
                   ]
                 }
+              },
+              "ipv6": {
+                "addresses": {
+                  "address": [
+                    {
+                      "config": {
+                        "ip": "2001:db8::1",
+                        "prefix-length": 126
+                      },
+                      "ip": "2001:db8::1"
+                    }
+                  ]
+                }
               }
             }
           ]
@@ -181,6 +238,19 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
                         "prefix-length": 30
                       },
                       "ip": "192.0.2.9"
+                    }
+                  ]
+                }
+              },
+              "ipv6": {
+                "addresses": {
+                  "address": [
+                    {
+                      "config": {
+                        "ip": "2002:db8::1",
+                        "prefix-length": 126
+                      },
+                      "ip": "2002:db8::1"
                     }
                   ]
                 }
@@ -457,9 +527,9 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
 *   Disable one of the member interfaces (`port3`) in `ATE2:LAG1` so both `LAG1`
     and `LAG2` have equal bandwidth (1x100G each).
 
-*   Start flows from IPv4 addresses in `198.18.0.0/32` (512 IPs) to `100.0.1.0/24`
+*   Start flows from IPv4 addresses in `198.18.0.0/23` (512 IPs) to `100.0.1.0/24`
 
-*   Start flows from IPv6 addresses in `2001:db8:99::/128` (512 IPs) to
+*   Start flows from IPv6 addresses in `2001:db8:99::/119` (512 IPs) to
     `2010:db8:64:64::/64`
 
 
@@ -500,9 +570,9 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
 *   Stop traffic from RT-2.13.1 and re-enable the member interface (`port3`) in
     `ATE2:LAG1` so `LAG1` has 2x100G and `LAG2` has 1x100G.
 
-*   Restart flows from IPv4 addresses in `198.18.0.0/32` (512 IPs) to `100.0.1.0/24`
+*   Restart flows from IPv4 addresses in `198.18.0.0/23` (512 IPs) to `100.0.1.0/24`
 
-*   Restart flows from IPv6 addresses in `2001:db8:99::/128` (512 IPs) to
+*   Restart flows from IPv6 addresses in `2001:db8:99::/119` (512 IPs) to
     `2010:db8:64:64::/64`
 
 

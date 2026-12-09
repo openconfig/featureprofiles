@@ -3,6 +3,7 @@ package weighted_ecmp_test
 import (
 	"fmt"
 	"math/rand"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -33,8 +34,8 @@ const (
 	acceptRoutePolicy = "PERMIT-ALL"
 	trafficPPS        = 50000 // Should be 5000000 // Should be 1000 for kne env(SW)
 	trafficv6PPS      = 50000 // Should be 5000000 // Should be 1000 for kne env(SW)
-	srcTrafficV4      = "198.18.0.0/32"
-	srcTrafficV6      = "2001:db8:99::/128"
+	srcTrafficV4      = "198.18.0.0/23"
+	srcTrafficV6      = "2001:db8:99::/119"
 	dstTrafficV4      = "100.0.1.1"
 	dstTrafficV6      = "2010:db8:64:64::1"
 	v4Count           = 254
@@ -183,6 +184,7 @@ func TestWeightedECMPForISIS(t *testing.T) {
 	ate.OTG().PushConfig(t, top)
 
 	ate.OTG().StartProtocols(t)
+	defer ate.OTG().StopProtocols(t)
 	t.Log("Waiting for DUT LAG interfaces to be OperStatus UP")
 	for _, aggID := range aggIDs {
 		gnmi.Await(t, dut, gnmi.OC().Interface(aggID).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
@@ -356,8 +358,19 @@ func randRange(t *testing.T, start, end uint32, count int) []uint32 {
 
 func generateRandomIPList(t *testing.T, cidr string, count int) []string {
 	t.Helper()
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		t.Fatalf("netip.ParsePrefix(%q) failed: %v", cidr, err)
+	}
+	// netutil.GenCIDRs increments by the prefix length, so convert the block to
+	// a host mask (/32 or /128) to enumerate individual host IPs.
+	hostPrefixBits := 128
+	if p.Addr().Is4() {
+		hostPrefixBits = 32
+	}
+	hostCIDR := netip.PrefixFrom(p.Masked().Addr(), hostPrefixBits).String()
 	var ips []string
-	for net := range netutil.GenCIDRs(t, cidr, count) {
+	for net := range netutil.GenCIDRs(t, hostCIDR, count) {
 		ips = append(ips, strings.TrimSuffix(strings.TrimSuffix(net, "/32"), "/128"))
 	}
 	rand.Shuffle(len(ips), func(i, j int) {
