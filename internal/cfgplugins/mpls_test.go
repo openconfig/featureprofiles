@@ -106,6 +106,53 @@ func TestAristaStaticLSPConfigs(t *testing.T) {
 					"mpls static top-label 200002 2600:2d00:0:1:7000:10:0:ca32 pop payload-type ipv6 access-list bypass\n",
 			},
 		},
+		{
+			name:  "scale J3 IPv6 only prepends PHP pipe mode and omits empty IPv4 config",
+			model: "DCS-7808R4",
+			params: DecapMPLSParams{
+				ScaleStaticLSP:          true,
+				MplsStaticLabelsForIPv6: []int{200001},
+				NextHopsV6:              []string{"2600:2d00:0:1:8000:10:0:ca32"},
+			},
+			want: []string{
+				"mpls tunnel termination php model ttl pipe dscp pipe\n" +
+					"mpls static top-label 200001 2600:2d00:0:1:8000:10:0:ca32 pop\n",
+			},
+		},
+		{
+			name:  "scale J2C+ IPv4 only omits empty IPv6 config",
+			model: "DCS-7808-CH",
+			params: DecapMPLSParams{
+				ScaleStaticLSP:   true,
+				MplsStaticLabels: []int{100001},
+				NextHops:         []string{"169.254.0.12"},
+			},
+			want: []string{
+				"mpls static top-label 100001 169.254.0.12 pop payload-type ipv4 access-list bypass\n",
+			},
+		},
+		{
+			name:   "scale J3 with no routes returns empty configs",
+			model:  "DCS-7808R4",
+			params: DecapMPLSParams{ScaleStaticLSP: true},
+			want:   nil,
+		},
+		{
+			name:  "scale mismatched label and nexthop lengths does not panic",
+			model: "DCS-7808R4",
+			params: DecapMPLSParams{
+				ScaleStaticLSP:          true,
+				MplsStaticLabels:        []int{100001},
+				NextHops:                []string{"169.254.0.12", "169.254.0.26"},
+				MplsStaticLabelsForIPv6: []int{200001},
+				NextHopsV6:              []string{"2600:2d00:0:1:8000:10:0:ca32", "2600:2d00:0:1:7000:10:0:ca32"},
+			},
+			want: []string{
+				"mpls tunnel termination php model ttl pipe dscp pipe\n" +
+					"mpls static top-label 100001 169.254.0.12 pop\n",
+				"mpls static top-label 200001 2600:2d00:0:1:8000:10:0:ca32 pop\n",
+			},
+		},
 	}
 
 	for _, tc := range tests {

@@ -371,24 +371,43 @@ func aristaStaticLSPConfigs(model string, params DecapMPLSParams) []string {
 
 	var v4, v6 strings.Builder
 	if isJ3 {
-		v4.WriteString(aristaMPLSPipeModeCLI)
-		v4.WriteByte('\n')
 		for i, nexthop := range params.NextHops {
-			fmt.Fprintf(&v4, "mpls static top-label %d %s pop\n", params.MplsStaticLabels[i], nexthop)
+			if i < len(params.MplsStaticLabels) {
+				fmt.Fprintf(&v4, "mpls static top-label %d %s pop\n", params.MplsStaticLabels[i], nexthop)
+			}
 		}
 		for i, nexthopIpv6 := range params.NextHopsV6 {
-			fmt.Fprintf(&v6, "mpls static top-label %d %s pop\n", params.MplsStaticLabelsForIPv6[i], nexthopIpv6)
+			if i < len(params.MplsStaticLabelsForIPv6) {
+				fmt.Fprintf(&v6, "mpls static top-label %d %s pop\n", params.MplsStaticLabelsForIPv6[i], nexthopIpv6)
+			}
 		}
-		return []string{v4.String(), v6.String()}
+	} else {
+		for i, nexthop := range params.NextHops {
+			if i < len(params.MplsStaticLabels) {
+				fmt.Fprintf(&v4, "mpls static top-label %d %s pop payload-type ipv4 access-list bypass\n", params.MplsStaticLabels[i], nexthop)
+			}
+		}
+		for i, nexthopIpv6 := range params.NextHopsV6 {
+			if i < len(params.MplsStaticLabelsForIPv6) {
+				fmt.Fprintf(&v6, "mpls static top-label %d %s pop payload-type ipv6 access-list bypass\n", params.MplsStaticLabelsForIPv6[i], nexthopIpv6)
+			}
+		}
 	}
 
-	for i, nexthop := range params.NextHops {
-		fmt.Fprintf(&v4, "mpls static top-label %d %s pop payload-type ipv4 access-list bypass\n", params.MplsStaticLabels[i], nexthop)
+	var configs []string
+	if v4Str := v4.String(); v4Str != "" {
+		if isJ3 {
+			v4Str = aristaMPLSPipeModeCLI + "\n" + v4Str
+		}
+		configs = append(configs, v4Str)
 	}
-	for i, nexthopIpv6 := range params.NextHopsV6 {
-		fmt.Fprintf(&v6, "mpls static top-label %d %s pop payload-type ipv6 access-list bypass\n", params.MplsStaticLabelsForIPv6[i], nexthopIpv6)
+	if v6Str := v6.String(); v6Str != "" {
+		if isJ3 && len(configs) == 0 {
+			v6Str = aristaMPLSPipeModeCLI + "\n" + v6Str
+		}
+		configs = append(configs, v6Str)
 	}
-	return []string{v4.String(), v6.String()}
+	return configs
 }
 
 // MPLSStaticLSPConfig configures the interface mpls static lsp.
