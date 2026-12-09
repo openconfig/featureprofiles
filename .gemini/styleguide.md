@@ -122,7 +122,7 @@
 
 *   **Handling Stale Process PID Telemetry Post-Reset:**
     *   **Anti-pattern:** Querying a process PID from telemetry and immediately attempting to kill or restart it without retrying on failure. Telemetry may briefly report a stale PID right after a device startup or reset, leading to intermittent failures.
-    *   **Correction:** Implement a retry loop with a backoff/sleep when attempting to kill or restart a process based on telemetry-derived PIDs, allowing the telemetry state to refresh.
+    *   **Correction:** Implement a retry loop with a backoff when attempting to kill or restart a process based on telemetry-derived PIDs, allowing the telemetry state to refresh.
     *   **BAD (Do not do this):**
         ```go
         pid := system.FindProcessIDByName(t, dut, "SandL3Unicast")
