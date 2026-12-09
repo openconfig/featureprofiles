@@ -1163,10 +1163,11 @@ func nonDefaultNILoopbackSubifs(t *testing.T, dut *ondatra.DUTDevice, loopbackIn
 
 // ResolveOrCreateLoopback ensures a loopback interface is available for the test,
 // populating loopAttrs with its active IPv4/IPv6 addresses and returning the
-// interface name and subinterface index. If subinterface 0 has no global unicast
-// addresses yet, another non-kernel (<16384) loopback subinterface not bound to
-// a non-default network instance (such as lo0.100 in master on Juniper with
-// --use_mgmt_vrf=false and --use_mtls=true) is reused instead of adding unit 0.
+// interface name and subinterface index. It prefers subinterface 0 when not bound
+// to a non-default network instance, then falls back to another non-kernel (<16384)
+// loopback subinterface in the default network instance (such as lo0.100 in master
+// on Juniper with --use_mgmt_vrf=false and --use_mtls=true), and only creates unit 0
+// when no existing subinterface has a valid global unicast IPv4 address.
 func ResolveOrCreateLoopback(t *testing.T, dut *ondatra.DUTDevice, loopAttrs *attrs.Attributes) (string, uint32) {
 	t.Helper()
 	loopbackIntfName := netutil.LoopbackInterface(t, dut, 0)
@@ -1174,24 +1175,24 @@ func ResolveOrCreateLoopback(t *testing.T, dut *ondatra.DUTDevice, loopAttrs *at
 		return helpers.GetOrCreateLoopback(t, dut, 0, 0, loopAttrs), 0
 	}
 
-	loSub0 := gnmi.OC().Interface(loopbackIntfName).Subinterface(0)
-	if firstValidLoopbackV4(gnmi.LookupAll(t, dut, loSub0.Ipv4().AddressAny().State())) != "" ||
-		firstValidLoopbackV6(gnmi.LookupAll(t, dut, loSub0.Ipv6().AddressAny().State())) != "" {
-		return helpers.GetOrCreateLoopback(t, dut, 0, 0, loopAttrs), 0
-	}
-
 	excludedSubifs := nonDefaultNILoopbackSubifs(t, dut, loopbackIntfName)
-	var candidateSubifs []uint32
+	var nonZeroSubifs []uint32
 	for _, idxVal := range gnmi.LookupAll(t, dut, gnmi.OC().Interface(loopbackIntfName).SubinterfaceAny().Index().State()) {
 		idx, ok := idxVal.Val()
-		// Skip unit 0 (already checked), kernel-internal subinterfaces (e.g. Junos lo0.16384),
+		// Skip unit 0 (handled explicitly first), kernel-internal subinterfaces (e.g. Junos lo0.16384),
 		// and any subinterface assigned to a non-default / management network instance.
 		if !ok || idx == 0 || idx >= 16384 || excludedSubifs[idx] {
 			continue
 		}
-		candidateSubifs = append(candidateSubifs, idx)
+		nonZeroSubifs = append(nonZeroSubifs, idx)
 	}
-	sort.Slice(candidateSubifs, func(i, j int) bool { return candidateSubifs[i] < candidateSubifs[j] })
+	sort.Slice(nonZeroSubifs, func(i, j int) bool { return nonZeroSubifs[i] < nonZeroSubifs[j] })
+
+	var candidateSubifs []uint32
+	if !excludedSubifs[0] {
+		candidateSubifs = append(candidateSubifs, 0)
+	}
+	candidateSubifs = append(candidateSubifs, nonZeroSubifs...)
 
 	var fallbackIdx uint32
 	var fallbackV4 string
@@ -1223,8 +1224,7 @@ func ResolveOrCreateLoopback(t *testing.T, dut *ondatra.DUTDevice, loopAttrs *at
 }
 
 // AwaitDefaultVRFIPv4Routes waits for each BGP-advertised prefix to appear in the
-// default VRF AFT with a non-zero next-hop group and pauses briefly so hardware FIB
-// programming settles after OTG StartProtocols / BGP session re-establishment.
+// default VRF AFT with a non-zero next-hop group.
 func AwaitDefaultVRFIPv4Routes(t *testing.T, dut *ondatra.DUTDevice, prefixes []string) {
 	t.Helper()
 	defNI := deviations.DefaultNetworkInstance(dut)
@@ -1239,5 +1239,4 @@ func AwaitDefaultVRFIPv4Routes(t *testing.T, dut *ondatra.DUTDevice, prefixes []
 			t.Logf("Route %s installed in %s AFT", prefix, defNI)
 		}
 	}
-	time.Sleep(5 * time.Second)
 }
