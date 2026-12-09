@@ -72,6 +72,386 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
     *   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/weighted-ecmp/config/load-balancing-weight
         set to Auto
 
+#### Canonical OC
+
+```json
+{
+  "openconfig-interfaces:interfaces": {
+    "interface": [
+      {
+        "config": {
+          "enabled": true,
+          "name": "port2",
+          "type": "iana-if-type:ethernetCsmacd"
+        },
+        "ethernet": {
+          "config": {
+            "aggregate-id": "Port-Channel1"
+          }
+        },
+        "name": "port2"
+      },
+      {
+        "config": {
+          "enabled": true,
+          "name": "port3",
+          "type": "iana-if-type:ethernetCsmacd"
+        },
+        "ethernet": {
+          "config": {
+            "aggregate-id": "Port-Channel1"
+          }
+        },
+        "name": "port3"
+      },
+      {
+        "config": {
+          "enabled": true,
+          "name": "port4",
+          "type": "iana-if-type:ethernetCsmacd"
+        },
+        "ethernet": {
+          "config": {
+            "aggregate-id": "Port-Channel2"
+          }
+        },
+        "name": "port4"
+      },
+      {
+        "aggregation": {
+          "config": {
+            "lag-type": "STATIC"
+          }
+        },
+        "config": {
+          "enabled": true,
+          "name": "Port-Channel1",
+          "type": "iana-if-type:ieee8023adLag"
+        },
+        "name": "Port-Channel1",
+        "subinterfaces": {
+          "subinterface": [
+            {
+              "config": {
+                "index": 0
+              },
+              "index": 0,
+              "ipv4": {
+                "addresses": {
+                  "address": [
+                    {
+                      "config": {
+                        "ip": "192.0.2.5",
+                        "prefix-length": 30
+                      },
+                      "ip": "192.0.2.5"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "aggregation": {
+          "config": {
+            "lag-type": "STATIC"
+          }
+        },
+        "config": {
+          "enabled": true,
+          "name": "Port-Channel2",
+          "type": "iana-if-type:ieee8023adLag"
+        },
+        "name": "Port-Channel2",
+        "subinterfaces": {
+          "subinterface": [
+            {
+              "config": {
+                "index": 0
+              },
+              "index": 0,
+              "ipv4": {
+                "addresses": {
+                  "address": [
+                    {
+                      "config": {
+                        "ip": "192.0.2.9",
+                        "prefix-length": 30
+                      },
+                      "ip": "192.0.2.9"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "openconfig-network-instance:network-instances": {
+    "network-instance": [
+      {
+        "config": {
+          "name": "DEFAULT"
+        },
+        "name": "DEFAULT",
+        "protocols": {
+          "protocol": [
+            {
+              "config": {
+                "enabled": true,
+                "identifier": "openconfig-policy-types:ISIS",
+                "name": "DEFAULT"
+              },
+              "identifier": "openconfig-policy-types:ISIS",
+              "isis": {
+                "global": {
+                  "afi-safi": {
+                    "af": [
+                      {
+                        "afi-name": "openconfig-isis-types:IPV4",
+                        "config": {
+                          "afi-name": "openconfig-isis-types:IPV4",
+                          "enabled": true,
+                          "safi-name": "openconfig-isis-types:UNICAST"
+                        },
+                        "safi-name": "openconfig-isis-types:UNICAST"
+                      },
+                      {
+                        "afi-name": "openconfig-isis-types:IPV6",
+                        "config": {
+                          "afi-name": "openconfig-isis-types:IPV6",
+                          "enabled": true,
+                          "safi-name": "openconfig-isis-types:UNICAST"
+                        },
+                        "safi-name": "openconfig-isis-types:UNICAST"
+                      }
+                    ]
+                  },
+                  "config": {
+                    "level-capability": "LEVEL_2",
+                    "max-ecmp-paths": 2,
+                    "net": [
+                      "49.0001.1920.0000.2001.00"
+                    ],
+                    "weighted-ecmp": true
+                  },
+                  "lsp-bit": {
+                    "overload-bit": {
+                      "config": {
+                        "set-bit": false
+                      }
+                    }
+                  }
+                },
+                "interfaces": {
+                  "interface": [
+                    {
+                      "afi-safi": {
+                        "af": [
+                          {
+                            "afi-name": "openconfig-isis-types:IPV4",
+                            "config": {
+                              "afi-name": "openconfig-isis-types:IPV4",
+                              "enabled": true,
+                              "safi-name": "openconfig-isis-types:UNICAST"
+                            },
+                            "safi-name": "openconfig-isis-types:UNICAST"
+                          },
+                          {
+                            "afi-name": "openconfig-isis-types:IPV6",
+                            "config": {
+                              "afi-name": "openconfig-isis-types:IPV6",
+                              "enabled": true,
+                              "safi-name": "openconfig-isis-types:UNICAST"
+                            },
+                            "safi-name": "openconfig-isis-types:UNICAST"
+                          }
+                        ]
+                      },
+                      "config": {
+                        "circuit-type": "POINT_TO_POINT",
+                        "enabled": true,
+                        "interface-id": "Port-Channel1"
+                      },
+                      "interface-id": "Port-Channel1",
+                      "interface-ref": {
+                        "config": {
+                          "interface": "Port-Channel1",
+                          "subinterface": 0
+                        }
+                      },
+                      "levels": {
+                        "level": [
+                          {
+                            "afi-safi": {
+                              "af": [
+                                {
+                                  "afi-name": "openconfig-isis-types:IPV4",
+                                  "config": {
+                                    "afi-name": "openconfig-isis-types:IPV4",
+                                    "enabled": true,
+                                    "metric": 10,
+                                    "safi-name": "openconfig-isis-types:UNICAST"
+                                  },
+                                  "safi-name": "openconfig-isis-types:UNICAST"
+                                },
+                                {
+                                  "afi-name": "openconfig-isis-types:IPV6",
+                                  "config": {
+                                    "afi-name": "openconfig-isis-types:IPV6",
+                                    "enabled": true,
+                                    "metric": 10,
+                                    "safi-name": "openconfig-isis-types:UNICAST"
+                                  },
+                                  "safi-name": "openconfig-isis-types:UNICAST"
+                                }
+                              ]
+                            },
+                            "config": {
+                              "enabled": true,
+                              "level-number": 2
+                            },
+                            "level-number": 2
+                          }
+                        ]
+                      },
+                      "weighted-ecmp": {
+                        "config": {
+                          "load-balancing-weight": "auto"
+                        }
+                      }
+                    },
+                    {
+                      "afi-safi": {
+                        "af": [
+                          {
+                            "afi-name": "openconfig-isis-types:IPV4",
+                            "config": {
+                              "afi-name": "openconfig-isis-types:IPV4",
+                              "enabled": true,
+                              "safi-name": "openconfig-isis-types:UNICAST"
+                            },
+                            "safi-name": "openconfig-isis-types:UNICAST"
+                          },
+                          {
+                            "afi-name": "openconfig-isis-types:IPV6",
+                            "config": {
+                              "afi-name": "openconfig-isis-types:IPV6",
+                              "enabled": true,
+                              "safi-name": "openconfig-isis-types:UNICAST"
+                            },
+                            "safi-name": "openconfig-isis-types:UNICAST"
+                          }
+                        ]
+                      },
+                      "config": {
+                        "circuit-type": "POINT_TO_POINT",
+                        "enabled": true,
+                        "interface-id": "Port-Channel2"
+                      },
+                      "interface-id": "Port-Channel2",
+                      "interface-ref": {
+                        "config": {
+                          "interface": "Port-Channel2",
+                          "subinterface": 0
+                        }
+                      },
+                      "levels": {
+                        "level": [
+                          {
+                            "afi-safi": {
+                              "af": [
+                                {
+                                  "afi-name": "openconfig-isis-types:IPV4",
+                                  "config": {
+                                    "afi-name": "openconfig-isis-types:IPV4",
+                                    "enabled": true,
+                                    "metric": 10,
+                                    "safi-name": "openconfig-isis-types:UNICAST"
+                                  },
+                                  "safi-name": "openconfig-isis-types:UNICAST"
+                                },
+                                {
+                                  "afi-name": "openconfig-isis-types:IPV6",
+                                  "config": {
+                                    "afi-name": "openconfig-isis-types:IPV6",
+                                    "enabled": true,
+                                    "metric": 10,
+                                    "safi-name": "openconfig-isis-types:UNICAST"
+                                  },
+                                  "safi-name": "openconfig-isis-types:UNICAST"
+                                }
+                              ]
+                            },
+                            "config": {
+                              "enabled": true,
+                              "level-number": 2
+                            },
+                            "level-number": 2
+                          }
+                        ]
+                      },
+                      "weighted-ecmp": {
+                        "config": {
+                          "load-balancing-weight": "auto"
+                        }
+                      }
+                    }
+                  ]
+                },
+                "levels": {
+                  "level": [
+                    {
+                      "config": {
+                        "level-number": 2,
+                        "metric-style": "WIDE_METRIC"
+                      },
+                      "level-number": 2
+                    }
+                  ]
+                }
+              },
+              "name": "DEFAULT"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "openconfig-routing-policy:routing-policy": {
+    "policy-definitions": {
+      "policy-definition": [
+        {
+          "config": {
+            "name": "PERMIT-ALL"
+          },
+          "name": "PERMIT-ALL",
+          "statements": {
+            "statement": [
+              {
+                "actions": {
+                  "config": {
+                    "policy-result": "ACCEPT_ROUTE"
+                  }
+                },
+                "config": {
+                  "name": "20"
+                },
+                "name": "20"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
 ## RT-2.13.1: Equal distribution of traffic
 
 *   Disable one of the member interfaces (`port3`) in `ATE2:LAG1` so both `LAG1`
