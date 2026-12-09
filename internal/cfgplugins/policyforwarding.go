@@ -296,6 +296,14 @@ mpls static top-label 99993 169.254.0.26 pop payload-type ipv4 access-list bypas
 mpls static top-label 99994 2600:2d00:0:1:7000:10:0:ca32 pop payload-type ipv6 access-list bypass
 `
 
+	staticLSPAristaJ3 = `
+mpls tunnel termination php model ttl pipe dscp pipe
+mpls static top-label 99991 169.254.0.12 pop
+mpls static top-label 99992 2600:2d00:0:1:8000:10:0:ca32 pop
+mpls static top-label 99993 169.254.0.26 pop
+mpls static top-label 99994 2600:2d00:0:1:7000:10:0:ca32 pop
+`
+
 	decapGroupGREAristaMPLSTemplate = `
 ip decap-group %s
   tunnel type gre
