@@ -436,24 +436,31 @@ func configStaticArps(p string, ipToMAC map[string]string) *oc.Interface {
 // staticARPWithSpecificIP4Links configures secondary subnets and static ARP entries across port1..port4.
 func staticARPWithSpecificIP4Links(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
-	p1 := dut.Port(t, "port1").Name()
-	p2 := dut.Port(t, "port2").Name()
-	p3 := dut.Port(t, "port3").Name()
-	p4 := dut.Port(t, "port4").Name()
+	portConfigs := []struct {
+		portName string
+		secAttr  attrs.Attributes
+		arps     map[string]string
+	}{
+		{dut.Port(t, "port1").Name(), dutPort1Sec4Links, map[string]string{nh15DummyIP4Links: magicMAC1}},
+		{dut.Port(t, "port2").Name(), dutPort2Sec4Links, map[string]string{nh11DummyIP4Links: magicMAC1}},
+		{dut.Port(t, "port3").Name(), dutPort3Sec4Links, map[string]string{nh12DummyIP4Links: magicMAC2}},
+		{dut.Port(t, "port4").Name(), dutPort4Sec4Links, map[string]string{
+			nh13DummyIP4Links: magicMAC3,
+			nh14DummyIP4Links: magicMAC1,
+			nh16DummyIP4Links: magicMAC2,
+		}},
+	}
 
-	gnmi.Update(t, dut, gnmi.OC().Interface(p1).Config(), dutPort1Sec4Links.NewOCInterface(p1, dut))
-	gnmi.Update(t, dut, gnmi.OC().Interface(p2).Config(), dutPort2Sec4Links.NewOCInterface(p2, dut))
-	gnmi.Update(t, dut, gnmi.OC().Interface(p3).Config(), dutPort3Sec4Links.NewOCInterface(p3, dut))
-	gnmi.Update(t, dut, gnmi.OC().Interface(p4).Config(), dutPort4Sec4Links.NewOCInterface(p4, dut))
-
-	gnmi.Update(t, dut, gnmi.OC().Interface(p1).Config(), configStaticArps(p1, map[string]string{nh15DummyIP4Links: magicMAC1}))
-	gnmi.Update(t, dut, gnmi.OC().Interface(p2).Config(), configStaticArps(p2, map[string]string{nh11DummyIP4Links: magicMAC1}))
-	gnmi.Update(t, dut, gnmi.OC().Interface(p3).Config(), configStaticArps(p3, map[string]string{nh12DummyIP4Links: magicMAC2}))
-	gnmi.Update(t, dut, gnmi.OC().Interface(p4).Config(), configStaticArps(p4, map[string]string{
-		nh13DummyIP4Links: magicMAC3,
-		nh14DummyIP4Links: magicMAC1,
-		nh16DummyIP4Links: magicMAC2,
-	}))
+	sb := &gnmi.SetBatch{}
+	for _, pc := range portConfigs {
+		intf := pc.secAttr.NewOCInterface(pc.portName, dut)
+		s4 := intf.GetOrCreateSubinterface(0).GetOrCreateIpv4()
+		for ip, mac := range pc.arps {
+			s4.GetOrCreateNeighbor(ip).LinkLayerAddress = ygot.String(mac)
+		}
+		gnmi.BatchUpdate(sb, gnmi.OC().Interface(pc.portName).Config(), intf)
+	}
+	sb.Set(t, dut)
 }
 
 // staticARPWithMagicUniversalIP4Links programs 6 dedicated /32 interface static routes and static ARP entries across port1..port4.
@@ -566,10 +573,10 @@ func configureBaseGribiRoutes4Links(ctx context.Context, t *testing.T, dut *onda
 	}
 
 	defaultVRFIPList := []string{gribiIPv4EntryDefVRF1, gribiIPv4EntryDefVRF2, gribiIPv4EntryDefVRF3, gribiIPv4EntryDefVRF4, gribiIPv4EntryDefVRF5}
-	for ip := range defaultVRFIPList {
+	for _, ip := range defaultVRFIPList {
 		chk.HasResult(t, client.Results(t),
 			fluent.OperationResult().
-				WithIPv4Operation(defaultVRFIPList[ip]+"/32").
+				WithIPv4Operation(ip+"/32").
 				WithOperationType(constants.Add).
 				WithProgrammingResult(fluent.InstalledInFIB).
 				AsResult(),

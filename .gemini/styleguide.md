@@ -120,6 +120,29 @@
                 This prevents initial packets from being dropped due to unresolved
                 neighbor entries and makes traffic validation deterministic.
 
+*   **Handling Stale Process PID Telemetry Post-Reset:**
+    *   **Anti-pattern:** Querying a process PID from telemetry and immediately attempting to kill or restart it without retrying on failure. Telemetry may briefly report a stale PID right after a device startup or reset, leading to intermittent failures.
+    *   **Correction:** Implement a retry loop with a backoff/sleep when attempting to kill or restart a process based on telemetry-derived PIDs, allowing the telemetry state to refresh.
+    *   **BAD (Do not do this):**
+        ```go
+        pid := system.FindProcessIDByName(t, dut, "SandL3Unicast")
+        _, err := dut.RawAPIs().GNOI(t).System().KillProcess(ctx, &spb.KillProcessRequest{Pid: uint32(pid)})
+        if err != nil {
+            t.Fatalf("Failed to restart process: %v", err)
+        }
+        ```
+        **GOOD (Do this instead):**
+        ```go
+        for attempt := 1; attempt <= maxAttempts; attempt++ {
+            pid := system.FindProcessIDByName(t, dut, "SandL3Unicast")
+            _, err := dut.RawAPIs().GNOI(t).System().KillProcess(ctx, &spb.KillProcessRequest{Pid: uint32(pid)})
+            if err == nil {
+                return
+            }
+            time.Sleep(retryBackoff)
+        }
+        ```
+
 *   **Enums:**
 
     *   Do not use numerical enum values (e.g., `6`). Use the ygot-generated
