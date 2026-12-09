@@ -50,6 +50,26 @@ func baseLineTest(t *testing.T, dut *ondatra.DUTDevice, portsConfigured map[stri
 // Method to configure DUT interfaces along with breakout configurations.
 func configureDUT(t *testing.T, dut *ondatra.DUTDevice, portsConfigured map[string]bool) {
 	topo := gnmi.OC()
+	descriptionBatch := gnmi.OCBatch()
+	hasDescriptionPaths := false
+	for _, port := range dut.Ports() {
+		if port.PMD() != ondatra.PMD400GBASEDR4 {
+			descriptionBatch.AddPaths(topo.Interface(port.Name()).Description())
+			hasDescriptionPaths = true
+		}
+	}
+
+	interfaceDescriptions := make(map[string]string)
+	if hasDescriptionPaths {
+		if descriptions, ok := gnmi.Lookup(t, dut, descriptionBatch.State()).Val(); ok {
+			for _, port := range dut.Ports() {
+				if intf := descriptions.GetInterface(port.Name()); intf != nil && intf.Description != nil {
+					interfaceDescriptions[port.Name()] = intf.GetDescription()
+				}
+			}
+		}
+	}
+
 	for _, port := range dut.Ports() {
 		portsConfigured[port.Name()] = false
 		if port.PMD() == ondatra.PMD400GBASEDR4 {
@@ -63,7 +83,7 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, portsConfigured map[stri
 			gnmi.Replace(t, dut, topo.Component(hardwarePort).Config(), comp)
 			t.Logf("Configured Port=%v with  PMD = %v with breakout configuration num_of_breakouts= %v , break_out_speed=%v ", port.Name(), port.PMD(), numOfBreakouts, group.BreakoutSpeed)
 		} else {
-			i := configureInterfaceDUT(t, dut, port)
+			i := configureInterfaceDUT(t, dut, port, interfaceDescriptions[port.Name()])
 			gnmi.Replace(t, dut, topo.Interface(port.Name()).Config(), i)
 			t.Logf("Configured Port=%v with PMD =%v", port.Name(), port.PMD())
 		}
@@ -71,15 +91,15 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, portsConfigured map[stri
 }
 
 // Method to configure the interface.
-func configureInterfaceDUT(t *testing.T, dut *ondatra.DUTDevice, port *ondatra.Port) *oc.Interface {
+func configureInterfaceDUT(t *testing.T, dut *ondatra.DUTDevice, port *ondatra.Port, description string) *oc.Interface {
 	i := &oc.Interface{Name: ygot.String(port.Name())}
 	if deviations.ExplicitPortSpeed(dut) {
 		fptest.SetPortSpeed(t, port)
 	}
 	i.Enabled = ygot.Bool(true)
 	i.Type = oc.IETFInterfaces_InterfaceType_ethernetCsmacd
-	if desc, ok := gnmi.Lookup(t, dut, gnmi.OC().Interface(port.Name()).Description().State()).Val(); ok && desc != "" {
-		i.Description = ygot.String(desc)
+	if description != "" {
+		i.Description = ygot.String(description)
 	}
 	return i
 }
