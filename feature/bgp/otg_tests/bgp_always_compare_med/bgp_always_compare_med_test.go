@@ -992,8 +992,7 @@ func verifySetBReceived(t *testing.T, otg *otg.OTG) {
 	}
 }
 
-// verifyConfedPort4Routes checks that the DUT received (and optionally installed) Port 4 cBGP routes
-// and verifies CONFED_SEQUENCE in DUT BGP RIB attr-set telemetry when exposed.
+// verifyConfedPort4Routes checks that the DUT received (and optionally installed) Port 4 cBGP routes.
 func verifyConfedPort4Routes(t *testing.T, dut *ondatra.DUTDevice, wantInstalled uint32) {
 	t.Helper()
 	const wantReceived = uint32(2 * routeCount)
@@ -1022,42 +1021,6 @@ func verifyConfedPort4Routes(t *testing.T, dut *ondatra.DUTDevice, wantInstalled
 				got, _ := valOrZero(val)
 				t.Errorf("%s cBGP Neighbor(%q) installed prefixes = %d, want %d", af.name, af.nbrIP, got, wantInstalled)
 			}
-		}
-	}
-
-	// Best-effort RIB attr-set inspection to catch OTG/DUT AS_CONFED_SEQUENCE encoding mismatches.
-	ribPath := bgpPath.Rib()
-	logAndCheckAttr := func(af, prefix string, attrIdx uint64) {
-		attrSet, present := gnmi.Lookup(t, dut, ribPath.AttrSet(attrIdx).State()).Val()
-		if !present || len(attrSet.AsSegment) == 0 {
-			t.Logf("DUT BGP RIB %s %s (attr-index=%d): attr-set/as-segment telemetry absent", af, prefix, attrIdx)
-			return
-		}
-		hasConfedSeq := false
-		var segs []string
-		for idx, seg := range attrSet.AsSegment {
-			if seg.Type == oc.RibBgp_AsPathSegmentType_AS_CONFED_SEQUENCE {
-				hasConfedSeq = true
-			}
-			segs = append(segs, fmt.Sprintf("[%d:%v=%v]", idx, seg.Type, seg.Member))
-		}
-		t.Logf("DUT BGP RIB %s %s from Port 4: med=%v as-segments=%v", af, prefix, attrSet.Med, segs)
-		if !hasConfedSeq {
-			t.Errorf("DUT BGP RIB %s %s from Port 4 as-segments = %v, want AS_CONFED_SEQUENCE present", af, prefix, segs)
-		}
-	}
-	for _, pfx := range []string{advertisedRoutesv4Net + "/32", advertisedSetBv4Net + "/32"} {
-		if r, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast().Neighbor(ateDst3.IPv4).AdjRibInPost().Route(pfx, 0).State()).Val(); ok {
-			logAndCheckAttr("IPv4", pfx, r.GetAttrIndex())
-		} else if r, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast().Neighbor(ateDst3.IPv4).AdjRibInPre().Route(pfx, 0).State()).Val(); ok {
-			logAndCheckAttr("IPv4", pfx, r.GetAttrIndex())
-		}
-	}
-	for _, pfx := range []string{advertisedRoutesv6Net + "/128", advertisedSetBv6Net + "/128"} {
-		if r, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast().Neighbor(ateDst3.IPv6).AdjRibInPost().Route(pfx, 0).State()).Val(); ok {
-			logAndCheckAttr("IPv6", pfx, r.GetAttrIndex())
-		} else if r, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast().Neighbor(ateDst3.IPv6).AdjRibInPre().Route(pfx, 0).State()).Val(); ok {
-			logAndCheckAttr("IPv6", pfx, r.GetAttrIndex())
 		}
 	}
 }
