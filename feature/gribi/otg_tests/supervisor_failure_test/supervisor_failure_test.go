@@ -422,7 +422,6 @@ func validateTelemetry(t *testing.T, dut *ondatra.DUTDevice, primaryAfterSwitch,
 // awaitSwitchoverReady waits for the controller to report switchover-ready using gnmi.Await.
 func awaitSwitchoverReady(t *testing.T, dut *ondatra.DUTDevice, controller string, timeout time.Duration) {
 	t.Helper()
-	//t.Logf("Waiting for controller %s to be switchover-ready (timeout: %v)...", controller, timeout)
 	gnmi.Await(t, dut, gnmi.OC().Component(controller).SwitchoverReady().State(), timeout, true)
 }
 
@@ -455,7 +454,6 @@ func validateSwitchover(t *testing.T, dut *ondatra.DUTDevice, controller string,
 			t.Logf("Controller switchover has completed successfully, %s is now %v in %.2f seconds.", controller, role, time.Since(start).Seconds())
 			return
 		}
-		//t.Logf("Controller %s not yet PRIMARY (elapsed: %.2fs), retrying...", controller, time.Since(start).Seconds())
 	}
 	t.Fatalf("Controller %s did not become PRIMARY within %v", controller, timeout)
 }
