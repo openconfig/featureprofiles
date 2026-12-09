@@ -1270,7 +1270,7 @@ func checkBreakoutPortsOnline(t testing.TB, dev gnmi.DeviceOrOpts, supContainerC
 			childPortName := fmt.Sprintf("%s/%d", data.parentInterfaceName, i)
 			t.Logf("DBG: Checking breakout interface %s", childPortName)
 			if got, ok := gnmi.Await(t, dev, gnmi.OC().Interface(childPortName).OperStatus().State(), timeout, oc.Interface_OperStatus_UP).Val(); !ok {
-				t.Errorf("Breakout interface %s did not come online in %v, got oper-status=%v", childPortName, timeout, got)
+				t.Fatalf("Breakout interface %s did not come online in %v, got oper-status=%v", childPortName, timeout, got)
 			}
 		}
 	}
