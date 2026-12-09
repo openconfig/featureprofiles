@@ -1668,6 +1668,17 @@ message Metadata {
     // https://partnerissuetracker.corp.google.com/issues/590913230
     bool mpls_over_udp_nhg_1024_next_hops_unsupported = 496;
 
+    // Arista: MPLS-over-UDP multi-VRF ECMP profiles (TE-18.3 Profiles 6 and 7)
+    // support a maximum of 3328 NHGs instead of the required 4000 NHGs.
+    // https://partnerissuetracker.corp.google.com/issues/590913230
+    bool mpls_over_udp_4000_nhg_unsupported = 497;
+
+    // Arista: MPLS-over-UDP multi-NHG profile (TE-18.3 Profile 8) forwards
+    // over a maximum of 25 next hops per NHG and 300 total MPLS-over-UDP
+    // next hops instead of the required 20 NHGs x 1024 next hops.
+    // https://partnerissuetracker.corp.google.com/issues/590913230
+    bool mpls_over_udp_large_nhg_scale_unsupported = 498;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }

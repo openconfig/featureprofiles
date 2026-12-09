@@ -2638,3 +2638,19 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 func MPLSOverUDPNHG1024NextHopsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetMplsOverUdpNhg_1024NextHopsUnsupported()
 }
+
+// MPLSOverUDP4000NHGUnsupported returns true if the DUT does not support the
+// required 4000 MPLS-over-UDP NHGs in the multi-VRF ECMP profiles and is
+// limited to a maximum of 3328 NHGs.
+// Arista: https://partnerissuetracker.corp.google.com/issues/590913230.
+func MPLSOverUDP4000NHGUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMplsOverUdp_4000NhgUnsupported()
+}
+
+// MPLSOverUDPLargeNHGScaleUnsupported returns true if the DUT does not
+// support the required 20 NHGs x 1024 MPLS-over-UDP next hops and is limited
+// to forwarding over 25 next hops per NHG and 300 total next hops.
+// Arista: https://partnerissuetracker.corp.google.com/issues/590913230.
+func MPLSOverUDPLargeNHGScaleUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMplsOverUdpLargeNhgScaleUnsupported()
+}
