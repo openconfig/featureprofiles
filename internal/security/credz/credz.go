@@ -20,7 +20,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -52,6 +54,8 @@ const (
 	minPasswordLength = 24
 	maxPasswordLength = 32
 	defaultSSHPort    = 22
+	// removePrincipalsTimeout bounds the RemoveAuthorizedPrincipals rotation.
+	removePrincipalsTimeout = 2 * time.Minute
 )
 
 var (
@@ -221,8 +225,12 @@ func RotateAuthorizedPrincipal(t *testing.T, dut *ondatra.DUTDevice, username, u
 // treated as a failure.
 func RemoveAuthorizedPrincipals(t *testing.T, dut *ondatra.DUTDevice, username string) {
 	t.Helper()
+	// t.Context() is canceled before cleanup functions run and this helper is also called from
+	// t.Cleanup, so a bounded background context is used to keep the rotation from blocking forever.
+	ctx, cancel := context.WithTimeout(context.Background(), removePrincipalsTimeout)
+	defer cancel()
 	credzClient := dut.RawAPIs().GNSI(t).Credentialz()
-	credzRotateClient, err := credzClient.RotateAccountCredentials(context.Background())
+	credzRotateClient, err := credzClient.RotateAccountCredentials(ctx)
 	if err != nil {
 		t.Fatalf("Failed fetching credentialz rotate account credentials client, error: %s", err)
 	}
@@ -258,8 +266,20 @@ func RemoveAuthorizedPrincipals(t *testing.T, dut *ondatra.DUTDevice, username s
 	if err != nil {
 		t.Fatalf("Failed sending credentialz rotate account credentials finalize request, error: %s", err)
 	}
-	// Brief sleep for finalize to get processed.
-	time.Sleep(time.Second)
+	err = credzRotateClient.CloseSend()
+	if err != nil {
+		t.Fatalf("Failed closing credentialz rotate account credentials stream, error: %s", err)
+	}
+	// Wait for the dut to complete finalize so that canceling the context does not interrupt it.
+	for {
+		_, err = credzRotateClient.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Failed finalizing credentialz rotate account credentials request, error: %s", err)
+		}
+	}
 }
 
 // RotateAuthorizedKey read user key contents from the specified directory & apply it as authorized key on the dut.
