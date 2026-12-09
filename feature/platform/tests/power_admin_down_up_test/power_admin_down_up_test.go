@@ -257,6 +257,7 @@ func TestFP112ControllerCardPowerAdmin(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	const cType = oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_CONTROLLER_CARD
 
+	skipIfFixedFormFactor(t, dut)
 	// The device does not implement
 	// /components/component/controller-card/config/power-admin-state (e.g. Nokia
 	// rejects the path with "unknown element 'power-admin-state'. Options are
@@ -265,7 +266,6 @@ func TestFP112ControllerCardPowerAdmin(t *testing.T) {
 	if deviations.SkipControllerCardPowerAdmin(dut) {
 		t.Skip("FP-1.1.2: skip_controller_card_power_admin deviation is set; device does not support /components/component/controller-card/config/power-admin-state")
 	}
-	skipIfFixedFormFactor(t, dut)
 
 	var cards []string
 
