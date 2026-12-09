@@ -36,6 +36,8 @@ import (
 	"github.com/openconfig/ondatra/binding"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -211,6 +213,53 @@ func RotateAuthorizedPrincipal(t *testing.T, dut *ondatra.DUTDevice, username, u
 	}
 
 	sendAccountCredentialsRequest(t, dut, request)
+}
+
+// RemoveAuthorizedPrincipals removes the authorized principals of the specified username on the dut.
+// As defined by gNSI credentialz, a user policy without authorized principals clears the ones
+// currently configured. A NotFound response, returned when there is nothing to remove, is not
+// treated as a failure.
+func RemoveAuthorizedPrincipals(t *testing.T, dut *ondatra.DUTDevice, username string) {
+	t.Helper()
+	credzClient := dut.RawAPIs().GNSI(t).Credentialz()
+	credzRotateClient, err := credzClient.RotateAccountCredentials(context.Background())
+	if err != nil {
+		t.Fatalf("Failed fetching credentialz rotate account credentials client, error: %s", err)
+	}
+	request := &cpb.RotateAccountCredentialsRequest{
+		Request: &cpb.RotateAccountCredentialsRequest_User{
+			User: &cpb.AuthorizedUsersRequest{
+				Policies: []*cpb.UserPolicy{
+					{
+						Account: username,
+					},
+				},
+			},
+		},
+	}
+	t.Logf("Sending credentialz rotate account request: %s", PrettyPrint(request))
+	err = credzRotateClient.Send(request)
+	if err != nil {
+		t.Fatalf("Failed sending credentialz rotate account credentials request, error: %s", err)
+	}
+	_, err = credzRotateClient.Recv()
+	if status.Code(err) == codes.NotFound {
+		t.Logf("No authorized principals to remove for user %s: %v", username, err)
+		return
+	}
+	if err != nil {
+		t.Fatalf("Failed receiving credentialz rotate account credentials response, error: %s", err)
+	}
+	err = credzRotateClient.Send(&cpb.RotateAccountCredentialsRequest{
+		Request: &cpb.RotateAccountCredentialsRequest_Finalize{
+			Finalize: &cpb.FinalizeRequest{},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Failed sending credentialz rotate account credentials finalize request, error: %s", err)
+	}
+	// Brief sleep for finalize to get processed.
+	time.Sleep(time.Second)
 }
 
 // RotateAuthorizedKey read user key contents from the specified directory & apply it as authorized key on the dut.
