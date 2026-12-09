@@ -221,7 +221,7 @@ func TestWeightedECMPForISIS(t *testing.T) {
 	}()
 
 	gnmi.Await(t, dut, gnmi.OC().Interface(p3.Name()).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_DOWN)
-	awaitOTGLagUp(t, ate, agg1.ateAggName, 1)
+	awaitDUTLagActive(t, dut, aggIDs[0], []string{"port2"})
 	VerifyISISTelemetry(t, dut, aggIDs, aggs)
 
 	startTraffic(t, ate, top)
@@ -232,6 +232,7 @@ func TestWeightedECMPForISIS(t *testing.T) {
 	// Re-enable ATE:port3 so LAG1 has 2 active links and LAG2 has 1 active link.
 	setATEPortLinkState(t, ate, atep3, gosnappi.StatePortLinkState.UP)
 	gnmi.Await(t, dut, gnmi.OC().Interface(p3.Name()).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
+	awaitDUTLagActive(t, dut, aggIDs[0], agg1.ports)
 	awaitOTGLagUp(t, ate, agg1.ateAggName, 2)
 
 	if deviations.WecmpAutoUnsupported(dut) {
@@ -258,6 +259,25 @@ func setATEPortLinkState(t *testing.T, ate *ondatra.ATEDevice, port *ondatra.Por
 	psa := gosnappi.NewControlState()
 	psa.Port().Link().SetPortNames([]string{port.ID()}).SetState(state)
 	ate.OTG().SetControlState(t, psa)
+}
+
+func awaitDUTLagActive(t *testing.T, dut *ondatra.DUTDevice, aggID string, activePorts []string) {
+	t.Helper()
+	gnmi.Await(t, dut, gnmi.OC().Interface(aggID).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
+	var wantLagSpeed uint32
+	for _, portName := range activePorts {
+		wantLagSpeed += uint32(dut.Port(t, portName).Speed()) * 1000
+	}
+	if wantLagSpeed == 0 {
+		return
+	}
+	if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(aggID).Aggregation().LagSpeed().State(), 2*time.Minute, func(v *ygnmi.Value[uint32]) bool {
+		speed, present := v.Val()
+		return present && speed == wantLagSpeed
+	}).Await(t); !ok {
+		got, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(aggID).Aggregation().LagSpeed().State()).Val()
+		t.Fatalf("DUT LAG %s did not reach lag-speed %d: got %d", aggID, wantLagSpeed, got)
+	}
 }
 
 func awaitOTGLagUp(t *testing.T, ate *ondatra.ATEDevice, lagName string, wantMembersUp uint64) {
