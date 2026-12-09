@@ -1211,8 +1211,8 @@ type Metadata_Deviations struct {
 	// Device does not support sid_per_interface_counter_unsupported
 	// Cisco b/447350490
 	SidPerInterfaceCounterUnsupported bool `protobuf:"varint,340,opt,name=sid_per_interface_counter_unsupported,json=sidPerInterfaceCounterUnsupported,proto3" json:"sid_per_interface_counter_unsupported,omitempty"`
-	// Juniper does not support localhost yet
-	// b/448173472
+	//  Juniper does not support localhost yet
+	//  b/448173472
 	LocalhostForContainerz bool `protobuf:"varint,341,opt,name=localhost_for_containerz,json=localhostForContainerz,proto3" json:"localhost_for_containerz,omitempty"`
 	// Juniper: b/434633267
 	// Devices that do not support oc path for aggregate bandwidth policy
@@ -1725,8 +1725,13 @@ type Metadata_Deviations struct {
 	// SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
 	// in-fcs-errors counters at the subinterface state level.
 	SubinterfaceCountersInFcsErrorsUnsupported bool `protobuf:"varint,495,opt,name=subinterface_counters_in_fcs_errors_unsupported,json=subinterfaceCountersInFcsErrorsUnsupported,proto3" json:"subinterface_counters_in_fcs_errors_unsupported,omitempty"`
-	unknownFields                              protoimpl.UnknownFields
-	sizeCache                                  protoimpl.SizeCache
+	// Device punts IPv4 packets with TTL 1 and IPv6 packets with hop limit 1
+	// to the control plane instead of counting them as pipeline drops under
+	// /components/component/integrated-circuit/pipeline-counters/drop/vendor.
+	// Arista: https://partnerissuetracker.corp.google.com/issues/591012231
+	PipelineDropTtlExpiredPunted bool `protobuf:"varint,496,opt,name=pipeline_drop_ttl_expired_punted,json=pipelineDropTtlExpiredPunted,proto3" json:"pipeline_drop_ttl_expired_punted,omitempty"`
+	unknownFields                protoimpl.UnknownFields
+	sizeCache                    protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -4951,6 +4956,13 @@ func (x *Metadata_Deviations) GetSubinterfaceCountersInFcsErrorsUnsupported() bo
 	return false
 }
 
+func (x *Metadata_Deviations) GetPipelineDropTtlExpiredPunted() bool {
+	if x != nil {
+		return x.PipelineDropTtlExpiredPunted
+	}
+	return false
+}
+
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5007,7 +5019,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"˙\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\x94\x9a\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5019,7 +5031,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xc0\x8d\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\x89\x8e\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5481,7 +5493,8 @@ const file_metadata_proto_rawDesc = "" +
 	"\"plq_generator_capabilities_max_bps\x18\xec\x03 \x01(\x04R\x1eplqGeneratorCapabilitiesMaxBps\x12Y\n" +
 	"*p4rt_device_down_rpc_not_found_unsupported\x18\xed\x03 \x01(\bR$p4rtDeviceDownRpcNotFoundUnsupported\x12`\n" +
 	",subintf_counters_inmulticastpkts_unsupported\x18\xee\x03 \x01(\bR)subintfCountersInmulticastpktsUnsupported\x12d\n" +
-	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupported\x12G\n" +
+	" pipeline_drop_ttl_expired_punted\x18\xf0\x03 \x01(\bR\x1cpipelineDropTtlExpiredPuntedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
