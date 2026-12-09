@@ -83,7 +83,7 @@ func TestGRIBIFullScaleT0(t *testing.T) {
 
 		// Transit VRF parameters
 		NumTransitNH:  4_000,
-		NumTransitNHG: 512,
+		NumTransitNHG: 2000,
 		TransitNHGLoadBalance: []cfgplugins.NHGLoadBalancingParams{
 			{Pct: 100, NumNextHops: 2},
 		},
