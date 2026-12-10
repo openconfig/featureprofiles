@@ -11,6 +11,7 @@ platform_exceptions: {
   }
   deviations: {
     interface_ref_interface_id_format: true
+    qos_output_interface_requires_ifd: true
     ecn_same_min_max_threshold_unsupported: true
     state_path_unsupported: true
   }

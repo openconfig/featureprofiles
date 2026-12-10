@@ -650,6 +650,16 @@ func InterfaceRefInterfaceIDFormat(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetInterfaceRefInterfaceIdFormat()
 }
 
+// QosOutputInterfaceRequiresIFD returns true if the device manages QoS output
+// configuration at the physical interface level. Output queues, scheduler
+// policy and queue management profile bindings are configured on the physical
+// interface entry under qos/interfaces rather than on a logical subinterface,
+// and a queue management profile binding is removed by deleting that entry.
+// Juniper: https://issuetracker.google.com/486890469
+func QosOutputInterfaceRequiresIFD(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetQosOutputInterfaceRequiresIfd()
+}
+
 // ISISLevelEnabled returns if device should enable isis under level.
 func ISISLevelEnabled(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetIsisLevelEnabled()
