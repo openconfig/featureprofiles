@@ -448,7 +448,7 @@ func testEBGPVsIBGP(t *testing.T, ts *isissession.TestSession) {
 	allNbrs := append(append([]string{}, port1Nbrs...), port2Nbrs...)
 
 	t.Log("Remove static route configuration")
-	deleteStaticRoutes(t, ts)
+	deleteStaticRoutes(t, ts, false)
 
 	t.Log("Keep IS-IS disabled on DUT port-1 so the iBGP path is the only route towards port-1")
 	disableISISOnPort1(t, ts)
@@ -620,10 +620,13 @@ func staticRouteCfgs(dut *ondatra.DUTDevice, remove bool) []*cfgplugins.StaticRo
 }
 
 // configureStaticRoutes configures the static routes on the DUT and removes
-// them on test cleanup.
+// them on test cleanup. Once the routes are configured, the cleanup fails the
+// test if they cannot be found under the static protocol instance, so a
+// protocol name mismatch cannot leave them on the DUT unnoticed.
 func configureStaticRoutes(t *testing.T, ts *isissession.TestSession) {
 	t.Helper()
-	t.Cleanup(func() { deleteStaticRoutes(t, ts) })
+	configured := false
+	t.Cleanup(func() { deleteStaticRoutes(t, ts, configured) })
 	batch := &gnmi.SetBatch{}
 	for _, cfg := range staticRouteCfgs(ts.DUT, false) {
 		if _, err := cfgplugins.NewStaticRouteCfg(batch, cfg, ts.DUT); err != nil {
@@ -631,19 +634,40 @@ func configureStaticRoutes(t *testing.T, ts *isissession.TestSession) {
 		}
 	}
 	batch.Set(t, ts.DUT)
+	configured = true
 }
 
-// deleteStaticRoutes removes the static routes from the DUT. Only routes that
-// are present in the DUT config are deleted, so it is safe to call when the
-// routes were never configured or were already removed.
-func deleteStaticRoutes(t *testing.T, ts *isissession.TestSession) {
+// deleteStaticRoutes removes the static routes from the DUT and verifies that
+// they are no longer present in the DUT config. If requirePresent is true, the
+// test fails when a route is not found under the static protocol instance
+// before the delete. Otherwise, absent routes are skipped, so it is safe to call
+// when the routes were never configured or were already removed.
+func deleteStaticRoutes(t *testing.T, ts *isissession.TestSession, requirePresent bool) {
 	t.Helper()
 	dut := ts.DUT
 	sp := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut))
+	present := func() map[string]bool {
+		got := map[string]bool{}
+		proto, ok := gnmi.LookupConfig(t, dut, sp.Config()).Val()
+		if !ok {
+			return got
+		}
+		for _, cfg := range staticRouteCfgs(dut, true) {
+			if proto.GetStatic(cfg.Prefix) != nil {
+				got[cfg.Prefix] = true
+			}
+		}
+		return got
+	}
+
+	before := present()
 	batch := &gnmi.SetBatch{}
 	deleted := 0
 	for _, cfg := range staticRouteCfgs(dut, true) {
-		if !gnmi.LookupConfig(t, dut, sp.Static(cfg.Prefix).Config()).IsPresent() {
+		if !before[cfg.Prefix] {
+			if requirePresent {
+				t.Errorf("Static route %s not found under static protocol %q; it cannot be removed", cfg.Prefix, deviations.StaticProtocolName(dut))
+			}
 			continue
 		}
 		if _, err := cfgplugins.NewStaticRouteCfg(batch, cfg, dut); err != nil {
@@ -656,6 +680,10 @@ func deleteStaticRoutes(t *testing.T, ts *isissession.TestSession) {
 		return
 	}
 	batch.Set(t, dut)
+	for prefix := range present() {
+		t.Errorf("Static route %s is still present after removal", prefix)
+	}
+	t.Logf("Removed %d static routes", deleted)
 }
 
 // isisPort1IntfID returns the IS-IS interface ID used for DUT port-1 in the
@@ -809,8 +837,9 @@ func setIBGPASPath(asPath gosnappi.BgpAsPath) {
 }
 
 // setEBGPASPath sets a six-ASN AS-path (ATE local AS plus ebgpPrependASNs) on
-// the eBGP route ranges advertised from ATE port-2. The default AS-path is
-// restored in the ATE config on test cleanup.
+// the eBGP route ranges advertised from ATE port-2. On test cleanup, the
+// AS-path segments are cleared and the eBGP AS-set mode INCLUDE_AS_SEQ is
+// restored in the ATE config.
 func setEBGPASPath(t *testing.T, ts *isissession.TestSession) {
 	t.Helper()
 	var asPaths []gosnappi.BgpAsPath
@@ -822,7 +851,7 @@ func setEBGPASPath(t *testing.T, ts *isissession.TestSession) {
 	}
 	t.Cleanup(func() {
 		for _, asPath := range asPaths {
-			asPath.SetAsSetMode(gosnappi.BgpAsPathAsSetMode.DO_NOT_INCLUDE_LOCAL_AS)
+			asPath.SetAsSetMode(gosnappi.BgpAsPathAsSetMode.INCLUDE_AS_SEQ)
 			asPath.Segments().Clear()
 		}
 	})
@@ -977,9 +1006,10 @@ func setOTGFlowsTransmitState(t *testing.T, ts *isissession.TestSession, flowNam
 }
 
 // verifyTrafficOnPort runs only the flows that expect traffic on wantPort and
-// verifies that the flow loss is within lossTolerance. Since these flows only
-// count frames received on wantPort, traffic forwarded towards any other port
-// shows up as loss. Each per-port flow is run once per ATE config push.
+// verifies that the difference between transmitted and received packets is
+// within lossTolerance. Since these flows only count frames received on
+// wantPort, traffic forwarded towards any other port shows up as loss. Each
+// per-port flow is run once per ATE config push.
 func verifyTrafficOnPort(t *testing.T, ts *isissession.TestSession, wantPort string) {
 	t.Helper()
 	otg := ts.ATE.OTG()
@@ -998,13 +1028,12 @@ func verifyTrafficOnPort(t *testing.T, ts *isissession.TestSession, wantPort str
 		if txPkts == 0 {
 			t.Fatalf("Flow %s did not transmit any packets", flow)
 		}
-		var lossPct float64
-		if rxPkts < txPkts {
-			lossPct = float64(txPkts-rxPkts) * 100 / float64(txPkts)
-		}
-		t.Logf("Flow %s: transmitted %d, received on %s %d, loss %.2f%%", flow, txPkts, wantPort, rxPkts, lossPct)
-		if lossPct > lossTolerance {
-			t.Errorf("Traffic loss for flow %s towards %s: got %.2f%%, want <= %d%%", flow, wantPort, lossPct, lossTolerance)
+		// Use the absolute difference so that excess (for example, duplicate)
+		// received packets are reported as well as lost packets.
+		diffPct := math.Abs(float64(txPkts)-float64(rxPkts)) * 100 / float64(txPkts)
+		t.Logf("Flow %s: transmitted %d, received on %s %d, difference %.2f%%", flow, txPkts, wantPort, rxPkts, diffPct)
+		if diffPct > lossTolerance {
+			t.Errorf("Traffic mismatch for flow %s towards %s: transmitted %d, received %d (%.2f%%), want <= %d%%", flow, wantPort, txPkts, rxPkts, diffPct, lossTolerance)
 		}
 	}
 }

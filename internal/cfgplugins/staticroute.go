@@ -119,11 +119,7 @@ func NewStaticRouteCfg(batch *gnmi.SetBatch, cfg *StaticRouteCfg, d *ondatra.DUT
 				nh.SetMetric(cfg.Metric)
 			}
 			if cfg.Preference != 0 {
-				if deviations.SetMetricAsPreference(d) {
-					nh.SetMetric(cfg.Preference)
-				} else {
-					nh.SetPreference(cfg.Preference)
-				}
+				nh.SetPreference(cfg.Preference)
 			}
 			if cfg.Recurse {
 				nh.SetRecurse(cfg.Recurse)
