@@ -2630,3 +2630,9 @@ func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
+
+// Devices that do not support RPD restart while LLGR is in progress.
+// Juniper :  b/567579406
+func BgpRpdRestartDuringLlgrNotSupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpRpdRestartDuringLlgrNotSupported()
+}  
