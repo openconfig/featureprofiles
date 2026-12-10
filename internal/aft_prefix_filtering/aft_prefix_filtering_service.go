@@ -301,6 +301,9 @@ func ApplyBGPMaxPrefixes(t *testing.T, dut *ondatra.DUTDevice, extraNetworkInsta
 	t.Helper()
 	cfgplugins.DeviationAristaBGPGlobalMaxPrefixes(t, dut, "")
 	for _, ni := range extraNetworkInstances {
+		if ni == "" {
+			continue
+		}
 		cfgplugins.DeviationAristaBGPGlobalMaxPrefixes(t, dut, ni)
 	}
 }
