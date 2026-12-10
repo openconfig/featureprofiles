@@ -75,7 +75,9 @@ const (
 
 	sampleInterval   = 10 * time.Second
 	cadenceTolerance = 2500 * time.Millisecond
-	churnDuration    = 2 * time.Minute
+	// Longest a Cisco source timestamp may stay unchanged; matches the refresh wait in awaitCounterRefresh.
+	maxStaleTimestamp = 6 * sampleInterval
+	churnDuration     = 2 * time.Minute
 	// Upper bounds only; the waits return as soon as the streamed samples show the condition.
 	warmupTimeout = 4 * sampleInterval
 	settleTimeout = 4 * sampleInterval
@@ -122,6 +124,9 @@ const (
 	churnBatchSize     = 1000
 	targetChurnRate    = 1000
 	scaledGRIBITimeout = 5 * time.Minute
+
+	// Churn legitimately skews ECMP (ALT omits port2, trimmed ALL omits port4).
+	minECMPSharePct = 10.0
 )
 
 // gNMI-1.30.3 gRIBI session drop parameters.
@@ -292,6 +297,7 @@ func testBaselineTelemetryUnderChurn(t *testing.T, dut *ondatra.DUTDevice, ate *
 
 	t.Log("Step 9 - Validate telemetry and traffic.")
 	validateSubscriptionStability(t, counterMon, aftMon, aftNotifsBefore)
+	validateAFTNextHops(t, aftMon)
 	validateOnTimeDelivery(t, dut, counterMon, leaves, churnStart, churnStop)
 	totalTx, totalRx := validateLossless(t, ate, top)
 	validateDataAccuracy(t, counterMon, base, ingress, egress, totalTx, totalRx, trafficStop)
@@ -350,6 +356,7 @@ func setupScaled(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice) *
 
 	t.Log("Step 6 - Wait for the scaled prefixes to be present in the AFT.")
 	awaitAFTPrefixes(t, dut, ni, aftMon, gc.v4Prefixes, gc.v6Prefixes)
+	awaitAllAFTPrefixes(t, aftMon, gc.v4Prefixes, gc.v6Prefixes)
 
 	return &scaledEnv{top: top, counterMon: counterMon, aftMon: aftMon, gc: gc}
 }
@@ -389,9 +396,11 @@ func testScaledTelemetryUnderChurn(t *testing.T, dut *ondatra.DUTDevice, ate *on
 
 	t.Log("Step 9 - Validate telemetry and traffic.")
 	validateSubscriptionStability(t, counterMon, aftMon, aftNotifsBefore)
+	validateAFTNextHops(t, aftMon)
 	validateOnTimeDelivery(t, dut, counterMon, leaves, churnStart, churnStop)
 	totalTx, totalRx := validateLossless(t, ate, top)
 	validateDataAccuracy(t, counterMon, base, ingress, egress, totalTx, totalRx, trafficStop)
+	validateECMPDistribution(t, counterMon, base, egress, trafficStop)
 }
 
 // testGRIBIDisconnect implements gNMI-1.30.3.
@@ -409,16 +418,12 @@ func testGRIBIDisconnect(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATED
 	ingress := []counterLeaf{{p1.Name(), inUnicastLeaf}}
 	egress := []counterLeaf{{p2.Name(), outUnicastLeaf}, {p3.Name(), outUnicastLeaf}, {p4.Name(), outUnicastLeaf}}
 	pkts := []counterLeaf{ingress[0], egress[0], egress[1], egress[2]}
+	ingressOct := []counterLeaf{{p1.Name(), inOctetsLeaf}}
+	egressOct := []counterLeaf{{p2.Name(), outOctetsLeaf}, {p3.Name(), outOctetsLeaf}, {p4.Name(), outOctetsLeaf}}
+	streamed := append(append(append([]counterLeaf{}, pkts...), ingressOct...), egressOct...)
 	baseStart := time.Now()
-	awaitCounterRefresh(t, dut, counterMon, pkts, baseStart, "baseline")
-	base := snapshotCounters(t, counterMon, pkts)
-
-	streamed := []counterLeaf{
-		{p1.Name(), inUnicastLeaf}, {p1.Name(), inOctetsLeaf},
-		{p2.Name(), outUnicastLeaf}, {p2.Name(), outOctetsLeaf},
-		{p3.Name(), outUnicastLeaf}, {p3.Name(), outOctetsLeaf},
-		{p4.Name(), outUnicastLeaf}, {p4.Name(), outOctetsLeaf},
-	}
+	awaitCounterRefresh(t, dut, counterMon, streamed, baseStart, "baseline")
+	base := snapshotCounters(t, counterMon, streamed)
 
 	t.Logf("Step 1 - Run scaled traffic and gRIBI churn for %v, then drop the gRIBI session.", preDropChurn)
 	trafficStart := time.Now()
@@ -426,6 +431,7 @@ func testGRIBIDisconnect(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATED
 	awaitTrafficInCounters(t, counterMon, streamed, trafficStart)
 	gc.churn(t, preDropChurn)
 	gc.verifyNoFailures(t)
+	withdrawCoverRoutes(t, ate)
 	gc.dropMidBatch(t)
 	dropTime := time.Now()
 	// Runs before gc.close: re-take leadership on a live session so routes can be flushed.
@@ -439,12 +445,15 @@ func testGRIBIDisconnect(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATED
 
 	t.Log("Step 3 - Validate telemetry stability across the gRIBI session drop.")
 	validateTelemetryIsolation(t, counterMon, aftMon)
+	validateAFTNextHops(t, aftMon)
 	t.Log("Validating Continuous Accuracy.")
 	for _, l := range streamed {
 		validateCadence(t, dut, l.intf+" "+l.leaf, counterMon.samplesFor(l.intf, l.leaf), dropTime, trafficStop)
 	}
 	totalTx, totalRx := validateLossless(t, ate, top)
 	validateDataAccuracy(t, counterMon, base, ingress, egress, totalTx, totalRx, trafficStop)
+	totalTxOct, totalRxOct := flowOctets(t, ate)
+	validateDataAccuracy(t, counterMon, base, ingressOct, egressOct, totalTxOct, totalRxOct, trafficStop)
 	t.Log("Validating Route Persistence.")
 	awaitAFTPrefixes(t, dut, ni, aftMon, gc.v4Prefixes, gc.v6Prefixes)
 }
@@ -706,6 +715,20 @@ func configureATEScaled(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 	return top
 }
 
+// withdrawCoverRoutes withdraws the covering routes of the egress ATEs so
+// that forwarding after the gRIBI drop depends on the PRESERVEd gRIBI routes only.
+func withdrawCoverRoutes(t *testing.T, ate *ondatra.ATEDevice) {
+	t.Helper()
+	var names []string
+	for _, a := range egressATEs {
+		names = append(names, a.Name+".BGP4.routes", a.Name+".BGP6.routes")
+	}
+	cs := gosnappi.NewControlState()
+	cs.Protocol().Route().SetNames(names).SetState(gosnappi.StateProtocolRouteState.WITHDRAW)
+	ate.OTG().SetControlState(t, cs)
+	t.Log("Withdrew BGP covering routes; forwarding now relies on gRIBI routes only.")
+}
+
 // addATEBGP adds eBGP IPv4/IPv6 peers to dev; a non-nil cover is advertised.
 func addATEBGP(dev gosnappi.Device, ate, dut *attrs.Attributes, cover *routeCover) {
 	bgp := dev.Bgp().SetRouterId(ate.IPv4)
@@ -893,13 +916,21 @@ func validateCadence(t *testing.T, dut *ondatra.DUTDevice, intf string, samples 
 			window = append(window, s)
 		}
 	}
-	if want := int(to.Sub(from)/sampleInterval) - 1; len(window) < want {
-		t.Errorf(
-			"%s: received %d samples in %v, want >= %d (telemetry starvation)",
-			intf, len(window), to.Sub(from).Round(time.Second), want,
-		)
+	if len(window) == 0 {
+		t.Errorf("%s: no samples received in %v (telemetry starvation)", intf, to.Sub(from).Round(time.Second))
+		logSampleSequence(t, intf, samples)
+		return
+	}
+	// Gap checks catch interior misses; these catch a missing sample at either edge.
+	if lead := window[0].received.Sub(from); lead > sampleInterval+cadenceTolerance {
+		t.Errorf("%s: first sample arrived %v after the window start, want <= %v (telemetry starvation)", intf, lead, sampleInterval+cadenceTolerance)
 		failed = true
 	}
+	if tail := to.Sub(window[len(window)-1].received); tail > sampleInterval+cadenceTolerance {
+		t.Errorf("%s: last sample arrived %v before the window end, want <= %v (telemetry starvation)", intf, tail, sampleInterval+cadenceTolerance)
+		failed = true
+	}
+	lastAdvance := window[0].received
 	for i := 1; i < len(window); i++ {
 		gap := window[i].timestamp.Sub(window[i-1].timestamp)
 		basis := "DUT timestamp"
@@ -909,6 +940,16 @@ func validateCadence(t *testing.T, dut *ondatra.DUTDevice, intf string, samples 
 		if dut.Vendor() == ondatra.CISCO {
 			gap = window[i].received.Sub(window[i-1].received)
 			basis = "notification receive time"
+			switch {
+			case window[i].timestamp.Before(window[i-1].timestamp):
+				t.Errorf("%s: DUT timestamp went backwards from %v to %v at %v", intf, window[i-1].timestamp, window[i].timestamp, window[i].received)
+				failed = true
+			case window[i].timestamp.After(window[i-1].timestamp):
+				lastAdvance = window[i].received
+			case window[i].received.Sub(lastAdvance) > maxStaleTimestamp:
+				t.Errorf("%s: DUT timestamp unchanged for %v at %v, want a refresh within %v", intf, window[i].received.Sub(lastAdvance), window[i].received, maxStaleTimestamp)
+				failed = true
+			}
 		}
 		if gap < sampleInterval-cadenceTolerance ||
 			gap > sampleInterval+cadenceTolerance {
@@ -1022,6 +1063,46 @@ func validateLossless(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config)
 		}
 	}
 	return totalTx, totalRx
+}
+
+// flowOctets returns the ATE Tx and Rx octet totals of both flows.
+func flowOctets(t *testing.T, ate *ondatra.ATEDevice) (tx, rx uint64) {
+	t.Helper()
+	for _, f := range []string{flowIPv4, flowIPv6} {
+		c := gnmi.OTG().Flow(f).Counters()
+		tx += gnmi.Get(t, ate.OTG(), c.OutOctets().State())
+		rx += gnmi.Get(t, ate.OTG(), c.InOctets().State())
+	}
+	return tx, rx
+}
+
+// validateECMPDistribution checks that every egress port carried a minimum share of the egress packets.
+func validateECMPDistribution(t *testing.T, mon *subscriptionMonitor, base map[counterLeaf]leafSample, egress []counterLeaf, trafficStop time.Time) {
+	t.Helper()
+	t.Log("Validating ECMP Distribution.")
+	deltas := make([]uint64, len(egress))
+	var total uint64
+	for i, l := range egress {
+		s, ok := mon.latest(l.intf, l.leaf)
+		if !ok || !s.received.After(trafficStop) || s.value < base[l].value {
+			t.Errorf("ECMP Distribution: no valid final sample for %s %s", l.intf, l.leaf)
+			return
+		}
+		deltas[i] = s.value - base[l].value
+		total += deltas[i]
+	}
+	if total == 0 {
+		t.Errorf("ECMP Distribution: no egress packets counted")
+		return
+	}
+	for i, l := range egress {
+		pct := float64(deltas[i]) * 100 / float64(total)
+		if pct < minECMPSharePct {
+			t.Errorf("ECMP Distribution: %s carried %.1f%% of egress packets, want >= %.1f%%", l.intf, pct, minECMPSharePct)
+			continue
+		}
+		t.Logf("ECMP Distribution: %s carried %.1f%% of egress packets", l.intf, pct)
+	}
 }
 
 // validateDataAccuracy compares the summed ingress and egress counter deltas
@@ -1275,18 +1356,27 @@ func (gc *ecmpChurner) churn(t *testing.T, d time.Duration) {
 		}
 	}
 	elapsed := time.Since(start)
+	rate := float64(entries) / elapsed.Seconds()
 	t.Logf("gRIBI churn completed: %v, %d entry operations in %v (%.0f ops/s, target %d ops/s)",
-		ops, entries, elapsed.Round(time.Second), float64(entries)/elapsed.Seconds(), targetChurnRate)
+		ops, entries, elapsed.Round(time.Second), rate, targetChurnRate)
+	if rate < targetChurnRate {
+		t.Errorf("gRIBI churn rate %.0f ops/s is below the target %d ops/s", rate, targetChurnRate)
+	}
 }
 
-// dropMidBatch sends one more NHG shift and closes the connection without
-// awaiting it or flushing, simulating a gRIBI controller crash.
+// dropMidBatch queues unacknowledged NHG shifts for every block and an ECMP
+// member change, then closes the connection without awaiting or flushing,
+// simulating a gRIBI controller crash under load. Replaces only, so no route gap.
 func (gc *ecmpChurner) dropMidBatch(t *testing.T) {
 	t.Helper()
-	gc.blockAlt[0] = !gc.blockAlt[0]
-	gc.c.Modify().AddEntry(t, gc.blockEntries(0)...)
+	for b := range gc.blockAlt {
+		gc.blockAlt[b] = !gc.blockAlt[b]
+		gc.c.Modify().AddEntry(t, gc.blockEntries(b)...)
+	}
+	gc.trimmed = !gc.trimmed
+	gc.c.Modify().AddEntry(t, gc.nhgEntries()...)
 	gc.c.Stop(t)
-	t.Log("gRIBI session dropped during churn without flush.")
+	t.Log("gRIBI session dropped with unacknowledged batches in flight and no flush.")
 }
 
 // gribiChurner churns the gNMI-1.30.1 baseline routes over a single next-hop on port2.
@@ -1405,6 +1495,8 @@ type subscriptionMonitor struct {
 	streamErr   error
 	samples     map[string][]leafSample
 	aftPrefixes map[string]struct{}
+	aftNHGs     map[string]struct{} // next-hop-group state/id values
+	aftNHs      map[string]struct{} // next-hop state/index values
 }
 
 func counterSubscriptions(intfs ...string) []*gpb.Subscription {
@@ -1465,6 +1557,8 @@ func startMonitor(t *testing.T, dut *ondatra.DUTDevice, name string, subs []*gpb
 		done:        make(chan struct{}),
 		samples:     map[string][]leafSample{},
 		aftPrefixes: map[string]struct{}{},
+		aftNHGs:     map[string]struct{}{},
+		aftNHs:      map[string]struct{}{},
 	}
 	go func() {
 		defer close(m.done)
@@ -1539,6 +1633,45 @@ func aftPrefixFromUpdate(n *gpb.Notification, u *gpb.Update) string {
 	return ""
 }
 
+// aftListKey returns the key value of the first list element named list in the update path.
+func aftListKey(n *gpb.Notification, u *gpb.Update, list, key string) string {
+	elems := append(
+		append([]*gpb.PathElem{}, n.GetPrefix().GetElem()...),
+		u.GetPath().GetElem()...,
+	)
+	for _, e := range elems {
+		if e.GetName() == list {
+			return e.GetKey()[key]
+		}
+	}
+	return ""
+}
+
+func (m *subscriptionMonitor) aftNHGCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.aftNHGs)
+}
+
+func (m *subscriptionMonitor) aftNHCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.aftNHs)
+}
+
+// validateAFTNextHops checks that NHG ids and NH indexes were streamed.
+// IDs are not compared with the gRIBI ones, as the DUT may assign its own.
+func validateAFTNextHops(t *testing.T, aftMon *subscriptionMonitor) {
+	t.Helper()
+	t.Log("Validating AFT next-hop-group and next-hop state.")
+	if aftMon.aftNHGCount() == 0 {
+		t.Errorf("AFT: no /afts/next-hop-groups/next-hop-group/state/id streamed")
+	}
+	if aftMon.aftNHCount() == 0 {
+		t.Errorf("AFT: no /afts/next-hops/next-hop/state/index streamed")
+	}
+}
+
 func (m *subscriptionMonitor) record(n *gpb.Notification, recv time.Time) {
 	ts := time.Unix(0, n.GetTimestamp())
 
@@ -1552,6 +1685,12 @@ func (m *subscriptionMonitor) record(n *gpb.Notification, recv time.Time) {
 		// Collect AFT prefixes from raw gNMI notifications.
 		if prefix := aftPrefixFromUpdate(n, u); prefix != "" {
 			m.aftPrefixes[prefix] = struct{}{}
+		}
+		if id := aftListKey(n, u, "next-hop-group", "id"); id != "" {
+			m.aftNHGs[id] = struct{}{}
+		}
+		if idx := aftListKey(n, u, "next-hop", "index"); idx != "" {
+			m.aftNHs[idx] = struct{}{}
 		}
 
 		// Existing interface-counter processing.
@@ -1787,6 +1926,35 @@ func (m *subscriptionMonitor) samplesFor(intf, leaf string) []leafSample {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]leafSample(nil), m.samples[leafKey(intf, leaf)]...)
+}
+
+func (m *subscriptionMonitor) missingAFTPrefixes(prefixes []string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var missing []string
+	for _, p := range prefixes {
+		if _, ok := m.aftPrefixes[p]; !ok {
+			missing = append(missing, p)
+		}
+	}
+	return missing
+}
+
+// awaitAllAFTPrefixes waits until every programmed prefix has been streamed in the AFT.
+func awaitAllAFTPrefixes(t *testing.T, aftMon *subscriptionMonitor, v4, v6 []string) {
+	t.Helper()
+	all := append(append([]string{}, v4...), v6...)
+	var missing []string
+	for deadline := time.Now().Add(scaledGRIBITimeout); time.Now().Before(deadline); time.Sleep(time.Second) {
+		if missing = aftMon.missingAFTPrefixes(all); len(missing) == 0 {
+			t.Logf("All %d scaled prefixes present in the AFT stream.", len(all))
+			return
+		}
+		if err := aftMon.err(); err != nil {
+			t.Fatalf("AFT subscription failed: %v", err)
+		}
+	}
+	t.Fatalf("%d of %d scaled prefixes not seen in the AFT within %v (first: %s)", len(missing), len(all), scaledGRIBITimeout, missing[0])
 }
 
 func (m *subscriptionMonitor) hasAFTPrefix(prefix string) bool {
