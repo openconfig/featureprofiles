@@ -528,7 +528,7 @@ func countWithdrawnInBGPStream(buf []byte) (v4, v6 int) {
 		if msgLen < bgpHeaderLen || msgLen > len(buf) {
 			// Either a false marker match (e.g. stray 0xff bytes before the real
 			// marker) or a message truncated at the end of the capture.
-			if bytes.Index(buf[1:], bgpMarker) < 0 {
+			if !bytes.Contains(buf[1:], bgpMarker) {
 				return v4, v6
 			}
 			buf = buf[1:]
