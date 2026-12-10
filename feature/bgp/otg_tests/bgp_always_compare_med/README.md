@@ -29,7 +29,7 @@ Link 4 is added as a confederation-eBGP (`cBGP`) peer in `RT-1.12.6`:
     *   `ATE:port-2`: `192.0.2.6/30`, `2001:db8::192:0:2:6/126`
 *   Link 3 (eBGP #2, `BGP-PEER-GROUP3`, ATE AS `65503`):
     *   `DUT:port-3`: `192.0.2.9/30`, `2001:db8::192:0:2:9/126`
-    *   `ATE:port-3`: `192.0.2.10/30`, `2001:db8::192:0:2:10/126`
+    *   `ATE:port-3`: `192.0.2.10/30`, `2001:db8::192:0:2:a/126`
 *   Link 4 (cBGP, `BGP-PEER-GROUP4`, ATE member-AS `65504`, used in
     `RT-1.12.6`):
     *   `DUT:port-4`: `192.0.2.13/30`, `2001:db8::192:0:2:d/126`
@@ -49,10 +49,11 @@ Both `ATE:port-2` and `ATE:port-3` advertise the same 254 IPv4 prefixes
 (`203.0.113.1/32` to `203.0.113.254/32`) and 254 IPv6 prefixes
 (`2001:db8:203:113::1/128` to `2001:db8:203:113::fe/128`) with identical
 AS-path length (`1`) and origin (`IGP`). Note that `ATE:port-2` has the lower
-neighbor IP address (`192.0.2.6` < `192.0.2.10` and `2001:db8::192:0:2:6` <
-`2001:db8::192:0:2:10`), so whenever MED is ignored or tied, `ATE:port-2` wins
-tie-breaking deterministically (when resetting sessions to verify tie-breaking,
-bring up `ATE:port-2` before `ATE:port-3` to avoid oldest-route ambiguity).
+BGP Identifier (router ID `192.0.2.6` < `192.0.2.10`) and neighbor IP address
+(`192.0.2.6` < `192.0.2.10` and `2001:db8::192:0:2:6` < `2001:db8::192:0:2:a`),
+so whenever MED is ignored or tied, `ATE:port-2` wins tie-breaking
+deterministically (when resetting sessions to verify tie-breaking, bring up
+`ATE:port-2` before `ATE:port-3` to avoid oldest-route ambiguity).
 
 Configure two IPv4 and two IPv6 traffic flows from `ATE:port-1` to the 254
 advertised destination prefixes (100 pps, 512-byte frames):
@@ -838,6 +839,7 @@ paths:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/supported-capabilities:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/state/prefixes/installed:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/state/prefixes/received:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/state/prefixes/sent:
   /routing-policy/policy-definitions/policy-definition/statements/statement/actions/bgp-actions/state/set-med:
   /routing-policy/policy-definitions/policy-definition/statements/statement/actions/bgp-actions/state/set-med-action:
