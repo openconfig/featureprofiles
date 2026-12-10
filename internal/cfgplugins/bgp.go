@@ -406,17 +406,16 @@ func (bs *BGPSession) PushAndStartATE(t testing.TB) {
 	}
 }
 
+// VerifyBGPPeerOptions holds optional parameters for VerifyDUTBGPEstablished.
 type VerifyBGPPeerOptions struct {
 	Duration        time.Duration
 	NetworkInstance string
+	ProtocolName    string
 }
 
 // VerifyDUTBGPEstablished verifies on DUT BGP peer establishment
 func VerifyDUTBGPEstablished(t *testing.T, dut *ondatra.DUTDevice, opts ...VerifyBGPPeerOptions) {
 	bgpProtocolName := bgpName
-	if dbgpName := deviations.DefaultBgpInstanceName(dut); dbgpName != bgpName {
-		bgpProtocolName = dbgpName
-	}
 	timeout := 2 * time.Minute
 	dni := deviations.DefaultNetworkInstance(dut)
 	if len(opts) > 0 {
@@ -425,6 +424,9 @@ func VerifyDUTBGPEstablished(t *testing.T, dut *ondatra.DUTDevice, opts ...Verif
 		}
 		if opts[0].NetworkInstance != "" {
 			dni = opts[0].NetworkInstance
+		}
+		if opts[0].ProtocolName != "" {
+			bgpProtocolName = opts[0].ProtocolName
 		}
 	}
 	nSessionState := gnmi.OC().NetworkInstance(dni).Protocol(PTBGP, bgpProtocolName).Bgp().NeighborAny().SessionState().State()

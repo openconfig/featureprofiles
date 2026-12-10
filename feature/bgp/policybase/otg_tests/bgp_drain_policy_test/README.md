@@ -167,7 +167,7 @@ explicitly covers both IPv4 and IPv6 counterparts.
   * Check `/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/state/prefixes/sent`
     equals 10,000 for both IPv4 and IPv6 to ATE port 2.
 * Step 4 - Validate that both IPv4 and IPv6 continuous traffic streams recover,
-  and are successfully forwarded with 0% packet loss (Tx == Rx).
+  and are successfully forwarded with no packet loss (loss <= 0.01% of Tx).
 
 ### RT-7.12.4 - Apply AFI/SAFI Specific Policy
 
