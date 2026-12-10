@@ -65,8 +65,7 @@ minimum threshold.
 
 *   Configuration
 
-    *   ECN profile can be created for different queues. ECN profiles per queue
-        can be applied to the output side of interfaces.
+    *   Apply the same ECN profile to all seven output queues on DUT port-3.
 
         min-threshold | max-threshold | enable-ecn | drop  | weight  | max-drop-probability-percent
                 ------------- | ------------- | ---------- | ----- | ------- | ----------------------------
