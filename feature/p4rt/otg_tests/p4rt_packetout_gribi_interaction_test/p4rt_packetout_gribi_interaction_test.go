@@ -889,16 +889,6 @@ func sendPacketOutErr(client *p4rt_client.P4RTClient, packet *p4v1pb.PacketOut, 
 	return nil
 }
 
-// isP4RTStreamMissingError reports whether err indicates that the P4RT stream
-// could not be found.
-func isP4RTStreamMissingError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "Could not find stream") || strings.Contains(msg, "stream(p4rt)")
-}
-
 // sendContinuousPacketOut continuously sends IPv4 and IPv6 Packet-Out
 // messages at approximately the requested packet rate.
 func sendContinuousPacketOut(ctx context.Context, client *p4rt_client.P4RTClient, packets []*p4v1pb.PacketOut, ratePPS int, sent *atomic.Uint64) error {
