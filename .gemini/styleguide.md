@@ -144,6 +144,17 @@
         }()
         ```
     *   **SSH and AAA State:** Pay special attention to AAA and SSH configurations. If a test modifies SSH authentication (e.g., `management ssh authentication protocol password`), the cleanup routine MUST explicitly negate that specific command (e.g., `management ssh \n no authentication protocol`) rather than relying on generic default commands that might wipe baseline lab configurations.
+    *   **Explicit SSH Key Type Specification:**
+        *   **Anti-pattern:** Relying on default key types when programmatically generating SSH keys (e.g., via `ssh-keygen` or wrappers like `hiba-ca.sh`). The default key type can vary across environments (e.g., defaulting to RSA instead of ED25519), leading to verification failures in tests that expect a specific key type.
+        *   **Correction:** Always explicitly specify the key type (e.g., `-t ed25519`) when invoking key generation commands.
+        *   **BAD (Do not do this):**
+            ```go
+            cmd := exec.Command("ssh-keygen", "-f", keyName, "-q", "-N", "")
+            ```
+        *   **GOOD (Do this instead):**
+            ```go
+            cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-f", keyName, "-q", "-N", "")
+            ```
     *   **Use `t.Cleanup()`:** All cleanup operations, whether for gNMI configurations or raw CLI commands, must be registered using `t.Cleanup()` to guarantee they are executed even if the test fails or panics early.
     *   **README Cleanup Specification:** All test plan `README.md` files must explicitly include a cleanup/teardown step (or `### Cleanup` section) specifying that any state or configuration modified during the test (e.g., disabled interfaces, drained links, altered protocol states) is reverted and the DUT is restored to its baseline operational state upon test completion. Reviewers must flag `README.md` test plans that leave interfaces or protocols in a degraded/disabled state without an explicit cleanup step.
     
