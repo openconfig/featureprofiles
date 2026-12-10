@@ -1663,6 +1663,11 @@ message Metadata {
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
+
+    // Device does not support generating ICMP TTL Exceeded messages for decapsulated packets
+    // when the inner/MPLS TTL expires after decapsulation (e.g. GRE and MPLS-in-UDP decap cases).
+    // Arista: https://partnerissuetracker.corp.google.com/issues/556092813
+    bool decap_icmp_ttl_exceeded_unsupported = 496;
     
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
