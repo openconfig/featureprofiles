@@ -2630,3 +2630,8 @@ func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
+
+// SoftLoopBackOcUnsupported returns true if the device does not support OC configuration for soft loopback interfaces.
+func SoftLoopBackOcUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSoftLoopbackOcUnsupported()
+}
