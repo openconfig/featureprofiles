@@ -50,6 +50,10 @@ message Metadata {
     TESTBED_DUT_8_LOOP_2_ATE = 18;
     TESTBED_ATE_DUT1_4LINKS_DUT2_ATE = 19;
     TESTBED_DUT_DUT_ATE_8LINKS = 20;
+    TESTBED_DUT_1_LOOP_100G = 21;
+    TESTBED_DUT_1_LOOP_400G = 22;
+    TESTBED_DUT_1_LOOP_800G = 23;
+    TESTBED_DUT_DUT_2LINKS = 24;
   }
   // Testbed on which the test is intended to run.
   Testbed testbed = 4;
@@ -961,6 +965,7 @@ message Metadata {
 
     // Devices that do not support match-as-path-set
     // Arista b/434583178
+    // Juniper b/532969574
     bool match_as_path_set_unsupported = 333;
 
     // Same apply-policy under peer-group and peer-group/afi-safi unsupported
@@ -1626,10 +1631,43 @@ message Metadata {
     // https://partnerissuetracker.corp.google.com/issues/529388485
     bool decap_nh_without_nexthop_ni_unsupported = 490;
 
+    // Device rejects setting
+    // /components/component/controller-card/config/power-admin-state to
+    // POWER_DISABLED on the PRIMARY controller card and only accepts it on a
+    // controller card whose redundant-role is SECONDARY. Rule 1 of
+    // https://github.com/openconfig/public/blob/master/doc/controller-card_poweroff.md
+    // instead requires the configuration to be accepted on the PRIMARY and the
+    // power-off to be deferred until the card is SECONDARY or reboots. Tests
+    // must switch over first (gNOI System.SwitchControlProcessor) and then
+    // power down the former PRIMARY.
+    // Arista: https://issuetracker.google.com/issues/582304398
+    // Cisco: https://issuetracker.google.com/issues/372605838
+    bool controller_card_primary_power_disable_unsupported = 491;
+
+    // Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
+    uint64 plq_generator_capabilities_max_bps = 492;
+
+    // Device does not return NOT_FOUND for P4RT MasterArbitrationUpdate,
+    // SetForwardingPipelineConfig, Write and Read RPCs targeting a device_id
+    // whose integrated circuit/linecard is powered down (RPCs are served by the
+    // supervisor), and does not return NOT_FOUND for Write and Read RPCs
+    // targeting an unconfigured device_id.
+    // Arista: https://issuetracker.google.com/573499782
+    bool p4rt_device_down_rpc_not_found_unsupported = 493;
+
+    // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
+    // multicast packets at the subinterface state level.
+    // Nokia: b/513402739
+    bool subintf_counters_inmulticastpkts_unsupported = 494;
+
+    // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
+    // in-fcs-errors counters at the subinterface state level.
+    bool subinterface_counters_in_fcs_errors_unsupported = 495;
+    
     // Device that do not support soft loopback mode
     // https://partnerissuetracker.corp.google.com/issues/542569522
-    bool soft_loopback_oc_unsupported = 491;
-
+    bool soft_loopback_oc_unsupported = 492;
+    
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
