@@ -363,6 +363,7 @@ func TestECNEnabledTraffic(t *testing.T) {
 				dutQosDroppedPktsAfterTraffic[queue] = gnmi.Get(t, dut, gnmi.OC().Qos().Interface(p3.Name()).Output().Queue(queue).DroppedPkts().State())
 			}
 
+			ceRxPkts := make(map[string]uint64)
 			for _, data := range tfs {
 				name := fn + "-" + data.inputIntf.Name
 				flowData := gnmi.Get[*otgtelemetry.Flow](t, ate.OTG(), gnmi.OTG().Flow(name).State())
@@ -381,10 +382,8 @@ func TestECNEnabledTraffic(t *testing.T) {
 
 				ets := flowData.TaggedMetric
 				dscpAsHex := fmt.Sprintf("0x%02x", data.dscp)
-				if len(ets) != 1 {
-					t.Logf("got %d flows, but expected one, this probably indicates that the flow has"+
-						" some packets tagged 01 and some tagged 11 (congestion experienced) -- "+
-						"this should not happen in this test case, will continue validation...", len(ets))
+				if len(ets) == 0 {
+					t.Errorf("Flow %q: no DSCP/ECN tagged metrics received", name)
 				}
 
 				for _, et := range ets {
@@ -396,20 +395,31 @@ func TestECNEnabledTraffic(t *testing.T) {
 						tagName := tag.GetTagName()
 						valueAsHex := tag.GetTagValue().GetValueAsHex()
 						t.Logf("flow with dscp value %d, tag name %q, got value %s", data.dscp, tagName, valueAsHex)
-						if strings.Contains(tagName, "dscp") {
+						switch {
+						case strings.HasPrefix(tagName, "dst-dscp-"):
 							if valueAsHex != dscpAsHex {
-								t.Errorf("expected dscp bit to be %x, but got %s", dscpAsHex, valueAsHex)
+								t.Errorf("Flow %q: got DSCP %s, want %s", name, valueAsHex, dscpAsHex)
 							}
-						} else {
-							if data.queue == queues.NC1 && valueAsHex != "0x3" {
-								// NC1 should be 11 -- ecn capable and congestion experienced.
-								t.Errorf("expected ecn bit to be 0x3, but got %s", valueAsHex)
-							} else if data.queue != queues.NC1 && valueAsHex != "0x2" {
-								// ECN should be 10 -- ecn capable but no congestion experienced.
-								t.Errorf("expected ecn bit to be 0x2, but got %s", valueAsHex)
+						case strings.HasPrefix(tagName, "dst-ecn-"):
+							switch valueAsHex {
+							case "0x3":
+								ceRxPkts[data.queue] += et.GetCounters().GetInPkts()
+							case "0x2":
+								if data.queue == queues.NC1 {
+									t.Errorf("Flow %q: got ECN %s, want CE (0x3)", name, valueAsHex)
+								}
+							default:
+								t.Errorf("Flow %q: unexpected ECN %q", name, valueAsHex)
 							}
+						default:
+							t.Errorf("Flow %q: unexpected metric tag %q", name, tagName)
 						}
 					}
+				}
+			}
+			for queue := range ateInPkts {
+				if queue != queues.NC1 && ceRxPkts[queue] == 0 {
+					t.Errorf("Queue %q: no CE-marked packets received across the input flows", queue)
 				}
 			}
 
@@ -873,6 +883,7 @@ func configureQoS(t *testing.T, dut *ondatra.DUTDevice, queues *entname.CommonTr
 		schedulerPolicy.SetName(tc.scheduler)
 		queue := output.GetOrCreateQueue(tc.queueName)
 		queue.SetName(tc.queueName)
+		queue.SetQueueManagementProfile(qmp.GetName())
 	}
 
 	gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), q)
