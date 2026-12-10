@@ -65,7 +65,8 @@ deviations: {
     issue_url: ""
     platform: {
       vendor: ARISTA
-      software_version_regex: "*.*"
+      # Global prefix-limit-received (Arista augment) requires EOS 4.37.0F or later.
+      software_version_regex: "4.3[7-9].*|4.[4-9][0-9].*|[5-9].*"
     }
   }
 }
@@ -2033,20 +2034,7 @@ deviations: {
     }
   }
 }
-deviations: {
-  name: "disable_hardware_nexthop_proxy"
-  type: DEVIATION_TYPE_UNSPECIFIED
-  platforms: {
-    issue_url: ""
-    platform: {
-      vendor: ARISTA
-      software_version_regex: "*.*"
-    }
-    clis: {
-      commands: "ip hardware fib next-hop proxy disabled"
-    }
-  }
-}
+
 deviations: {
   name: "isis_mpls_unsupported"
   type: DEVIATION_TYPE_PATH

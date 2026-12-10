@@ -32,7 +32,6 @@ import (
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	otgconfighelpers "github.com/openconfig/featureprofiles/internal/otg_helpers/otg_config_helpers"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
-	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
@@ -632,13 +631,6 @@ func configureDUTBGP(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 }
 
-// onChange returns DUT gNMI options for ON_CHANGE subscriptions, which the
-// README lists in its RPC coverage. They are used for the confederation and
-// session state, which change only on events.
-func onChange(dut *ondatra.DUTDevice) *gnmi.Opts {
-	return dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_ON_CHANGE))
-}
-
 // bgpPath returns the path of the DUT BGP instance in the DEFAULT network
 // instance.
 func bgpPath(dut *ondatra.DUTDevice) *netinstbgp.NetworkInstance_Protocol_BgpPath {
@@ -651,11 +643,10 @@ func verifyConfederationState(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	wantMembers := []uint32{confedPeerAS}
 	t.Logf("Verify DUT BGP global AS (%d), confederation identifier (%d), and member-as (%v)", dutAS, confedID, wantMembers)
-	// The as leaf and the confederation container are watched instead of the
-	// whole global container, which also holds counters that some devices do
-	// not stream ON_CHANGE.
+	// Watch the as leaf and confederation container with the default
+	// TARGET_DEFINED subscription mode rather than forcing ON_CHANGE.
 	global := bgpPath(dut).Global()
-	asVal, ok := gnmi.Watch(t, onChange(dut), global.As().State(), stateTimeout, func(v *ygnmi.Value[uint32]) bool {
+	asVal, ok := gnmi.Watch(t, dut, global.As().State(), stateTimeout, func(v *ygnmi.Value[uint32]) bool {
 		as, present := v.Val()
 		return present && as == dutAS
 	}).Await(t)
@@ -666,7 +657,7 @@ func verifyConfederationState(t *testing.T, dut *ondatra.DUTDevice) {
 		}
 		t.Errorf("BGP global state as got %d, want %d", got, dutAS)
 	}
-	confedVal, ok := gnmi.Watch(t, onChange(dut), global.Confederation().State(), stateTimeout, func(v *ygnmi.Value[*oc.NetworkInstance_Protocol_Bgp_Global_Confederation]) bool {
+	confedVal, ok := gnmi.Watch(t, dut, global.Confederation().State(), stateTimeout, func(v *ygnmi.Value[*oc.NetworkInstance_Protocol_Bgp_Global_Confederation]) bool {
 		c, present := v.Val()
 		return present && c.GetIdentifier() == confedID && sameASNs(c.GetMemberAs(), wantMembers)
 	}).Await(t)
@@ -697,7 +688,7 @@ func verifySessions(t *testing.T, dut *ondatra.DUTDevice) bool {
 	for _, r := range routers {
 		for _, f := range families {
 			nbr := r.addr(t, f)
-			w := gnmi.Watch(t, onChange(dut), bgpPath(dut).Neighbor(nbr).SessionState().State(), sessionTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+			w := gnmi.Watch(t, dut, bgpPath(dut).Neighbor(nbr).SessionState().State(), sessionTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
 				s, present := v.Val()
 				return present && s == oc.Bgp_Neighbor_SessionState_ESTABLISHED
 			})
