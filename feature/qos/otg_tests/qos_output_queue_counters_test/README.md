@@ -138,16 +138,18 @@ criteria:
     *   Start timing only after the `sync_response` is received; the updates
         before `sync_response` are the initial synchronization and are not
         counted.
-    *   Collect until **`10` post-sync updates** are received for every
-        (queue, leaf) pair, with a timeout of `16 x sample_interval`
-        (`160s` for `10s`, `480s` for `30s`).
+    *   Collect until **at least `10` post-sync updates** are received for
+        every (queue, leaf) pair, with a timeout of `16 x sample_interval`
+        (`160s` for `10s`, `480s` for `30s`). Faster (queue, leaf) streams may
+        deliver more than `10` updates while waiting for the slowest one to
+        reach `10`; all received post-sync updates are validated.
     *   For every update, record the gNMI `Notification.timestamp`, the
         client receive time (`recv_time`, taken when the test client reads
         the `SubscribeResponse`), and the value.
 *   **Standard Streaming Cadence Verification**: For each queue under test and
     each of the 4 leaves, using only the post-sync updates (the first gap is
     measured between the 1st and 2nd post-sync updates):
-    *   **`10` post-sync updates** are received before the
+    *   **At least `10` post-sync updates** are received before the
         `16 x sample_interval` timeout.
     *   `Notification.timestamp` **strictly increases** between consecutive
         updates (no repeated or decreasing timestamps).
@@ -208,9 +210,14 @@ criteria:
     queue on `<DUT_PORT2>`, and that for queues carrying traffic,
     `transmit-pkts` and `transmit-octets` **strictly increase** between every
     pair of consecutive updates (an unchanged value means a stale update).
-*   Stop traffic. Use `gnmi.Watch` to wait until `transmit-pkts` for every
-    output queue on `<DUT_PORT2>` stops changing (the same value is returned
-    on two consecutive reads) before reading the final counter values.
+*   Stop traffic. Wait for the counters to stabilize by reading
+    `transmit-pkts` for every output queue on `<DUT_PORT2>` at a fixed
+    `5s` interval, either with `gNMI.Get` or with a `SAMPLE` mode subscription
+    (`sample_interval = 5s`, `suppress_redundant = false`), until two
+    consecutive reads return the same value, with a timeout of `60s`. Do not
+    rely on a default `TARGET_DEFINED` or `ON_CHANGE` subscription for this
+    wait, because it does not emit a second identical value once the counters
+    stop changing. Then read the final counter values.
 *   Validate that every IPv4 and IPv6 flow has **0% packet loss**, and that
     for each queue the `transmit-pkts` delta (final value minus pre-traffic
     baseline) is **`>=`** the sum of packets received on `<ATE_PORT2>` for the
