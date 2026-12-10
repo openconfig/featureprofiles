@@ -61,7 +61,7 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, portsConfigured map[stri
 
 	interfaceDescriptions := make(map[string]string)
 	if hasDescriptionPaths {
-		if descriptions, ok := gnmi.Lookup(t, dut, descriptionBatch.Config()).Val(); ok {
+		if descriptions, ok := gnmi.Lookup(t, dut, descriptionBatch.State()).Val(); ok {
 			for _, port := range dut.Ports() {
 				if intf := descriptions.GetInterface(port.Name()); intf != nil && intf.Description != nil {
 					interfaceDescriptions[port.Name()] = intf.GetDescription()
