@@ -354,8 +354,8 @@ github.com/openconfig/lemming/operator v0.2.9 h1:l7XGj0kI2KtWonh5InTgVAfc5epErJW
 github.com/openconfig/lemming/operator v0.2.9/go.mod h1:pUjAPw3FU9BUI/3xwkPooURsJ1oIYQHppWlNyzW0AGw=
 github.com/openconfig/models-ci v1.0.2-0.20231113233730-f0986391428e h1:6N4jXpZa/SXYcNpJFjjZvenxO/xnTwuUCgCEinhNLfU=
 github.com/openconfig/models-ci v1.0.2-0.20231113233730-f0986391428e/go.mod h1:w38G/kObu95PbtwMYVp6SKhkHCegJFwL8B58Ns84g4s=
-github.com/openconfig/ondatra v0.15.3 h1:WimAvhpnRzjZEsPhGyuRr4RoRa4UgdNEA846On/GS1M=
-github.com/openconfig/ondatra v0.15.3/go.mod h1:uDcn1J8PVbdWIjpT6eUY1GJqzGSEuia93PBDAUUdCxc=
+github.com/openconfig/ondatra v0.15.4 h1:QtNqiXnhMP8KbYHBtWXwOUcQjm8hpGntdq8OZ0c5lGM=
+github.com/openconfig/ondatra v0.15.4/go.mod h1:uDcn1J8PVbdWIjpT6eUY1GJqzGSEuia93PBDAUUdCxc=
 github.com/openconfig/qualification-reporter v0.1.3 h1:w5iSyQt6EjyhopdObFT8qDBPDfo4uUFRKIFOebv+QRs=
 github.com/openconfig/qualification-reporter v0.1.3/go.mod h1:9EcgtKmxiOwtOiQKaZXL9acpSM88oXj6zu6F9CB1OsM=
 github.com/openconfig/testt v0.0.0-20251119232631-fbbd49c39452 h1:KI67JEIYGMXx9aZjGOwfO2aUsCGih9199v+zhJNHB9Y=
