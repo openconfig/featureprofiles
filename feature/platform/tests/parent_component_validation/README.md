@@ -48,7 +48,7 @@ created in PLT-1.2.2.
 
 ## Testbed type
 
-*   https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed
+*   https://github.com/openconfig/featureprofiles/blob/main/topologies/dut_2links.testbed
 
 ## Procedure
 
@@ -74,7 +74,8 @@ created in PLT-1.2.2.
 *   Interface and component names are resolved at runtime from the testbed
     binding and from telemetry. No naming format is assumed.
 *   No DUT configuration is required before PLT-1.2.2 starts. Only PLT-1.2.3
-    changes configuration, and it restores the original values in its cleanup.
+    changes configuration, and it restores `config/enabled` to its baseline
+    configuration in its cleanup.
 *   Every wait watches a named telemetry leaf (gNMI `Subscribe` or
     `gnmi.Watch`) up to the timeout given in the step, and stops as soon as
     the expected value is observed. No fixed sleep is used, other than a
@@ -88,15 +89,17 @@ created in PLT-1.2.2.
 
 #### Definitions
 
-*   **Baseline `PORT` list:** every `PORT` component that reports a non-empty
-    `/components/component/state/parent` in PLT-1.2.2 Step 1, with that
-    parent value.
+*   **Baseline `PORT` list:** every `PORT` component whose
+    `/components/component/state/parent` in PLT-1.2.2 Step 1 is a component of
+    type `INTEGRATED_CIRCUIT`, with that parent value. `PORT` components with
+    another parent, or none, are not forwarding ports and are not included.
 *   **PLT-1.2 subscription:** the `ON_CHANGE` subscription opened in PLT-1.2.2
     Step 3. PLT-1.2.3 and PLT-1.2.4 observe it, and it is closed in PLT-1.2.5
     Step 2.
 *   **Post-reboot subscription:** a new subscription with the same request,
     opened in PLT-1.2.5 Step 3.
-*   **Full path:** the notification `prefix` joined with the update `path`.
+*   **Full path:** the notification `prefix` joined with the update or
+    `delete` path.
     All comparisons use the full path, so the prefix format chosen by the DUT
     does not matter.
 
@@ -153,7 +156,8 @@ attributed to the reboot.
     chassis-wide baseline, including the DUT port1 and DUT port2 values above.
     Do not issue one `Get` per component.
     *   Build the baseline `PORT` list from `/components/component/state/type`
-        and `/components/component/state/parent`.
+        and `/components/component/state/parent`: `PORT` components whose
+        parent is a component of type `INTEGRATED_CIRCUIT`.
     *   For each `CONTROLLER_CARD` component, record
         `/components/component/state/redundant-role`,
         `/components/component/state/oper-status`,
@@ -161,7 +165,7 @@ attributed to the reboot.
         `/components/component/state/boot-time`. If `boot-time` is not
         reported, record the deprecated
         `/components/component/state/last-reboot-time` instead.
-    *   Record `/system/state/boot-time`.
+*   Record `/system/state/boot-time`.
 
 #### Step 2 - Log scale information
 
@@ -298,10 +302,10 @@ PLT-1.2 subscription, and verify that no `PORT` parent is deleted or changed.
     `transceiver/state/enabled` `true`, or the interface `oper-status` `UP` if
     that leaf is not reported, for the transceiver). If the delete fails or the
     DUT does not report it enabled again, set the leaf to `true`.
-*   If Step 1 had to include `/interfaces/interface/config/type` and that leaf
-    was not configured in the baseline, delete it after restoring `enabled`.
-    If that delete fails, log a warning. `config/name` is the list key and is
-    not removed.
+*   If Step 1 had to include `/interfaces/interface/config/name` and
+    `/interfaces/interface/config/type`, they are left in place after
+    restoring `enabled`: `config/name` is the list key and `config/type` is
+    mandatory in YANG.
 *   Once a gNMI `Set` of a leaf to `false` succeeds, the leaf is restored to its
     baseline configuration regardless of the result: by Step 1 or Step 2
     itself, or, if the test ends before the step restores it, by a cleanup
@@ -468,10 +472,12 @@ disconnects while the device reboots.
 *   If recovery is not observed when Step 5 completes, keep watching the
     post-reboot subscription for up to 5 more minutes. If that subscription
     has ended, or the test ends before Step 5 completes once
-    `/system/state/boot-time` has advanced, use gNMI instead: watch
-    `oper-status` of the baseline-`ACTIVE` cards (tolerating disconnects),
-    then read `redundant-role` once with a wildcard gNMI `Get`. This cleanup
-    runs regardless of the result.
+    `/system/state/boot-time` has advanced, use gNMI instead, with a 5 minute
+    timeout and tolerating disconnects: watch `oper-status` of the
+    baseline-`ACTIVE` cards, then watch
+    `/components/component/state/redundant-role` of the `CONTROLLER_CARD`
+    components until the `PRIMARY` and `SECONDARY` counts above are met. This
+    cleanup runs regardless of the result.
 *   If a `CONTROLLER_CARD` reported `/components/component/state/switchover-ready`
     `true` in the baseline, wait up to 30 minutes, which allows for modular
     chassis, for the `CONTROLLER_CARD` that reports `redundant-role` `PRIMARY`
