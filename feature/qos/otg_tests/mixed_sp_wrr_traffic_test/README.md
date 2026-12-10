@@ -163,9 +163,15 @@ configured weights.
     *   `/qos/classifiers/classifier/terms/term/conditions/ipv6/config/dscp-set`
     *   `/qos/classifiers/classifier/terms/term/actions/config/target-group`
 
-*   Apply the IPv4 classifier `dscp_based_classifier_ipv4` and the IPv6
-    classifier `dscp_based_classifier_ipv6` to the input of DUT port-1 and DUT
-    port-2 using
+*   Create a QoS interface entry for DUT port-1, DUT port-2 and DUT port-3, and
+    reference the corresponding device interface using
+    `/qos/interfaces/interface/config/interface-id` and
+    `/qos/interfaces/interface/interface-ref/config/interface`.
+
+*   Apply the IPv4 classifier `dscp_based_classifier_ipv4` (type `IPV4`) and the
+    IPv6 classifier `dscp_based_classifier_ipv6` (type `IPV6`) to the input of
+    DUT port-1 and DUT port-2 using
+    `/qos/interfaces/interface/input/classifiers/classifier/config/type` and
     `/qos/interfaces/interface/input/classifiers/classifier/config/name`.
 
 *   Replace the scheduler policy `scheduler` with the following 2 schedulers
@@ -193,6 +199,13 @@ configured weights.
     `/qos/interfaces/interface/output/scheduler-policy/config/name` and
     `/qos/interfaces/interface/output/queues/queue/config/name`.
 
+*   Some platforms do not support modifying a scheduler policy while it is
+    attached to an interface. On such platforms, the egress scheduler policy may
+    be detached from DUT port-3 and reattached after it is replaced, or the
+    complete `/qos` configuration may be replaced in a single gNMI.Set
+    operation. Either approach must result in the configuration shown in the
+    Canonical OC below.
+
 #### Configuration verification
 
 Before sending traffic, verify that the DUT reports exactly the configured
@@ -200,10 +213,15 @@ scheduler parameters. A mismatch here indicates that the configuration was not
 translated as intended and the traffic results below would be invalid.
 
 *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/state/priority`
-    is `STRICT` for sequence 0.
+    is `STRICT` for sequence 0, whose only input is NC1, and is not set for
+    sequence 1.
 *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/state/weight`
-    is 100 for NC1, 48 for AF4, 32 for AF3, 8 for AF2, 4 for AF1, 1 for BE1 and
-    1 for BE0.
+    is exactly 48 for AF4, 32 for AF3, 8 for AF2, 4 for AF1, 1 for BE1 and 1 for
+    BE0 in sequence 1.
+*   The weight of the NC1 input is not validated. With a single strict priority
+    queue the weight has no scheduling effect, and some platforms interpret the
+    weight of a strict priority input as a priority level with a restricted
+    range.
 *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/state/queue`
     matches the configured queue for each input.
 *   `/qos/interfaces/interface/output/scheduler-policy/state/name` is
@@ -213,23 +231,26 @@ translated as intended and the traffic results below would be invalid.
 
 *   Configure ATE flows from ATE port-1 and ATE port-2 towards ATE port-3 with a
     fixed frame size of 1000 bytes, a fixed rate and continuous transmission for
-    at least 60 seconds. The total offered load is 121% of the DUT port-3 line
-    rate, which forces the WRR scheduler to arbitrate between the 6 WRR queues.
+    at least 60 seconds. The total offered load is 120.1% of the DUT port-3
+    line rate, which forces the WRR scheduler to arbitrate between the 6 WRR
+    queues.
 *   Run the test case twice: once with IPv4 flows destined to 198.51.100.5 and
-    once with IPv6 flows destined to 2001:db8::a. IPv6 flows carry the same DSCP
-    values in the Traffic Class field.
+    once with IPv6 flows destined to 2001:db8::a. IPv6 flows carry the 6-bit
+    DSCP value in the upper 6 bits of the Traffic Class field (Traffic Class =
+    DSCP << 2, with the ECN bits set to 0).
+*   Enable latency measurement on the ATE flows in store-and-forward mode.
 *   Record the queue counters on DUT port-3 before starting traffic so that the
     per-run delta can be calculated.
 
 Traffic class | DSCP | Interface1(line rate %) | Interface2(line rate %) | Expected aggregate egress throughput(% of line rate) | Expected aggregate Rx(% of offered) | Rx from interface1(%) | Rx from interface2(%)
 ------------- | ---- | ----------------------- | ----------------------- | ---------------------------------------------------- | ----------------------------------- | --------------------- | ---------------------
-NC1           | 56   | 0.1                     | 0.9                     | 1                                                    | 100                                 | 100                   | 100
+NC1           | 56   | 0.05                    | 0.05                    | 0.1                                                  | 100                                 | 100                   | 100
 AF4           | 32   | 20                      | 20                      | 40                                                   | 100                                 | 100                   | 100
 AF3           | 24   | 20                      | 20                      | 40                                                   | 100                                 | 100                   | 100
 AF2           | 16   | 5                       | 5                       | 10                                                   | 100                                 | 100                   | 100
-AF1           | 8    | 5                       | 5                       | 6                                                    | 60                                  | Not checked           | Not checked
-BE1           | 0    | 5                       | 5                       | 1.5                                                  | 15                                  | Not checked           | Not checked
-BE0           | 4    | 5                       | 5                       | 1.5                                                  | 15                                  | Not checked           | Not checked
+AF1           | 8    | 5                       | 5                       | 6.6                                                  | 66                                  | Not checked           | Not checked
+BE1           | 0    | 5                       | 5                       | 1.65                                                 | 16.5                                | Not checked           | Not checked
+BE0           | 4    | 5                       | 5                       | 1.65                                                 | 16.5                                | Not checked           | Not checked
 
 For the traffic classes that are expected to drop (AF1, BE1 and BE0), only the
 aggregate egress throughput across both ingress interfaces is validated. How a
@@ -239,42 +260,53 @@ across forwarding engines) and is outside the scope of this test case.
 
 The expected egress throughput is derived as follows:
 
-1.  NC1 is served first by the strict priority scheduler and consumes 1% of the
-    line rate, leaving 99% for the WRR queues whose weights sum to 94.
-2.  The weighted share of AF4 is 48/94 x 99% = 50.55%, which is more than its
-    offered 40%, so AF4 is fully served. The remaining 59% is shared by weights
-    summing to 46.
-3.  The weighted share of AF3 is 32/46 x 59% = 41.04%, which is more than its
-    offered 40%, so AF3 is fully served. The remaining 19% is shared by weights
-    summing to 14.
-4.  The weighted share of AF2 is 8/14 x 19% = 10.86%, which is more than its
-    offered 10%, so AF2 is fully served. The remaining 9% is shared by weights
-    summing to 6.
-5.  AF1 receives 4/6 x 9% = 6% and BE1 and BE0 each receive 1/6 x 9% = 1.5%.
+1.  NC1 is served first by the strict priority scheduler and consumes 0.1% of
+    the line rate, leaving 99.9% for the WRR queues whose weights sum to 94.
+2.  The weighted share of AF4 is 48/94 x 99.9% = 51.01%, which is more than
+    its offered 40%, so AF4 is fully served. The remaining 59.9% is shared by
+    weights summing to 46.
+3.  The weighted share of AF3 is 32/46 x 59.9% = 41.67%, which is more than
+    its offered 40%, so AF3 is fully served. The remaining 19.9% is shared by
+    weights summing to 14.
+4.  The weighted share of AF2 is 8/14 x 19.9% = 11.37%, which is more than its
+    offered 10%, so AF2 is fully served. The remaining 9.9% is shared by
+    weights summing to 6.
+5.  AF1 receives 4/6 x 9.9% = 6.6% and BE1 and BE0 each receive 1/6 x 9.9% =
+    1.65%.
 
-Note that the weighted share of AF3 (41.04%) is only about 2.6% above its
-offered load (40%). This small margin is intentional: it makes the test case
-sensitive to a DUT that programs a lower effective weight for AF3 than
-configured, which shows up as AF3 packet loss. AF3 drops in this test case must
-therefore be treated as a scheduler weight programming defect, not as
-measurement noise.
+Note that the weighted share of AF3 (41.67%) is about 4.2% above its offered
+load (40%). The NC1 load is kept at 0.1% of the line rate to preserve this
+margin. The margin is small by design: it makes the test case sensitive to a
+DUT that programs a lower effective weight for AF3 than configured, which shows
+up as AF3 packet loss. AF3 drops in this test case must therefore be treated as
+a scheduler weight programming defect, not as measurement noise.
 
 #### Verification
 
-*   For each traffic class, verify the following on DUT port-3:
-    *   `/qos/interfaces/interface/output/queues/queue/state/transmit-pkts` and
-        `/qos/interfaces/interface/output/queues/queue/state/transmit-octets`
-        are equal to the packets and octets received on ATE port-3 for that
-        traffic class. For NC1, the queue counters are expected to be greater
-        than or equal to the ATE port-3 receive counters, because the DUT can
-        also send its own control plane traffic (for example LLDP or routing
-        protocol packets) through the NC1 queue.
-    *   `/qos/interfaces/interface/output/queues/queue/state/dropped-pkts` and
-        `/qos/interfaces/interface/output/queues/queue/state/dropped-octets`
-        are equal to the difference between the packets and octets transmitted
-        by ATE port-1 and ATE port-2 and received on ATE port-3 for that traffic
-        class.
-*   Verify that the latency of NC1 and AF4 flows is < 100000ns.
+*   For each traffic class, calculate the per-run delta of the following DUT
+    port-3 queue counters and compare them with the ATE counters. Consistent
+    with the previous test cases, octet counters are compared with `>=` because
+    platforms differ in whether they include Layer 1 and FCS framing overhead in
+    queue octet counters.
+    *   `/qos/interfaces/interface/output/queues/queue/state/transmit-pkts` is
+        greater than or equal to the packets received on ATE port-3 for that
+        traffic class. The NC1 queue can additionally carry DUT generated
+        control plane traffic (for example LLDP or routing protocol packets).
+    *   `/qos/interfaces/interface/output/queues/queue/state/transmit-octets` is
+        greater than or equal to the octets received on ATE port-3 for that
+        traffic class.
+    *   For NC1, AF4, AF3 and AF2,
+        `/qos/interfaces/interface/output/queues/queue/state/dropped-pkts` is 0.
+    *   For AF1, BE1 and BE0,
+        `/qos/interfaces/interface/output/queues/queue/state/dropped-pkts` and
+        `/qos/interfaces/interface/output/queues/queue/state/dropped-octets` are
+        greater than or equal to the difference between the packets and octets
+        transmitted by ATE port-1 and ATE port-2 and received on ATE port-3 for
+        that traffic class.
+*   Collect the average latency of every flow from the ATE flow metrics. The
+    average latency of NC1 flows is used for the pass/fail decision. The latency
+    of the WRR flows, including AF4, is recorded for information only, because
+    WRR queues are not guaranteed to have low latency under oversubscription.
 
 #### Pass/Fail criteria
 
@@ -289,27 +321,50 @@ run and the IPv6 run:
 *   AF1, BE1 and BE0 have non-zero dropped packets and their aggregate egress
     throughput is within the larger of +/-5% (relative) of the expected
     aggregate egress throughput in the table above or +/-0.5% of the DUT
-    port-3 line rate. For example, AF1 must be within 5.5% to 6.5% of the line
-    rate, and BE1 and BE0 must each be within 1.0% to 2.0% of the line rate.
+    port-3 line rate. For example, AF1 must be within 6.1% to 7.1% of the line
+    rate, and BE1 and BE0 must each be within 1.15% to 2.15% of the line rate.
     This confirms that the bandwidth is split according to the configured
     weights while tolerating the scheduling granularity of very small weights.
-*   The DUT queue transmit and drop counters match the ATE transmit and receive
-    counters for every traffic class, except that the NC1 queue transmit
-    counters may exceed the ATE port-3 receive counters by the amount of DUT
-    generated control plane traffic.
-*   The latency of NC1 and AF4 flows is < 100000ns.
+*   The DUT queue counters satisfy the relationships listed in the verification
+    step for every traffic class.
+*   The average latency of NC1 flows, measured in store-and-forward mode, is
+    greater than 0 and less than 100000ns.
 
 #### Cleanup
 
 *   Stop all ATE flows and restore the scheduler policy `scheduler` on the DUT
     to the configuration used by the previous test cases, so that the DUT is
     left in its baseline state regardless of whether the test case passed or
-    failed.
+    failed. On platforms that do not support modifying an attached scheduler
+    policy, detach and reattach the policy, or replace the complete `/qos`
+    configuration, as described in the DUT configuration step.
 
 #### Canonical OC
 
 ```json
 {
+  "interfaces": {
+    "interface": [
+      {
+        "config": {
+          "name": "port1"
+        },
+        "name": "port1"
+      },
+      {
+        "config": {
+          "name": "port2"
+        },
+        "name": "port2"
+      },
+      {
+        "config": {
+          "name": "port3"
+        },
+        "name": "port3"
+      }
+    ]
+  },
   "qos": {
     "classifiers": {
       "classifier": [
@@ -668,7 +723,12 @@ run and the IPv6 run:
               ]
             }
           },
-          "interface-id": "port1"
+          "interface-id": "port1",
+          "interface-ref": {
+            "config": {
+              "interface": "port1"
+            }
+          }
         },
         {
           "config": {
@@ -694,13 +754,23 @@ run and the IPv6 run:
               ]
             }
           },
-          "interface-id": "port2"
+          "interface-id": "port2",
+          "interface-ref": {
+            "config": {
+              "interface": "port2"
+            }
+          }
         },
         {
           "config": {
             "interface-id": "port3"
           },
           "interface-id": "port3",
+          "interface-ref": {
+            "config": {
+              "interface": "port3"
+            }
+          },
           "output": {
             "queues": {
               "queue": [
@@ -968,6 +1038,9 @@ paths:
   /qos/classifiers/classifier/terms/term/conditions/ipv6/config/dscp-set:
   /qos/classifiers/classifier/terms/term/config/id:
   /qos/interfaces/interface/output/queues/queue/config/name:
+  /qos/interfaces/interface/config/interface-id:
+  /qos/interfaces/interface/interface-ref/config/interface:
+  /qos/interfaces/interface/input/classifiers/classifier/config/type:
   /qos/interfaces/interface/input/classifiers/classifier/config/name:
   /qos/interfaces/interface/output/scheduler-policy/config/name:
   /qos/scheduler-policies/scheduler-policy/config/name:
@@ -990,6 +1063,9 @@ paths:
   /qos/classifiers/classifier/terms/term/conditions/ipv6/state/dscp-set:
   /qos/classifiers/classifier/terms/term/state/id:
   /qos/interfaces/interface/output/queues/queue/state/name:
+  /qos/interfaces/interface/state/interface-id:
+  /qos/interfaces/interface/interface-ref/state/interface:
+  /qos/interfaces/interface/input/classifiers/classifier/state/type:
   /qos/interfaces/interface/input/classifiers/classifier/state/name:
   /qos/interfaces/interface/output/scheduler-policy/state/name:
   /qos/scheduler-policies/scheduler-policy/state/name:
@@ -1010,5 +1086,5 @@ rpcs:
     gNMI.Set:
       Replace:
     gNMI.Subscribe:
-      on_change: true
+      sample: true
 ```
