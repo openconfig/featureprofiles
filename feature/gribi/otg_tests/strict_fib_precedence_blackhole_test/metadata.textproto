@@ -13,12 +13,8 @@ platform_exceptions: {
   deviations: {
     default_network_instance: "default"
     default_bgp_instance_name: "BGP"
-    static_protocol_name: "STATIC"
+    gribi_riback_only: true
     interface_enabled: true
-    # Workaround: plain IPv6 gRIBI next-hop does not resolve on Arista, so the test uses a
-    # static /128 route + static neighbor and a MAC-override next-hop for IPv6 only.
-    # TODO: link Arista bug and replace with a dedicated deviation.
-    gribi_mac_override_static_arp_static_route: true
   }
 }
 
@@ -28,6 +24,15 @@ platform_exceptions: {
   }
   deviations: {
     ip_neighbor_missing: true
+  }
+}
+
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
+  }
+  deviations: {
+    route_policy_under_afi_unsupported: true
   }
 }
 

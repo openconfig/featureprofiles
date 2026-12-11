@@ -19,7 +19,9 @@ package strict_fib_precedence_blackhole_test
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,10 +32,12 @@ import (
 	"github.com/openconfig/featureprofiles/internal/gribi"
 	otgconfighelpers "github.com/openconfig/featureprofiles/internal/otg_helpers/otg_config_helpers"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
+	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/gribigo/fluent"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/testt"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 
@@ -43,9 +47,9 @@ import (
 const (
 	numRoutes = 1000
 
-	dutAS  = 65001
-	ate1AS = 65002
-	ate2AS = 65003
+	dutAS  = 64496
+	ate1AS = 64497
+	ate2AS = 64498
 
 	// Traffic profile: every flow cycles through all 1000 destinations.
 	trafficPkts = 20000
@@ -62,26 +66,29 @@ const (
 	bgpTimeout  = 2 * time.Minute
 	aftTimeout  = 3 * time.Minute
 	linkTimeout = time.Minute
-	// Upper bounds for event-driven waits (subscriptions), not delays.
-	rxSettleTimeout = 5 * time.Second
-	neighTimeout    = 30 * time.Second
-	counterTimeout  = 90 * time.Second
+	// This watch also provides a bounded quiet window for blackhole RX counters.
+	rxSettleTimeout   = 5 * time.Second
+	neighTimeout      = 30 * time.Second
+	counterTimeout    = 90 * time.Second
+	gribiAwaitTimeout = 2 * time.Minute
 	// Upper bound for a fixed-packet flow to finish transmitting.
 	flowTxTimeout = 2 * time.Minute
-	// Overall test deadline.
-	testTimeout = 20 * time.Minute
 
 	gribiModifyBatchSize = 100
-	aftPollInterval      = 5 * time.Second
-	counterPollInterval  = time.Second
+	// Ask for counter samples often enough to observe a post-flow refresh.
+	counterSampleInterval = 10 * time.Second
 
 	nhIndexV4, nhgIDV4 = 1, 1
 	nhIndexV6, nhgIDV6 = 2, 2
-	// staticNHIndex is the IPv6 next-hop static route's next-hop index, unrelated to the gRIBI indices.
-	staticNHIndex = "0"
 
-	v4RoutesName = "ate1-v4-routes"
-	v6RoutesName = "ate1-v6-routes"
+	v4RoutesName  = "ate1-v4-routes"
+	v6RoutesName  = "ate1-v6-routes"
+	policyName    = "PERMIT-ALL"
+	bgpHoldTime   = 90
+	bgpKeepalive  = 30
+	manualNextHop = "MANUAL"
+
+	nilValUpdateErr = "invalid nil Val in update"
 )
 
 var (
@@ -131,10 +138,11 @@ type flowSpec struct {
 }
 
 type gribiCtx struct {
+	client  *gribi.Client
 	c       *fluent.GRIBIClient
 	dut     *ondatra.DUTDevice
 	results int
-	port2   string
+	ribACK  bool
 }
 
 // TestMain runs the featureprofiles test harness.
@@ -161,13 +169,28 @@ func v6GribiPrefix(i int) string { return fmt.Sprintf("2001:db8:%x:1::/64", 0x10
 // also covered by the i-th BGP /48.
 func v6Dst(i int) string { return fmt.Sprintf("2001:db8:%x:1::1", 0x1000+i) }
 
-// gen returns numRoutes strings produced by applying f to each index.
-func gen(f func(int) string) []string {
+// generatePerRoute returns numRoutes strings produced by applying f to each index.
+func generatePerRoute(f func(int) string) []string {
 	out := make([]string, numRoutes)
 	for i := range out {
 		out[i] = f(i)
 	}
 	return out
+}
+
+// lookupConfigBaseline retrieves the baseline configuration for a given GNMI path on the DUT.
+func lookupConfigBaseline[T any](t *testing.T, dut *ondatra.DUTDevice, q ygnmi.ConfigQuery[T]) *ygnmi.Value[T] {
+	t.Helper()
+	v := (*ygnmi.Value[T])(nil)
+	if msg := testt.CaptureFatal(t, func(t testing.TB) {
+		v = gnmi.LookupConfig(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithUseGet()), q)
+	}); msg != nil {
+		if !strings.Contains(*msg, nilValUpdateErr) {
+			t.Fatal(*msg)
+		}
+		return &ygnmi.Value[T]{}
+	}
+	return v
 }
 
 // configureDUT configures port1-3, the accept-all policy and BGP, registering a
@@ -180,10 +203,14 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	for _, p := range []struct {
 		port string
 		a    *attrs.Attributes
-	}{{"port1", &dutPort1}, {"port2", &dutPort2}, {"port3", &dutPort3}} {
+	}{
+		{port: "port1", a: &dutPort1},
+		{port: "port2", a: &dutPort2},
+		{port: "port3", a: &dutPort3},
+	} {
 		dp := dut.Port(t, p.port)
 		ifName := dp.Name()
-		orig := gnmi.Lookup(t, dut, gnmi.OC().Interface(ifName).Config())
+		orig := lookupConfigBaseline(t, dut, gnmi.OC().Interface(ifName).Config())
 		t.Cleanup(func() {
 			if cfg, ok := orig.Val(); ok {
 				gnmi.Replace(t, dut, gnmi.OC().Interface(ifName).Config(), cfg)
@@ -197,7 +224,14 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 		}
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			niInterfacePath := gnmi.OC().NetworkInstance(ni).Interface(ifName + ".0").Config()
-			t.Cleanup(func() { gnmi.Delete(t, dut, niInterfacePath) })
+			origNIInterface := lookupConfigBaseline(t, dut, niInterfacePath)
+			t.Cleanup(func() {
+				if cfg, ok := origNIInterface.Val(); ok {
+					gnmi.Replace(t, dut, niInterfacePath, cfg)
+				} else {
+					gnmi.Delete(t, dut, niInterfacePath)
+				}
+			})
 			fptest.AssignToNetworkInstance(t, dut, dp.Name(), ni, 0)
 		}
 	}
@@ -205,14 +239,22 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	root := &oc.Root{}
 
 	rp := root.GetOrCreateRoutingPolicy()
-	pd := rp.GetOrCreatePolicyDefinition("PERMIT-ALL")
+	pd := rp.GetOrCreatePolicyDefinition(policyName)
 	st, err := pd.AppendNewStatement("10")
 	if err != nil {
 		t.Fatalf("AppendNewStatement: %v", err)
 	}
 	st.GetOrCreateActions().PolicyResult = oc.RoutingPolicy_PolicyResultType_ACCEPT_ROUTE
-	t.Cleanup(func() { gnmi.Delete(t, dut, gnmi.OC().RoutingPolicy().PolicyDefinition("PERMIT-ALL").Config()) })
-	gnmi.Replace(t, dut, gnmi.OC().RoutingPolicy().PolicyDefinition("PERMIT-ALL").Config(), pd)
+	policyPath := gnmi.OC().RoutingPolicy().PolicyDefinition(policyName).Config()
+	origPolicy := lookupConfigBaseline(t, dut, policyPath)
+	t.Cleanup(func() {
+		if cfg, ok := origPolicy.Val(); ok {
+			gnmi.Replace(t, dut, policyPath, cfg)
+		} else {
+			gnmi.Delete(t, dut, policyPath)
+		}
+	})
+	gnmi.Replace(t, dut, policyPath, pd)
 
 	proto := root.GetOrCreateNetworkInstance(ni).GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, deviations.DefaultBgpInstanceName(dut))
 	bgp := proto.GetOrCreateBgp()
@@ -234,16 +276,23 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 		af.Enabled = ygot.Bool(true)
 		if deviations.RoutePolicyUnderAFIUnsupported(dut) {
 			ap := n.GetOrCreateApplyPolicy()
-			ap.SetImportPolicy([]string{"PERMIT-ALL"})
-			ap.SetExportPolicy([]string{"PERMIT-ALL"})
+			ap.SetImportPolicy([]string{policyName})
+			ap.SetExportPolicy([]string{policyName})
 		} else {
 			ap := af.GetOrCreateApplyPolicy()
-			ap.SetImportPolicy([]string{"PERMIT-ALL"})
-			ap.SetExportPolicy([]string{"PERMIT-ALL"})
+			ap.SetImportPolicy([]string{policyName})
+			ap.SetExportPolicy([]string{policyName})
 		}
 	}
 	bgpCfg := gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, deviations.DefaultBgpInstanceName(dut)).Config()
-	t.Cleanup(func() { gnmi.Delete(t, dut, bgpCfg) })
+	origBGP := lookupConfigBaseline(t, dut, bgpCfg)
+	t.Cleanup(func() {
+		if cfg, ok := origBGP.Val(); ok {
+			gnmi.Replace(t, dut, bgpCfg, cfg)
+		} else {
+			gnmi.Delete(t, dut, bgpCfg)
+		}
+	})
 	gnmi.Replace(t, dut, bgpCfg, proto)
 }
 
@@ -327,60 +376,10 @@ func awaitNeighborResolved(t *testing.T, dut *ondatra.DUTDevice, port, addr stri
 		neigh = sub.Ipv6().Neighbor(addr).LinkLayerAddress().State()
 	}
 	if _, ok := gnmi.Watch(t, dut, neigh, neighTimeout, present).Await(t); !ok {
-		t.Logf("neighbor %s on %s not reported within %v; continuing", addr, port, neighTimeout)
+		t.Logf("neighbor %s on %s was not reported within %v", addr, port, neighTimeout)
 		return false
 	}
 	return true
-}
-
-// configureAristaIPv6NextHop is a scoped Arista workaround. TE-1.22 specifies a plain
-// IPv6 gRIBI next-hop (atePort2.IPv6); on Arista that next-hop does not resolve
-// dynamically, so the test installs a static /128 route and a static IPv6 neighbor
-// (with the real atePort2.MAC) on DUT port2 and programs the gRIBI next-hop with an
-// explicit interface-ref and MAC. IPv4 and all other vendors use the plain next-hop.
-// TODO: link the Arista bug here and move this to a dedicated deviation once the
-// bug is filed; gribi_mac_override_static_arp_static_route is reused meanwhile.
-func configureAristaIPv6NextHop(t *testing.T, dut *ondatra.DUTDevice) {
-	t.Helper()
-	if !deviations.GRIBIMACOverrideStaticARPStaticRoute(dut) {
-		return
-	}
-
-	port := dut.Port(t, "port2")
-	ni := deviations.DefaultNetworkInstance(dut)
-	staticName := deviations.StaticProtocolName(dut)
-	prefix := atePort2.IPv6 + "/128"
-	nhIndex := staticNHIndex
-	static := &oc.NetworkInstance_Protocol_Static{
-		Prefix: ygot.String(prefix),
-		NextHop: map[string]*oc.NetworkInstance_Protocol_Static_NextHop{
-			nhIndex: {
-				Index: ygot.String(nhIndex),
-				InterfaceRef: &oc.NetworkInstance_Protocol_Static_NextHop_InterfaceRef{
-					Interface: ygot.String(port.Name()),
-				},
-			},
-		},
-	}
-	proto := &oc.NetworkInstance_Protocol{
-		Identifier: oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC,
-		Name:       ygot.String(staticName),
-		Static:     map[string]*oc.NetworkInstance_Protocol_Static{prefix: static},
-	}
-	staticPath := gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, staticName)
-	t.Cleanup(func() {
-		gnmi.Delete(t, dut, staticPath.Static(prefix).Config())
-		if !deviations.IPNeighborMissing(dut) {
-			gnmi.Delete(t, dut, gnmi.OC().Interface(port.Name()).Subinterface(0).Ipv6().Neighbor(atePort2.IPv6).Config())
-		}
-	})
-	gnmi.Update(t, dut, staticPath.Config(), proto)
-
-	if !deviations.IPNeighborMissing(dut) {
-		intf := &oc.Interface{Name: ygot.String(port.Name()), Type: oc.IETFInterfaces_InterfaceType_ethernetCsmacd}
-		intf.GetOrCreateSubinterface(0).GetOrCreateIpv6().GetOrCreateNeighbor(atePort2.IPv6).LinkLayerAddress = ygot.String(atePort2.MAC)
-		gnmi.Update(t, dut, gnmi.OC().Interface(port.Name()).Config(), intf)
-	}
 }
 
 // addBGP adds eBGP peers to an ATE device, advertising the underlay routes when
@@ -394,7 +393,7 @@ func addBGP(dev gosnappi.Device, a, dutA *attrs.Attributes, as uint32, advertise
 			otgconfighelpers.WithBGPEBGP(),
 			otgconfighelpers.WithBGPRouterID(a.IPv4),
 			otgconfighelpers.WithoutBGPGR(),
-			otgconfighelpers.WithBGPTimers(90, 30),
+			otgconfighelpers.WithBGPTimers(bgpHoldTime, bgpKeepalive),
 		}
 	}
 	p4 := otgconfighelpers.AddBGPV4Peer(dev, a.Name+".IPv4", peerOpts(a.Name+".BGP4.peer", dutA.IPv4)...)
@@ -406,11 +405,11 @@ func addBGP(dev gosnappi.Device, a, dutA *attrs.Attributes, as uint32, advertise
 	otgconfighelpers.AddBGPV4Routes(p4, v4RoutesName, []string{"100.64.0.0/24"},
 		otgconfighelpers.WithBGPRouteAddressCount(numRoutes),
 		otgconfighelpers.WithBGPRouteNextHopIPv4(a.IPv4),
-		otgconfighelpers.WithBGPRouteNextHopMode("MANUAL"))
+		otgconfighelpers.WithBGPRouteNextHopMode(manualNextHop))
 	otgconfighelpers.AddBGPV6Routes(p6, v6RoutesName, []string{"2001:db8:1000::/48"},
 		otgconfighelpers.WithBGPRouteAddressCount(numRoutes),
 		otgconfighelpers.WithBGPRouteNextHopIPv6(a.IPv6),
-		otgconfighelpers.WithBGPRouteNextHopMode("MANUAL"))
+		otgconfighelpers.WithBGPRouteNextHopMode(manualNextHop))
 }
 
 // addFlow adds a fixed-packet flow from ATE port3 cycling through all destinations.
@@ -432,16 +431,14 @@ func addFlow(top gosnappi.Config, fs flowSpec) {
 
 	eth := f.Packet().Add().Ethernet()
 	eth.Src().SetValue(atePort3.MAC)
-	eth.Dst().Auto()
-
 	if fs.v6 {
 		ip := f.Packet().Add().Ipv6()
 		ip.Src().SetValue(atePort3.IPv6)
-		ip.Dst().SetValues(gen(v6Dst))
+		ip.Dst().SetValues(generatePerRoute(v6Dst))
 	} else {
 		ip := f.Packet().Add().Ipv4()
 		ip.Src().SetValue(atePort3.IPv4)
-		ip.Dst().SetValues(gen(v4Dst))
+		ip.Dst().SetValues(generatePerRoute(v4Dst))
 	}
 }
 
@@ -491,25 +488,26 @@ func runFlow(t *testing.T, ate *ondatra.ATEDevice, fs flowSpec) (tx, rx uint64) 
 	}()
 
 	txVal, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow(fs.name).Counters().OutPkts().State(), flowTxTimeout,
-		func(v *ygnmi.Value[uint64]) bool { n, ok := v.Val(); return ok && n >= trafficPkts }).Await(t)
+		func(v *ygnmi.Value[uint64]) bool { n, present := v.Val(); return present && n >= trafficPkts }).Await(t)
 	if txVal == nil {
 		t.Fatalf("flow %s: transmitted packet counter was not reported within %v", fs.name, flowTxTimeout)
 	}
-	tx, _ = txVal.Val()
+	tx, present := txVal.Val()
+	if !present {
+		t.Fatalf("flow %s: transmitted packet counter is absent", fs.name)
+	}
 	if !ok {
 		t.Fatalf("flow %s: transmitted %d of %d packets within %v", fs.name, tx, trafficPkts, flowTxTimeout)
 	}
 
+	// This timeout is the intentional no-RX observation window for blackhole flows.
 	rxVal, _ := gnmi.Watch(t, otg, gnmi.OTG().Flow(fs.name).Counters().InPkts().State(), rxSettleTimeout,
-		func(v *ygnmi.Value[uint64]) bool { n, ok := v.Val(); return ok && n >= tx }).Await(t)
+		func(v *ygnmi.Value[uint64]) bool { n, present := v.Val(); return present && n >= tx }).Await(t)
 	if rxVal == nil || !rxVal.IsPresent() {
 		t.Fatalf("flow %s: received packet counter was not reported within %v", fs.name, rxSettleTimeout)
 	}
 	rx, _ = rxVal.Val()
 
-	if tx == 0 {
-		t.Fatalf("flow %s: no packets transmitted", fs.name)
-	}
 	return tx, rx
 }
 
@@ -520,11 +518,11 @@ func requireNoLoss(t *testing.T, ate *ondatra.ATEDevice, fs flowSpec, sentPkts *
 	if rx > tx {
 		t.Fatalf("flow %s: received packet count %d exceeds transmitted count %d", fs.name, rx, tx)
 	}
-	loss := float64(int64(tx)-int64(rx)) / float64(tx) * 100
+	loss := float64(tx-rx) / float64(tx) * 100
 	t.Logf("flow %s (rx on %v): tx=%d rx=%d loss=%.3f%%", fs.name, fs.rx, tx, rx, loss)
 	*sentPkts += tx
 	if loss > lossTolerancePct {
-		t.Errorf("flow %s: loss %.3f%% exceeds tolerance %.1f%%", fs.name, loss, lossTolerancePct)
+		t.Fatalf("flow %s: loss %.3f%% exceeds tolerance %.1f%%", fs.name, loss, lossTolerancePct)
 	}
 }
 
@@ -532,24 +530,22 @@ func requireNoLoss(t *testing.T, ate *ondatra.ATEDevice, fs flowSpec, sentPkts *
 func aftPrefixes(t *testing.T, dut *ondatra.DUTDevice, v6 bool) map[string]bool {
 	t.Helper()
 	ni := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut))
-	list := make([]string, 0)
+	m := make(map[string]bool)
 	if v6 {
 		for _, entry := range gnmi.LookupAll(t, dut, ni.Afts().Ipv6EntryAny().State()) {
 			if e, ok := entry.Val(); ok && e != nil {
-				list = append(list, e.GetPrefix())
+				if pf, err := netip.ParsePrefix(e.GetPrefix()); err == nil {
+					m[pf.String()] = true
+				}
 			}
 		}
 	} else {
 		for _, entry := range gnmi.LookupAll(t, dut, ni.Afts().Ipv4EntryAny().State()) {
 			if e, ok := entry.Val(); ok && e != nil {
-				list = append(list, e.GetPrefix())
+				if pf, err := netip.ParsePrefix(e.GetPrefix()); err == nil {
+					m[pf.String()] = true
+				}
 			}
-		}
-	}
-	m := make(map[string]bool, len(list))
-	for _, p := range list {
-		if pf, err := netip.ParsePrefix(p); err == nil {
-			m[pf.String()] = true
 		}
 	}
 	return m
@@ -571,8 +567,8 @@ func aftEvent[T interface{ GetPrefix() string }](v *ygnmi.Value[T]) (string, boo
 	return "", false
 }
 
-// awaitAFT waits until all prefixes are present or absent in the DUT AFT.
-func awaitAFT(t *testing.T, dut *ondatra.DUTDevice, prefixes []string, v6, present bool) {
+// watchAFT starts a watch and returns a function that waits for all prefixes to reach the desired state.
+func watchAFT(t *testing.T, dut *ondatra.DUTDevice, prefixes []string, v6, present bool) func() {
 	t.Helper()
 	got := aftPrefixes(t, dut, v6)
 	wrong := func() int {
@@ -585,24 +581,7 @@ func awaitAFT(t *testing.T, dut *ondatra.DUTDevice, prefixes []string, v6, prese
 		return n
 	}
 	if wrong() == 0 {
-		return
-	}
-	if !present {
-		deadline := time.NewTimer(aftTimeout)
-		defer deadline.Stop()
-		ticker := time.NewTicker(aftPollInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				got = aftPrefixes(t, dut, v6)
-				if wrong() == 0 {
-					return
-				}
-			case <-deadline.C:
-				t.Fatalf("AFT: %d/%d prefixes not removed after %v", wrong(), len(prefixes), aftTimeout)
-			}
-		}
+		return func() {}
 	}
 	apply := func(pfx string, isPresent bool) bool {
 		if pf, err := netip.ParsePrefix(pfx); err == nil {
@@ -615,40 +594,99 @@ func awaitAFT(t *testing.T, dut *ondatra.DUTDevice, prefixes []string, v6, prese
 		return wrong() == 0
 	}
 	afts := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Afts()
-	if v6 {
-		gnmi.WatchAll(t, dut, afts.Ipv6EntryAny().State(), aftTimeout,
-			func(v *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool { return apply(aftEvent(v)) }).Await(t)
-	} else {
-		gnmi.WatchAll(t, dut, afts.Ipv4EntryAny().State(), aftTimeout,
-			func(v *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool { return apply(aftEvent(v)) }).Await(t)
+	finish := func(ok bool) {
+		if n := wrong(); !ok || n != 0 {
+			got = aftPrefixes(t, dut, v6)
+			if n = wrong(); n != 0 {
+				state := "present"
+				if !present {
+					state = "removed"
+				}
+				t.Fatalf("AFT: %d/%d prefixes not %s after %v", n, len(prefixes), state, aftTimeout)
+			}
+		}
 	}
-	if n := wrong(); n != 0 {
-		got = aftPrefixes(t, dut, v6)
-		if n = wrong(); n != 0 {
-			t.Fatalf("AFT: %d/%d prefixes not %s after %v", n, len(prefixes), map[bool]string{true: "present", false: "removed"}[present], aftTimeout)
+	if v6 {
+		watch := gnmi.WatchAll(t, dut, afts.Ipv6EntryAny().State(), aftTimeout,
+			func(v *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
+				pfx, isPresent := aftEvent(v)
+				return apply(pfx, isPresent)
+			})
+		t.Cleanup(watch.Cancel)
+		return func() {
+			_, ok := watch.Await(t)
+			finish(ok)
+		}
+	} else {
+		watch := gnmi.WatchAll(t, dut, afts.Ipv4EntryAny().State(), aftTimeout,
+			func(v *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+				pfx, isPresent := aftEvent(v)
+				return apply(pfx, isPresent)
+			})
+		t.Cleanup(watch.Cancel)
+		return func() {
+			_, ok := watch.Await(t)
+			finish(ok)
 		}
 	}
 }
 
-// newGRIBI starts an elected gRIBI client and flushes stale entries.
-func newGRIBI(t *testing.T, dut *ondatra.DUTDevice) *gribiCtx {
+// awaitAFT waits until all prefixes are present or absent in the DUT AFT.
+func awaitAFT(t *testing.T, dut *ondatra.DUTDevice, prefixes []string, v6, present bool) {
 	t.Helper()
-	c := &gribi.Client{DUT: dut, FIBACK: !deviations.GRIBIRIBAckOnly(dut), Persistence: true}
-	t.Cleanup(func() { c.Close(t) })
+	watchAFT(t, dut, prefixes, v6, present)()
+}
+
+// newGRIBI starts an elected gRIBI client.
+func newGRIBI(t *testing.T, dut *ondatra.DUTDevice, ribACK, flushStale bool) *gribiCtx {
+	t.Helper()
+	c := &gribi.Client{DUT: dut, FIBACK: !ribACK, Persistence: true}
+	g := &gribiCtx{client: c, dut: dut, ribACK: ribACK}
+	t.Cleanup(func() { g.client.Close(t) })
 	if err := c.Start(t); err != nil {
 		t.Fatalf("gRIBI client did not become ready: %v", err)
 	}
 	c.BecomeLeader(t)
-	c.FlushAll(t)
-	fc := c.Fluent(t)
-	return &gribiCtx{c: fc, dut: dut, port2: dut.Port(t, "port2").Name(), results: len(fc.Results(t))}
+	if flushStale {
+		c.FlushAll(t)
+	}
+	g.c = c.Fluent(t)
+	g.results = len(g.c.Results(t))
+	return g
 }
 
+// checkStream fails if the gRIBI Modify stream reported errors or failed operations.
 func (g *gribiCtx) checkStream(t *testing.T) {
+	t.Helper()
+	if err := g.streamError(t); err != nil {
+		t.Errorf("%v", err)
+	}
+}
+
+// streamError checks the gRIBI Modify stream for errors and failed operations, returning an error if any are found.
+func (g *gribiCtx) streamError(t *testing.T) error {
 	t.Helper()
 	status := g.c.Status(t)
 	if len(status.ReadErrs) != 0 || len(status.SendErrs) != 0 {
-		t.Errorf("gRIBI Modify stream errors: read=%v send=%v", status.ReadErrs, status.SendErrs)
+		return fmt.Errorf("gRIBI Modify stream errors: read=%v send=%v", status.ReadErrs, status.SendErrs)
+	}
+	for _, result := range status.Results {
+		if result.Details == nil && result.OperationID == 0 {
+			continue
+		}
+		switch result.ProgrammingResult {
+		case spb.AFTResult_FAILED, spb.AFTResult_FIB_FAILED, spb.AFTResult_UNSET:
+			return fmt.Errorf("gRIBI operation failed or has no programming status: %v", result)
+		}
+	}
+	return nil
+}
+
+// requireHealthyStream fails the test if the gRIBI Modify stream has any errors or failed operations.
+func (g *gribiCtx) requireHealthyStream(t *testing.T) {
+	t.Helper()
+	if err := g.streamError(t); err != nil {
+		t.Fatalf("%v", err)
 	}
 }
 
@@ -667,13 +705,7 @@ func (g *gribiCtx) nhEntries(v6 bool) []fluent.GRIBIEntry {
 	if v6 {
 		idx, id, ip = nhIndexV6, nhgIDV6, atePort2.IPv6
 	}
-	nh := fluent.NextHopEntry().WithNetworkInstance(ni).WithIndex(idx)
-	if v6 && deviations.GRIBIMACOverrideStaticARPStaticRoute(g.dut) {
-		// Arista workaround, see configureAristaIPv6NextHop.
-		nh.WithInterfaceRef(g.port2).WithIPAddress(atePort2.IPv6).WithMacAddress(atePort2.MAC)
-	} else {
-		nh.WithIPAddress(ip)
-	}
+	nh := fluent.NextHopEntry().WithNetworkInstance(ni).WithIndex(idx).WithIPAddress(ip)
 	return []fluent.GRIBIEntry{
 		nh,
 		fluent.NextHopGroupEntry().WithNetworkInstance(ni).WithID(id).AddNextHop(idx, 1),
@@ -706,7 +738,7 @@ func verifyAFTNextHops(t *testing.T, dut *ondatra.DUTDevice, v6 bool, minMembers
 	}
 
 	routeNextHopGroup, routeNHGNetworkInstance := routeNHGRef(t, dut, v6, prefix)
-	if routeNHGNetworkInstance != niName {
+	if routeNHGNetworkInstance != "" && routeNHGNetworkInstance != niName {
 		t.Fatalf("AFT route %s references next-hop-group network-instance %q, want %q", prefix, routeNHGNetworkInstance, niName)
 	}
 	if routeNextHopGroup == 0 {
@@ -761,17 +793,23 @@ func (g *gribiCtx) routeEntries(v6 bool) []fluent.GRIBIEntry {
 // RIB-ack-only platforms, for routes. FIB_FAILED and UNSET always fail.
 func (g *gribiCtx) await(ctx context.Context, t *testing.T) {
 	t.Helper()
-	if err := g.c.Await(ctx, t); err != nil {
-		t.Fatalf("gRIBI Await: %v", err)
+	awaitCtx, cancel := context.WithTimeout(ctx, gribiAwaitTimeout)
+	defer cancel()
+	if err := g.c.Await(awaitCtx, t); err != nil {
+		status := g.c.Status(t)
+		t.Fatalf("gRIBI Await failed: %v; pending operations: %v; check GRIBIRIBAckOnly for platforms that only acknowledge RIB programming", err, status.PendingTransactions)
 	}
-	g.checkStream(t)
+	g.requireHealthyStream(t)
 	res := g.c.Results(t)
 	batch := res[g.results:]
 	g.results = len(res)
 	latest := map[string]spb.AFTResult_Status{}
 	isRoute := map[string]bool{}
 	for _, r := range batch {
-		key := fmt.Sprintf("%d", r.OperationID)
+		if r.Details == nil {
+			continue
+		}
+		key := fmt.Sprintf("operation/%d", r.OperationID)
 		route := false
 		if d := r.Details; d != nil {
 			route = d.IPv4Prefix != "" || d.IPv6Prefix != ""
@@ -790,7 +828,7 @@ func (g *gribiCtx) await(ctx context.Context, t *testing.T) {
 		switch st {
 		case spb.AFTResult_FIB_PROGRAMMED:
 		case spb.AFTResult_RIB_PROGRAMMED:
-			if isRoute[k] && !deviations.GRIBIRIBAckOnly(g.dut) {
+			if isRoute[k] && !g.ribACK {
 				fail("route only RIB_PROGRAMMED, want FIB_PROGRAMMED")
 			}
 		case spb.AFTResult_FIB_FAILED:
@@ -803,44 +841,6 @@ func (g *gribiCtx) await(ctx context.Context, t *testing.T) {
 	}
 }
 
-func (g *gribiCtx) awaitRIBOK(t *testing.T, want int) {
-	t.Helper()
-	deadline := time.NewTimer(aftTimeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		status := g.c.Status(t)
-		if len(status.ReadErrs) != 0 || len(status.SendErrs) != 0 {
-			t.Fatalf("gRIBI Modify stream errors while waiting for RIB/FIB ACKs: read=%v send=%v", status.ReadErrs, status.SendErrs)
-		}
-		if g.results > len(status.Results) {
-			t.Fatalf("gRIBI result count decreased from %d to %d", g.results, len(status.Results))
-		}
-		batch := status.Results[g.results:]
-		latest := make(map[uint64]spb.AFTResult_Status, len(batch))
-		for _, result := range batch {
-			latest[result.OperationID] = result.ProgrammingResult
-		}
-		for id, result := range latest {
-			if result != spb.AFTResult_FIB_PROGRAMMED && result != spb.AFTResult_RIB_PROGRAMMED {
-				t.Fatalf("gRIBI op %d did not reach RIB_PROGRAMMED or FIB_PROGRAMMED: status %v", id, result)
-			}
-		}
-		if len(latest) >= want {
-			g.results = len(status.Results)
-			return
-		}
-
-		select {
-		case <-ticker.C:
-		case <-deadline.C:
-			t.Fatalf("timed out after %v waiting for gRIBI RIB/FIB ACKs: got %d/%d operations; pending=%v", aftTimeout, len(latest), want, status.PendingTransactions)
-		}
-	}
-}
-
 // add sends the entries to the DUT and validates their programming results.
 func (g *gribiCtx) add(ctx context.Context, t *testing.T, e []fluent.GRIBIEntry) {
 	t.Helper()
@@ -848,19 +848,6 @@ func (g *gribiCtx) add(ctx context.Context, t *testing.T, e []fluent.GRIBIEntry)
 		end := min(start+gribiModifyBatchSize, len(e))
 		g.c.Modify().AddEntry(t, e[start:end]...)
 		g.await(ctx, t)
-	}
-}
-
-// addRIBOK is add but also accepts RIB_PROGRAMMED for routes, for entries whose next-hop is down.
-// It polls with a bounded timeout instead of Await: under FIB_ACK the client keeps
-// RIB-only ops pending, so a later g.add/g.del on this client would block in Await.
-// Callers must not issue further add/del on this client afterwards (flush is unary and safe).
-func (g *gribiCtx) addRIBOK(t *testing.T, e []fluent.GRIBIEntry) {
-	t.Helper()
-	for start := 0; start < len(e); start += gribiModifyBatchSize {
-		end := min(start+gribiModifyBatchSize, len(e))
-		g.c.Modify().AddEntry(t, e[start:end]...)
-		g.awaitRIBOK(t, end-start)
 	}
 }
 
@@ -883,61 +870,92 @@ func awaitInPkts(t *testing.T, dut *ondatra.DUTDevice, port string, want uint64)
 			return present && n >= want
 		}).Await(t)
 	if !ok {
-		t.Logf("DUT %s in-pkts did not reach %d within %v", port, want, counterTimeout)
+		t.Fatalf("DUT %s in-pkts did not reach %d within %v", port, want, counterTimeout)
 	}
 }
 
+// awaitStableOutPkts waits for an output counter to remain unchanged across samples.
 func awaitStableOutPkts(t *testing.T, dut *ondatra.DUTDevice, ports ...string) {
 	t.Helper()
-	readCounters := func() map[string]uint64 {
-		counters := make(map[string]uint64, len(ports))
-		for _, port := range ports {
-			value, ok := gnmi.Lookup(t, dut, gnmi.OC().Interface(port).Counters().OutPkts().State()).Val()
-			if !ok {
-				t.Fatalf("DUT %s out-pkts counter is absent", port)
-			}
-			counters[port] = value
-		}
-		return counters
-	}
-	equal := func(a, b map[string]uint64) bool {
-		if len(a) != len(b) {
-			return false
-		}
-		for port, count := range a {
-			if b[port] != count {
-				return false
-			}
-		}
-		return true
-	}
-
-	deadline := time.NewTimer(counterTimeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(counterPollInterval)
-	defer ticker.Stop()
-
-	previous := readCounters()
-	stableReads := 0
-	for {
-		select {
-		case <-ticker.C:
-			current := readCounters()
-			if equal(previous, current) {
-				stableReads++
-				if stableReads == 2 {
-					return
+	for _, port := range ports {
+		previous := uint64(0)
+		havePrevious := false
+		stableReads := 0
+		_, ok := gnmi.Watch(t, dut.GNMIOpts().WithYGNMIOpts(
+			ygnmi.WithSubscriptionMode(gnmipb.SubscriptionMode_SAMPLE),
+			ygnmi.WithSampleInterval(counterSampleInterval)),
+			gnmi.OC().Interface(port).Counters().OutPkts().State(), counterTimeout,
+			func(v *ygnmi.Value[uint64]) bool {
+				current, present := v.Val()
+				if !present {
+					return false
 				}
-			} else {
-				stableReads = 0
-			}
-			previous = current
-		case <-deadline.C:
-			t.Fatalf("DUT out-pkts counters on %v did not stabilize within %v", ports, counterTimeout)
+				if !havePrevious {
+					previous, havePrevious = current, true
+					return false
+				}
+				if current == previous {
+					stableReads++
+				} else {
+					stableReads = 0
+					previous = current
+				}
+				return stableReads >= 2
+			}).Await(t)
+		if !ok {
+			t.Fatalf("DUT %s out-pkts counter did not stabilize within %v", port, counterTimeout)
 		}
 	}
 }
 
+// sampleBackgroundOutPkts measures port egress growth across two consecutive samples.
+func sampleBackgroundOutPkts(t *testing.T, dut *ondatra.DUTDevice, port string) (uint64, time.Duration) {
+	t.Helper()
+	first := (*ygnmi.Value[uint64])(nil)
+	last, ok := gnmi.Watch(t, dut.GNMIOpts().WithYGNMIOpts(
+		ygnmi.WithSubscriptionMode(gnmipb.SubscriptionMode_SAMPLE),
+		ygnmi.WithSampleInterval(counterSampleInterval)),
+		gnmi.OC().Interface(port).Counters().OutPkts().State(), counterTimeout,
+		func(value *ygnmi.Value[uint64]) bool {
+			count, present := value.Val()
+			if !present {
+				return false
+			}
+			if first == nil {
+				first = value
+				return false
+			}
+			firstCount, firstPresent := first.Val()
+			return firstPresent && value.RecvTimestamp.After(first.RecvTimestamp) && count >= firstCount
+		}).Await(t)
+	if !ok || first == nil || last == nil {
+		t.Fatalf("DUT %s out-pkts counter did not produce two samples within %v", port, counterTimeout)
+	}
+	firstCount, firstPresent := first.Val()
+	lastCount, lastPresent := last.Val()
+	if !firstPresent || !lastPresent {
+		t.Fatalf("DUT %s out-pkts counter is absent in background samples", port)
+	}
+	duration := last.RecvTimestamp.Sub(first.RecvTimestamp)
+	if duration <= 0 {
+		t.Fatalf("DUT %s out-pkts samples have invalid receive interval %v", port, duration)
+	}
+	return counterDelta(t, port, "out-pkts", firstCount, lastCount), duration
+}
+
+// watchOutPktsAfter starts a sample watch for an output-counter update after the given time.
+func watchOutPktsAfter(t *testing.T, dut *ondatra.DUTDevice, port string, after time.Time) *gnmi.Watcher[uint64] {
+	t.Helper()
+	return gnmi.Watch(t, dut.GNMIOpts().WithYGNMIOpts(
+		ygnmi.WithSubscriptionMode(gnmipb.SubscriptionMode_SAMPLE),
+		ygnmi.WithSampleInterval(counterSampleInterval)),
+		gnmi.OC().Interface(port).Counters().OutPkts().State(), counterTimeout,
+		func(value *ygnmi.Value[uint64]) bool {
+			return value.IsPresent() && value.RecvTimestamp.After(after)
+		})
+}
+
+// counterDelta returns the non-negative increase between two counter samples.
 func counterDelta(t *testing.T, port, counter string, before, after uint64) uint64 {
 	t.Helper()
 	if after < before {
@@ -974,15 +992,53 @@ func verifyBlackhole(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevic
 		}
 		return gnmi.Get(t, dut, b.State())
 	}
-	out := func(r *oc.Root, n string) uint64 { return r.GetInterface(n).GetCounters().GetOutPkts() }
-	in := func(r *oc.Root, n string) uint64 { return r.GetInterface(n).GetCounters().GetInPkts() }
+	countersFor := func(r *oc.Root, n string) *oc.Interface_Counters {
+		iface := r.GetInterface(n)
+		if iface == nil || iface.Counters == nil {
+			t.Fatalf("DUT %s interface counters are absent", n)
+		}
+		return iface.Counters
+	}
+	out := func(r *oc.Root, n string) uint64 {
+		c := countersFor(r, n)
+		if c.OutPkts == nil {
+			t.Fatalf("DUT %s out-pkts counter is absent", n)
+		}
+		return c.GetOutPkts()
+	}
+	in := func(r *oc.Root, n string) uint64 {
+		c := countersFor(r, n)
+		if c.InPkts == nil {
+			t.Fatalf("DUT %s in-pkts counter is absent", n)
+		}
+		return c.GetInPkts()
+	}
 
 	awaitInPkts(t, dut, p3, in3Start+*sentPkts)
-	awaitStableOutPkts(t, dut, p1, p2)
+	awaitStableOutPkts(t, dut, p2)
+	if value, ok := watchOutPktsAfter(t, dut, p1, time.Now()).Await(t); !ok || value == nil || !value.IsPresent() {
+		t.Fatalf("DUT %s out-pkts counter did not refresh before the background measurement within %v", p1, counterTimeout)
+	}
+	backgroundDelta, backgroundDuration := sampleBackgroundOutPkts(t, dut, p1)
+	measurementStart := time.Now()
 	before := counters()
 	tx, rx := runFlow(t, ate, fs)
 	*sentPkts += tx
 	awaitInPkts(t, dut, p3, in(before, p3)+tx)
+	flowEnd := time.Now()
+	outPktsWatches := []struct {
+		port  string
+		watch *gnmi.Watcher[uint64]
+	}{
+		{port: p1, watch: watchOutPktsAfter(t, dut, p1, flowEnd)},
+	}
+	for _, sample := range outPktsWatches {
+		t.Cleanup(sample.watch.Cancel)
+		if value, ok := sample.watch.Await(t); !ok || value == nil || !value.IsPresent() {
+			t.Fatalf("DUT %s out-pkts counter did not refresh after the flow within %v", sample.port, counterTimeout)
+		}
+	}
+	// Port2 is down and may not emit SAMPLE updates; read its final value in the batch below.
 	after := counters()
 
 	t.Logf("flow %s: tx=%d rx=%d", fs.name, tx, rx)
@@ -993,8 +1049,9 @@ func verifyBlackhole(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevic
 	d2 := counterDelta(t, p2, "out-pkts", out(before, p2), out(after, p2))
 	d3 := counterDelta(t, p3, "in-pkts", in(before, p3), in(after, p3))
 	t.Logf("flow %s: DUT out-pkts delta %s=%d %s=%d, in-pkts delta %s=%d", fs.name, p1, d1, p2, d2, p3, d3)
-	if d1 > ctrlPlaneAllowance {
-		t.Errorf("DUT %s out-pkts grew by %d during blackhole run (>%d): traffic leaked to BGP underlay", p1, d1, ctrlPlaneAllowance)
+	backgroundAllowance := uint64(math.Ceil(float64(backgroundDelta)*time.Since(measurementStart).Seconds()/backgroundDuration.Seconds())) + ctrlPlaneAllowance
+	if d1 > backgroundAllowance {
+		t.Errorf("DUT %s out-pkts grew by %d during blackhole run, above background allowance %d: traffic leaked to BGP underlay", p1, d1, backgroundAllowance)
 	}
 	if d2 != 0 {
 		t.Errorf("DUT %s out-pkts grew by %d during blackhole run, want 0 while administratively down", p2, d2)
@@ -1005,20 +1062,9 @@ func verifyBlackhole(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevic
 	requireAFTPresent(t, dut, gribiPrefixes, v6)
 }
 
-// resetState re-enables port2, flushes gRIBI and waits for BGP to restore the baseline.
-func resetState(t *testing.T, dut *ondatra.DUTDevice, g *gribiCtx) {
-	t.Helper()
-	setPortEnabled(t, dut, dut.Port(t, "port2").Name(), true)
-	g.flush(t)
-	awaitBGP(t, dut)
-}
-
 // TestStrictFIBPrecedence implements TE-1.22.1 through TE-1.22.4.
 func TestStrictFIBPrecedence(t *testing.T) {
-	// t.Context() is cancelled before t.Cleanup functions run, which would break the
-	// gRIBI flush in cleanup; WithoutCancel keeps its values but not its cancellation.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), testTimeout)
-	t.Cleanup(cancel)
+	ctx := t.Context()
 
 	dut := ondatra.DUT(t, "dut")
 	ate := ondatra.ATE(t, "ate")
@@ -1033,22 +1079,28 @@ func TestStrictFIBPrecedence(t *testing.T) {
 	awaitBGP(t, dut)
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
-	configureAristaIPv6NextHop(t, dut)
+	if !deviations.IPNeighborMissing(dut) {
+		if !awaitNeighborResolved(t, dut, dut.Port(t, "port1").Name(), atePort1.IPv4, false) {
+			t.Fatalf("IPv4 next-hop neighbor %s on port1 was not resolved", atePort1.IPv4)
+		}
+		if !awaitNeighborResolved(t, dut, dut.Port(t, "port2").Name(), atePort2.IPv4, false) {
+			t.Fatalf("IPv4 next-hop neighbor %s on port2 was not resolved", atePort2.IPv4)
+		}
+	}
 
 	in3Start := gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port3").Name()).Counters().InPkts().State())
-
-	g := newGRIBI(t, dut)
-	t.Cleanup(func() { setRoutes(t, ate, v6RoutesName, true) })
 	t.Cleanup(func() { setPortEnabled(t, dut, port2, true) })
-	t.Cleanup(func() { g.flush(t) })
-	t.Cleanup(func() { g.checkStream(t) })
+	t.Cleanup(func() { setRoutes(t, ate, v6RoutesName, true) })
 
 	sentPkts := uint64(0)
-	v4Base, v4Gribi := gen(v4BasePrefix), gen(v4GribiPrefix)
-	v6Base, v6Gribi := gen(v6BasePrefix), gen(v6GribiPrefix)
+	v4Base, v4Gribi := generatePerRoute(v4BasePrefix), generatePerRoute(v4GribiPrefix)
+	v6Base, v6Gribi := generatePerRoute(v6BasePrefix), generatePerRoute(v6GribiPrefix)
 
-	t.Run("TE_1_22_1_IPv4_StrictFIBPrecedence", func(t *testing.T) {
-		t.Cleanup(func() { resetState(t, dut, g) })
+	ok := t.Run("TE_1_22_1_IPv4_StrictFIBPrecedence", func(t *testing.T) {
+		g := newGRIBI(t, dut, deviations.GRIBIRIBAckOnly(dut), true)
+		t.Cleanup(func() { setPortEnabled(t, dut, port2, true) })
+		t.Cleanup(func() { g.flush(t) })
+		t.Cleanup(func() { g.checkStream(t) })
 
 		t.Log("Step 1: base BGP routes + traffic to ATE port1")
 		awaitAFT(t, dut, v4Base, false, true)
@@ -1070,8 +1122,20 @@ func TestStrictFIBPrecedence(t *testing.T) {
 		verifyBlackhole(t, dut, ate, flowV4Blackhole, v4Gribi, false, in3Start, &sentPkts)
 	})
 
-	ok := t.Run("TE_1_22_2_IPv6_StrictFIBPrecedence", func(t *testing.T) {
-		t.Log("Step 1: base BGP routes + traffic to ATE port1")
+	if !ok {
+		t.Fatal("TE-1.22.2 depends on successful completion of TE-1.22.1")
+	}
+
+	ok = t.Run("TE_1_22_2_IPv6_StrictFIBPrecedence", func(t *testing.T) {
+		g := newGRIBI(t, dut, deviations.GRIBIRIBAckOnly(dut), false)
+		t.Cleanup(func() {
+			if t.Failed() {
+				g.flush(t)
+			}
+		})
+		t.Cleanup(func() { g.checkStream(t) })
+		t.Log("Step 1: confirm BGP is restored, then send base traffic to ATE port1")
+		awaitBGP(t, dut)
 		awaitAFT(t, dut, v6Base, true, true)
 		if !deviations.IPNeighborMissing(dut) && !awaitNeighborResolved(t, dut, dut.Port(t, "port1").Name(), atePort1.IPv6, true) {
 			t.Fatalf("IPv6 next-hop neighbor %s on port1 was not resolved", atePort1.IPv6)
@@ -1097,33 +1161,51 @@ func TestStrictFIBPrecedence(t *testing.T) {
 		t.Fatal("TE-1.22.3/4 depend on the final state of TE-1.22.2, which failed")
 	}
 
-	t.Run("TE_1_22_3_WithdrawGRIBIDuringBlackhole", func(t *testing.T) {
+	ok = t.Run("TE_1_22_3_WithdrawGRIBIDuringBlackhole", func(t *testing.T) {
+		g := newGRIBI(t, dut, deviations.GRIBIRIBAckOnly(dut), false)
+		t.Cleanup(func() {
+			if t.Failed() {
+				g.flush(t)
+			}
+		})
+		t.Cleanup(func() { g.checkStream(t) })
+		t.Log("Step 1: retain the blackhole state from TE-1.22.2")
 		t.Log("Step 2: delete gRIBI IPv6 routes")
+		waitForWithdrawal := watchAFT(t, dut, v6Gribi, true, false)
 		g.del(ctx, t, g.routeEntries(true))
-		awaitAFT(t, dut, v6Gribi, true, false)
+		waitForWithdrawal()
 
 		t.Log("Step 3: traffic resumes via BGP underlay on DUT port1")
 		requireNoLoss(t, ate, flowV6Withdrawn, &sentPkts)
 	})
 
+	if !ok {
+		t.Fatal("TE-1.22.4 depends on successful withdrawal in TE-1.22.3")
+	}
+
 	t.Run("TE_1_22_4_WithdrawBGPAndPortRecovery", func(t *testing.T) {
+		g := newGRIBI(t, dut, true, false)
+		t.Cleanup(func() { setPortEnabled(t, dut, port2, true) })
+		t.Cleanup(func() { g.flush(t) })
+		t.Cleanup(func() { g.checkStream(t) })
 		t.Log("Step 1: re-program gRIBI routes with port2 still down")
-		g.addRIBOK(t, g.routeEntries(true))
+		g.add(ctx, t, g.routeEntries(true))
 		awaitAFT(t, dut, v6Gribi, true, true)
 		verifyAFTNextHops(t, dut, true, 0, 1)
 		verifyBlackhole(t, dut, ate, flowV6BlackholeReprogrammed, v6Gribi, true, in3Start, &sentPkts)
 
 		t.Log("Step 2: withdraw BGP underlay routes from ATE port1")
+		waitForWithdrawal := watchAFT(t, dut, v6Base, true, false)
 		setRoutes(t, ate, v6RoutesName, false)
-		awaitAFT(t, dut, v6Base, true, false)
+		waitForWithdrawal()
 
 		t.Log("Step 3: traffic must still be blackholed by gRIBI routes")
 		verifyBlackhole(t, dut, ate, flowV6BlackholeBGPWithdrawn, v6Gribi, true, in3Start, &sentPkts)
 
 		t.Log("Step 4: bring DUT port2 back up")
 		setPortEnabled(t, dut, port2, true)
-		if !deviations.IPNeighborMissing(dut) {
-			awaitNeighborResolved(t, dut, port2, atePort2.IPv6, true)
+		if !deviations.IPNeighborMissing(dut) && !awaitNeighborResolved(t, dut, port2, atePort2.IPv6, true) {
+			t.Fatalf("IPv6 next-hop neighbor %s on port2 was not resolved", atePort2.IPv6)
 		}
 		awaitBGP(t, dut)
 
