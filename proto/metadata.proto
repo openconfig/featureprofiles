@@ -1673,6 +1673,7 @@ message Metadata {
     // Device does not support a P4RT interface ID
     // (/interfaces/interface/config/id) on an aggregate (LAG) interface and
     // only accepts P4RT interface IDs on physical interfaces.
+    // Cisco: https://github.com/openconfig/featureprofiles/issues/6418
     bool p4rt_interface_id_on_aggregate_unsupported = 497;
 
     // Reserved field numbers and identifiers.

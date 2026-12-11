@@ -2643,6 +2643,7 @@ func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 // P4RTInterfaceIDOnAggregateUnsupported returns true if the device does not
 // support a P4RT interface ID on an aggregate (LAG) interface and only accepts
 // P4RT interface IDs on physical interfaces.
+// Cisco: https://github.com/openconfig/featureprofiles/issues/6418
 func P4RTInterfaceIDOnAggregateUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtInterfaceIdOnAggregateUnsupported()
 }

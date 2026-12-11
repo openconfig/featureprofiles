@@ -1733,6 +1733,7 @@ type Metadata_Deviations struct {
 	// Device does not support a P4RT interface ID
 	// (/interfaces/interface/config/id) on an aggregate (LAG) interface and
 	// only accepts P4RT interface IDs on physical interfaces.
+	// Cisco: https://github.com/openconfig/featureprofiles/issues/6418
 	P4RtInterfaceIdOnAggregateUnsupported bool `protobuf:"varint,497,opt,name=p4rt_interface_id_on_aggregate_unsupported,json=p4rtInterfaceIdOnAggregateUnsupported,proto3" json:"p4rt_interface_id_on_aggregate_unsupported,omitempty"`
 	unknownFields                         protoimpl.UnknownFields
 	sizeCache                             protoimpl.SizeCache
