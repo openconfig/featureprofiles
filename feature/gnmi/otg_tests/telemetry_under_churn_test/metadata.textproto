@@ -14,6 +14,7 @@ platform_exceptions: {
     default_network_instance: "default"
     default_bgp_instance_name: "BGP"
     omit_l2_mtu: true
+    interface_replace_resets_switchport: true
   }
 }
 platform_exceptions: {
@@ -25,5 +26,9 @@ platform_exceptions: {
     ipv4_missing_enabled: true
     default_network_instance: "default"
     default_bgp_instance_name: "BGP"
+    bgp_config_lookup_unsupported: true
+    aft_entry_state_watch_unsupported: true
+    stale_counter_timestamp: true
+    gribi_default_network_instance: "DEFAULT"
   }
 }

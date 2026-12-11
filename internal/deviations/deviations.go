@@ -2630,3 +2630,43 @@ func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
+
+// GribiDefaultNetworkInstance returns the network-instance name the gRIBI API
+// expects for the default network instance. It falls back to DefaultNetworkInstance.
+// Cisco: https://partnerissuetracker.corp.google.com/issues/TODO
+func GribiDefaultNetworkInstance(dut *ondatra.DUTDevice) string {
+	if ni := lookupDUTDeviations(dut).GetGribiDefaultNetworkInstance(); ni != "" {
+		return ni
+	}
+	return DefaultNetworkInstance(dut)
+}
+
+// InterfaceReplaceResetsSwitchport returns true if replacing
+// /interfaces/interface/config resets the port to switchport mode.
+// Arista: https://partnerissuetracker.corp.google.com/issues/TODO
+func InterfaceReplaceResetsSwitchport(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetInterfaceReplaceResetsSwitchport()
+}
+
+// BgpConfigLookupUnsupported returns true if the device returns an invalid
+// nil-valued update when looking up the existing BGP configuration.
+// Cisco: https://partnerissuetracker.corp.google.com/issues/TODO
+func BgpConfigLookupUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpConfigLookupUnsupported()
+}
+
+// AftEntryStateWatchUnsupported returns true if AFT entry state cannot be
+// watched with ygnmi and must be read from a SAMPLE subscription instead.
+// Cisco: https://partnerissuetracker.corp.google.com/issues/TODO
+func AftEntryStateWatchUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAftEntryStateWatchUnsupported()
+}
+
+// StaleCounterTimestamp returns true if SAMPLE notifications repeat the same
+// source timestamp until the underlying counter snapshot is refreshed. Tests
+// then relax the strict per-timestamp cadence check to receive-time cadence
+// plus a bounded stale-timestamp window.
+// Cisco: https://partnerissuetracker.corp.google.com/issues/TODO
+func StaleCounterTimestamp(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetStaleCounterTimestamp()
+}
