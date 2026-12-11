@@ -171,27 +171,38 @@ user must succeed, and the SSH server process on the DUT must remain stable
         *   Close the connection with an orderly shutdown (for example
             `shutdown(SHUT_WR)` followed by `close()`), without setting
             `SO_LINGER` with a zero timeout.
-    *   Exposes the number of accepted connections (for example through a log
-        or a simple status endpoint) so the test can confirm that the DUT
-        actually attempted TACACS+ authentication. The count must include
-        only connections on which a TACACS+ authentication START (header type
-        `0x01`, authentication) was received, so that TACACS+ accounting or
-        authorization traffic from the DUT cannot inflate it.
-        The test first confirms the server is listening with a bare TCP
-        connection from the test runner; the count may or may not include
-        that probe, and the test handles both cases. Where the EOF server is
-        shared by several DUTs, it should expose the count per source
-        address, and the status endpoint passed to the test (for example
-        `--tacacs_eof_server_status_url`) should return the count for the DUT
-        under test only, so that connections from other devices are not
-        credited to it.
+    *   Exposes a count (for example through a simple status endpoint) of the
+        connections on which a complete TACACS+ authentication START (header
+        type `0x01`, authentication) was received, so the test can confirm
+        that the DUT actually attempted TACACS+ authentication. Connections
+        without an authentication START, such as TACACS+ accounting or
+        authorization traffic from the DUT or a bare TCP connection that
+        sends no data, are not counted. The count is incremented before the
+        connection is closed (TCP FIN), so it already includes a connection
+        by the time the DUT observes the EOF.
+    *   Where it is shared by several DUTs, exposes the count per source
+        address. The status query passed to the test (for example
+        `--tacacs_eof_server_status_url`) must return the count for the DUT
+        under test only, filtered by the DUT's source address in the address
+        family of the case being run: the DUT's IPv4 source address in the
+        IPv4 case and its IPv6 source address in the IPv6 case. A query
+        pinned to the DUT's IPv4 address returns no connections for the IPv6
+        case.
 *   TACACS+ server reachability on the DUT: the EOF server must be the only
     TACACS+ server the DUT contacts during this subtest, otherwise a
     pre-existing TACACS+ server may answer (for example with a REJECT) before
     the EOF server is tried, and the EOF condition is never exercised.
-    *   If the testbed baseline configuration contains other TACACS+ servers,
-        they must be removed (and restored during cleanup) for the duration of
-        this subtest, or the testbed must document that none are configured.
+    *   With `authentication-method: ["tacacs_eof_group", LOCAL]` other
+        server-groups are not contacted, but they would be with an
+        equivalent method such as `TACACS_ALL` (see below). The testbed
+        baseline must therefore not contain any TACACS+ server-group other
+        than `tacacs_eof_group`. Before configuring this subtest, the test
+        reads `/system/aaa/server-groups/server-group/config` and fails
+        immediately if another server-group of type `TACACS` is present. The
+        test does not delete and later restore lab TACACS+ server-groups over
+        gNMI, because replaying them can lose secrets or native
+        network-instance configuration and lock the test runner out of the
+        DUT.
     *   Implementations that do not support a server-group name as an entry in
         `authentication-method` must use an equivalent method (for example
         `TACACS_ALL`) with `tacacs_eof_group` as the only configured TACACS+
@@ -199,11 +210,12 @@ user must succeed, and the SSH server process on the DUT must remain stable
     *   Implementations that place a TACACS+ server in a "dead" state after a
         failure (dead-time / hold-down) must disable that behavior for
         `tacacs_eof_group` during this subtest, so that every SSH login
-        contacts the EOF server.
+        contacts the EOF server, and restore it during cleanup.
     *   The DUT must be able to reach the EOF server from the network instance
         used for TACACS+ (for example the management network instance), with
         any required source address or network-instance configuration applied
-        through the platform's documented mechanism.
+        through the platform's documented mechanism (and restored during
+        cleanup if it was changed for this subtest).
 *   SSH transport: all SSH logins in this subtest use the standard Ondatra SSH
     target for the DUT (the same target used by the binding for SSH/CLI access,
     for example as returned by the `credz.GetDutTarget` helper). The address
@@ -319,13 +331,20 @@ user must succeed, and the SSH server process on the DUT must remain stable
         and timeout `5` are applied.
     *   Use gNMI Get on
         `/system/aaa/authentication/state/authentication-method` to verify the
-        method list is exactly `["tacacs_eof_group", LOCAL]` in that order.
+        method list is exactly `["tacacs_eof_group", LOCAL]` in that order, or
+        the equivalent method list configured through the deviation described
+        under Topology and TACACS+ EOF server (for example
+        `[TACACS_ALL, LOCAL]`). Where the
+        `aaa_authentication_method_tacacs_state_unsupported` deviation is set,
+        skip this check; the EOF server connection count in Step 4 confirms
+        that the TACACS+ method is used.
 *   Step 2 - Record baseline state
     *   Before recording the baseline, confirm the EOF server is listening on
-        `192.0.2.10` at the configured port (for example with a TCP
-        connection from the test runner). This is done before the baseline so
-        that the probe connection can never be counted as one of the DUT's
-        connections in Step 4.
+        `192.0.2.10` at the configured port (for example with a bare TCP
+        connection from the test runner). The probe sends no TACACS+ data, so
+        the EOF server does not count it; running it before the baseline is
+        only a test-side safeguard that keeps it out of the Step 4
+        comparison.
     *   Record `/system/state/boot-time`.
     *   Record a snapshot of all processes using
         `/system/processes/process/state/name`,
@@ -338,6 +357,8 @@ user must succeed, and the SSH server process on the DUT must remain stable
     *   Where supported, record the TACACS+ server counters
         `/system/aaa/server-groups/server-group/servers/server/state/connection-opens`,
         `/system/aaa/server-groups/server-group/servers/server/state/connection-aborts`,
+        `/system/aaa/server-groups/server-group/servers/server/state/connection-closes`,
+        `/system/aaa/server-groups/server-group/servers/server/state/connection-failures`,
         and
         `/system/aaa/server-groups/server-group/servers/server/state/errors-received`.
     *   Record the baseline list of core dump files on the DUT using
@@ -348,8 +369,10 @@ user must succeed, and the SSH server process on the DUT must remain stable
         files using the same per-vendor directory and an equivalent file name
         pattern to the one used by the featureprofiles core file validator. The baseline ensures that
         pre-existing core files are not attributed to this test.
-    *   Record the EOF server's current accepted connection count as the
-        baseline. The EOF server is persistent across the IPv4 and IPv6 cases
+    *   Record the EOF server's current connection count as the baseline
+        (for a shared EOF server, the count for the DUT's source address in
+        the address family of this case). The EOF server is persistent
+        across the IPv4 and IPv6 cases
         (and may serve other tests), so its count is cumulative; the baseline
         ensures each case is validated only on the connections it generates.
 *   Step 3 - Trigger the TACACS+ EOF condition
@@ -367,7 +390,7 @@ user must succeed, and the SSH server process on the DUT must remain stable
         fails, so that a crash which causes a login failure is still reported
         as a core dump.
     *   Each of the 5 SSH logins completes successfully within 30 seconds.
-    *   The EOF server's accepted connection count has increased by at least 5
+    *   The EOF server's connection count has increased by at least 5
         relative to the Step 2 baseline, confirming the TACACS+ EOF path was
         exercised in this case and not bypassed. Connections counted in a
         previous case (for example IPv4) must not be credited to the current
@@ -433,12 +456,13 @@ user must succeed, and the SSH server process on the DUT must remain stable
     and verify that no server entry with address `192.0.2.10` remains in
     `tacacs_eof_group`.
 *   Repeat Steps 2 through 4 (confirming in Step 2 that the EOF server is
-    listening on `2001:db8::10` at the configured port), re-recording every baseline in Step 2
-    (including the EOF server's accepted connection count and the core dump
-    listing) so that the IPv6 case cannot pass on connections or state from
-    the IPv4 case. The SSH sessions still use the standard Ondatra SSH target
-    for the DUT; only the TACACS+ server address family changes. All pass
-    criteria are identical to the IPv4 case.
+    listening on `2001:db8::10` at the configured port), re-recording every
+    baseline in Step 2 (including the EOF server's connection count, queried
+    for the DUT's IPv6 source address when the server is shared, and the core
+    dump listing) so that the IPv6 case cannot pass on connections or state
+    from the IPv4 case. The SSH sessions still use the standard Ondatra SSH
+    target for the DUT; only the TACACS+ server address family changes. All
+    pass criteria are identical to the IPv4 case.
 
 #### Cleanup
 
@@ -446,14 +470,14 @@ Cleanup is registered so that it runs regardless of pass or fail, and is
 performed in the following order so that the authentication method list
 never references a deleted server-group:
 
-*   If baseline TACACS+ server-groups were removed for this subtest (see
-    Topology and TACACS+ EOF server), restore them exactly as recorded before
-    the subtest. This is done first because the original authentication
-    method list restored in the next step may reference them.
 *   Restore `/system/aaa/authentication/config/authentication-method`:
     *   If it was set before this subtest, restore the recorded value.
     *   If it was not set before this subtest, delete
         `/system/aaa/authentication/config/authentication-method`.
+*   Restore any native or global settings changed for this subtest through
+    the platform's documented mechanism, such as TACACS+ dead-time or
+    hold-down, or the TACACS+ network instance or source address, to the
+    values recorded before the subtest.
 *   Delete the `/system/aaa/server-groups/server-group[name=tacacs_eof_group]`
     server-group.
 *   Remove `testuser` if it was created by this test (through OC, the native
@@ -465,8 +489,8 @@ never references a deleted server-group:
 *   **Pass**: All SSH logins for both the IPv4 and IPv6 (when available)
     TACACS+ server cases succeed via LOCAL fallback; where supported,
     `access-accepts` increases by at least 5 per case with no increase in
-    `access-rejects`; the EOF server's accepted connection count increases by
-    at least 5 per case relative to that case's baseline;
+    `access-rejects`; the EOF server's connection count increases by at least
+    5 per case relative to that case's baseline;
     `boot-time` is unchanged; no SSH server process restart or crash is
     observed; and the settled recursive `gnoi.file.File.Stat` listing shows
     no new core dump files relative to the baseline.
@@ -474,7 +498,7 @@ never references a deleted server-group:
     process crashes, aborts, or restarts; the recursive
     `gnoi.file.File.Stat` listing reports any new core dump file in the
     platform core dump directory; the DUT reboots or stops responding to
-    gNMI; or the EOF server observes fewer than 5 new connections from the DUT
+    gNMI; or the EOF server counts fewer than 5 new connections from the DUT
     relative to that case's baseline (TACACS+ path not exercised).
 
 ## OpenConfig Path and RPC Coverage
