@@ -148,10 +148,15 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/afts/filtered_streaming/otg_tests/afts_prefix_filtering_dynamic/afts_prefix_filtering_dynamic_test.go"
 }
 test: {
-  id: "Authz"
+  id: "Authz-1.0"
   description: "General Authz (1-4) tests"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/authz/tests/authz/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/authz/tests/authz/authz1_4_test.go"
+}
+test: {
+  id: "Authz-5"
+  description: "gRPC Server Per-RPC Statistics YANG State Bounding"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/authz/tests/grpc_rpc_statistics_bounding/README.md"
 }
 test: {
   id: "BMP-1.1"
@@ -170,12 +175,6 @@ test: {
   description: "BMP Post Policy Test"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/bmp/otg_tests/bmp_post_policy_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/bmp/otg_tests/bmp_post_policy_test/bmp_post_policy_test.go"
-}
-test: {
-  id: "CERTZ"
-  description: "gNSI Client Certificate Baseline Test"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/certz/tests/baseline/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/certz/tests/baseline/certz_baseline_test.go"
 }
 test: {
   id: "CERTZ-4"
@@ -241,6 +240,12 @@ test: {
   description: "Trust Bundle Rotation"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/certz/tests/trust_bundle_rotation/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/certz/tests/trust_bundle_rotation/trust_bundle_rotation_test.go"
+}
+test: {
+  id: "Certz-6"
+  description: "gNSI Client Certificate Baseline Test"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/certz/tests/baseline/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/certz/tests/baseline/certz_baseline_test.go"
 }
 test: {
   id: "Credentialz-1"
@@ -332,6 +337,12 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/tests/qos_policy_config_test/qos_policy_config_test.go"
 }
 test: {
+  id: "DP-1.20"
+  description: "QoS ECN negative feature config"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/tests/qos_ecn_negative_config_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/tests/qos_ecn_negative_config_test/qos_ecn_negative_config_test.go"
+}
+test: {
   id: "DP-1.3"
   description: "QoS ECN feature config"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/tests/qos_ecn_config_test/README.md"
@@ -410,7 +421,7 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/ha_groups/tests/telemetry_high_availability_test/telemetry_high_availability_test.go"
 }
 test: {
-  id: "Hashing"
+  id: "Hashing-1.0"
   description: "Dataplane Hashing with Physical Loopbacks"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/hashing_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/hashing_test/hashing_test.go"
@@ -425,6 +436,12 @@ test: {
   id: "Health-1.2"
   description: "Healthz component status paths"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/platform/healthz/tests/status/README.md"
+}
+test: {
+  id: "Health-1.3"
+  description: "System Process and Controller Card Memory Leak Detection"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/health/otg_tests/system_process_memory_leak_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/health/otg_tests/system_process_memory_leak_test/system_process_memory_leak_test.go"
 }
 test: {
   id: "INT-1.1"
@@ -460,6 +477,11 @@ test: {
   description: "Management HA solution test"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/management/otg_tests/management_ha_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/management/otg_tests/management_ha_test/management_ha_test.go"
+}
+test: {
+  id: "MGT-2"
+  description: "QoS of Control and Management Traffic"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/management/otg_tests/control_traffic_qos_test/README.md"
 }
 test: {
   id: "MPLS-1.1"
@@ -532,6 +554,11 @@ test: {
   description: "P4RT behavior when a device/node is down"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/tests/p4rt_device_down_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/tests/p4rt_device_down_test/p4rt_device_down_test.go"
+}
+test: {
+  id: "P4RT-1.4"
+  description: "P4RT PacketIn and gRIBI Get Continuity across Supervisor Switchover"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/p4rt_supervisor_switchover_test/README.md"
 }
 test: {
   id: "P4RT-2.1"
@@ -659,6 +686,7 @@ test: {
   id: "PF-1.18"
   description: "MPLSoGRE and MPLSoGUE QoS"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/policy_forwarding/otg_tests/mpls_gre_udp_qos/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/policy_forwarding/otg_tests/mpls_gre_udp_qos/mpls_gre_udp_qos_test.go"
 }
 test: {
   id: "PF-1.19"
@@ -1213,6 +1241,11 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/static/otg_tests/next_hop_encap_udp/static_encap_gue_ipv4_test.go"
 }
 test: {
+  id: "RT-3.6"
+  description: "VRF Selection Policy Hardware Programming Across Multiple Linecards"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/policy_forwarding/vrf_selection/otg_tests/vrf_selection_multi_linecard_test/README.md"
+}
+test: {
   id: "RT-4.10"
   description: "AFTs Route Summary"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/afts/summary/otg_tests/route_summary_counters_test/README.md"
@@ -1251,8 +1284,8 @@ test: {
 test: {
   id: "RT-5.13"
   description: "Flow control test"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/otg_tests/flow_control/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/otg_tests/flow_control/flow_control_test.go"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/tests/flow_control/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/tests/flow_control/flow_control_test.go"
 }
 test: {
   id: "RT-5.14"
@@ -1397,6 +1430,7 @@ test: {
   id: "RT-7.6"
   description: "BGP Link Bandwidth Community - Cumulative"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/linkbandwidth_community/otg_tests/linkbandwidth_aggregation/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/linkbandwidth_community/otg_tests/linkbandwidth_aggregation/linkbandwidth_aggregation_test.go"
 }
 test: {
   id: "RT-7.8"
@@ -1415,24 +1449,6 @@ test: {
   description: "Singleton with breakouts"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/tests/singleton_with_breakouts/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/singleton/tests/singleton_with_breakouts/singleton_with_breakouts_test.go"
-}
-test: {
-  id: "Replay-1.0"
-  description: "Record/replay presession test"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/replay/tests/presession_test/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/replay/tests/presession_test/presession_test.go"
-}
-test: {
-  id: "Replay-1.1"
-  description: "Record/replay diff command trees test"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/replay/tests/diff_command_trees/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/replay/tests/diff_command_trees/diff_command_trees_test.go"
-}
-test: {
-  id: "Replay-1.2"
-  description: "P4RT Replay Test"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/replay/tests/p4rt_replay/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/replay/tests/p4rt_replay/p4rt_replay_test.go"
 }
 test: {
   id: "SEC-3.1"
@@ -1554,6 +1570,21 @@ test: {
   id: "TE-1.22"
   description: "Traffic Blackhole on gRIBI Invalid Next-Hop (Strict FIB Precedence)"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/strict_fib_precedence_blackhole_test/README.md"
+}
+test: {
+  id: "TE-1.23"
+  description: "gRIBI Tunnel Programming over Active BGP"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gribi_tunnel_over_active_bgp_test/README.md"
+}
+test: {
+  id: "TE-1.24"
+  description: "gNOI Operations During gRIBI and P4RT Programming"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gnoi_concurrency_during_gribi_p4rt_test/README.md"
+}
+test: {
+  id: "TE-1.25"
+  description: "gNSI Operations During gRIBI/P4RT Programming and gNMI Streaming"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gnsi_concurrency_during_gribi_p4rt_gnmi_test/README.md"
 }
 test: {
   id: "TE-1.3"
@@ -1741,6 +1772,11 @@ test: {
   id: "TE-3.10"
   description: "gRIBI WCMP Group Resizing and Weight Changes"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/dynamic_wcmp_group_resizing_test/README.md"
+}
+test: {
+  id: "TE-3.11"
+  description: "gRIBI Next-Hop Weight Adjustment and Soft Drain"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gribi_nh_soft_drain_test/README.md"
 }
 test: {
   id: "TE-3.2"
@@ -2106,7 +2142,7 @@ test: {
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/security/attestz/tests/enrollz_and_attestz/README.md"
 }
 test: {
-  id: "bootz"
+  id: "bootz-1.0"
   description: "General bootz bootstrap tests"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/secure_boot/tests/bootz/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/secure_boot/tests/bootz/bootz_test.go"
@@ -2320,9 +2356,21 @@ test: {
 }
 test: {
   id: "gNOI-2.1"
-  description: "Packet-based Link Qualification on 100G and 400G links"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_test/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_test/packet_link_qualification_test.go"
+  description: "Packet-based Link Qualification on 100G links"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_100g_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_100g_test/packet_link_qualification_100g_test.go"
+}
+test: {
+  id: "gNOI-2.2"
+  description: "Packet-based Link Qualification on 400G links"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_400g_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_400g_test/packet_link_qualification_400g_test.go"
+}
+test: {
+  id: "gNOI-2.3"
+  description: "Packet-based Link Qualification on 800G links"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_800g_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_800g_test/packet_link_qualification_800g_test.go"
 }
 test: {
   id: "gNOI-3.1"
@@ -2373,6 +2421,11 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/system/tests/copying_debug_files_test/copying_debug_files_test.go"
 }
 test: {
+  id: "gNOI-5.4"
+  description: "gNOI File Put and Stat Protocol Conformance"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/system/tests/gnoi_file_conformance_test/README.md"
+}
+test: {
   id: "gNOI-6.1"
   description: "Factory Reset"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/factory_reset/tests/factory_reset_test/README.md"
@@ -2388,4 +2441,9 @@ test: {
   description: "Sampling and Subscription Check"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnpsi/otg_tests/sampling_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnpsi/otg_tests/sampling_test/sampling_and_subscription_check_test.go"
+}
+test: {
+  id: "gNPSI-2"
+  description: "gNPSI Packet Sampling for Tunneled Traffic"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnpsi/otg_tests/tunneled_sampling_test/README.md"
 }
