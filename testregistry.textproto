@@ -556,6 +556,11 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/tests/p4rt_device_down_test/p4rt_device_down_test.go"
 }
 test: {
+  id: "P4RT-1.4"
+  description: "P4RT PacketIn and gRIBI Get Continuity across Supervisor Switchover"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/p4rt_supervisor_switchover_test/README.md"
+}
+test: {
   id: "P4RT-2.1"
   description: "P4RT Election"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/tests/p4rt_election/README.md"
@@ -913,11 +918,6 @@ test: {
   description: "BGP TCP MSS and PMTUD"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/otg_tests/bgp_tcp_mss_path_mtu/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/otg_tests/bgp_tcp_mss_path_mtu/bgp_tcp_mss_path_mtu_test.go"
-}
-test: {
-  id: "RT-1.22"
-  description: "BGP TCP MSS"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/otg_tests/bgp_tcp_mss/README.md"
 }
 test: {
   id: "RT-1.23"
