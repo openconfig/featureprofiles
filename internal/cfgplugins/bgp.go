@@ -48,9 +48,6 @@ const (
 	RPLPermitAll = "PERMIT-ALL"
 	// ALLOW policy
 	ALLOW = "ALLOW"
-	// BGPName is the protocol name used for the BGP protocol instance
-	// configured by this package.
-	BGPName = "BGP"
 
 	// DutAS dut AS
 	DutAS = uint32(65501)
@@ -75,11 +72,6 @@ const (
 	// PTBGP is shorthand for the long oc protocol type constant
 	PTBGP        = oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP
 	routeTimeout = 30 * time.Second
-
-	// bgpSessionEstablished and bgpSessionNotEstablished describe the expected
-	// BGP neighbor session state in verification messages.
-	bgpSessionEstablished    = "ESTABLISHED"
-	bgpSessionNotEstablished = "not ESTABLISHED"
 )
 
 var (
@@ -148,6 +140,8 @@ var (
 		IPv6Len: plenIPv6,
 	}
 
+	bgpName = "BGP"
+
 	// PortCount1 use this for topology of 1 ports
 	PortCount1 PortCount = 1
 	// PortCount2 use this for topology of 2 ports
@@ -184,6 +178,7 @@ type BGPSession struct {
 	ATEPorts        []*attrs.Attributes
 	afiTypes        []oc.E_BgpTypes_AFI_SAFI_TYPE
 	networkInstance string
+	bgpInstanceName string
 }
 
 // BGPConfig holds all parameters needed to configure BGP on the DUT.
@@ -263,6 +258,7 @@ func NewBGPSession(t *testing.T, pc PortCount, ni *string) *BGPSession {
 		OndatraDUTPorts: make([]*ondatra.Port, int(pc)),
 		OndatraATEPorts: make([]*ondatra.Port, int(pc)),
 		ATEIntfs:        make([]gosnappi.Device, int(pc)),
+		bgpInstanceName: bgpName,
 	}
 
 	if pc == PortCount1 {
@@ -297,6 +293,15 @@ func NewBGPSession(t *testing.T, pc PortCount, ni *string) *BGPSession {
 	}
 
 	return conf
+}
+
+// WithBGPInstanceName sets the protocol name used for the DUT BGP instance.
+func (bs *BGPSession) WithBGPInstanceName(name string) *BGPSession {
+	if name == "" {
+		name = bgpName
+	}
+	bs.bgpInstanceName = name
+	return bs
 }
 
 // WithEBGP adds eBGP specific config
@@ -342,7 +347,7 @@ func (bs *BGPSession) WithEBGP(t *testing.T, afiTypes []oc.E_BgpTypes_AFI_SAFI_T
 		}
 	}
 
-	niProtocol := bs.DUTConf.GetOrCreateNetworkInstance(bs.networkInstance).GetOrCreateProtocol(PTBGP, BGPName)
+	niProtocol := bs.DUTConf.GetOrCreateNetworkInstance(bs.networkInstance).GetOrCreateProtocol(PTBGP, bs.bgpInstanceName)
 	neighborConfig := bs.buildNeigborConfig(isSamePG, isSameAS, bgpPorts)
 	niProtocol.Bgp = BuildBGPOCConfig(t, bs.DUT, dutPort1.IPv4, afiTypes, neighborConfig)
 
@@ -430,7 +435,7 @@ func VerifyDUTBGPEstablished(t *testing.T, dut *ondatra.DUTDevice, opts ...Verif
 			dni = opts[0].NetworkInstance
 		}
 	}
-	nSessionState := gnmi.OC().NetworkInstance(dni).Protocol(PTBGP, BGPName).Bgp().NeighborAny().SessionState().State()
+	nSessionState := gnmi.OC().NetworkInstance(dni).Protocol(PTBGP, bgpName).Bgp().NeighborAny().SessionState().State()
 	watch := gnmi.WatchAll(t, dut, nSessionState, timeout, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
 		state, ok := val.Val()
 		if !ok || state != oc.Bgp_Neighbor_SessionState_ESTABLISHED {
@@ -1891,37 +1896,6 @@ func DeleteExtendedRouteRetention(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi
 	return sb
 }
 
-// VerifyBGPNeighborSessionState waits (SAMPLE mode, so no stale cache) for ESTABLISHED, or a present IDLE/ACTIVE
-// when !wantEstablished; empty syncs and transient OPENSENT/OPENCONFIRM never pass.
-func VerifyBGPNeighborSessionState(t *testing.T, dut *ondatra.DUTDevice, neighborAddress string, wantEstablished bool, timeout time.Duration) {
-	t.Helper()
-	dni := deviations.DefaultNetworkInstance(dut)
-	nSessionState := gnmi.OC().NetworkInstance(dni).Protocol(PTBGP, BGPName).Bgp().Neighbor(neighborAddress).SessionState().State()
-
-	opts := dut.GNMIOpts().WithYGNMIOpts(
-		ygnmi.WithSubscriptionMode(gnmipb.SubscriptionMode_SAMPLE),
-		ygnmi.WithSampleInterval(time.Second),
-	)
-	watch := gnmi.Watch(t, opts, nSessionState, timeout, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
-		state, ok := val.Val()
-		if !ok {
-			return false
-		}
-		if wantEstablished {
-			return state == oc.Bgp_Neighbor_SessionState_ESTABLISHED
-		}
-		return state == oc.Bgp_Neighbor_SessionState_IDLE || state == oc.Bgp_Neighbor_SessionState_ACTIVE
-	})
-	if val, ok := watch.Await(t); !ok {
-		wantDesc := bgpSessionEstablished
-		if !wantEstablished {
-			wantDesc = bgpSessionNotEstablished
-		}
-		t.Fatalf("BGP neighbor %s session-state: got %v, want %s within %v", neighborAddress, val, wantDesc, timeout)
-	}
-	t.Logf("BGP neighbor %s session-state reached wantEstablished=%v", neighborAddress, wantEstablished)
-}
-
 // bgpPathKey returns the value of key on the first path element named elemName in p.
 func bgpPathKey(p *gnmipb.Path, elemName, key string) string {
 	for _, e := range p.GetElem() {
@@ -2015,7 +1989,7 @@ func AwaitBGPNeighborsPrefixCounts(t *testing.T, dut *ondatra.DUTDevice, dni str
 
 // AwaitBGPNeighborsNotEstablished uses a single wildcard ygnmi.WatchAll subscription on
 // /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state
-// and returns true once every neighbor in nbrIPs reports IDLE or ACTIVE.
+// and returns true once every neighbor in nbrIPs reports a session-state other than ESTABLISHED.
 // It returns false (without failing the test) if the subscription is rejected or this does not
 // happen within timeout.
 func AwaitBGPNeighborsNotEstablished(t *testing.T, dut *ondatra.DUTDevice, dni string, nbrIPs []string, timeout time.Duration) bool {
@@ -2045,7 +2019,7 @@ func AwaitBGPNeighborsNotEstablished(t *testing.T, dut *ondatra.DUTDevice, dni s
 			return ygnmi.Continue
 		}
 		state, present := v.Val()
-		down[nbr] = present && (state == oc.Bgp_Neighbor_SessionState_IDLE || state == oc.Bgp_Neighbor_SessionState_ACTIVE)
+		down[nbr] = present && state != oc.Bgp_Neighbor_SessionState_ESTABLISHED
 		for ip := range wanted {
 			if !down[ip] {
 				return ygnmi.Continue
@@ -2072,7 +2046,8 @@ type BGPNeighborPrefixLimitCfg struct {
 // ConfigureBGPNeighborPrefixLimit appends BGP prefix-limit configuration (max-prefixes and
 // warning-threshold-pct, under prefix-limit-received when the BGPExplicitPrefixLimitReceived
 // deviation is set) for a neighbor in the default network instance to sb, and returns sb. Nothing
-// is sent to the DUT until the caller applies sb.
+// is sent to the DUT until the caller applies sb. Use ConfigureBGPNeighborRestartTime after sb is
+// applied to set timers/config/restart-time.
 func ConfigureBGPNeighborPrefixLimit(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, cfg BGPNeighborPrefixLimitCfg) *gnmi.SetBatch {
 	t.Helper()
 	dni := deviations.DefaultNetworkInstance(dut)

@@ -32,52 +32,55 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	otgconfighelpers "github.com/openconfig/featureprofiles/internal/otg_helpers/otg_config_helpers"
-	"github.com/openconfig/featureprofiles/internal/otgutils"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ondatra/gnmi/otg"
+	"github.com/openconfig/testt"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
+// TestMain runs featureprofiles environment setup for the package tests.
 func TestMain(m *testing.M) {
 	fptest.RunTests(m)
 }
 
 const (
-	dutArea               = "49.0001"
-	dutSysID              = "0000.0000.0001"
-	ateSysIDPort1         = "0000.0000.0002"
-	ateSysIDPort3         = "0000.0000.0003"
-	streamOneFlowV4       = "stream1-port1-v4"
-	streamOneFlowV6       = "stream1-port1-v6"
-	streamTwoFlowV4       = "stream2-port3-v4"
-	streamTwoFlowV6       = "stream2-port3-v6"
-	reverseSuffix         = "-reverse"
-	port1V4Prefix         = "203.0.113.0/25"
-	port1V6Prefix         = "2001:db8:2::/64"
-	port3V4Prefix         = "203.0.113.128/25"
-	port3V6Prefix         = "2001:db8:3::/64"
-	streamOneDstV4        = "203.0.113.10"
-	streamOneDstV6        = "2001:db8:2::10"
-	streamTwoDstV4        = "203.0.113.130"
-	streamTwoDstV6        = "2001:db8:3::10"
-	bgpConvergeTimeout    = 90 * time.Second
-	isisConvergeTimeout   = 60 * time.Second
-	ifaceStatusTimeout    = 30 * time.Second
-	ifaceUpTimeout        = 60 * time.Second
-	outPktsSettleTimeout  = 90 * time.Second
-	flowTxTimeout         = 60 * time.Second
-	minFlowTxPkts         = 100
-	isisFlapToleranceNs   = uint64(time.Second)
-	lossTolerancePct      = 0.01
-	lossWindow            = 10 * time.Second
-	counterSampleInterval = time.Second
-	minRateRatio          = float32(0.99)
-	flowRatePercent       = 15
-	lossConvergeTimeout   = 60 * time.Second
+	dutArea                = "49.0001"
+	dutSysID               = "0000.0000.0001"
+	ateSysIDPort1          = "0000.0000.0002"
+	ateSysIDPort3          = "0000.0000.0003"
+	streamOneFlowV4        = "stream1-port1-v4"
+	streamOneFlowV6        = "stream1-port1-v6"
+	streamTwoFlowV4        = "stream2-port3-v4"
+	streamTwoFlowV6        = "stream2-port3-v6"
+	reverseSuffix          = "-reverse"
+	port1V4Prefix          = "203.0.113.0/25"
+	port1V6Prefix          = "2001:db8:2::/64"
+	port3V4Prefix          = "203.0.113.128/25"
+	port3V6Prefix          = "2001:db8:3::/64"
+	streamOneDstV4         = "203.0.113.10"
+	streamOneDstV6         = "2001:db8:2::10"
+	streamTwoDstV4         = "203.0.113.130"
+	streamTwoDstV6         = "2001:db8:3::10"
+	bgpConvergeTimeout     = 90 * time.Second
+	isisConvergeTimeout    = 60 * time.Second
+	ifaceStatusTimeout     = 30 * time.Second
+	ifaceUpTimeout         = 60 * time.Second
+	outPktsSettleTimeout   = 90 * time.Second
+	flowTxTimeout          = 60 * time.Second
+	neighborResolveTimeout = 2 * time.Minute
+	minFlowTxPkts          = 100
+	flowFrameSize          = 512
+	isisFlapToleranceNs    = uint64(time.Second)
+	lossTolerancePct       = 0.01
+	lossWindow             = 10 * time.Second
+	counterSampleInterval  = time.Second
+	minRateRatio           = float32(0.99)
+	flowRatePercent        = 15
+	lossConvergeTimeout    = 60 * time.Second
 )
 
 var (
@@ -87,6 +90,7 @@ var (
 	streamTwoFlows        = flowsWithReverse(streamTwoForwardFlows)
 )
 
+// flowsWithReverse returns the requested flow names plus their reverse flows.
 func flowsWithReverse(forward []string) []string {
 	flows := append([]string(nil), forward...)
 	for _, name := range forward {
@@ -146,7 +150,7 @@ func addFlow(t *testing.T, bs *cfgplugins.BGPSession, name string, src, dst int,
 		FlowName:  name,
 		TxNames:   []string{bs.ATEIntfs[src].Name() + suffix},
 		RxNames:   []string{bs.ATEIntfs[dst].Name() + suffix},
-		FrameSize: 512,
+		FrameSize: flowFrameSize,
 		Flowrate:  flowRatePercent,
 	}
 	f.CreateFlow(bs.ATETop)
@@ -203,19 +207,38 @@ func waitForFlowTx(t *testing.T, ate *ondatra.ATEDevice, flowName string, minPkt
 // adjacencies UP.
 func verifyProtocolsUp(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGPSession) {
 	t.Helper()
-	cfgplugins.VerifyDUTBGPEstablished(t, dut, cfgplugins.VerifyBGPPeerOptions{Duration: bgpConvergeTimeout})
+	for _, neighbor := range []string{bs.ATEPorts[0].IPv4, bs.ATEPorts[0].IPv6, bs.ATEPorts[2].IPv4, bs.ATEPorts[2].IPv6} {
+		verifyBGPNeighborSessionState(t, dut, neighbor, true, bgpConvergeTimeout)
+	}
 	cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE, bgpConvergeTimeout)
-	cfgplugins.VerifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), bs.OndatraDUTPorts[0].Name(), true, isisConvergeTimeout)
-	cfgplugins.VerifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), bs.OndatraDUTPorts[2].Name(), true, isisConvergeTimeout)
+	verifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), bs.OndatraDUTPorts[0].Name(), true, isisConvergeTimeout)
+	verifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), bs.OndatraDUTPorts[2].Name(), true, isisConvergeTimeout)
 }
 
-// startTraffic resolves ARP/ND on all OTG interfaces and then starts the flows.
+// startTraffic resolves ARP/ND on the flow-bearing ATE ports and starts the flows.
 func startTraffic(t *testing.T, bs *cfgplugins.BGPSession) {
 	t.Helper()
-	otgDev := bs.ATE.OTG()
-	otgutils.WaitForARP(t, otgDev, bs.ATETop, "IPv4")
-	otgutils.WaitForARP(t, otgDev, bs.ATETop, "IPv6")
-	otgDev.StartTraffic(t)
+	for _, index := range []int{0, 1, 2} {
+		device := bs.ATEIntfs[index]
+		ethernet := device.Ethernets().Items()[0]
+		if len(ethernet.Ipv4Addresses().Items()) != 0 {
+			last, ok := gnmi.WatchAll(t, bs.ATE.OTG(), gnmi.OTG().Interface(ethernet.Name()).Ipv4NeighborAny().LinkLayerAddress().State(), neighborResolveTimeout, func(value *ygnmi.Value[string]) bool {
+				return value.IsPresent()
+			}).Await(t)
+			if !ok {
+				t.Fatalf("Did not resolve an OTG IPv4 neighbor for interface %s: %v", ethernet.Name(), last)
+			}
+		}
+		if len(ethernet.Ipv6Addresses().Items()) != 0 {
+			last, ok := gnmi.WatchAll(t, bs.ATE.OTG(), gnmi.OTG().Interface(ethernet.Name()).Ipv6NeighborAny().LinkLayerAddress().State(), neighborResolveTimeout, func(value *ygnmi.Value[string]) bool {
+				return value.IsPresent()
+			}).Await(t)
+			if !ok {
+				t.Fatalf("Did not resolve an OTG IPv6 neighbor for interface %s: %v", ethernet.Name(), last)
+			}
+		}
+	}
+	bs.ATE.OTG().StartTraffic(t)
 }
 
 // verifyBaseline confirms baseline forwarding on all flows once
@@ -228,6 +251,7 @@ func verifyBaseline(t *testing.T, bs *cfgplugins.BGPSession) {
 	verifyFlowsNoOngoingLoss(t, bs.ATE, allFlows, lossConvergeTimeout)
 }
 
+// flowCounters returns one flow's Tx/Rx counters or fails if they are absent.
 func flowCounters(t *testing.T, ate *ondatra.ATEDevice, flowName string) *otg.Flow_Counters {
 	t.Helper()
 	c := gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flowName).Counters().State())
@@ -252,6 +276,7 @@ func waitForCounterWindow(t *testing.T, dev gnmi.DeviceOrOpts, path ygnmi.Single
 	}
 }
 
+// flowDeltas computes counter deltas and rejects decremented or empty Tx samples.
 func flowDeltas(start, end *otg.Flow_Counters) (uint64, uint64, error) {
 	if end.GetOutPkts() < start.GetOutPkts() || end.GetInPkts() < start.GetInPkts() {
 		return 0, 0, fmt.Errorf("flow counters decreased: start out-pkts=%d in-pkts=%d, end out-pkts=%d in-pkts=%d", start.GetOutPkts(), start.GetInPkts(), end.GetOutPkts(), end.GetInPkts())
@@ -280,7 +305,7 @@ func flowMismatch(start, end *otg.Flow_Counters) (float64, error) {
 func verifyFlowsNoOngoingLoss(t *testing.T, ate *ondatra.ATEDevice, flowNames []string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
-	lastMismatch := make(map[string]float64, len(flowNames))
+	lastMismatch := make(map[string]string, len(flowNames))
 	for time.Until(deadline) >= lossWindow+counterSampleInterval {
 		start := snapshotFlowCounters(t, ate, flowNames)
 		waitForCounterWindow(t, ate.OTG(), gnmi.OTG().Flow(flowNames[0]).Counters().OutPkts().State(), time.Until(deadline))
@@ -295,7 +320,7 @@ func verifyFlowsNoOngoingLoss(t *testing.T, ate *ondatra.ATEDevice, flowNames []
 			if err != nil {
 				t.Fatalf("Flow %s: %v", flowName, err)
 			}
-			lastMismatch[flowName] = mismatch
+			lastMismatch[flowName] = fmt.Sprintf("mismatch %.8f%% tx=%d rx=%d start=(%d,%d) end=(%d,%d)", mismatch, tx, rx, start[flowName].GetOutPkts(), start[flowName].GetInPkts(), end[flowName].GetOutPkts(), end[flowName].GetInPkts())
 			if mismatch > lossTolerancePct {
 				allWithinTolerance = false
 				continue
@@ -309,19 +334,34 @@ func verifyFlowsNoOngoingLoss(t *testing.T, ate *ondatra.ATEDevice, flowNames []
 	t.Fatalf("Flow TX/RX mismatch did not settle within %v (last mismatches %v, want <= %.2f%%)", timeout, lastMismatch, lossTolerancePct)
 }
 
+// snapshotFlowCounters reads the requested OTG flow counters in one Get.
 func snapshotFlowCounters(t *testing.T, ate *ondatra.ATEDevice, flowNames []string) map[string]*otg.Flow_Counters {
 	t.Helper()
-	counters := make(map[string]*otg.Flow_Counters, len(flowNames))
+	wanted := make(map[string]bool, len(flowNames))
 	for _, flowName := range flowNames {
-		counters[flowName] = flowCounters(t, ate, flowName)
+		wanted[flowName] = true
+	}
+	counters := make(map[string]*otg.Flow_Counters, len(flowNames))
+	for _, flow := range gnmi.GetAll(t, ate.OTG(), gnmi.OTG().FlowAny().State()) {
+		name := flow.GetName()
+		if wanted[name] {
+			if flow.Counters == nil || flow.Counters.OutPkts == nil || flow.Counters.InPkts == nil {
+				t.Fatalf("Flow %s missing Tx/Rx counters", name)
+			}
+			counters[name] = flow.Counters
+		}
+	}
+	for _, flowName := range flowNames {
+		if counters[flowName] == nil {
+			t.Fatalf("Flow %s counters not present", flowName)
+		}
 	}
 	return counters
 }
 
 // drainPort1 administratively disables DUT Port 1 (config/enabled=false,
-// preserving the rest of the interface config per the README canonical OC)
-// and waits for the interface to report oper DOWN and admin-status DOWN when
-// that state leaf is available. It is shared by
+// preserving the rest of the interface config per the canonical OC) and waits
+// for the interface to report oper DOWN and admin-status DOWN. It is shared by
 // RT-5.17.1 (the drain under test) and RT-5.17.2 (its drained precondition)
 // so each subtest can run independently.
 func drainPort1(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGPSession) {
@@ -340,6 +380,7 @@ func drainPort1(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGPSession)
 	waitForOperStatus(t, dut, p1.Name(), oc.Interface_OperStatus_DOWN, ifaceStatusTimeout)
 }
 
+// verifyEnabledConfig checks the configured enabled value, allowing an omitted true default.
 func verifyEnabledConfig(t *testing.T, dut *ondatra.DUTDevice, portName string, want bool) {
 	t.Helper()
 	got, present := gnmi.Lookup(t, dut, gnmi.OC().Interface(portName).Enabled().Config()).Val()
@@ -350,12 +391,8 @@ func verifyEnabledConfig(t *testing.T, dut *ondatra.DUTDevice, portName string, 
 	t.Fatalf("Interface %s enabled config: got %v (present=%t), want %v", portName, got, present, want)
 }
 
-// waitForAdminStatus and waitForOperStatus are small, one-off gnmi.Watch
-// calls kept inline rather than factored into a shared helper: they're
-// simple, single-path watches specific to this test's own orchestration,
-// unlike the BGP/ISIS per-neighbor/per-adjacency watches (which are
-// genuinely reusable across similar failure-injection tests and so were
-// added to cfgplugins instead).
+// waitForAdminStatus and waitForOperStatus are small, test-owned watches
+// for this interface-drain orchestration.
 func waitForAdminStatus(t *testing.T, dut *ondatra.DUTDevice, portName string, want oc.E_Interface_AdminStatus, timeout time.Duration) {
 	t.Helper()
 	if deviations.MissingValueForDefaults(dut) {
@@ -389,6 +426,83 @@ func waitForOperStatus(t *testing.T, dut *ondatra.DUTDevice, portName string, wa
 		}
 		got, present := val.Val()
 		t.Fatalf("Interface %s oper-status: got %v (present=%t), want %v within %v", portName, got, present, want, timeout)
+	}
+}
+
+// verifyBGPNeighborSessionState waits for ESTABLISHED, IDLE, or ACTIVE BGP state.
+func verifyBGPNeighborSessionState(t *testing.T, dut *ondatra.DUTDevice, neighborAddress string, wantEstablished bool, timeout time.Duration) {
+	t.Helper()
+	dni := deviations.DefaultNetworkInstance(dut)
+	path := gnmi.OC().NetworkInstance(dni).Protocol(cfgplugins.PTBGP, deviations.DefaultBgpInstanceName(dut)).Bgp().Neighbor(neighborAddress).SessionState().State()
+	opts := dut.GNMIOpts().WithYGNMIOpts(
+		ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE),
+		ygnmi.WithSampleInterval(time.Second),
+	)
+	watch := gnmi.Watch(t, opts, path, timeout, func(value *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+		if value == nil {
+			return false
+		}
+		state, present := value.Val()
+		if !present {
+			return false
+		}
+		if wantEstablished {
+			return state == oc.Bgp_Neighbor_SessionState_ESTABLISHED
+		}
+		return state == oc.Bgp_Neighbor_SessionState_IDLE || state == oc.Bgp_Neighbor_SessionState_ACTIVE
+	})
+	if value, ok := watch.Await(t); !ok {
+		wantDesc := "ESTABLISHED"
+		if !wantEstablished {
+			wantDesc = "present IDLE or ACTIVE"
+		}
+		if value == nil {
+			t.Fatalf("BGP neighbor %s session-state: no value, want %s within %v", neighborAddress, wantDesc, timeout)
+		}
+		state, present := value.Val()
+		t.Fatalf("BGP neighbor %s session-state: got %v (present=%t), want %s within %v", neighborAddress, state, present, wantDesc, timeout)
+	}
+}
+
+// isisLevelHasAdjacency reports whether the IS-IS level contains an UP adjacency.
+func isisLevelHasAdjacency(level *oc.NetworkInstance_Protocol_Isis_Interface_Level) bool {
+	for _, adjacency := range level.Adjacency {
+		if adjacency != nil && adjacency.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UP {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyISISAdjacencyState waits for the IS-IS L2 adjacency to reach the requested state.
+func verifyISISAdjacencyState(t *testing.T, dut *ondatra.DUTDevice, instanceName, ifaceName string, wantUp bool, timeout time.Duration) {
+	t.Helper()
+	ifaceName = cfgplugins.ISISInterfaceName(dut, ifaceName)
+	dni := deviations.DefaultNetworkInstance(dut)
+	ifacePath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, instanceName).Isis().Interface(ifaceName)
+	if _, present := gnmi.Lookup(t, dut, ifacePath.Enabled().Config()).Val(); !present {
+		t.Fatalf("IS-IS interface %s configuration is absent", ifaceName)
+	}
+	watch := gnmi.Watch(t, dut, ifacePath.Level(2).State(), timeout, func(value *ygnmi.Value[*oc.NetworkInstance_Protocol_Isis_Interface_Level]) bool {
+		if !wantUp {
+			operStatus, operPresent := gnmi.Lookup(t, dut, gnmi.OC().Interface(ifaceName).OperStatus().State()).Val()
+			if !operPresent || operStatus != oc.Interface_OperStatus_DOWN {
+				return false
+			}
+			level, levelPresent := gnmi.Lookup(t, dut, ifacePath.Level(2).State()).Val()
+			return levelPresent && level != nil && !isisLevelHasAdjacency(level)
+		}
+		if value == nil {
+			return false
+		}
+		level, present := value.Val()
+		if !present || level == nil {
+			return false
+		}
+		return isisLevelHasAdjacency(level)
+	})
+	if _, ok := watch.Await(t); !ok {
+		t.Fatalf("IS-IS L2 adjacency on %s: wantUp=%v not reached within %v", ifaceName, wantUp, timeout)
 	}
 }
 
@@ -447,10 +561,11 @@ type flapBaseline struct {
 	timestamp bool
 }
 
+// captureBGPFlapBaseline records last-established or established-transitions telemetry.
 func captureBGPFlapBaseline(t *testing.T, dut *ondatra.DUTDevice, neighbor string) flapBaseline {
 	t.Helper()
 	dni := deviations.DefaultNetworkInstance(dut)
-	path := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, cfgplugins.BGPName).Bgp().Neighbor(neighbor)
+	path := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, deviations.DefaultBgpInstanceName(dut)).Bgp().Neighbor(neighbor)
 	if ts, ok := gnmi.Lookup(t, dut, path.LastEstablished().State()).Val(); ok {
 		return flapBaseline{value: ts, timestamp: true}
 	}
@@ -466,7 +581,7 @@ func captureBGPFlapBaseline(t *testing.T, dut *ondatra.DUTDevice, neighbor strin
 func verifyNoBGPFlap(t *testing.T, dut *ondatra.DUTDevice, neighbor string, baseline flapBaseline) {
 	t.Helper()
 	dni := deviations.DefaultNetworkInstance(dut)
-	path := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, cfgplugins.BGPName).Bgp().Neighbor(neighbor)
+	path := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, deviations.DefaultBgpInstanceName(dut)).Bgp().Neighbor(neighbor)
 	now, ok := uint64(0), false
 	if baseline.timestamp {
 		now, ok = gnmi.Lookup(t, dut, path.LastEstablished().State()).Val()
@@ -484,7 +599,7 @@ func verifyNoBGPFlap(t *testing.T, dut *ondatra.DUTDevice, neighbor string, base
 	t.Logf("BGP neighbor %s did not flap during drain", neighbor)
 }
 
-// captureISISFlapBaseline uses the adjacency timestamp or the circuit counter.
+// captureISISFlapBaseline records the adjacency timestamp or circuit adj-changes counter.
 func captureISISFlapBaseline(t *testing.T, dut *ondatra.DUTDevice, ifaceName string) flapBaseline {
 	t.Helper()
 	name := cfgplugins.ISISInterfaceName(dut, ifaceName)
@@ -556,6 +671,7 @@ func flowRate(t *testing.T, ate *ondatra.ATEDevice, flowName string) float32 {
 	return rxRate
 }
 
+// verifyNoRateDegradation checks that a flow remains within tolerance of its baseline rate.
 func verifyNoRateDegradation(t *testing.T, ate *ondatra.ATEDevice, flowName string, baseline float32) {
 	t.Helper()
 	rate := flowRate(t, ate, flowName)
@@ -572,17 +688,14 @@ func testAdminDownDrain(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGP
 	p3V4Est := captureBGPFlapBaseline(t, dut, bs.ATEPorts[2].IPv4)
 	p3V6Est := captureBGPFlapBaseline(t, dut, bs.ATEPorts[2].IPv6)
 	p3ISISUp := captureISISFlapBaseline(t, dut, bs.OndatraDUTPorts[2].Name())
-	before := make(map[string]*otg.Flow_Counters)
-	for _, flow := range streamTwoFlows {
-		before[flow] = flowCounters(t, bs.ATE, flow)
-	}
+	before := snapshotFlowCounters(t, bs.ATE, streamTwoFlows)
 	drainPort1(t, dut, bs)
-	cfgplugins.VerifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv4, false, bgpConvergeTimeout)
-	cfgplugins.VerifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv6, false, bgpConvergeTimeout)
-	cfgplugins.VerifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), p1.Name(), false, isisConvergeTimeout)
-	cfgplugins.VerifyBGPNeighborSessionState(t, dut, bs.ATEPorts[2].IPv4, true, bgpConvergeTimeout)
-	cfgplugins.VerifyBGPNeighborSessionState(t, dut, bs.ATEPorts[2].IPv6, true, bgpConvergeTimeout)
-	cfgplugins.VerifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), bs.OndatraDUTPorts[2].Name(), true, isisConvergeTimeout)
+	verifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv4, false, bgpConvergeTimeout)
+	verifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv6, false, bgpConvergeTimeout)
+	verifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), p1.Name(), false, isisConvergeTimeout)
+	verifyBGPNeighborSessionState(t, dut, bs.ATEPorts[2].IPv4, true, bgpConvergeTimeout)
+	verifyBGPNeighborSessionState(t, dut, bs.ATEPorts[2].IPv6, true, bgpConvergeTimeout)
+	verifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), bs.OndatraDUTPorts[2].Name(), true, isisConvergeTimeout)
 	verifyNoBGPFlap(t, dut, bs.ATEPorts[2].IPv4, p3V4Est)
 	verifyNoBGPFlap(t, dut, bs.ATEPorts[2].IPv6, p3V6Est)
 	verifyNoISISFlap(t, dut, bs.OndatraDUTPorts[2].Name(), p3ISISUp)
@@ -597,15 +710,16 @@ func testAdminDownDrain(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGP
 			t.Errorf("Flow %s received %d packets after drain (tx=%d), want rx=0", flow, rx, tx)
 		}
 	}
+	streamTwoEnd := snapshotFlowCounters(t, bs.ATE, streamTwoFlows)
 	for _, flow := range streamTwoFlows {
-		end := flowCounters(t, bs.ATE, flow)
+		end := streamTwoEnd[flow]
 		mismatch, err := flowMismatch(before[flow], end)
 		if err != nil {
 			t.Errorf("Flow %s: %v", flow, err)
 		} else if mismatch > lossTolerancePct {
-			t.Errorf("Flow %s TX/RX mismatch across drain %.8f%% (tx=%d rx=%d), want <= %.2f%%", flow, mismatch, end.GetOutPkts()-before[flow].GetOutPkts(), end.GetInPkts()-before[flow].GetInPkts(), lossTolerancePct)
+			t.Errorf("Flow %s TX/RX mismatch across drain %.8f%% (start=(%d,%d) end=(%d,%d)), want <= %.2f%%", flow, mismatch, before[flow].GetOutPkts(), before[flow].GetInPkts(), end.GetOutPkts(), end.GetInPkts(), lossTolerancePct)
 		} else {
-			t.Logf("Flow %s TX/RX mismatch across drain %.8f%% (tx=%d rx=%d), tolerance %.2f%%", flow, mismatch, end.GetOutPkts()-before[flow].GetOutPkts(), end.GetInPkts()-before[flow].GetInPkts(), lossTolerancePct)
+			t.Logf("Flow %s TX/RX mismatch across drain %.8f%%, within tolerance %.2f%%", flow, mismatch, lossTolerancePct)
 		}
 		verifyNoRateDegradation(t, bs.ATE, flow, baselineRates[flow])
 	}
@@ -616,9 +730,9 @@ func testAdminDownDrain(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGP
 func testUnDrainRestore(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGPSession, baselineRates map[string]float32) {
 	p1 := bs.OndatraDUTPorts[0]
 	drainPort1(t, dut, bs)
-	cfgplugins.VerifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv4, false, bgpConvergeTimeout)
-	cfgplugins.VerifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv6, false, bgpConvergeTimeout)
-	cfgplugins.VerifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), p1.Name(), false, isisConvergeTimeout)
+	verifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv4, false, bgpConvergeTimeout)
+	verifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv6, false, bgpConvergeTimeout)
+	verifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), p1.Name(), false, isisConvergeTimeout)
 	streamTwoStart := snapshotFlowCounters(t, bs.ATE, streamTwoFlows)
 	gnmi.Update(t, dut, gnmi.OC().Interface(p1.Name()).Enabled().Config(), true)
 	verifyEnabledConfig(t, dut, p1.Name(), true)
@@ -630,17 +744,20 @@ func testUnDrainRestore(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGP
 	}
 	waitForAdminStatus(t, dut, p1.Name(), oc.Interface_AdminStatus_UP, ifaceUpTimeout)
 	waitForOperStatus(t, dut, p1.Name(), oc.Interface_OperStatus_UP, ifaceUpTimeout)
-	cfgplugins.VerifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv4, true, bgpConvergeTimeout)
-	cfgplugins.VerifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv6, true, bgpConvergeTimeout)
-	cfgplugins.VerifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), p1.Name(), true, isisConvergeTimeout)
+	verifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv4, true, bgpConvergeTimeout)
+	verifyBGPNeighborSessionState(t, dut, bs.ATEPorts[0].IPv6, true, bgpConvergeTimeout)
+	verifyISISAdjacencyState(t, dut, deviations.DefaultNetworkInstance(dut), p1.Name(), true, isisConvergeTimeout)
 	verifyFIBInstalled(t, dut, port1V4Prefix, port1V6Prefix, bgpConvergeTimeout)
+	streamTwoEnd := snapshotFlowCounters(t, bs.ATE, streamTwoFlows)
 	for _, flow := range streamTwoFlows {
-		end := flowCounters(t, bs.ATE, flow)
+		end := streamTwoEnd[flow]
 		mismatch, err := flowMismatch(streamTwoStart[flow], end)
 		if err != nil {
 			t.Errorf("Flow %s: %v", flow, err)
 		} else if mismatch > lossTolerancePct {
-			t.Errorf("Flow %s TX/RX mismatch across un-drain %.8f%% (tx=%d rx=%d), want <= %.2f%%", flow, mismatch, end.GetOutPkts()-streamTwoStart[flow].GetOutPkts(), end.GetInPkts()-streamTwoStart[flow].GetInPkts(), lossTolerancePct)
+			t.Errorf("Flow %s TX/RX mismatch across un-drain %.8f%% (start=(%d,%d) end=(%d,%d)), want <= %.2f%%", flow, mismatch, streamTwoStart[flow].GetOutPkts(), streamTwoStart[flow].GetInPkts(), end.GetOutPkts(), end.GetInPkts(), lossTolerancePct)
+		} else {
+			t.Logf("Flow %s TX/RX mismatch across un-drain %.8f%%, within tolerance %.2f%%", flow, mismatch, lossTolerancePct)
 		}
 	}
 	verifyFlowsNoOngoingLoss(t, bs.ATE, allFlows, lossConvergeTimeout)
@@ -649,11 +766,19 @@ func testUnDrainRestore(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGP
 	}
 }
 
+// setCleanupBatch applies a cleanup batch without preventing later cleanup steps.
+func setCleanupBatch(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetBatch, step string) {
+	t.Helper()
+	if msg := testt.CaptureFatal(t, func(t testing.TB) { batch.Set(t, dut) }); msg != nil {
+		t.Errorf("Cleanup: %s failed: %s", step, *msg)
+	}
+}
+
 // TestPhysicalInterfaceDrain implements RT-5.17.1 and RT-5.17.2.
 func TestPhysicalInterfaceDrain(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 
-	bs := cfgplugins.NewBGPSession(t, cfgplugins.PortCount4, nil)
+	bs := cfgplugins.NewBGPSession(t, cfgplugins.PortCount4, nil).WithBGPInstanceName(deviations.DefaultBgpInstanceName(dut))
 	bs.WithEBGP(
 		t,
 		[]oc.E_BgpTypes_AFI_SAFI_TYPE{oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST, oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST},
@@ -678,6 +803,16 @@ func TestPhysicalInterfaceDrain(t *testing.T) {
 	configureTrafficStreams(t, bs)
 
 	dni := deviations.DefaultNetworkInstance(dut)
+	portNames := make([]string, 0, len(bs.OndatraDUTPorts))
+	for _, port := range bs.OndatraDUTPorts {
+		portNames = append(portNames, port.Name())
+	}
+	interfaceSnapshot := cfgplugins.SnapshotInterfacesConfig(t, dut, portNames)
+	t.Cleanup(func() {
+		batch := &gnmi.SetBatch{}
+		cfgplugins.RestoreInterfacesConfig(t, dut, batch, interfaceSnapshot)
+		setCleanupBatch(t, dut, batch, "restore DUT port configuration")
+	})
 	t.Cleanup(func() {
 		gnmi.Update(t, dut, gnmi.OC().Interface(bs.OndatraDUTPorts[0].Name()).Enabled().Config(), true)
 	})
@@ -700,7 +835,7 @@ func TestPhysicalInterfaceDrain(t *testing.T) {
 		gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, dni).Config())
 	})
 	t.Cleanup(func() {
-		gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, cfgplugins.BGPName).Config())
+		gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, deviations.DefaultBgpInstanceName(dut)).Config())
 	})
 	if err := bs.PushDUT(t); err != nil {
 		t.Fatalf("Failed to push DUT config: %v", err)
@@ -713,10 +848,10 @@ func TestPhysicalInterfaceDrain(t *testing.T) {
 	bs.ATE.OTG().StartProtocols(t)
 
 	verifyProtocolsUp(t, dut, bs)
-	startTraffic(t, bs)
 	t.Cleanup(func() {
 		bs.ATE.OTG().StopTraffic(t)
 	})
+	startTraffic(t, bs)
 	verifyBaseline(t, bs)
 	baselineRates := make(map[string]float32, len(allFlows))
 	for _, flow := range allFlows {
