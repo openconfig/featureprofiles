@@ -965,6 +965,7 @@ message Metadata {
 
     // Devices that do not support match-as-path-set
     // Arista b/434583178
+    // Juniper b/532969574
     bool match_as_path_set_unsupported = 333;
 
     // Same apply-policy under peer-group and peer-group/afi-safi unsupported
@@ -1654,12 +1655,34 @@ message Metadata {
     // Arista: https://issuetracker.google.com/573499782
     bool p4rt_device_down_rpc_not_found_unsupported = 493;
 
+    // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
+    // multicast packets at the subinterface state level.
+    // Nokia: b/513402739
+    bool subintf_counters_inmulticastpkts_unsupported = 494;
+
+    // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
+    // in-fcs-errors counters at the subinterface state level.
+    bool subinterface_counters_in_fcs_errors_unsupported = 495;
+
+    // Device maps BGP external/internal route-distance to its route preference
+    // and evaluates it as the first BGP best-path selection criterion, before
+    // local preference and AS-path length.
+    // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+    bool bgp_distance_preempts_bgp_best_path = 496;
+
     // Device does not support IPv4 and IPv6 match conditions (rules) within a
     // single policy-forwarding policy (e.g. a single VRF_SELECTION_POLICY bound
     // via apply-vrf-selection-policy).
     // Nokia: https://issuetracker.google.com/issues/575138433
     // Cisco: https://issuetracker.google.com/issues/576309973
-    bool mixed_af_policy_forwarding_unsupported = 494;
+    bool mixed_af_policy_forwarding_unsupported = 497;
+
+    // Device does not populate operational state under
+    // /network-instances/network-instance/policy-forwarding/interfaces/interface/state
+    // (for example state/apply-vrf-selection-policy) even when the interface
+    // bindings are committed in config.
+    // Cisco: https://issuetracker.google.com/issues/595873599
+    bool policy_forwarding_interface_state_unsupported = 498;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;

@@ -14,6 +14,7 @@ platform_exceptions: {
     interface_id_format_required_for_policy_forwarding: true
     interface_config_vrf_before_address: true
     mixed_af_policy_forwarding_unsupported: true
+    policy_forwarding_interface_state_unsupported: true
   }
 }
 platform_exceptions: {

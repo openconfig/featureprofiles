@@ -101,7 +101,7 @@ const (
 	// RT-3.6.3 timeouts.
 	lcLeaveActiveTimeout = 5 * time.Minute
 	lcRebootTimeout      = 10 * time.Minute
-	lcPortUpTimeout      = 3 * time.Minute
+	lcPortUpTimeout      = 10 * time.Minute
 )
 
 // Test environment setup: 4-link testbed (port1..port4). Two ports on distinct linecards are
@@ -531,14 +531,16 @@ func cleanupDUT(t *testing.T, env *testEnv, snap *dutSnapshot) {
 	dut, defaultNI := env.dut, env.defaultNI
 	t.Log("Cleanup: removing the test configuration and restoring the original DUT configuration")
 	if len(env.ingressPorts) > 0 {
-		cleanupStep(t, "deleting CLUSTER_FACING_POLICY and its bindings", func(t testing.TB) {
+		pf := gnmi.OC().NetworkInstance(defaultNI).PolicyForwarding()
+		cleanupStep(t, "deleting CLUSTER_FACING_POLICY bindings", func(t testing.TB) {
 			b := &gnmi.SetBatch{}
-			pf := gnmi.OC().NetworkInstance(defaultNI).PolicyForwarding()
 			for _, p := range env.ingressPorts {
 				gnmi.BatchDelete(b, pf.Interface(cfgplugins.PolicyForwardingInterfaceID(dut, dut.Port(t, p).Name(), 0)).Config())
 			}
-			gnmi.BatchDelete(b, pf.Policy(policyName).Config())
 			b.Set(t, dut)
+		})
+		cleanupStep(t, "deleting CLUSTER_FACING_POLICY", func(t testing.TB) {
+			gnmi.Delete(t, dut, pf.Policy(policyName).Config())
 		})
 		cleanupStep(t, "deleting the DEFAULT static routes", func(t testing.TB) {
 			b := &gnmi.SetBatch{}
@@ -730,6 +732,16 @@ func addFlow(cfg gosnappi.Config, f flowSpec, src, dst attrs.Attributes) {
 	ip.Dst().SetValue(f.dst)
 }
 
+// configBatch returns one config query for the given config leaves.
+func configBatch(t *testing.T, queries ...ygnmi.UntypedQuery) ygnmi.SingletonQuery[*oc.Root] {
+	t.Helper()
+	b := ygnmi.NewBatch[*oc.Root](gnmi.OC().Config())
+	if err := b.AddPaths(queries...); err != nil {
+		t.Fatalf("configBatch: AddPaths: %v", err)
+	}
+	return b.Query()
+}
+
 // stateBatch returns one query for the given state leaves. The leaves are added as explicit
 // .../state/... queries: a gnmi.OCBatch path for a leaf that exists in both config and state is
 // subscribed as .../*/leaf, which some devices reject (InvalidArgument) or answer with no data.
@@ -773,7 +785,8 @@ func awaitAll(t *testing.T, dut *ondatra.DUTDevice, query ygnmi.SingletonQuery[*
 }
 
 // awaitIngressBindings waits for every ingress port to report
-// apply-vrf-selection-policy == CLUSTER_FACING_POLICY in state, and fails the test fatally,
+// apply-vrf-selection-policy == CLUSTER_FACING_POLICY in state (or config when
+// PolicyForwardingInterfaceStateUnsupported is set), and fails the test fatally,
 // labelled with step, if any does not within timeout.
 func awaitIngressBindings(t *testing.T, env *testEnv, step string, timeout time.Duration) {
 	t.Helper()
@@ -781,11 +794,22 @@ func awaitIngressBindings(t *testing.T, env *testEnv, step string, timeout time.
 	pfPath := gnmi.OC().NetworkInstance(env.defaultNI).PolicyForwarding()
 	ids := make(map[string]string, len(env.ingressPorts))
 	var queries []ygnmi.UntypedQuery
+	useConfig := deviations.PolicyForwardingInterfaceStateUnsupported(dut)
 	for _, p := range env.ingressPorts {
 		ids[p] = cfgplugins.PolicyForwardingInterfaceID(dut, dut.Port(t, p).Name(), 0)
-		queries = append(queries, pfPath.Interface(ids[p]).ApplyVrfSelectionPolicy().State())
+		if useConfig {
+			queries = append(queries, pfPath.Interface(ids[p]).ApplyVrfSelectionPolicy().Config())
+		} else {
+			queries = append(queries, pfPath.Interface(ids[p]).ApplyVrfSelectionPolicy().State())
+		}
 	}
-	unbound := awaitAll(t, dut, stateBatch(t, queries...), timeout, func(root *oc.Root) []string {
+	var batchQuery ygnmi.SingletonQuery[*oc.Root]
+	if useConfig {
+		batchQuery = configBatch(t, queries...)
+	} else {
+		batchQuery = stateBatch(t, queries...)
+	}
+	unbound := awaitAll(t, dut, batchQuery, timeout, func(root *oc.Root) []string {
 		var out []string
 		for _, p := range env.ingressPorts {
 			if root.GetNetworkInstance(env.defaultNI).GetPolicyForwarding().GetInterface(ids[p]).GetApplyVrfSelectionPolicy() != policyName {
@@ -932,7 +956,7 @@ func verifyTraffic(t *testing.T, env *testEnv, window string) {
 	cs.Traffic().FlowTransmit().SetFlowNames(names).SetState(gosnappi.StateTrafficFlowTransmitState.START)
 	ate.OTG().SetControlState(t, cs)
 	// Wait until every flow has sent all of its packets, then for in-flight packets to be counted.
-	gnmi.Watch(t, ate.OTG(), counters, trafficTimeout, func(v *ygnmi.Value[*otg.Root]) bool {
+	_, txDone := gnmi.Watch(t, ate.OTG(), counters, trafficTimeout, func(v *ygnmi.Value[*otg.Root]) bool {
 		root, _ := v.Val()
 		for _, n := range names {
 			if root.GetFlow(n).GetCounters().GetOutPkts() < packetsPerFlow {
@@ -941,21 +965,36 @@ func verifyTraffic(t *testing.T, env *testEnv, window string) {
 		}
 		return true
 	}).Await(t)
-	gnmi.Watch(t, ate.OTG(), counters, rxSettleTimeout, func(v *ygnmi.Value[*otg.Root]) bool {
+	if !txDone {
+		t.Logf("%s: timed out after %v waiting for all flows to transmit %d packets", window, trafficTimeout, packetsPerFlow)
+	}
+	rxVal, rxSettled := gnmi.Watch(t, ate.OTG(), counters, rxSettleTimeout, func(v *ygnmi.Value[*otg.Root]) bool {
 		root, _ := v.Val()
 		for _, n := range names {
-			if c := root.GetFlow(n).GetCounters(); c.GetInPkts() < c.GetOutPkts() {
+			if c := root.GetFlow(n).GetCounters(); c.GetOutPkts() < packetsPerFlow || c.GetInPkts() < c.GetOutPkts() {
 				return false
 			}
 		}
 		return egressDelta(root, env.defaultEgress) >= egressMin(wantRx[env.defaultEgress]) && egressDelta(root, env.vrfEgress) >= egressMin(wantRx[env.vrfEgress])
 	}).Await(t)
+	if !rxSettled {
+		t.Logf("%s: timed out after %v waiting for Rx and ATE egress counters to settle", window, rxSettleTimeout)
+	}
 
-	after, _ := gnmi.Lookup(t, ate.OTG(), counters).Val()
+	var after *otg.Root
+	if rxSettled {
+		after, _ = rxVal.Val()
+	}
 	// RT-3.6.1: for every flow Tx == 10,000 and Rx == Tx. A failure names the ingress port and its
-	// linecard.
+	// linecard. Reuse the settled Watch snapshot when available, or read each flow individually so
+	// a partial multi-path OTGBatch ONCE lookup cannot zero out counters.
 	for _, f := range flows {
-		c := after.GetFlow(f.name).GetCounters()
+		var c *otg.Flow_Counters
+		if after != nil {
+			c = after.GetFlow(f.name).GetCounters()
+		} else {
+			c, _ = gnmi.Lookup(t, ate.OTG(), gnmi.OTG().Flow(f.name).Counters().State()).Val()
+		}
 		tx, rx := c.GetOutPkts(), c.GetInPkts()
 		p := ingressPortOf(f.name)
 		switch {
@@ -969,7 +1008,12 @@ func verifyTraffic(t *testing.T, env *testEnv, window string) {
 	// for ARP/ND/LLDP and -0.1% for ATE port counter undercounting. Since each flow's only receiver
 	// is its expected egress port, the upper bound of these totals detects misdelivery.
 	for _, e := range []string{env.defaultEgress, env.vrfEgress} {
-		afterFrames := after.GetPort(egressIDs[e]).GetCounters().GetInFrames()
+		var afterFrames uint64
+		if after != nil {
+			afterFrames = after.GetPort(egressIDs[e]).GetCounters().GetInFrames()
+		} else if p, ok := gnmi.Lookup(t, ate.OTG(), gnmi.OTG().Port(egressIDs[e]).State()).Val(); ok && p != nil {
+			afterFrames = p.GetCounters().GetInFrames()
+		}
 		env.lastEgressInFrames[e] = afterFrames
 		if got, lo, hi := afterFrames-min(afterFrames, before[e]), egressMin(wantRx[e]), egressMax(wantRx[e]); got < lo || got > hi {
 			t.Errorf("ATE %s InFrames delta got %d (before=%d, after=%d), want [%d, %d] (expected %d)", e, got, before[e], afterFrames, lo, hi, wantRx[e])

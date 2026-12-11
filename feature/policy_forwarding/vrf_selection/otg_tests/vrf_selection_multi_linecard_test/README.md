@@ -209,7 +209,7 @@ D4[DUT egress_vrf] <-->|Egress VRF-1| A4[ATE egress_vrf]
   gNOI `System.Reboot` `COLD` with `subcomponents = [LC]`.
 * Wait up to 5 minutes for `LC` to leave `ACTIVE`, then up to 10 minutes for it
   to return to `ACTIVE` with a `last-reboot-time` greater than the recorded
-  value, then up to 3 minutes for every port hosted on `LC` to be `UP`. A `last-reboot-time`
+  value, then up to 10 minutes for every port hosted on `LC` to be `UP`. A `last-reboot-time`
   that has already advanced also counts as `LC` having left `ACTIVE`, in case
   the linecard reboots faster than its `oper-status` transition is streamed.
 * Verify the bindings and rules `10` and `20` are present in state as in

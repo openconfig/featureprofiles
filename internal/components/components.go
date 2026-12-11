@@ -479,8 +479,22 @@ func RebootSubcomponents(t *testing.T, dut *ondatra.DUTDevice, message string, n
 		}
 		req.Subcomponents = append(req.Subcomponents, GetSubcomponentPath(n, deviations.GNOISubcomponentPath(dut)))
 	}
+	sys := dut.RawAPIs().GNOI(t).System()
+	// Flush any half-open gNOI TCP connection left over from an earlier chassis reboot before
+	// sending the non-idempotent Reboot RPC: a read-only System.Time probe triggers gRPC to
+	// detect a reset socket and reconnect cleanly.
+	for attempt := 1; attempt <= 3; attempt++ {
+		_, err := sys.Time(t.Context(), &spb.TimeRequest{})
+		if status.Code(err) != codes.Unavailable {
+			break
+		}
+		t.Logf("gNOI System.Time probe attempt %d returned Unavailable (%v); retrying to reconnect", attempt, err)
+		if attempt < 3 {
+			time.Sleep(2 * time.Second)
+		}
+	}
 	t.Logf("gNOI System.Reboot request: %v", req)
-	resp, err := dut.RawAPIs().GNOI(t).System().Reboot(t.Context(), req)
+	resp, err := sys.Reboot(t.Context(), req)
 	if err != nil {
 		t.Fatalf("gNOI System.Reboot(COLD) for subcomponents %v: %v", names, err)
 	}
@@ -553,12 +567,16 @@ func awaitLinecardState(t *testing.T, dut *ondatra.DUTDevice, lc string, query y
 			return lastStatus, lastReboot, false
 		}
 		slice := min(rem, rebootRetryInterval)
-		if _, ok := WatchWithRetry(t, dut, query, slice, slice, func(v *ygnmi.Value[*oc.Root]) bool {
+		if val, ok := WatchWithRetry(t, dut, query, slice, slice, func(v *ygnmi.Value[*oc.Root]) bool {
 			root, _ := v.Val()
 			c := root.GetComponent(lc)
 			lastStatus, lastReboot = c.GetOperStatus(), c.GetLastRebootTime()
 			return pred(lastStatus, lastReboot)
 		}); ok {
+			if root, _ := val.Val(); root != nil {
+				c := root.GetComponent(lc)
+				lastStatus, lastReboot = c.GetOperStatus(), c.GetLastRebootTime()
+			}
 			return lastStatus, lastReboot, true
 		}
 	}

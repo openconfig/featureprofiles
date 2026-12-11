@@ -2578,6 +2578,19 @@ func MountPointStorageComponentUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetMountPointStorageComponentUnsupported()
 }
 
+// SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
+// multicast packets at the subinterface state level.
+// Nokia: b/513402739
+func SubintfCountersInMulticastPktsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubintfCountersInmulticastpktsUnsupported()
+}
+
+// SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
+// in-fcs-errors counters at the subinterface state level.
+func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
+}
+
 // BgpGrHelperHoldTimerExpiryRequiresStalePolicy returns true if the device requires
 // explicit GR helper stale-route policy configuration for hold-timer-expiry to trigger
 // GR helper mode (RFC 8538 Section 4).
@@ -2618,6 +2631,15 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
 
+// BgpDistancePreemptsBgpBestPath returns true if the device maps BGP
+// external/internal route-distance to its route preference and evaluates it as
+// the first BGP best-path selection criterion, before local preference and
+// AS-path length.
+// Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
+}
+
 // MixedAFPolicyForwardingUnsupported returns true if the device does not support IPv4 and IPv6
 // match conditions (rules) within a single policy-forwarding policy, e.g. a single
 // VRF_SELECTION_POLICY bound via apply-vrf-selection-policy.
@@ -2625,4 +2647,13 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 // Cisco: https://issuetracker.google.com/issues/576309973
 func MixedAFPolicyForwardingUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetMixedAfPolicyForwardingUnsupported()
+}
+
+// PolicyForwardingInterfaceStateUnsupported returns true if the device does not populate
+// operational state under
+// /network-instances/network-instance/policy-forwarding/interfaces/interface/state
+// (e.g. state/apply-vrf-selection-policy).
+// Cisco: https://issuetracker.google.com/issues/595873599
+func PolicyForwardingInterfaceStateUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetPolicyForwardingInterfaceStateUnsupported()
 }
