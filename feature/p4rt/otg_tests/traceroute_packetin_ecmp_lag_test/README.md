@@ -217,7 +217,10 @@ on individual members of a LAG.
    * `PacketIn` messages are collected from the stream channels of all
      connected devices.
    * Connect a primary gRIBI client (`SINGLE_PRIMARY`, `PRESERVE`,
-     `RIB_AND_FIB_ACK`, `election_id = {high: 0, low: 1}`) and become leader.
+     `RIB_AND_FIB_ACK`) and become leader with an election ID one higher than
+     the current election ID reported by the DUT (for example, with the
+     `gribi.BecomeLeader` helper), rather than a hardcoded value, so the
+     client becomes primary even if an earlier session used a higher ID.
      To start from a clean AFT state, run `gRIBI.Flush` on `TE_VRF_111`
      first and then on `DEFAULT`, because entries in `TE_VRF_111` reference
      Next-Hop Groups in `DEFAULT`.
@@ -462,6 +465,9 @@ for AFT entries).
    * Read
      `/network-instances/network-instance[name=TE_VRF_111]/afts/ipv4-unicast/ipv4-entry[prefix=203.0.113.0/24]/state/next-hop-group`
      to get the AFT group ID `X`, and confirm that
+     `.../ipv4-entry[prefix=203.0.113.0/24]/state/next-hop-group-network-instance`
+     equals `DEFAULT` (the group lives in the `DEFAULT` network instance) and
+     that
      `/network-instances/network-instance[name=DEFAULT]/afts/next-hop-groups/next-hop-group[id=X]/state/programmed-id`
      equals `1`.
    * Read `.../next-hop-group[id=X]/state/backup-next-hop-group` to get `Y`,
@@ -472,9 +478,11 @@ for AFT entries).
    * Read
      `/network-instances/network-instance[name=DEFAULT]/afts/ipv4-unicast/ipv4-entry[prefix=192.0.2.101/32]/state/next-hop-group`
      to get `Z`. Confirm `.../next-hop-group[id=Z]/state/programmed-id`
-     equals `11` and that the group has exactly two next hops whose
-     `/network-instances/network-instance/afts/next-hops/next-hop/interface-ref/state/interface`
-     values are `Port-Channel1` and `Port-Channel2`.
+     equals `11` and that the group lists exactly two next hops
+     (`.../next-hop-group[id=Z]/next-hops/next-hop/state/index`). For each
+     listed index, read
+     `/network-instances/network-instance[name=DEFAULT]/afts/next-hops/next-hop[index=<index>]/interface-ref/state/interface`;
+     the two values must be `Port-Channel1` and `Port-Channel2`.
 
 ### Tunneled transit teardown
 
@@ -623,15 +631,30 @@ attributed to exactly one member.
     `distributing = true` members of `Port-Channel1`
     (`/lacp/interfaces/interface/members/member/state/`), and that the OTG
     LACP state for `ATE port 2` and `ATE port 3` shows both members active.
+  * Discover the destination MAC for the probes from the OTG neighbor tables
+    of `ATE LAG-1`: after OTG ARP and ND complete, read the link-layer address
+    that `ATE LAG-1` resolved for `192.0.2.5` (IPv4) and `2001:db8:2::1`
+    (IPv6). This is the MAC address of `Port-Channel1`.
   * The probes below are port-level (raw) OTG flows transmitted on a single
     physical member port, not LAG-level flows, so that the ATE does not choose
     the member. For each phase below, confirm that the OTG transmit counter of
     the sending port and the DUT `in-pkts` counter of the matching DUT member
     (`port2` or `port3`) both increase by the number of packets sent. This
     proves the raw transmission used the intended active member.
+  * Fallback when the ATE cannot transmit port-level flows on an active LAG
+    member: send the same flows as LAG-level flows from `ATE LAG-1`, and
+    force the member by administratively disabling the other DUT member for
+    the duration of the phase (set
+    `/interfaces/interface[name=port3]/config/enabled` to `false` during
+    Phase A, and the same leaf of `port2` during Phase B). Restore the
+    disabled member with a deferred cleanup immediately after disabling it,
+    and wait for LACP to report it `collecting` and `distributing` again
+    before the next phase. The `in-pkts` check on the sending member still
+    applies.
 * Step 2 - Define per-member probe flows (disjoint flow keys)
   * **Phase A, `ATE port 2`** (source MAC `00:01:00:02:00:12`, destination MAC
-    equal to the MAC address of `Port-Channel1`), flows `i = 1 .. 8`:
+    equal to the discovered MAC address of `Port-Channel1`), flows
+    `i = 1 .. 8`:
     * IPv4: `src IP = 192.0.2.6`, `dst IP = 198.18.2.i`
       (`198.18.2.1 .. 198.18.2.8`), TCP destination port `3896`, TCP source
       port `3888 + i`.
@@ -639,7 +662,8 @@ attributed to exactly one member.
       (`2001:db8:182::1 .. ::8`), TCP destination port `3896`, TCP source port
       `3888 + i`, Flow Label `48800 + i`.
   * **Phase B, `ATE port 3`** (source MAC `00:01:00:02:00:13`, destination MAC
-    equal to the MAC address of `Port-Channel1`), flows `i = 9 .. 16`:
+    equal to the discovered MAC address of `Port-Channel1`), flows
+    `i = 9 .. 16`:
     * IPv4: `dst IP = 198.18.2.i` (`198.18.2.9 .. 198.18.2.16`), otherwise as
       in Phase A.
     * IPv6: `dst IPv6 = 2001:db8:182::<i in hex>` (`2001:db8:182::9 .. ::10`),
@@ -1410,6 +1434,7 @@ paths:
   /lacp/interfaces/interface/members/member/state/synchronization:
   /lldp/config/enabled:
   /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/next-hop-group:
+  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/next-hop-group-network-instance:
   /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/prefix:
   /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/next-hop-group:
   /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/prefix:
