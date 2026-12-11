@@ -127,6 +127,11 @@ route-distance rejection).
 All configurations are applied in the `DEFAULT` network instance
 (`network-instance[name=DEFAULT]`) on `subinterface 0` of each port using
 `gNMI.Set` (`REPLACE`) with a single `gnmi.SetBatch` per configuration phase.
+Incremental `gNMI.Set` (`REPLACE`) updates MUST be scoped to the modified child
+container (for example, individual `interfaces/interface`,
+`routing-policy/policy-definitions/policy-definition`,
+`protocols/protocol[identifier=BGP]`, or `protocols/protocol[identifier=STATIC]`
+subtrees) rather than replacing the entire `DEFAULT` network instance.
 
 | Link | Role | DUT IPv4 / IPv6 | ATE IPv4 / IPv6 | Protocol / ASN |
 | :--- | :--- | :--- | :--- | :--- |
@@ -174,7 +179,8 @@ All configurations are applied in the `DEFAULT` network instance
         `FramesRx`, loss percentage `<= 1%`) and verify unselected ports receive
         no data traffic.
 
-### RT-1.34.7 - Validate eBGP Route Preference over Static Route with Shared Next-Hop (IPv4 and IPv6, 2-Peer ECMP)
+### RT-1.34.7 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+#### Validate eBGP Route Preference over Static Route with Shared Next-Hop (IPv4 and IPv6, 2-Peer ECMP)
 
 This subtest verifies that when a DUT learns IPv4 and IPv6 prefixes over eBGP
 with `external-route-distance = 9` and simultaneously has floating static routes
@@ -202,6 +208,8 @@ across mixed route ownership (shared, eBGP-only, and static-only prefixes),
         = `192.0.2.5`
     *   `/network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/afi-safi-name`
         (`IPV4_UNICAST`, `IPV6_UNICAST`) and `enabled = true`
+    *   `/network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/config/enabled`
+        = `true`
     *   `/network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/ebgp/config/maximum-paths`
         = `2`
     *   `/network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/config/external-route-distance`
@@ -277,9 +285,12 @@ across mixed route ownership (shared, eBGP-only, and static-only prefixes),
         BGP` (resolving only to `192.0.2.6` / `2001:db8::6`).
     *   `2` IPv4 + `2` IPv6 **Static-Only Prefixes** remain `origin-protocol =
         STATIC` across both ports 2 and 4.
-*   Send dual-stack traffic from ATE port 3 → verify `Shared` and `eBGP-Only`
-    flows egress **only** ATE port 2 (`<= 1%` loss, no leak onto ATE port 4),
-    while `Static-Only` flows continue ECMP across ports 2 and 4 (`<= 1%` loss).
+*   Send dual-stack traffic from ATE port 3 and validate **per-RX-port flow
+    metrics** (separate per-port RX flows or per-port packet verification for
+    each prefix group so `Static-Only` traffic egressing ATE port 4 cannot mask
+    a leak onto port 4): verify `Shared` and `eBGP-Only` flows egress **only**
+    ATE port 2 (`<= 1%` loss, `0` packets received on ATE port 4), while
+    `Static-Only` flows continue ECMP across ports 2 and 4 (`<= 1%` loss).
 
 ##### Step 5 - Validate Full Failover to Shared Next-Hop Static Routes (Both eBGP Peers Down)
 
@@ -302,60 +313,74 @@ across mixed route ownership (shared, eBGP-only, and static-only prefixes),
 
 *   Re-enable IPv4 and IPv6 eBGP peers on both ATE port 2 and ATE port 4 and
     re-advertise all `Shared` and `eBGP-Only` prefixes.
-*   Wait via `gNMI.Subscribe` (`ON_CHANGE`, timeout `60s`) for all four BGP
+*   Ensure IPv4 ARP and IPv6 ND are resolved on both ATE port 2 and ATE port 4,
+    and wait via `gNMI.Subscribe` (`ON_CHANGE`, timeout `60s`) for all four BGP
     neighbors to return to `ESTABLISHED` and AFT state convergence:
     *   `5` IPv4 + `5` IPv6 **Shared Prefixes**: `origin-protocol` reverts to
-        `BGP` (confirming static routes for the shared next-hops are **not**
-        preferred over eBGP after session recovery).
+        `BGP` with **both** ECMP next-hops (`192.0.2.6` & `192.0.2.14` for IPv4;
+        `2001:db8::6` & `2001:db8::e` for IPv6) installed in AFT (confirming
+        static routes for the shared next-hops are **not** preferred over eBGP
+        after session recovery).
     *   `3` IPv4 + `3` IPv6 **eBGP-Only Prefixes**: reinstalled with
-        `origin-protocol = BGP`.
+        `origin-protocol = BGP` and **both** ECMP next-hops (`192.0.2.6` &
+        `192.0.2.14`; `2001:db8::6` & `2001:db8::e`).
     *   `2` IPv4 + `2` IPv6 **Static-Only Prefixes**: remain `origin-protocol =
         STATIC`.
 *   Send dual-stack traffic from ATE port 3 → verify per-flow loss `<= 1%`
     across all three prefix sets with ECMP across ATE ports 2 and 4.
 
-### RT-1.34.8 - Default Static Route Preference vs. eBGP Route-Distance 9 (Negative)
+### RT-1.34.8 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+#### Default Static Route Preference vs. eBGP Route-Distance 9 (Negative)
 
 *(Builds directly on `RT-1.34.7` with eBGP AD `9` and shared-nexthop static
-routes active.)*
+routes active. Requires the platform's default static route preference to be
+`< 9`, typically `1` or `5`.)*
 
-*   Delete the explicit `preference` leaf on the `5` IPv4 and `5` IPv6 **Shared
-    Prefixes** via `gNMI.Set` (`DELETE`) on
+*   In a **single atomic `gnmi.SetBatch`**, delete the explicit `preference`
+    leaf for **both** ECMP next-hops (`index = "0"` and `index = "1"`) across
+    all `5` IPv4 and `5` IPv6 **Shared Prefixes** via `gNMI.Set` (`DELETE`) on
     `/network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/preference`,
-    reverting them to the platform's default static route preference (typically
-    `1` or `5`, which is lower than eBGP AD `9`).
+    reverting them to the platform's default static route preference (`< 9`).
 *   Wait via `gNMI.Subscribe` (`ON_CHANGE`, timeout `60s`) and verify that for
     all `5` IPv4 and `5` IPv6 **Shared Prefixes**, AFT `origin-protocol`
-    transitions to `STATIC` (confirming default static preference takes
+    transitions to `STATIC` (confirming default static preference `< 9` takes
     precedence over eBGP AD `9`).
-*   Re-apply
+*   In a **single atomic `gnmi.SetBatch`**, re-apply
     `/network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/preference`
-    = `13` via `gNMI.Set` (`REPLACE`) without bouncing BGP.
+    = `13` for **both** ECMP next-hops (`index = "0"` and `index = "1"`) across
+    all `5` IPv4 and `5` IPv6 **Shared Prefixes** via `gNMI.Set` (`REPLACE`)
+    without bouncing BGP.
 *   Wait via `gNMI.Subscribe` (`ON_CHANGE`, timeout `60s`) and verify that all
     `5` IPv4 and `5` IPv6 **Shared Prefixes** immediately revert to AFT
     `origin-protocol = BGP` while per-flow traffic from ATE port 3 continues
     with `<= 1%` loss.
 
-### RT-1.34.9 - Dynamic Shared Next-Hop Static Preference Inversion (13 to 5 to 13)
+### RT-1.34.9 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+#### Dynamic Shared Next-Hop Static Preference Inversion (13 to 5 to 13)
 
 *(Builds directly on `RT-1.34.8`.)*
 
 *   While eBGP (`external-route-distance = 9`) remains `ESTABLISHED`, update
     `/network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/preference`
-    from `13` to `5` on the `5` IPv4 and `5` IPv6 **Shared Prefixes** via
-    `gNMI.Set` (`REPLACE`).
+    from `13` to `5` for **both** ECMP next-hops (`index = "0"` and `index =
+    "1"`) across all `5` IPv4 and `5` IPv6 **Shared Prefixes** in a **single
+    atomic `gnmi.SetBatch`** via `gNMI.Set` (`REPLACE`).
 *   Wait via `gNMI.Subscribe` (`ON_CHANGE`, timeout `60s`) and verify:
     *   Static route `state/preference` = `5`.
     *   AFT `origin-protocol` transitions from `BGP` to `STATIC` for all `5`
         IPv4 and `5` IPv6 **Shared Prefixes** without dropping traffic (`<= 1%`
         loss).
-*   Update static `preference` back to `13` via `gNMI.Set` (`REPLACE`).
+*   Update static `preference` back to `13` for **both** ECMP next-hops
+    (`index = "0"` and `index = "1"`) across all `5` IPv4 and `5` IPv6 **Shared
+    Prefixes** in a **single atomic `gnmi.SetBatch`** via `gNMI.Set`
+    (`REPLACE`).
 *   Wait via `gNMI.Subscribe` (`ON_CHANGE`, timeout `60s`) and verify:
     *   Static route `state/preference` = `13`.
     *   AFT `origin-protocol` reverts from `STATIC` to `BGP` for all `5` IPv4
         and `5` IPv6 **Shared Prefixes** with `<= 1%` traffic loss.
 
-### RT-1.34.10 - Selective eBGP Prefix Withdrawal on Shared Next-Hop (Session Up)
+### RT-1.34.10 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+#### Selective eBGP Prefix Withdrawal on Shared Next-Hop (Session Up)
 
 *(Builds directly on `RT-1.34.9`.)*
 
@@ -377,7 +402,8 @@ routes active.)*
     to `BGP` for all `5` IPv4 and `5` IPv6 shared prefixes with `<= 1%` traffic
     loss.
 
-### RT-1.34.11 - Physical Link Flap on Shared Next-Hop Interface (Negative)
+### RT-1.34.11 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+#### Physical Link Flap on Shared Next-Hop Interface (Negative)
 
 *(Builds directly on `RT-1.34.10`.)*
 
@@ -391,22 +417,33 @@ routes active.)*
         resolving to the downed next-hops) are **removed from the AFT** (no
         stale static route remains installed).
     *   Traffic sent from ATE port 3 experiences `100%` drop.
-*   Re-enable DUT ports 2 and 4 and wait via `gNMI.Subscribe` (`ON_CHANGE`,
+*   Re-enable DUT ports 2 and 4, verify IPv4 ARP and IPv6 ND re-resolve on both
+    ATE port 2 and ATE port 4, and wait via `gNMI.Subscribe` (`ON_CHANGE`,
     timeout `60s`) for:
     *   Both DUT interfaces to reach `oper-status = UP` and all four BGP
         neighbors to re-establish (`session-state = ESTABLISHED`).
     *   All `5` IPv4 + `5` IPv6 **Shared Prefixes** to converge to AFT
-        `origin-protocol = BGP` (ensuring static routes installed earlier during
-        link-up do **not** remain preferred over eBGP).
+        `origin-protocol = BGP` with **both** ECMP next-hops (`192.0.2.6` &
+        `192.0.2.14` for IPv4; `2001:db8::6` & `2001:db8::e` for IPv6)
+        installed (ensuring static routes installed earlier during link-up do
+        **not** remain preferred over eBGP).
+    *   All `3` IPv4 + `3` IPv6 **eBGP-Only Prefixes** (`origin-protocol = BGP`)
+        and `2` IPv4 + `2` IPv6 **Static-Only Prefixes** (`origin-protocol =
+        STATIC`) to resolve to **both** ECMP next-hops in AFT.
 *   Send dual-stack traffic from ATE port 3 → verify per-flow loss `<= 1%`
     across all `10` IPv4 and `10` IPv6 prefixes with ECMP across ATE ports 2 and
     4.
 
-### RT-1.34.12 - Invalid Route-Distance Configuration Rejection (Negative)
+### RT-1.34.12 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+#### Invalid Route-Distance Configuration Rejection (Negative)
 
 *(Builds directly on `RT-1.34.11`.)*
 
-*   Attempt a `gNMI.Set` (`REPLACE`) setting
+*   On platforms with the `bgp_distance_oc_path_unsupported` deviation (where
+    `external-route-distance` is configured via CLI fallback rather than
+    OpenConfig), skip the OpenConfig `gNMI.Set` rejection check below.
+*   Attempt an error-returning `gNMI.Set` (`REPLACE`) call (for example,
+    `ygnmi.Replace` rather than `gnmi.Replace`, which fatals on error) setting
     `/network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/config/external-route-distance`
     to an out-of-range value (`0`, where valid administrative distance is
     `1`–`255`).
@@ -496,6 +533,9 @@ routes active.)*
                           "enabled": true
                         },
                         "use-multiple-paths": {
+                          "config": {
+                            "enabled": true
+                          },
                           "ebgp": {
                             "config": {
                               "maximum-paths": 2
@@ -510,6 +550,9 @@ routes active.)*
                           "enabled": true
                         },
                         "use-multiple-paths": {
+                          "config": {
+                            "enabled": true
+                          },
                           "ebgp": {
                             "config": {
                               "maximum-paths": 2
@@ -744,56 +787,16 @@ paths:
   ### Route-Distance
   /network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/config/external-route-distance:
   /network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/config/internal-route-distance:
-  ### Interface, Protocol, & BGP Multipath (RT-1.34.7–RT-1.34.12)
-  /interfaces/interface/config/enabled:
-  /network-instances/network-instance/protocols/protocol/config/enabled:
-  /network-instances/network-instance/protocols/protocol/bgp/global/config/as:
-  /network-instances/network-instance/protocols/protocol/bgp/global/config/router-id:
-  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/afi-safi-name:
-  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/enabled:
-  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/ebgp/config/maximum-paths:
-  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/apply-policy/config/import-policy:
-  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/apply-policy/config/export-policy:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/peer-as:
-  ### Routing Policy
-  /routing-policy/policy-definitions/policy-definition/config/name:
-  /routing-policy/policy-definitions/policy-definition/statements/statement/actions/config/policy-result:
-  ### Static Routes
-  /network-instances/network-instance/protocols/protocol/static-routes/static/config/prefix:
-  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/index:
-  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/next-hop:
-  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/preference:
 
   ## State paths
   ### Route-Distance
   /network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/state/internal-route-distance:
   /network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/state/external-route-distance:
-  ### Interface & BGP Session
-  /interfaces/interface/state/oper-status:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
-  ### Static Routes
-  /network-instances/network-instance/protocols/protocol/static-routes/static/state/prefix:
-  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/state/index:
-  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/state/next-hop:
-  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/state/preference:
-  ### AFT
-  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/prefix:
-  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/origin-protocol:
-  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/next-hop-group:
-  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/prefix:
-  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/origin-protocol:
-  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/next-hop-group:
-  /network-instances/network-instance/afts/next-hop-groups/next-hop-group/next-hops/next-hop/state/index:
-  /network-instances/network-instance/afts/next-hops/next-hop/state/ip-address:
 
 rpcs:
   gnmi:
     gNMI.Set:
-      replace: true
-      update: true
-      delete: true
     gNMI.Subscribe:
-      on_change: true
 ```
 
 ## Required DUT platform
