@@ -2639,3 +2639,12 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
+
+// GNOIRebootInvalidSubcomponentInternalError returns true if the device
+// rejects a gNOI System.Reboot request for a non-existent subcomponent with
+// gRPC status INTERNAL instead of INVALID_ARGUMENT or NOT_FOUND. The device
+// still reboots nothing; only the status code differs.
+// Cisco: https://issuetracker.google.com/issues/595888007
+func GNOIRebootInvalidSubcomponentInternalError(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGnoiRebootInvalidSubcomponentInternalError()
+}

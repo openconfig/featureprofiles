@@ -1670,6 +1670,12 @@ message Metadata {
     // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
     bool bgp_distance_preempts_bgp_best_path = 496;
 
+    // Devices that reject a gNOI System.Reboot request for a non-existent
+    // subcomponent with gRPC status INTERNAL instead of INVALID_ARGUMENT or
+    // NOT_FOUND. Nothing is rebooted; only the status code differs.
+    // Cisco: https://issuetracker.google.com/issues/595888007
+    bool gnoi_reboot_invalid_subcomponent_internal_error = 497;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
