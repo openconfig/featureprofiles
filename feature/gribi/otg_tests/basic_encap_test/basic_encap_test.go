@@ -2555,9 +2555,22 @@ func testSimultaneousEncapAndSubintfStreamingCounters(t *testing.T, args *testAr
 			}
 		}
 	}
-	// Advance one settled post-traffic sample across all streams.
+	// Advance settled post-traffic samples across all streams and allow egress physical counters
+	// (port2..port5) to finish flushing after ingress (port1) settles.
 	advanceAllStreams()
 	finalAFT, finalPorts := snapshotAllCounters()
+	wantEncapEgressMin := uint64(float64(2*uint64(pktCount)) * (1.0 - test6CounterTolPct))
+	for i := 0; i < 4; i++ {
+		var sumEgress uint64
+		for _, pid := range otgDstPorts {
+			sumEgress += finalPorts[pid].physOutPkts - basePorts[pid].physOutPkts
+		}
+		if sumEgress >= wantEncapEgressMin {
+			break
+		}
+		advanceAllStreams()
+		finalAFT, finalPorts = snapshotAllCounters()
+	}
 
 	// Retrieve OTG flow TxPkts and RxPkts (N_tx_v4, N_tx_v6, and N_rx_total = N_tx_v4 + N_tx_v6).
 	txFlowV4 := gnmi.Get(t, otgDev, gnmi.OTG().Flow("ip4_encap_stream").Counters().OutPkts().State())
