@@ -363,8 +363,15 @@ hardware tcam
 	system profile vrf-selection-with-extended-hashing
 `
 
-	nokiaSecondaryDefaultLookup = `
+	// Hardware init for devices whose secondary-default-lookup requires MDB profile id 2.
+	nokiaSecondaryDefaultLookupGen2cp = `
 platform resource-management mdb-profile id 2
+system datapath secondary-default-lookup admin-state enable
+`
+
+	// Hardware init for devices that already boot on MDB profile id 1. Leave the profile
+	// unchanged and only enable secondary-default-lookup.
+	nokiaSecondaryDefaultLookupGen3 = `
 system datapath secondary-default-lookup admin-state enable
 `
 
@@ -1595,8 +1602,9 @@ var (
 		FeatureLoadBalanceHashPerturb:    aristaLoadBalanceHashPerturb,
 	}
 
+	// FeatureSecondaryDefaultLookup is intentionally not listed here: its MDB profile id depends
+	// on the device and is selected at runtime by the secondary-default-lookup helper below.
 	nokiaHardwareInitMap = map[FeatureType]string{
-		FeatureSecondaryDefaultLookup: nokiaSecondaryDefaultLookup,
 		FeatureLoadBalanceHashReset:   nokiaLoadBalanceHashReset,
 		FeatureLoadBalanceHashPerturb: nokiaLoadBalanceHashPerturb,
 	}
@@ -1744,6 +1752,54 @@ func NewDUTHardwareInit(t *testing.T, dut *ondatra.DUTDevice, feature FeatureTyp
 		return juniperHardwareInitMap[feature]
 	default:
 		return ""
+	}
+}
+
+// nokiaChassisTypeRE matches the "Chassis Type" line in the `show version` output.
+var nokiaChassisTypeRE = regexp.MustCompile(`(?m)^Chassis Type\s*:\s*(.+?)\s*$`)
+
+// NokiaChassisType returns the chassis type that the DUT reports in `show version`.
+func NokiaChassisType(t *testing.T, dut *ondatra.DUTDevice) string {
+	t.Helper()
+	// Use the gNMI CLI origin so the command runs in the device CLI rather than the DUT's shell.
+	resp := helpers.ExecuteShowCLI(t, dut, "show version")
+	var sb strings.Builder
+	for _, n := range resp.GetNotification() {
+		for _, u := range n.GetUpdate() {
+			sb.WriteString(u.GetVal().GetAsciiVal())
+		}
+	}
+	out := sb.String()
+	m := nokiaChassisTypeRE.FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("Could not find 'Chassis Type' in show version output of %s:\n%s", dut.Name(), out)
+	}
+	return m[1]
+}
+
+// NokiaSecondaryDefaultLookupConfig returns the hardware init CLI that enables
+// secondary-default-lookup for the DUT's chassis type, and whether a chassis reboot is required
+// for it to take effect.
+//   - Chassis types that require MDB profile id 2: the id differs from the default, so a reboot
+//     is required.
+//   - Chassis types that already boot on MDB profile id 1, including mixed hardware: the profile
+//     is left unchanged and no reboot is required.
+//
+// Chassis types without a known profile mapping fail the test rather than guessing a profile id.
+func NokiaSecondaryDefaultLookupConfig(t *testing.T, dut *ondatra.DUTDevice) (string, bool) {
+	t.Helper()
+	chassisType := strings.ToLower(NokiaChassisType(t, dut))
+	switch {
+	// Match mixed-hardware chassis types first: their names also contain the single-hardware name.
+	case strings.Contains(chassisType, "gen2cp-3"):
+		return nokiaSecondaryDefaultLookupGen3, false
+	case strings.Contains(chassisType, "gen2cp"):
+		return nokiaSecondaryDefaultLookupGen2cp, true
+	case strings.Contains(chassisType, "gen3"):
+		return nokiaSecondaryDefaultLookupGen3, false
+	default:
+		t.Fatalf("Unsupported chassis type %q on %s for secondary-default-lookup: no MDB profile mapping is known", chassisType, dut.Name())
+		return "", false
 	}
 }
 

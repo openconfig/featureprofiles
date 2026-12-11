@@ -2631,6 +2631,15 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
 
+// BgpDistancePreemptsBgpBestPath returns true if the device maps BGP
+// external/internal route-distance to its route preference and evaluates it as
+// the first BGP best-path selection criterion, before local preference and
+// AS-path length.
+// Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
+}
+
 // MPLSOverUDPNHG1024NextHopsUnsupported returns true if the DUT does not
 // support the required 1024 next hops per MPLS-over-UDP Next-Hop Group (NHG)
 // and is limited to a maximum of 50 next hops per NHG.
