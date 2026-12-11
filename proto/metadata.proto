@@ -965,6 +965,7 @@ message Metadata {
 
     // Devices that do not support match-as-path-set
     // Arista b/434583178
+    // Juniper b/532969574
     bool match_as_path_set_unsupported = 333;
 
     // Same apply-policy under peer-group and peer-group/afi-safi unsupported
@@ -1663,35 +1664,41 @@ message Metadata {
     // in-fcs-errors counters at the subinterface state level.
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
 
+    // Device maps BGP external/internal route-distance to its route preference
+    // and evaluates it as the first BGP best-path selection criterion, before
+    // local preference and AS-path length.
+    // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+    bool bgp_distance_preempts_bgp_best_path = 496;
+
     // Devices that report /system/aaa/authentication/users/user/state/role as
     // a native role name instead of the configured OpenConfig identity
     // (for example SYSTEM_ROLE_ADMIN).
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
-    bool aaa_user_role_state_oc_identity_unsupported = 496;
+    bool aaa_user_role_state_oc_identity_unsupported = 497;
 
     // Devices that do not support the TACACS+ server config/name and
     // tacacs/config/source-address leaves under
     // /system/aaa/server-groups/server-group/servers/server.
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
-    bool aaa_tacacs_server_name_source_address_unsupported = 497;
+    bool aaa_tacacs_server_name_source_address_unsupported = 498;
 
     // Devices that do not report a TACACS+ method in
     // /system/aaa/authentication/state/authentication-method after it is
     // configured.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
-    bool aaa_authentication_method_tacacs_state_unsupported = 498;
+    bool aaa_authentication_method_tacacs_state_unsupported = 499;
 
     // Devices that do not support /system/aaa/authorization configuration.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
-    bool aaa_authorization_unsupported = 499;
+    bool aaa_authorization_unsupported = 500;
 
     // Devices that do not support /system/aaa/accounting configuration,
     // including accounting events and their record type.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
-    bool aaa_accounting_unsupported = 500;
-    
+    bool aaa_accounting_unsupported = 501;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
