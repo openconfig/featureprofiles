@@ -272,7 +272,12 @@ func leafUint(tv *gpb.TypedValue) (uint64, bool) {
 	case *gpb.TypedValue_IntVal:
 		return uint64(v.IntVal), v.IntVal >= 0
 	case *gpb.TypedValue_JsonIetfVal:
-		// JSON_IETF encodes uint64 as a string, but accept a number too.
+		// RFC 7951 encodes uint64 as a JSON string; accept a number too.
+		var s string
+		if err := json.Unmarshal(v.JsonIetfVal, &s); err == nil {
+			u, err := strconv.ParseUint(s, 10, 64)
+			return u, err == nil
+		}
 		var u uint64
 		if err := json.Unmarshal(v.JsonIetfVal, &u); err == nil {
 			return u, true
