@@ -21,3 +21,11 @@ platform_exceptions: {
     transceiver_config_enable_unsupported: true
   }
 }
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    gnoi_reboot_invalid_subcomponent_internal_error: true
+  }
+}

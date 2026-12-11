@@ -1089,11 +1089,15 @@ func testInvalidReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 	err := gnoi.RebootSubcomponent(ctx, dut.RawAPIs().GNOI(t).System(), invalidComponent, "PLT-1.2.4 invalid subcomponent reboot", deviations.GNOISubcomponentPath(dut))
 
 	// PLT-1.2.4 Step 2: Validate the result. A successful RPC is reported as
-	// an error, and the impact checks below still run.
+	// an error, and the impact checks below still run. Devices with the
+	// GNOIRebootInvalidSubcomponentInternalError deviation return INTERNAL
+	// instead; that is accepted and logged, and every other check still runs.
 	t.Log("PLT-1.2.4 Step 2: Validate the result")
 	switch c := status.Code(err); {
 	case err == nil:
 		t.Errorf("PLT-1.2.4 Step 2: Reboot of %q succeeded, want INVALID_ARGUMENT or NOT_FOUND", invalidComponent)
+	case c == codes.Internal && deviations.GNOIRebootInvalidSubcomponentInternalError(dut):
+		t.Logf("PLT-1.2.4 Step 2: Reboot of %q rejected with INTERNAL, accepted because of deviation gnoi_reboot_invalid_subcomponent_internal_error: %v", invalidComponent, status.Convert(err).Message())
 	case c != codes.InvalidArgument && c != codes.NotFound:
 		t.Errorf("PLT-1.2.4 Step 2: Reboot of %q returned %v, want INVALID_ARGUMENT or NOT_FOUND", invalidComponent, err)
 	default:
