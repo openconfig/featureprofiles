@@ -2194,7 +2194,7 @@ func cleanupXAFSubtests(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDe
 		state.ciscoENHSuppressed = false
 	}
 	nbrPath := dutBGPPath(dut).Neighbor(atePort3.IPv6)
-	if dut.Vendor() == ondatra.JUNIPER && state.juniperCLITouched {
+	if state.juniperCLITouched {
 		cliForCleanup(t, dut, fmt.Sprintf(juniperDeleteNeighborTmpl, peerGroupName, atePort3.IPv6), "delete juniper CLI BGP neighbor "+atePort3.IPv6)
 		state.juniperCLITouched = false
 		state.juniperLocalIPv4Set = false
@@ -2409,45 +2409,49 @@ func configureDUTAP3V6IPv4UnicastENH(t *testing.T, dut *ondatra.DUTDevice, state
 	t.Helper()
 	af := (&oc.NetworkInstance_Protocol_Bgp_Neighbor{}).GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST)
 	af.SetEnabled(true)
-	if !deviations.BGPGlobalExtendedNextHopEncodingUnsupported(dut) {
+	applyCiscoCLI := false
+	if deviations.BGPGlobalExtendedNextHopEncodingUnsupported(dut) {
+		switch dut.Vendor() {
+		case ondatra.CISCO:
+			applyCiscoCLI = true
+		case ondatra.JUNIPER:
+			af.GetOrCreateIpv4Unicast().SetExtendedNextHopEncoding(true)
+		default:
+			t.Fatalf("Unsupported vendor %s for deviation 'BGPGlobalExtendedNextHopEncodingUnsupported'", dut.Vendor())
+		}
+	} else {
 		af.GetOrCreateIpv4Unicast().SetExtendedNextHopEncoding(true)
 	}
 	policy := af.GetOrCreateApplyPolicy()
 	policy.SetImportPolicy([]string{xafPermitAllPolicy})
 	policy.SetExportPolicy([]string{xafPermitAllPolicy})
 	gnmi.Replace(t, dut, dutBGPPath(dut).Neighbor(atePort3.IPv6).AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Config(), af)
-	if deviations.BGPGlobalExtendedNextHopEncodingUnsupported(dut) {
-		switch dut.Vendor() {
-		case ondatra.CISCO:
-			ciscoAP3V6ENHCLI(t, dut, true)
-			state.ciscoENHSuppressed = false
-		default:
-			t.Fatalf("Unsupported vendor %s for deviation 'BGPGlobalExtendedNextHopEncodingUnsupported'", dut.Vendor())
-		}
+	if applyCiscoCLI {
+		ciscoAP3V6ENHCLI(t, dut, true)
+		state.ciscoENHSuppressed = false
 	}
 }
 
 func setAP3V6ENH(t *testing.T, dut *ondatra.DUTDevice, state *xafCLIState, enabled bool) {
 	t.Helper()
+	enhPath := dutBGPPath(dut).Neighbor(atePort3.IPv6).AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast().ExtendedNextHopEncoding()
 	if deviations.BGPGlobalExtendedNextHopEncodingUnsupported(dut) {
 		switch dut.Vendor() {
 		case ondatra.CISCO:
 			ciscoAP3V6ENHCLI(t, dut, enabled)
 			state.ciscoENHSuppressed = !enabled
+			return
+		case ondatra.JUNIPER:
+			if !enabled {
+				state.juniperCLITouched = true
+				state.juniperLocalIPv4Set = true
+				helpers.GnmiCLIConfig(t, dut, fmt.Sprintf(juniperSetLocalIPv4Tmpl, peerGroupName, atePort3.IPv6, juniperLocalIPv4(t, dut)))
+			} else if state.juniperLocalIPv4Set {
+				helpers.GnmiCLIConfig(t, dut, fmt.Sprintf(juniperDeleteLocalIPv4Tmpl, peerGroupName, atePort3.IPv6))
+				state.juniperLocalIPv4Set = false
+			}
 		default:
 			t.Fatalf("Unsupported vendor %s for deviation 'BGPGlobalExtendedNextHopEncodingUnsupported'", dut.Vendor())
-		}
-		return
-	}
-	enhPath := dutBGPPath(dut).Neighbor(atePort3.IPv6).AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast().ExtendedNextHopEncoding()
-	if dut.Vendor() == ondatra.JUNIPER {
-		if !enabled {
-			state.juniperCLITouched = true
-			state.juniperLocalIPv4Set = true
-			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf(juniperSetLocalIPv4Tmpl, peerGroupName, atePort3.IPv6, juniperLocalIPv4(t, dut)))
-		} else if state.juniperLocalIPv4Set {
-			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf(juniperDeleteLocalIPv4Tmpl, peerGroupName, atePort3.IPv6))
-			state.juniperLocalIPv4Set = false
 		}
 	}
 	gnmi.Replace(t, dut, enhPath.Config(), enabled)
@@ -2545,28 +2549,23 @@ func resetAndAwaitAP3V6Session(t *testing.T, dut *ondatra.DUTDevice) {
 func watchAllBGPSessionsEstablished(t testing.TB, dut *ondatra.DUTDevice) []string {
 	t.Helper()
 	neighbors := []string{atePort1.IPv4, atePort1.IPv6, atePort3.IPv4, atePort3.IPv6}
-	deadline := time.Now().Add(xafSessionTimeout)
-	var notEstablished []string
-	for _, nbr := range neighbors {
+	watchers := make([]*gnmi.Watcher[oc.E_Bgp_Neighbor_SessionState], len(neighbors))
+	for i, nbr := range neighbors {
 		q := dutBGPPath(dut).Neighbor(nbr).SessionState().State()
-		remaining := time.Until(deadline)
-		if remaining > 0 {
-			last, ok := gnmi.Watch(t, dut, q, remaining, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
-				s, present := v.Val()
-				return present && s == oc.Bgp_Neighbor_SessionState_ESTABLISHED
-			}).Await(t)
-			if !ok {
-				var got oc.E_Bgp_Neighbor_SessionState
-				if last != nil {
-					got, _ = last.Val()
-				}
-				notEstablished = append(notEstablished, fmt.Sprintf("%s (%v)", nbr, got))
+		watchers[i] = gnmi.Watch(t, dut, q, xafSessionTimeout, func(v *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+			s, present := v.Val()
+			return present && s == oc.Bgp_Neighbor_SessionState_ESTABLISHED
+		})
+	}
+	var notEstablished []string
+	for i, w := range watchers {
+		last, ok := w.Await(t)
+		if !ok {
+			var got oc.E_Bgp_Neighbor_SessionState
+			if last != nil {
+				got, _ = last.Val()
 			}
-			continue
-		}
-		got, present := gnmi.Lookup(t, dut, q).Val()
-		if !present || got != oc.Bgp_Neighbor_SessionState_ESTABLISHED {
-			notEstablished = append(notEstablished, fmt.Sprintf("%s (%v)", nbr, got))
+			notEstablished = append(notEstablished, fmt.Sprintf("%s (%v)", neighbors[i], got))
 		}
 	}
 	return notEstablished
@@ -2648,18 +2647,6 @@ func verifyATEPrefixWithdrawn(t *testing.T, ate *ondatra.ATEDevice, peerName, pr
 		}).Await(t); !ok {
 			t.Errorf("ATE peer %s still has route %s after %v", peerName, prefix, xafRouteTimeout)
 			return
-		}
-	}
-	for _, entry := range gnmi.LookupAll(t, ate.OTG(), anyQuery) {
-		r, present := entry.Val()
-		if present && r != nil && samePrefix(fmt.Sprintf("%s/%d", r.GetAddress(), r.GetPrefixLength()), prefix) {
-			keyed := gnmi.OTG().BgpPeer(peerName).UnicastIpv4Prefix(r.GetAddress(), r.GetPrefixLength(), r.GetOrigin(), r.GetPathId()).State()
-			if _, ok := gnmi.Watch(t, ate.OTG(), keyed, xafRouteTimeout, func(v *ygnmi.Value[*otgtelemetry.BgpPeer_UnicastIpv4Prefix]) bool {
-				return !v.IsPresent()
-			}).Await(t); !ok {
-				t.Errorf("ATE peer %s still has route %s after %v", peerName, prefix, xafRouteTimeout)
-				return
-			}
 		}
 	}
 }

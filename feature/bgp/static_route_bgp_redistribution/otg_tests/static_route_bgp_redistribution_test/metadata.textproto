@@ -60,5 +60,6 @@ platform_exceptions:  {
     routing_policy_tag_set_embedded: true
     bgp_community_set_refs_unsupported: true
     bgp_rib_oc_path_unsupported: true
+    bgp_global_extended_next_hop_encoding_unsupported: true
   }
 }
