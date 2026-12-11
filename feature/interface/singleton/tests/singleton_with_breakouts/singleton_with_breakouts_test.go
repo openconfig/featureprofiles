@@ -54,7 +54,7 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, portsConfigured map[stri
 	hasDescriptionPaths := false
 	for _, port := range dut.Ports() {
 		if port.PMD() != ondatra.PMD400GBASEDR4 {
-			descriptionBatch.AddPaths(topo.Interface(port.Name()).Description())
+			descriptionBatch.AddPaths(topo.Interface(port.Name()))
 			hasDescriptionPaths = true
 		}
 	}
