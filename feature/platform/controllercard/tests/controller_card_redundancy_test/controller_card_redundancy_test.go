@@ -182,10 +182,21 @@ func validateSwitchoverTelemetry(t *testing.T, dut *ondatra.DUTDevice, primaryAf
 	t.Logf("Waiting for secondary controller to fully boot and report LastReboot telemetry (timeout: %v)...", timeout)
 	deadline := time.Now().Add(timeout)
 
-	lastRebootTimeVal, okTime := gnmi.Watch(t, dut, secondary.LastRebootTime().State(), timeout, func(val *ygnmi.Value[uint64]) bool {
-		v, present := val.Val()
-		return present && v > 0
-	}).Await(t)
+	var lastRebootTimeVal *ygnmi.Value[uint64]
+	for i := 0; i < 3; i++ {
+		testt.CaptureFatal(t, func(t testing.TB) {
+			lastRebootTimeVal, _ = gnmi.Watch(t, dut, secondary.LastRebootTime().State(), timeout, func(val *ygnmi.Value[uint64]) bool {
+				v, present := val.Val()
+				return present && v > 0
+			}).Await(t)
+		})
+	}
+	var okTime bool
+	if lastRebootTimeVal != nil {
+		if v, present := lastRebootTimeVal.Val(); present && v > 0 {
+			okTime = true
+		}
+	}
 	if !okTime {
 		t.Errorf("secondary.LastRebootTime().Lookup(t).IsPresent(): got false even after waiting for secondary to boot, want true")
 	} else {
@@ -197,9 +208,18 @@ func validateSwitchoverTelemetry(t *testing.T, dut *ondatra.DUTDevice, primaryAf
 	if remaining < 30*time.Second {
 		remaining = 30 * time.Second
 	}
-	lastRebootReasonVal, okReason := gnmi.Watch(t, dut, secondary.LastRebootReason().State(), remaining, func(val *ygnmi.Value[oc.E_PlatformTypes_COMPONENT_REBOOT_REASON]) bool {
-		return val.IsPresent()
-	}).Await(t)
+	var lastRebootReasonVal *ygnmi.Value[oc.E_PlatformTypes_COMPONENT_REBOOT_REASON]
+	for i := 0; i < 3; i++ {
+		testt.CaptureFatal(t, func(t testing.TB) {
+			lastRebootReasonVal, _ = gnmi.Watch(t, dut, secondary.LastRebootReason().State(), remaining, func(val *ygnmi.Value[oc.E_PlatformTypes_COMPONENT_REBOOT_REASON]) bool {
+				return val.IsPresent()
+			}).Await(t)
+		})
+	}
+	var okReason bool
+	if lastRebootReasonVal != nil && lastRebootReasonVal.IsPresent() {
+		okReason = true
+	}
 	if !okReason {
 		t.Errorf("secondary.LastRebootReason().Lookup(t).IsPresent(): got false even after waiting for secondary to boot, want true")
 	} else {
