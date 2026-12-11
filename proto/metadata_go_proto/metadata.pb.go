@@ -1188,6 +1188,7 @@ type Metadata_Deviations struct {
 	TelemetryNotSupportedForLowPriorityNh bool `protobuf:"varint,332,opt,name=telemetry_not_supported_for_low_priority_nh,json=telemetryNotSupportedForLowPriorityNh,proto3" json:"telemetry_not_supported_for_low_priority_nh,omitempty"`
 	// Devices that do not support match-as-path-set
 	// Arista b/434583178
+	// Juniper b/532969574
 	MatchAsPathSetUnsupported bool `protobuf:"varint,333,opt,name=match_as_path_set_unsupported,json=matchAsPathSetUnsupported,proto3" json:"match_as_path_set_unsupported,omitempty"`
 	// Same apply-policy under peer-group and peer-group/afi-safi unsupported
 	// Arista b/413225712
@@ -1725,6 +1726,11 @@ type Metadata_Deviations struct {
 	// SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
 	// in-fcs-errors counters at the subinterface state level.
 	SubinterfaceCountersInFcsErrorsUnsupported bool `protobuf:"varint,495,opt,name=subinterface_counters_in_fcs_errors_unsupported,json=subinterfaceCountersInFcsErrorsUnsupported,proto3" json:"subinterface_counters_in_fcs_errors_unsupported,omitempty"`
+	// Device maps BGP external/internal route-distance to its route preference
+	// and evaluates it as the first BGP best-path selection criterion, before
+	// local preference and AS-path length.
+	// Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+	BgpDistancePreemptsBgpBestPath bool `protobuf:"varint,496,opt,name=bgp_distance_preempts_bgp_best_path,json=bgpDistancePreemptsBgpBestPath,proto3" json:"bgp_distance_preempts_bgp_best_path,omitempty"`
 	// Device resets an Ethernet port to switchport mode when
 	// /interfaces/interface/config is replaced, so routed mode must be
 	// re-applied by CLI afterwards and switchport mode restored on cleanup.
@@ -4972,6 +4978,13 @@ func (x *Metadata_Deviations) GetSubinterfaceCountersInFcsErrorsUnsupported() bo
 	return false
 }
 
+func (x *Metadata_Deviations) GetBgpDistancePreemptsBgpBestPath() bool {
+	if x != nil {
+		return x.BgpDistancePreemptsBgpBestPath
+	}
+	return false
+}
+
 func (x *Metadata_Deviations) GetInterfaceReplaceResetsSwitchport() bool {
 	if x != nil {
 		return x.InterfaceReplaceResetsSwitchport
@@ -5063,7 +5076,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xa9\x9c\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xf7\x9c\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5075,7 +5088,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\x9e\x90\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xec\x90\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5537,7 +5550,8 @@ const file_metadata_proto_rawDesc = "" +
 	"\"plq_generator_capabilities_max_bps\x18\xec\x03 \x01(\x04R\x1eplqGeneratorCapabilitiesMaxBps\x12Y\n" +
 	"*p4rt_device_down_rpc_not_found_unsupported\x18\xed\x03 \x01(\bR$p4rtDeviceDownRpcNotFoundUnsupported\x12`\n" +
 	",subintf_counters_inmulticastpkts_unsupported\x18\xee\x03 \x01(\bR)subintfCountersInmulticastpktsUnsupported\x12d\n" +
-	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupported\x12N\n" +
+	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupported\x12L\n" +
+	"#bgp_distance_preempts_bgp_best_path\x18\xf0\x03 \x01(\bR\x1ebgpDistancePreemptsBgpBestPath\x12N\n" +
 	"#interface_replace_resets_switchport\x18\xf1\x03 \x01(\bR interfaceReplaceResetsSwitchport\x12B\n" +
 	"\x1dbgp_config_lookup_unsupported\x18\xf2\x03 \x01(\bR\x1abgpConfigLookupUnsupported\x12I\n" +
 	"!aft_entry_state_watch_unsupported\x18\xf3\x03 \x01(\bR\x1daftEntryStateWatchUnsupported\x127\n" +

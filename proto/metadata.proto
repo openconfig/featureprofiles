@@ -965,6 +965,7 @@ message Metadata {
 
     // Devices that do not support match-as-path-set
     // Arista b/434583178
+    // Juniper b/532969574
     bool match_as_path_set_unsupported = 333;
 
     // Same apply-policy under peer-group and peer-group/afi-safi unsupported
@@ -1663,6 +1664,12 @@ message Metadata {
     // in-fcs-errors counters at the subinterface state level.
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
     
+    // Device maps BGP external/internal route-distance to its route preference
+    // and evaluates it as the first BGP best-path selection criterion, before
+    // local preference and AS-path length.
+    // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+    bool bgp_distance_preempts_bgp_best_path = 496;
+
     // Device resets an Ethernet port to switchport mode when
     // /interfaces/interface/config is replaced, so routed mode must be
     // re-applied by CLI afterwards and switchport mode restored on cleanup.
@@ -1688,7 +1695,7 @@ message Metadata {
     // instance, when it differs from default_network_instance.
     // Cisco: https://partnerissuetracker.corp.google.com/issues/TODO
     string gribi_default_network_instance = 501;
-    
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
