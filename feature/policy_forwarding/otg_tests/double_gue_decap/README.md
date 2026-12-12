@@ -9,6 +9,8 @@ This test validates the router's (DUT) capability to perform double-decapsulatio
 
 The test specifically verifies this behavior for both IPv4 and IPv6 middle headers (H2) `[Outer_IP_header][UDP][Middle_IP_header][UDP][Inner_IP_header][PAYLOAD]`
 
+Both decapsulation stages must follow the pipe model (RFC 3270, section 2.6.2): the TTL (hop limit) and DSCP (traffic class) of the outer and middle headers are not copied into the inner header. The inner header keeps its own DSCP, and its TTL is only decremented by the DUT's final forwarding of the inner packet. This is the same rule PF-1.4 checks for a single GUE decap.
+
 ## Topology
 
 * ATE Port 1: Connected to DUT Port 1 (Ingress). Senders of double-encapsulated probe traffic.
@@ -30,6 +32,7 @@ B --Egress (Decapped)--> C[ATE:Port2];
  - Configure dual decap policies on the DUT to facilitate the decapsulation of Header 1 and Header 2 (both UDP 6080). The decap policies for Header 2 (IPv4 or IPv6 | UDP) and Header 1 (IPv6|UDP) must target specified aggregates: for Header 2, utilize the IPv4 /28 and IPv6 /60 blocks assigned to DUT Port 3; for Header 1, use a /60 subnet of the destination address.
 - The destination IP for Header 2 must resolve to the IP address assigned to the soft-loop interface (DUT Port 3) post decapsulation of Header 1 to facilitate recirculation.
 - Configure the DUT to decapsulate Header 2 upon re-entry from the soft-loop on DUT Port 3 and then do a LPM lookup on Header 3 that resolves to ATE:Port2 address.
+* Decap mode: Both decap stages use pipe mode for TTL and DSCP. No TTL or DSCP copy from the outer or middle header to the inner header is configured.
 
 ### ATE Configuration
 
@@ -44,6 +47,15 @@ B --Egress (Decapped)--> C[ATE:Port2];
 | **Flow Type #3 (IPv6/IPv4/IPv4)** | Outer IP | ATE-P1-IP | DECAP-DST-OUTER | 6080 | 35 | 70 |
 | | Middle IP | IPV4-MID-SRC | DECAP-DST-INNER | 6085 | 32 | 60 |
 | | Inner IP | IPV4-SRC-HOST | IPV4-DST-HOST | N/A | 20 | 50 |
+
+Each header layer uses a different DSCP and TTL so the ATE can tell which header the received inner values came from.
+
+Expected inner header at ATE Port 2 for Flow Type #1 and #2:
+
+| Field | Sent (inner) | Expected at ATE Port 2 | Fails if received |
+| :--- | :--- | :--- | :--- |
+| DSCP / traffic class | 20 | 20 | 32 (copied from middle) or 35 (copied from outer) |
+| TTL / hop limit | 50 | 49 | 59 or 69 (derived from middle or outer), or any value other than 49 |
 
 ### Traffic Generation:
 
@@ -62,7 +74,8 @@ B --Egress (Decapped)--> C[ATE:Port2];
     * DUT decapsulates the middle header.
     * DUT performs LPM on the inner destination `IPV4-DST-HOST`.
     * ATE Port 2 receives the packet as `[Inner_IP][Payload]`.
-    * Verify that the inner TTL is decremented by 1 (or as per forwarding logic) and inner DSCP is preserved.
+    * Verify the inner IPv4 header received on ATE Port 2 has DSCP 20 and TTL 49 on every packet.
+    * Verify the DSCP is not 32 or 35 and the TTL is not 59 or 69, which would mean the middle or outer header values were copied to the inner header (uniform mode).
     * No packet loss observed.
 
 #### PF-1.26.2: Double GUE Decapsulation with IPv6 Inner Payload
@@ -73,7 +86,8 @@ B --Egress (Decapped)--> C[ATE:Port2];
     * DUT decapsulates the middle header.
     * DUT performs LPM on the inner destination `IPV6-DST-HOST`.
     * ATE Port 2 receives the packet as `[Inner_IP][Payload]`.
-    * Verify that the inner TTL is decremented by 1 (or as per forwarding logic) and inner DSCP is preserved.
+    * Verify the inner IPv6 header received on ATE Port 2 has traffic class DSCP 20 and hop limit 49 on every packet.
+    * Verify the DSCP is not 32 or 35 and the hop limit is not 59 or 69, which would mean the middle or outer header values were copied to the inner header (uniform mode).
     * No packet loss observed.
 
 #### PF-1.26.3: Negative - Middle Header UDP Port Mismatch
@@ -104,6 +118,8 @@ B --Egress (Decapped)--> C[ATE:Port2];
 ## Canonical OC
 
 *Note: As of this FNT draft, the OpenConfig model for sequential decapsulation may require applying policies across multiple network instances or sequence IDs.*
+
+*Note: OpenConfig has no leaf yet to select pipe or uniform mode for TTL and DSCP on GUE decapsulation (see the `pipe-mode` TODO in PF-1.12). Pipe mode is the expected behavior for this test. A DUT that needs vendor configuration to get it should use a deviation.*
 
 ```json
 {
@@ -209,4 +225,12 @@ rpcs:
 * FFF 
 * MFF
 
+### Cleanup
 
+* Stop traffic on the ATE.
+* Delete the outer and middle decap policies and any network instance created
+  for them (e.g. `DECAP_VRF`).
+* Disable the soft-loop on DUT Port 3 and remove the decap aggregate addresses
+  and any static routes added for the test.
+* Restore DUT Ports 1, 2 and 3 to their original configuration, so the DUT is
+  returned to its baseline operational state.
