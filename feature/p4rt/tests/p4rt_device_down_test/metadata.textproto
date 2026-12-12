@@ -25,11 +25,3 @@ platform_exceptions: {
     p4rt_device_down_rpc_not_found_unsupported: true
   }
 }
-platform_exceptions: {
-  platform: {
-    vendor: CISCO
-  }
-  deviations: {
-    power_disable_enable_leaf_ref_validation: true
-  }
-}

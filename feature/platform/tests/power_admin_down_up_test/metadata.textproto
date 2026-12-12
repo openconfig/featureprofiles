@@ -29,16 +29,6 @@ platform_exceptions: {
     vendor: CISCO
   }
   deviations: {
-    power_disable_enable_leaf_ref_validation: true
     controller_card_primary_power_disable_unsupported: true
   }
 }
-platform_exceptions: {
-  platform: {
-    vendor: JUNIPER
-  }
-  deviations: {
-    power_disable_enable_leaf_ref_validation: true
-  }
-}
-
