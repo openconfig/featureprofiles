@@ -119,7 +119,10 @@ func testTraffic(t *testing.T, args *testArgs, flows []gosnappi.Flow, srcEndPoin
 	prevBGPLastEstablished, prevISISUpTimestamp := getDUTControlPlaneTimestamps(t, args)
 
 	ate.OTG().PushConfig(t, top)
+	time.Sleep(30 * time.Second)
 	ate.OTG().StartProtocols(t)
+	// Wait for the StartProtocols BGP flap to reconverge before sending traffic.
+	time.Sleep(60 * time.Second)
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
 
