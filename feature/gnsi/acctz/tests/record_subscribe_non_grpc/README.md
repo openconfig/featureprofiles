@@ -10,36 +10,6 @@ authorization (with zero TACACS+ and zero SSH password login).
 
 * [`featureprofiles/topologies/dut.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed)
 
-## Canonical OC
-
-```json
-{
-  "system": {
-    "aaa": {
-      "authentication": {
-        "users": {
-          "user": [
-            {
-              "config": {
-                "role": "SYSTEM_ROLE_ADMIN",
-                "username": "acctztestuser"
-              },
-              "username": "acctztestuser"
-            },
-            {
-              "config": {
-                "username": "failauthuser"
-              },
-              "username": "failauthuser"
-            }
-          ]
-        }
-      }
-    }
-  }
-}
-```
-
 ## Procedure
 
 ### Test environment setup
@@ -100,6 +70,36 @@ authorization (with zero TACACS+ and zero SSH password login).
 * Delete the temporary test users, ephemeral SSH keys, and local deny role.
 * Restore the exact pre-test AAA configuration baseline (never restoring TACACS+ fallback lines).
 
+## Canonical OC
+
+```json
+{
+  "system": {
+    "aaa": {
+      "authentication": {
+        "users": {
+          "user": [
+            {
+              "config": {
+                "role": "SYSTEM_ROLE_ADMIN",
+                "username": "acctztestuser"
+              },
+              "username": "acctztestuser"
+            },
+            {
+              "config": {
+                "username": "failauthuser"
+              },
+              "username": "failauthuser"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
 ## OpenConfig Path and RPC Coverage
 
 The below yaml defines the OC paths intended to be covered by this test. OC paths used for test
@@ -113,7 +113,7 @@ rpcs:
   gnsi:
     acctz.v1.AcctzStream.RecordSubscribe:
       "RecordRequest.timestamp!=0": true
-      "RecordResponse.service_request=CommandService": true
+      "RecordResponse.cmd_service": true
 ```
 
 ## Minimum DUT
