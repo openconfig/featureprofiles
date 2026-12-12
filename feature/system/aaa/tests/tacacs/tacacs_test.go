@@ -87,11 +87,16 @@ var (
 	eofServerPort = flag.Uint("tacacs_eof_server_port", 4949,
 		"TCP port of the TACACS+ EOF server. Defaults to an unprivileged port; 49 may be used where the deployment allows it.")
 	eofServerStatusURL = flag.String("tacacs_eof_server_status_url", "",
-		"HTTP URL returning the EOF server's cumulative accepted TCP connection count as a plain-text integer. SYS-3.1.6 is skipped if empty.")
+		"HTTP URL returning, as a plain-text integer, the EOF server's count of connections on which a TACACS+ authentication START was received. "+
+			"For an EOF server shared by several DUTs, the count must be filtered by the DUT's IPv4 source address. "+
+			"Used for the IPv4 case, and for the IPv6 case unless --tacacs_eof_server_status_url_ipv6 is set. SYS-3.1.6 is skipped if empty.")
+	eofServerStatusURLIPv6 = flag.String("tacacs_eof_server_status_url_ipv6", "",
+		"HTTP URL like --tacacs_eof_server_status_url, used for the IPv6 case. For an EOF server shared by several DUTs, the count must be "+
+			"filtered by the DUT's IPv6 source address. Defaults to --tacacs_eof_server_status_url.")
 	eofServerEmbedded = flag.Bool("tacacs_eof_server_embedded", false,
 		"Run the TACACS+ EOF server inside the test runner on --tacacs_eof_server_port instead of using a testbed-provided one. "+
 			"--tacacs_eof_server_ipv4 (and optionally --tacacs_eof_server_ipv6) must then be the runner's addresses as reachable from the DUT; "+
-			"--tacacs_eof_server_status_url is not used.")
+			"the status URL flags are not used.")
 )
 
 // embeddedEOF is the EOF server started by the test when
@@ -146,9 +151,6 @@ const (
 	// Processes started at least this long before the Step 2 baseline are
 	// treated as long-running daemons.
 	longRunningMinAge = 5 * time.Minute
-
-	// Bound for the EOF server to count the listening probe connection.
-	eofProbeCountTimeout = 10 * time.Second
 
 	// Tolerance for start-time / boot-time comparisons. Some platforms derive
 	// these values from "now - uptime", which jitters by a small amount
@@ -560,6 +562,10 @@ func testAccountingConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string)
 type eofCase struct {
 	name    string
 	address string
+	// statusURL is the EOF server status URL for this case. For a shared EOF
+	// server, its count is filtered by the DUT's source address in the case's
+	// address family. Unused with --tacacs_eof_server_embedded.
+	statusURL string
 }
 
 // eofBaseline holds the SYS-3.1.6 Step 2 baseline state.
@@ -575,6 +581,7 @@ type eofBaseline struct {
 	accessRejects        uint64
 	tacacsCounters       *oc.System_Aaa_ServerGroup_Server
 	cores                coreSnapshot
+	eofStatusURL         string
 	eofConnections       uint64
 	// daemonCheckEnabled is false when the DUT booted recently or reports
 	// times in an unexpected unit.
@@ -589,11 +596,14 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 	// SYS-3.1.6 Topology: the EOF server is testbed-provided. The subtest is
 	// skipped only when no EOF server is configured at all; a partial
 	// configuration is a testbed error and fails the subtest.
-	if !*eofServerEmbedded && *eofServerIPv4 == "" && *eofServerIPv6 == "" && *eofServerStatusURL == "" {
+	if !*eofServerEmbedded && *eofServerIPv4 == "" && *eofServerIPv6 == "" && *eofServerStatusURL == "" && *eofServerStatusURLIPv6 == "" {
 		t.Skip("SYS-3.1.6 skipped: no TACACS+ EOF server configured (--tacacs_eof_server_ipv4 with --tacacs_eof_server_status_url, or --tacacs_eof_server_embedded)")
 	}
 	if *eofServerIPv4 == "" || (!*eofServerEmbedded && *eofServerStatusURL == "") {
 		t.Fatalf("SYS-3.1.6: incomplete EOF server configuration: --tacacs_eof_server_ipv4 is required, plus --tacacs_eof_server_status_url unless --tacacs_eof_server_embedded is set (got ipv4=%q, status_url=%q, embedded=%v)", *eofServerIPv4, *eofServerStatusURL, *eofServerEmbedded)
+	}
+	if *eofServerStatusURLIPv6 != "" && *eofServerIPv6 == "" {
+		t.Fatalf("SYS-3.1.6: incomplete EOF server configuration: --tacacs_eof_server_status_url_ipv6 is set but --tacacs_eof_server_ipv6 is not")
 	}
 	if *eofServerPort == 0 || *eofServerPort > 65535 {
 		t.Fatalf("SYS-3.1.6: --tacacs_eof_server_port=%d is not a valid TCP port", *eofServerPort)
@@ -634,10 +644,11 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 	// TODO: Add deviations, when a platform needs them, to disable TACACS+
 	// server dead-time/hold-down for tacacs_eof_group and to set the TACACS+
 	// network instance or source address (for example a management network
-	// instance), as required by the README.
-	// Note: the README allows removing and restoring baseline TACACS+
-	// server-groups; this test instead fails the precondition check above,
-	// so there is nothing to restore in cleanup.
+	// instance), as required by the README, and restore them in cleanup
+	// after authentication-method and before deleting tacacs_eof_group.
+	// Lab TACACS+ server-groups are never deleted or restored by this test:
+	// the README requires the testbed to have none other than
+	// tacacs_eof_group, which verifyNoOtherTacacsServerGroups enforces.
 	gnmi.Update(t, dut, sgPath.Config(), eofServerGroup(ipv4, port))
 	wantMethods := []oc.System_Aaa_Authentication_AuthenticationMethod_Union{
 		oc.UnionString(eofGroupName),
@@ -645,9 +656,17 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 	}
 	setAuthenticationMethod(t, dut, wantMethods)
 
+	ipv6StatusURL := *eofServerStatusURLIPv6
+	if ipv6StatusURL == "" {
+		ipv6StatusURL = *eofServerStatusURL
+		if ipv6 != "" && !*eofServerEmbedded {
+			t.Log("SYS-3.1.6: --tacacs_eof_server_status_url_ipv6 not set; the IPv6 case uses --tacacs_eof_server_status_url, " +
+				"which is only correct if that count is not filtered by the DUT's IPv4 source address")
+		}
+	}
 	cases := []eofCase{
-		{name: "IPv4 TACACS+ server", address: ipv4},
-		{name: "IPv6 TACACS+ server", address: ipv6},
+		{name: "IPv4 TACACS+ server", address: ipv4, statusURL: *eofServerStatusURL},
+		{name: "IPv6 TACACS+ server", address: ipv6, statusURL: ipv6StatusURL},
 	}
 	current := ipv4
 	for _, tc := range cases {
@@ -659,7 +678,7 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 				switchEOFServer(t, dut, current, tc.address, port)
 				current = tc.address
 			}
-			runEOFProcedure(t, dut, password, tc.address, port, wantMethods)
+			runEOFProcedure(t, dut, password, tc, port, wantMethods)
 		})
 	}
 }
@@ -706,7 +725,8 @@ func switchEOFServer(t *testing.T, dut *ondatra.DUTDevice, prev, next string, po
 
 // runEOFProcedure implements SYS-3.1.6 Steps 1-4 for one TACACS+ server
 // address.
-func runEOFProcedure(t *testing.T, dut *ondatra.DUTDevice, password, address string, port uint16, wantMethods []oc.System_Aaa_Authentication_AuthenticationMethod_Union) {
+func runEOFProcedure(t *testing.T, dut *ondatra.DUTDevice, password string, tc eofCase, port uint16, wantMethods []oc.System_Aaa_Authentication_AuthenticationMethod_Union) {
+	address := tc.address
 	// Step 1 - Verify configuration, keyed by tacacs_eof_group and address.
 	srv := gnmi.OC().System().Aaa().ServerGroup(eofGroupName).Server(address)
 	gnmi.Await(t, dut, srv.Address().State(), stateTimeout, address)
@@ -718,17 +738,14 @@ func runEOFProcedure(t *testing.T, dut *ondatra.DUTDevice, password, address str
 		awaitAuthenticationMethod(t, dut, wantMethods)
 	}
 
-	// Step 3 precondition - Confirm the EOF server is listening. Done before
-	// the Step 2 baseline so the probe can never be credited as a DUT
-	// connection in Step 4: either the status endpoint counts the probe and
-	// the test waits until it has, or the endpoint only counts the DUT's
-	// connections (per-source count) and never counts the probe.
-	preProbe := eofAcceptedConnections(t)
+	// Step 2 - Confirm the EOF server is listening, before recording the
+	// baseline. The probe sends no TACACS+ data, so the EOF server does not
+	// count it; probing before the baseline is only a test-side safeguard
+	// that keeps it out of the Step 4 comparison.
 	confirmEOFServerListening(t, address, port)
-	awaitEOFProbeCounted(t, preProbe)
 
 	// Step 2 - Record baseline state.
-	base := recordEOFBaseline(t, dut, address)
+	base := recordEOFBaseline(t, dut, address, tc.statusURL)
 
 	// Step 4 core dump check is deferred so that it always runs, even if an
 	// SSH login or an earlier Step 4 validation fails.
@@ -742,9 +759,9 @@ func runEOFProcedure(t *testing.T, dut *ondatra.DUTDevice, password, address str
 }
 
 // recordEOFBaseline implements SYS-3.1.6 Step 2 - Record baseline state.
-func recordEOFBaseline(t *testing.T, dut *ondatra.DUTDevice, address string) eofBaseline {
+func recordEOFBaseline(t *testing.T, dut *ondatra.DUTDevice, address, statusURL string) eofBaseline {
 	t.Helper()
-	var b eofBaseline
+	b := eofBaseline{eofStatusURL: statusURL}
 	b.bootTime = gnmi.Get(t, dut, gnmi.OC().System().BootTime().State())
 	b.processes = snapshotProcesses(t, dut)
 	// Process age thresholds use the DUT's clock (current-datetime) so they
@@ -776,7 +793,7 @@ func recordEOFBaseline(t *testing.T, dut *ondatra.DUTDevice, address string) eof
 		b.tacacsCounters = s
 	}
 	b.cores, _ = listCoreFiles(t, dut)
-	b.eofConnections = eofAcceptedConnections(t)
+	b.eofConnections = eofConnectionCount(t, statusURL)
 	t.Logf("SYS-3.1.6 Step 2 baseline: boot-time=%d ssh-listener=%+v accepts=%d rejects=%d cores=%d eof-connections=%d",
 		b.bootTime, b.sshListener, b.accessAccepts, b.accessRejects, len(b.cores), b.eofConnections)
 	return b
@@ -812,7 +829,7 @@ func verifyEOFBehavior(t *testing.T, dut *ondatra.DUTDevice, address string, bas
 
 	// EOF server observed at least sshSessions new connections relative to this
 	// case's baseline.
-	if got := eofAcceptedConnections(t); got < base.eofConnections+sshSessions {
+	if got := eofConnectionCount(t, base.eofStatusURL); got < base.eofConnections+sshSessions {
 		t.Errorf("SYS-3.1.6 Step 4: EOF server connection count is %d (baseline %d), want at least %d new connections (TACACS+ path not exercised)", got, base.eofConnections, sshSessions)
 	}
 
@@ -1364,31 +1381,33 @@ func confirmEOFServerListening(t *testing.T, address string, port uint16) {
 	target := net.JoinHostPort(address, strconv.Itoa(int(port)))
 	conn, err := net.DialTimeout("tcp", target, 10*time.Second)
 	if err != nil {
-		t.Fatalf("SYS-3.1.6 Step 3: EOF server is not listening on %s: %v", target, err)
+		t.Fatalf("SYS-3.1.6 Step 2: EOF server is not listening on %s: %v", target, err)
 	}
 	conn.Close()
 }
 
-// eofAcceptedConnections returns the EOF server's cumulative accepted
-// connection count from --tacacs_eof_server_status_url.
-func eofAcceptedConnections(t *testing.T) uint64 {
+// eofConnectionCount returns the EOF server's cumulative count of
+// connections on which a TACACS+ authentication START was received, read
+// from statusURL (the case's per-address-family status URL), or from the
+// embedded EOF server.
+func eofConnectionCount(t *testing.T, statusURL string) uint64 {
 	t.Helper()
 	if embeddedEOF != nil {
 		return embeddedEOF.authenStarts.Load()
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *eofServerStatusURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, statusURL, nil)
 	if err != nil {
 		t.Fatalf("EOF server status request: %v", err)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("EOF server status %s: %v", *eofServerStatusURL, err)
+		t.Fatalf("EOF server status %s: %v", statusURL, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("EOF server status %s returned HTTP %d", *eofServerStatusURL, resp.StatusCode)
+		t.Fatalf("EOF server status %s returned HTTP %d", statusURL, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStatusBodyBytes))
 	if err != nil {
@@ -1399,25 +1418,6 @@ func eofAcceptedConnections(t *testing.T) uint64 {
 		t.Fatalf("EOF server status %q is not an integer connection count: %v", body, err)
 	}
 	return n
-}
-
-// awaitEOFProbeCounted waits, bounded by eofProbeCountTimeout, until the EOF
-// server's connection count exceeds prev, i.e. until the listening probe has
-// been counted. If the count does not change, the status endpoint does not
-// count the runner's probe (for example a per-source count for the DUT, as
-// the README recommends for a shared EOF server), so the probe can never be
-// credited as a DUT connection and the test continues. The count is only
-// exposed over HTTP (no gNMI path to Watch), so short timed polling is used.
-func awaitEOFProbeCounted(t *testing.T, prev uint64) {
-	t.Helper()
-	deadline := time.Now().Add(eofProbeCountTimeout)
-	for eofAcceptedConnections(t) <= prev {
-		if time.Now().After(deadline) {
-			t.Logf("SYS-3.1.6: EOF server status endpoint did not count the runner's listening probe within %v; assuming it counts only TACACS+ authentication connections from the DUT", eofProbeCountTimeout)
-			return
-		}
-		time.Sleep(time.Second)
-	}
 }
 
 // TACACS+ packet constants (RFC 8907).
