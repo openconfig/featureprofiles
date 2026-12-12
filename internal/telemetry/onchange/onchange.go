@@ -387,12 +387,15 @@ func (c *Collector) Close() {
 // prefix and the update path. An optional YANG module prefix on an element
 // name, for example "openconfig-platform-port:hardware-port", is removed, so
 // augmented leaves match the unprefixed keys; key names and values are kept.
+// The device may put the whole path in the prefix and leave p unset or
+// empty; only a result with no elements at all is an error.
 func FullPath(prefix, p *gpb.Path) (string, error) {
-	if p == nil {
-		return "", errors.New("nil path")
+	raw := append(slices.Clone(prefix.GetElem()), p.GetElem()...)
+	if len(raw) == 0 {
+		return "", errors.New("empty path")
 	}
 	var elems []*gpb.PathElem
-	for _, e := range append(slices.Clone(prefix.GetElem()), p.GetElem()...) {
+	for _, e := range raw {
 		name := e.GetName()
 		if i := strings.LastIndex(name, ":"); i >= 0 {
 			name = name[i+1:]

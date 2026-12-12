@@ -138,6 +138,23 @@ func TestFullPathStripsModulePrefixes(t *testing.T) {
 	}
 }
 
+func TestFullPathWholePathInPrefix(t *testing.T) {
+	want := Key(E("components"), E("component", "name", "P1"), E("state"), E("parent"))
+	prefix := MustPath("/components/component[name=P1]/state/parent")
+	for _, p := range []*gpb.Path{nil, {}} {
+		got, err := FullPath(prefix, p)
+		if err != nil {
+			t.Fatalf("FullPath(prefix, %v) returned error: %v", p, err)
+		}
+		if got != want {
+			t.Errorf("FullPath(prefix, %v) = %q, want %q", p, got, want)
+		}
+	}
+	if _, err := FullPath(nil, nil); err == nil {
+		t.Errorf("FullPath(nil, nil) returned nil error, want an error for an empty path")
+	}
+}
+
 func TestEPanicsOnOddKeyValues(t *testing.T) {
 	defer func() {
 		if recover() == nil {
