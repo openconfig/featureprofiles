@@ -169,7 +169,7 @@ Target configuration incorporating [PR #1590](https://github.com/openconfig/publ
           "config": { "name": "100-cluster-a" },
           "one-rate-two-color": {
             "config": {
-              "cir": 1000000000,
+              "cir": "1000000000",
               "bc": 1000000
             },
             "exceed-action": {
@@ -182,7 +182,7 @@ Target configuration incorporating [PR #1590](https://github.com/openconfig/publ
           "config": { "name": "100-cluster-b" },
           "one-rate-two-color": {
             "config": {
-              "cir": 2000000000,
+              "cir": "2000000000",
               "bc": 1000000
             },
             "exceed-action": {
@@ -345,6 +345,13 @@ Target configuration incorporating [PR #1590](https://github.com/openconfig/publ
 4. **Validation criteria:**
    * **Pass:** All traffic passes unpoliced after policy cleanup, and DUT gNMI config state reflects removal cleanly with no residual rate limits.
    * **Fail:** Residual rate-limiting persists after rule or policy deletion.
+
+### DP-2.8.7 - Cleanup
+
+1. Delete the gRIBI entries, then remove the test subinterfaces, interface addresses and `VRF_1`/`VRF_2` network instances so the DUT is restored to its baseline operational state.
+2. **Validation criteria:**
+   * **Pass:** `gNMI.Get` shows no leftover `nhp-*` or `prefix-traffic-policy-*` policies, policers, policer profiles, test subinterfaces, VRFs or gRIBI entries.
+   * **Fail:** Any test state remains on the DUT.
 
 ## OpenConfig Path and RPC Coverage
 

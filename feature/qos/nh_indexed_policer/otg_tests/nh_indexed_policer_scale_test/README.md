@@ -186,7 +186,7 @@ DUT port4 <---- (Egress uplink 2: ECMP uplink)       ----> ATE port4
           "config": { "name": "scale-prof-1gbps" },
           "one-rate-two-color": {
             "config": {
-              "cir": 1000000000,
+              "cir": "1000000000",
               "bc": 1000000
             },
             "exceed-action": {
@@ -235,11 +235,11 @@ DUT port4 <---- (Egress uplink 2: ECMP uplink)       ----> ATE port4
 
 1. Configure `250` unique subinterfaces on single ingress port `port1` (`port1.100`–`port1.349`), each bound via `apply-nh-policer-policy` to a per-subinterface `MATCH_ACTION_POLICY` with `64` rules matching `cluster-01` .. `cluster-64` (`16,000` total policer instances and `16,000` `policy-counter` entries on a single forwarding pipeline/core).
 2. Map the `16,000` policer instances across a shared set of `16` distinct `1r2c` `policer-profile` rate/burst templates (`0.5 Gbps` to `8 Gbps`, `bc = 1000000`) so identical `{cir, bc}` values share hardware rate-profile capacity.
-3. Verify `gNMI.Set` acceptance (and `gRIBI.Modify` AFT status) and confirm via `gNMI.Get` that all `250` policies, `16,000` rules/policers, and `64` AFT `state/policy-tag` entries are committed without error.
+3. Verify `gNMI.Set` acceptance (and `gRIBI.Modify` AFT status) and confirm via `gNMI.Get` that all `250` policies, `16,000` rules/policers, and `64` AFT `state/policy-tag` entries are committed without error. Subscribe (`SAMPLE`, 10s interval) to `/components/component/integrated-circuit/utilization/resources/resource/state/{name,used,free,max-limit,high-watermark}` (`INTEGRATED_CIRCUIT`) before and after programming to confirm hardware policer/counter resource usage increases as expected and stays within `max-limit`.
 4. Send sampled concurrent fixed `1500`-byte dual-stack IPv4 and IPv6 flows across a representative subset of `(port1.k, cluster-m)` pairs (covering low/mid/high attachments `port1.100`, `port1.225`, `port1.349` and labels `cluster-01`, `cluster-32`, `cluster-64`) at `2×` each pair's configured `cir`, measured over a 30s steady-state window. Keep total offered load below 80% of `port1` line rate, running sampled pairs in batches if needed.
 5. **Validation criteria:**
-   * **Pass:** All `250 × 64` rules commit cleanly on one ingress port with zero gNMI errors; each sampled `(port1.k, cluster-m)` flow is metered at its configured `cir` (±1%), and corresponding `conforming-{pkts,bytes}` and `exceeding-{pkts,bytes}` telemetry leaves increment accurately without counter loss.
-   * **Fail:** Config push fails below `250 × 64` scale, shared rate profiles mis-apply rates across policers, or sampled flows deviate from configured `cir` by >1%.
+   * **Pass:** All `250 × 64` rules commit cleanly on one ingress port with zero gNMI errors; integrated-circuit resource utilization (`used <= max-limit`, `free` consistent) stays healthy with no exhaustion; each sampled `(port1.k, cluster-m)` flow is metered at its configured `cir` (±1%), and corresponding `conforming-{pkts,bytes}` and `exceeding-{pkts,bytes}` telemetry leaves increment accurately without counter loss.
+   * **Fail:** Config push fails below `250 × 64` scale, hardware resource exhaustion occurs (`used` hits `max-limit` or allocation fails), shared rate profiles mis-apply rates across policers, or sampled flows deviate from configured `cir` by >1%.
 
 ### DP-2.9.2 - Multi-core LAG policing behavior (with and without proportional policing)
 
@@ -250,6 +250,13 @@ DUT port4 <---- (Egress uplink 2: ECMP uplink)       ----> ATE port4
    * **Pass (North-star / Proportional policing):** Aggregate egress throughput across the LAG holds at **`1 × cir = 2.0 Gbps` (±2%)** even when member links span `N` independent forwarding cores, and `policy-counter` telemetry (`conforming-*` + `exceeding-*`) reflects the aggregate offered traffic (`6.0 Gbps`).
    * **Pass (Deviation — Per-core non-proportional policing):** If the DUT software release does not yet support cross-core proportional policing and enables an explicit deviation in test metadata, each spanned forwarding core independently enforces `cir`: expect `N × cir` (±2%), where `N` is the number of cores the LAG members span per the testbed binding (`N = 2` → `4.0 Gbps`; same-core control `N = 1` → `2.0 Gbps`), and `policy-counter` telemetry equals the sum across active member cores.
    * **Fail:** Throughput drops below `cir`, exceeds `1 × cir` without an active per-core non-proportional deviation (or exceeds `N × cir` with the deviation), or `policy-counter` telemetry drops/miscounts offered packets and bytes.
+
+### DP-2.9.3 - Cleanup and resource reclamation
+
+1. Remove `apply-nh-policer-policy` bindings and delete the `250` subinterfaces (`port1.100`–`port1.349`), `Port-Channel1.500`, `MATCH_ACTION_POLICY` policies, `policer` instances, `policer-profile` templates, and `64` AFT `policy-tag` entries so the DUT is restored to its baseline operational state.
+2. **Validation criteria:**
+   * **Pass:** `gNMI.Get` confirms zero leftover `nhp-*` policies, policers, or test subinterfaces, modified ports/LAG interfaces return to baseline state, and integrated-circuit resource utilization (`used`) returns to baseline.
+   * **Fail:** Stale policer/policy/subinterface state remains on the DUT or integrated-circuit hardware resources fail to reclaim after deletion.
 
 ## OpenConfig Path and RPC Coverage
 
@@ -281,6 +288,18 @@ paths:
   /network-instances/network-instance/afts/next-hops/next-hop/state/policy-tag:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/next-hop/config/policy-tag:
 
+  # Hardware resource utilization
+  /components/component/integrated-circuit/utilization/resources/resource/state/name:
+    platform_type: ["INTEGRATED_CIRCUIT"]
+  /components/component/integrated-circuit/utilization/resources/resource/state/used:
+    platform_type: ["INTEGRATED_CIRCUIT"]
+  /components/component/integrated-circuit/utilization/resources/resource/state/free:
+    platform_type: ["INTEGRATED_CIRCUIT"]
+  /components/component/integrated-circuit/utilization/resources/resource/state/max-limit:
+    platform_type: ["INTEGRATED_CIRCUIT"]
+  /components/component/integrated-circuit/utilization/resources/resource/state/high-watermark:
+    platform_type: ["INTEGRATED_CIRCUIT"]
+
   # TODO: Finalize PR #1612 (https://github.com/openconfig/public/pull/1612) to add policer-profiles (with one-rate-two-color), policers, action/policer, per-core bucket scope, and color counters
   # /qos/policer-profiles/policer-profile/config/name:
   # /qos/policer-profiles/policer-profile/one-rate-two-color/config/cir:
@@ -306,6 +325,7 @@ rpcs:
     gNMI.Get:
     gNMI.Subscribe:
       on_change: true
+      sample: true
   gribi:
     gRIBI.Modify:
 ```
