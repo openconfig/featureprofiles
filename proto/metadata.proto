@@ -1670,6 +1670,12 @@ message Metadata {
     // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
     bool bgp_distance_preempts_bgp_best_path = 496;
 
+    // Device does not support a P4RT interface ID
+    // (/interfaces/interface/config/id) on an aggregate (LAG) interface and
+    // only accepts P4RT interface IDs on physical interfaces.
+    // Cisco: https://github.com/openconfig/featureprofiles/issues/6418
+    bool p4rt_interface_id_on_aggregate_unsupported = 497;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
