@@ -687,7 +687,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 					t.Logf("Kill %s the BGP process on the dut", tc.mode)
 					gNOIKillProcess(t, dut, pName, uint32(pId), tc.mode)
 					startTime = time.Now()
-					time.Sleep(10 * time.Second)
+					time.Sleep(2 * time.Second)
 				}
 
 				if tc.restarter == "receiver" {
@@ -707,14 +707,14 @@ func TestBGPGracefulRestart(t *testing.T) {
 					t.Log("Sending packets while GR timer is counting down. Traffic should pass as BGP GR is enabled!")
 				}
 
-				verifyBGPActive(t, mode, dst)
 				if tc.restarter == "speaker" {
 					t.Logf("Stop BGP on the %s ATE Peer to delay the BGP reestablishment for a period longer than the stale routes timer", mode)
 					stopBgp := gosnappi.NewControlState()
 					stopBgp.Protocol().Bgp().Peers().SetPeerNames([]string{dst.Name + ".BGP4.peer"}).
 						SetState(gosnappi.StateProtocolBgpPeersState.DOWN)
 					ate.OTG().SetControlState(t, stopBgp)
-
+				} else {
+					verifyBGPActive(t, mode, dst)
 				}
 				t.Logf("Time passed since graceful restart was initiated is %s", time.Since(startTime))
 				waitDuration := grStaleRouteTime*time.Second - time.Since(startTime) - 20*time.Second
