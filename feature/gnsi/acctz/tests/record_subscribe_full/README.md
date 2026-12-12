@@ -9,26 +9,6 @@ covering permitted and denied gRPC RPCs authenticated over mTLS and authorized v
 
 * [`featureprofiles/topologies/dut.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed)
 
-## Canonical OC
-
-```json
-{
-  "system": {
-    "grpc-servers": {
-      "grpc-server": [
-        {
-          "config": {
-            "enable": true,
-            "name": "DEFAULT"
-          },
-          "name": "DEFAULT"
-        }
-      ]
-    }
-  }
-}
-```
-
 ## Procedure
 
 ### Test environment setup
@@ -46,10 +26,10 @@ covering permitted and denied gRPC RPCs authenticated over mTLS and authorized v
 * **Phase 1 (Permitted RPCs):** For each supported service type in
   `gnsi.acctz.v1.GrpcService.GrpcServiceType` (`gNMI`, `gNOI`, `gNSI`, and where supported `gRIBI`
   and `P4RT`), connect over mTLS (alternating IPv4 and IPv6 where supported) and invoke read-only
-  RPCs permitted by the baseline `gnsi.Authz` policy (for example, `gNMI.Capabilities`,
-  `gNOI.System.Ping` or `gNOI.System.Time`, `gNSI.Authz.Get`, `gRIBI.Get`, and
-  `P4Runtime.Capabilities`). Pause for at least 1 second after the first RPC so its timestamp
-  differs from subsequent RPCs.
+  RPCs permitted by the baseline `gnsi.Authz` policy, including at least one RPC carrying request
+  arguments (for example, `gNMI.Capabilities`, `gNMI.Get`, `gNOI.System.Ping` or
+  `gNOI.System.Time`, `gNSI.Authz.Get`, `gRIBI.Get`, and `P4Runtime.Capabilities`). Pause for at
+  least 1 second after the first RPC so its timestamp differs from subsequent RPCs.
 * **Phase 2 (Denied RPCs via `gnsi.Authz`):** Apply a surgical temporary `gnsi.Authz` policy via
   `gnsi.authz.v1.Authz.Rotate` adding a `deny_rules` entry scoped strictly to the tested read-only
   RPC paths (never denying `Authz.Rotate`, `gNMI.{Get,Set,Subscribe}`, or
@@ -94,6 +74,26 @@ covering permitted and denied gRPC RPCs authenticated over mTLS and authorized v
 
 * Ensure the DUT's baseline `gnsi.Authz` policy is restored unconditionally.
 
+## Canonical OC
+
+```json
+{
+  "system": {
+    "grpc-servers": {
+      "grpc-server": [
+        {
+          "config": {
+            "enable": true,
+            "name": "DEFAULT"
+          },
+          "name": "DEFAULT"
+        }
+      ]
+    }
+  }
+}
+```
+
 ## OpenConfig Path and RPC Coverage
 
 The below yaml defines the OC paths intended to be covered by this test. OC paths used for test
@@ -106,7 +106,7 @@ rpcs:
   gnsi:
     acctz.v1.AcctzStream.RecordSubscribe:
       "RecordRequest.timestamp=0": true
-      "RecordResponse.service_request=GrpcService": true
+      "RecordResponse.grpc_service": true
     authz.v1.Authz.Get:
     authz.v1.Authz.Rotate:
 ```
