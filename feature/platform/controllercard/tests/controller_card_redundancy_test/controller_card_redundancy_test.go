@@ -25,11 +25,14 @@ import (
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	spb "github.com/openconfig/gnoi/system"
 	tpb "github.com/openconfig/gnoi/types"
+	"github.com/openconfig/gnoigo"
+	"github.com/openconfig/gnoigo/system"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/testt"
 	"github.com/openconfig/ygnmi/ygnmi"
+	"google.golang.org/grpc"
 )
 
 func TestMain(m *testing.M) {
@@ -67,41 +70,78 @@ func waitForSwitchover(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Logf("RP switchover time: %.2f seconds", time.Since(startSwitchover).Seconds())
 }
 
-func testControllerCardSwitchover(t *testing.T, dut *ondatra.DUTDevice, controllerCards []string) {
-	// Collect active and standby controller cards before the switchover
-	rpStandbyBeforeSwitch, rpActiveBeforeSwitch := components.FindStandbyControllerCard(t, dut, controllerCards)
-	t.Logf("Detected rpStandby: %v, rpActive: %v", rpStandbyBeforeSwitch, rpActiveBeforeSwitch)
+func switchoverExtraWait(dut *ondatra.DUTDevice) time.Duration {
+	return time.Duration(deviations.SwitchoverStabilizeDelayM(dut)) * time.Minute
+}
 
-	// Check if active RP is ready for switchover
-	switchoverReady := gnmi.OC().Component(rpActiveBeforeSwitch).SwitchoverReady()
-	gnmi.Await(t, dut, switchoverReady.State(), 10*time.Minute, true)
-	t.Logf("SwitchoverReady().Get(t): %v", gnmi.Get(t, dut, switchoverReady.State()))
-	if got, want := gnmi.Get(t, dut, switchoverReady.State()), true; got != want {
-		t.Errorf("switchoverReady.Get(t): got %v, want %v", got, want)
-	}
+// awaitSwitchoverReady waits for the controller to report switchover-ready using gnmi.Await.
+func awaitSwitchoverReady(t *testing.T, dut *ondatra.DUTDevice, controller string, timeout time.Duration) {
+	t.Helper()
+	t.Logf("Waiting for controller %s to be switchover-ready (timeout: %v)...", controller, timeout)
+	gnmi.Await(t, dut, gnmi.OC().Component(controller).SwitchoverReady().State(), timeout, true)
+}
 
-	// Initiate a RP switchover
-	gnoiClient := dut.RawAPIs().GNOI(t)
-	useNameOnly := deviations.GNOISubcomponentPath(dut)
-	switchoverRequest := &spb.SwitchControlProcessorRequest{
-		ControlProcessor: components.GetSubcomponentPath(rpStandbyBeforeSwitch, useNameOnly),
+// validateSwitchover waits for the specified controller to become PRIMARY using gnmi.Watch with polling.
+func validateSwitchover(t *testing.T, dut *ondatra.DUTDevice, controller string, timeout time.Duration) {
+	t.Helper()
+	start := time.Now()
+	t.Logf("Waiting for new Primary controller %s to become PRIMARY (timeout: %v)...", controller, timeout)
+	rolePath := gnmi.OC().Component(controller).RedundantRole().State()
+
+	for time.Since(start) < timeout {
+		attemptTimeout := 20 * time.Second
+		if remaining := time.Until(start.Add(timeout)); remaining < attemptTimeout {
+			attemptTimeout = remaining
+		}
+
+		var (
+			val   *ygnmi.Value[oc.E_Platform_ComponentRedundantRole]
+			found bool
+		)
+		testt.CaptureFatal(t, func(t testing.TB) {
+			val, found = gnmi.Watch(t, dut, rolePath, attemptTimeout, func(v *ygnmi.Value[oc.E_Platform_ComponentRedundantRole]) bool {
+				role, present := v.Val()
+				return present && role == primaryController
+			}).Await(t)
+		})
+
+		if found && val != nil {
+			role, _ := val.Val()
+			t.Logf("Controller switchover has completed successfully, %s is now %v in %.2f seconds.", controller, role, time.Since(start).Seconds())
+			return
+		}
+		t.Logf("Controller %s not yet PRIMARY (elapsed: %.2fs), retrying...", controller, time.Since(start).Seconds())
 	}
-	t.Logf("switchoverRequest: %v", switchoverRequest)
-	switchoverResponse, err := gnoiClient.System().SwitchControlProcessor(context.Background(), switchoverRequest)
+	t.Fatalf("Controller %s did not become PRIMARY within %v", controller, timeout)
+}
+
+// switchControlProcessor bypasses the cached gNOI client, which may refer to the previous active supervisor.
+func switchControlProcessor(t *testing.T, dut *ondatra.DUTDevice, controller string, timeout time.Duration) *spb.SwitchControlProcessorResponse {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	clients, err := dut.RawAPIs().BindingDUT().DialGNOI(ctx, grpc.WithDisableRetry())
 	if err != nil {
-		t.Fatalf("Failed to perform control processor switchover with unexpected err: %v", err)
+		t.Fatalf("Dial gNOI before switching to %s: %v", controller, err)
 	}
-	t.Logf("gnoiClient.System().SwitchControlProcessor() response: %v, err: %v", switchoverResponse, err)
+	resp, err := gnoigo.Execute(ctx, clients, system.NewSwitchControlProcessorOperation().Path(components.GetSubcomponentPath(controller, deviations.GNOISubcomponentPath(dut))))
+	if err != nil {
+		t.Fatalf("SwitchControlProcessor to %s failed (RPC will not be retried): %v", controller, err)
+	}
+	t.Logf("SwitchControlProcessor to %s response: %v", controller, resp)
+	return resp
+}
 
-	want := rpStandbyBeforeSwitch
+func validateSwitchControlProcessorResponse(t *testing.T, dut *ondatra.DUTDevice, switchoverResponse *spb.SwitchControlProcessorResponse, wantController string) {
+	t.Helper()
 	got := ""
 	if deviations.GNOISubcomponentPath(dut) {
 		got = switchoverResponse.GetControlProcessor().GetElem()[0].GetName()
 	} else {
 		got = switchoverResponse.GetControlProcessor().GetElem()[1].GetKey()["name"]
 	}
-	if got != want {
-		t.Fatalf("switchoverResponse.GetControlProcessor().GetElem()[0].GetName(): got %v, want %v", got, want)
+	if got != wantController {
+		t.Fatalf("switchoverResponse.GetControlProcessor().GetElem()[0].GetName(): got %v, want %v", got, wantController)
 	}
 	if got, want := switchoverResponse.GetVersion(), ""; got == want {
 		t.Errorf("switchoverResponse.GetVersion(): got %v, want non-empty version", got)
@@ -109,8 +149,102 @@ func testControllerCardSwitchover(t *testing.T, dut *ondatra.DUTDevice, controll
 	if got := switchoverResponse.GetUptime(); got == 0 {
 		t.Errorf("switchoverResponse.GetUptime(): got %v, want > 0", got)
 	}
-	// Waiting for device to be stable after the switchover.
-	waitForSwitchover(t, dut)
+}
+
+// validateSwitchoverTelemetry validates OC switchover time/reason and standby reboot telemetry after switchover.
+func validateSwitchoverTelemetry(t *testing.T, dut *ondatra.DUTDevice, primaryAfterSwitch, secondaryAfterSwitch string, timeout time.Duration) {
+	t.Helper()
+	t.Log("Validate OC Switchover time/reason.")
+	primary := gnmi.OC().Component(primaryAfterSwitch)
+	secondary := gnmi.OC().Component(secondaryAfterSwitch)
+	if !gnmi.Lookup(t, dut, primary.LastSwitchoverTime().State()).IsPresent() {
+		t.Errorf("primary.LastSwitchoverTime().Lookup(t).IsPresent(): got false, want true")
+	} else {
+		t.Logf("Found primary.LastSwitchoverTime(): %v", gnmi.Get(t, dut, primary.LastSwitchoverTime().State()))
+	}
+
+	if !gnmi.Lookup(t, dut, primary.LastSwitchoverReason().State()).IsPresent() {
+		t.Errorf("primary.LastSwitchoverReason().Lookup(t).IsPresent(): got false, want true")
+	} else {
+		lastSwitchoverReason := gnmi.Get(t, dut, primary.LastSwitchoverReason().State())
+		t.Logf("Found lastSwitchoverReason.GetDetails(): %v", lastSwitchoverReason.GetDetails())
+		t.Logf("Found lastSwitchoverReason.GetTrigger().String(): %v", lastSwitchoverReason.GetTrigger().String())
+
+		wantTrigger := switchTrigger
+		if deviations.GNOISwitchoverReasonMissingUserInitiated(dut) {
+			wantTrigger = oc.PlatformTypes_ComponentRedundantRoleSwitchoverReasonTrigger_SYSTEM_INITIATED
+		}
+		if got, want := lastSwitchoverReason.GetTrigger(), wantTrigger; got != want {
+			t.Errorf("primary.GetLastSwitchoverReason().GetTrigger(): got %s, want %s", got, want)
+		}
+	}
+
+	t.Logf("Waiting for secondary controller to fully boot and report LastReboot telemetry (timeout: %v)...", timeout)
+	deadline := time.Now().Add(timeout)
+
+	var lastRebootTimeVal *ygnmi.Value[uint64]
+	for i := 0; i < 3; i++ {
+		testt.CaptureFatal(t, func(t testing.TB) {
+			lastRebootTimeVal, _ = gnmi.Watch(t, dut, secondary.LastRebootTime().State(), timeout, func(val *ygnmi.Value[uint64]) bool {
+				v, present := val.Val()
+				return present && v > 0
+			}).Await(t)
+		})
+	}
+	var okTime bool
+	if lastRebootTimeVal != nil {
+		if v, present := lastRebootTimeVal.Val(); present && v > 0 {
+			okTime = true
+		}
+	}
+	if !okTime {
+		t.Errorf("secondary.LastRebootTime().Lookup(t).IsPresent(): got false even after waiting for secondary to boot, want true")
+	} else {
+		v, _ := lastRebootTimeVal.Val()
+		t.Logf("Found lastRebootTime: %v", v)
+	}
+
+	remaining := time.Until(deadline)
+	if remaining < 30*time.Second {
+		remaining = 30 * time.Second
+	}
+	var lastRebootReasonVal *ygnmi.Value[oc.E_PlatformTypes_COMPONENT_REBOOT_REASON]
+	for i := 0; i < 3; i++ {
+		testt.CaptureFatal(t, func(t testing.TB) {
+			lastRebootReasonVal, _ = gnmi.Watch(t, dut, secondary.LastRebootReason().State(), remaining, func(val *ygnmi.Value[oc.E_PlatformTypes_COMPONENT_REBOOT_REASON]) bool {
+				return val.IsPresent()
+			}).Await(t)
+		})
+	}
+	var okReason bool
+	if lastRebootReasonVal != nil && lastRebootReasonVal.IsPresent() {
+		okReason = true
+	}
+	if !okReason {
+		t.Errorf("secondary.LastRebootReason().Lookup(t).IsPresent(): got false even after waiting for secondary to boot, want true")
+	} else {
+		v, _ := lastRebootReasonVal.Val()
+		t.Logf("Found lastRebootReason: %v", v)
+	}
+}
+
+func testControllerCardSwitchover(t *testing.T, dut *ondatra.DUTDevice, controllerCards []string) {
+	extraWait := switchoverExtraWait(dut)
+
+	// Collect active and standby controller cards before the switchover
+	rpStandbyBeforeSwitch, rpActiveBeforeSwitch := components.FindStandbyControllerCard(t, dut, controllerCards)
+	t.Logf("Detected rpStandby: %v, rpActive: %v", rpStandbyBeforeSwitch, rpActiveBeforeSwitch)
+
+	awaitSwitchoverReady(t, dut, rpActiveBeforeSwitch, 10*time.Minute+extraWait)
+	if got, want := gnmi.Get(t, dut, gnmi.OC().Component(rpActiveBeforeSwitch).SwitchoverReady().State()), true; got != want {
+		t.Errorf("switchoverReady.Get(t): got %v, want %v", got, want)
+	}
+
+	t.Logf("Validate: Supervisor switchover is triggered using gNOI SwitchControlProcessor...")
+	switchoverResponse := switchControlProcessor(t, dut, rpStandbyBeforeSwitch, 5*time.Minute+extraWait)
+	validateSwitchControlProcessorResponse(t, dut, switchoverResponse, rpStandbyBeforeSwitch)
+
+	validateSwitchover(t, dut, rpStandbyBeforeSwitch, 5*time.Minute+extraWait)
 
 	// RP roles after the switchover
 	rpStandbyAfterSwitch, rpActiveAfterSwitch := components.FindStandbyControllerCard(t, dut, controllerCards)
@@ -123,38 +257,17 @@ func testControllerCardSwitchover(t *testing.T, dut *ondatra.DUTDevice, controll
 		t.Errorf("Get rpStandbyAfterSwitch: got %v, want %v", got, want)
 	}
 
-	// Validate controller card last switchover time
-	lastSwitchoverTime := gnmi.OC().Component(rpActiveAfterSwitch).LastSwitchoverTime()
-	lastSwitchoverTimeCard := gnmi.Get(t, dut, lastSwitchoverTime.State())
-	if !(gnmi.Lookup(t, dut, lastSwitchoverTime.State()).IsPresent()) {
-		t.Errorf("Controller card last switchover time is not returning a valid value for %s", lastSwitchoverTime.State())
-	}
-	t.Logf("The value of last switchover time is %v", lastSwitchoverTimeCard)
-	// Validate controller card last switchover reason trigger
-	lastSwitchoverReasonTrigger := gnmi.OC().Component(rpActiveAfterSwitch).LastSwitchoverReason().Trigger()
-	lastSwitchoverReasonTriggerCard := gnmi.Get(t, dut, lastSwitchoverReasonTrigger.State())
-	if !(gnmi.Lookup(t, dut, lastSwitchoverReasonTrigger.State()).IsPresent()) {
-		t.Errorf("Controller card last switchover reason trigger is not returning a valid value for %s", lastSwitchoverReasonTrigger.State())
-	}
-	t.Logf("The value of last switchover reason trigger is %v", lastSwitchoverReasonTriggerCard)
-	// Validate controller card last switchover reason details
-	lastSwitchoverReasonDetails := gnmi.OC().Component(rpActiveAfterSwitch).LastSwitchoverReason().Details()
-	lastSwitchoverReasonDetailsCard := gnmi.Get(t, dut, lastSwitchoverReasonDetails.State())
-	if !(gnmi.Lookup(t, dut, lastSwitchoverReasonDetails.State()).IsPresent()) {
-		t.Errorf("Controller card last switchover reason details is not returning a valid value for %s", lastSwitchoverReasonDetails.State())
-	}
-	t.Logf("The value of last switchover reason details is %v", lastSwitchoverReasonDetailsCard)
-
+	validateSwitchoverTelemetry(t, dut, rpActiveAfterSwitch, rpStandbyAfterSwitch, 15*time.Minute+extraWait)
 	// Verify that all controller_cards has switchover-ready=TRUE
-	switchoverReadyActiverp := gnmi.OC().Component(rpActiveAfterSwitch).SwitchoverReady()
-	switchoverReadyStandbyrp := gnmi.OC().Component(rpStandbyAfterSwitch).SwitchoverReady()
-	gnmi.Await(t, dut, switchoverReadyActiverp.State(), 30*time.Minute, true)
-	gnmi.Await(t, dut, switchoverReadyStandbyrp.State(), 30*time.Minute, true)
-	t.Logf("SwitchoverReady().Get(t): %v", gnmi.Get(t, dut, switchoverReady.State()))
-	if got, want := gnmi.Get(t, dut, switchoverReadyActiverp.State()), true; got != want {
+	awaitSwitchoverReady(t, dut, rpActiveAfterSwitch, 30*time.Minute+extraWait)
+	awaitSwitchoverReady(t, dut, rpStandbyAfterSwitch, 30*time.Minute+extraWait)
+	t.Logf("SwitchoverReady active RP: %v, standby RP: %v",
+		gnmi.Get(t, dut, gnmi.OC().Component(rpActiveAfterSwitch).SwitchoverReady().State()),
+		gnmi.Get(t, dut, gnmi.OC().Component(rpStandbyAfterSwitch).SwitchoverReady().State()))
+	if got, want := gnmi.Get(t, dut, gnmi.OC().Component(rpActiveAfterSwitch).SwitchoverReady().State()), true; got != want {
 		t.Errorf("switchoverReady.Get(t): got %v, want %v", got, want)
 	}
-	if got, want := gnmi.Get(t, dut, switchoverReadyStandbyrp.State()), true; got != want {
+	if got, want := gnmi.Get(t, dut, gnmi.OC().Component(rpStandbyAfterSwitch).SwitchoverReady().State()), true; got != want {
 		t.Errorf("switchoverReady.Get(t): got %v, want %v", got, want)
 	}
 }
@@ -370,7 +483,6 @@ func testControllerCardRedundancy(t *testing.T, dut *ondatra.DUTDevice, controll
 	// Iterate through the controller cards and check if the state is expected after standby RP powerdown
 	for _, controllerCard := range controllerCards {
 		// Check if the powered_Down controller card has power-admin-status present
-		//if controllerCard == rpActiveBeforeSwitch && gnmi.Lookup(t, dut, gnmi.OC().Component(controllerCard).ControllerCard().PowerAdminState().State()).IsPresent() {
 		if controllerCard == rpActiveBeforeSwitch {
 			t.Logf("[%s] Waiting for Controller Card %s power-admin-state to reach %s", time.Now().Format("15:04:05.000"), controllerCard, oc.Platform_ComponentPowerType_POWER_DISABLED)
 			powerStatus := gnmi.OC().Component(controllerCard).ControllerCard().PowerAdminState()
@@ -398,10 +510,6 @@ func testControllerCardRedundancy(t *testing.T, dut *ondatra.DUTDevice, controll
 			val, _ := redundantRoleCard.Val()
 			t.Logf("Controller card %s is in role : %s after standby RP reboot", controllerCard, val)
 		}
-
-		//if controllerCard == rpStandbyBeforeSwitch && operStatusCard == oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE && redundantRoleCard == oc.Platform_ComponentRedundantRole_PRIMARY {
-		//	t.Logf("Controller card %s is in the expected state %s after standby RP reboot", controllerCard, operStatusCard)
-		//}
 	}
 	t.Logf("Wait for 5 seconds before powerup the standby RP")
 	time.Sleep(5 * time.Second)
@@ -443,9 +551,11 @@ func testControllerCardRedundancy(t *testing.T, dut *ondatra.DUTDevice, controll
 func testControllerCardLastRebootTime(t *testing.T, dut *ondatra.DUTDevice, controllerCards []string) {
 	// Get the standby and active controller cards
 	rpStandby, _ := components.FindStandbyControllerCard(t, dut, controllerCards)
+	t.Logf("rpStandby: %v", rpStandby)
 	// Get the last reboot time of the standby controller card before the reboot
 	lastRebootTime := gnmi.OC().Component(rpStandby).LastRebootTime()
 	lastRebootTimeBefore := gnmi.Get(t, dut, lastRebootTime.State())
+	t.Logf("Last reboot time of the standby controller card before the reboot: %v", lastRebootTimeBefore)
 	// Reboot the standby controller card
 	gnoiClient := dut.RawAPIs().GNOI(t)
 	useNameOnly := deviations.GNOISubcomponentPath(dut)
@@ -484,11 +594,11 @@ func testControllerCardLastRebootTime(t *testing.T, dut *ondatra.DUTDevice, cont
 
 	// Get the last reboot time of the standby controller card after the reboot
 	lastRebootTimeAfter := gnmi.Get(t, dut, lastRebootTime.State())
+	t.Logf("Last reboot time of the standby controller card after the reboot: %v", lastRebootTimeAfter)
 
 	if lastRebootTimeAfter < lastRebootTimeBefore {
 		t.Errorf("LastRebootTime().Get(t): got %v, want > %v", lastRebootTimeAfter, lastRebootTimeBefore)
 	}
-
 }
 
 func TestControllerCards(t *testing.T) {
