@@ -11,29 +11,6 @@ console recovery after TACACS+ deprecation and SSH password login disablement.
 
 * [`featureprofiles/topologies/dut.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed)
 
-## Canonical OC
-
-```json
-{
-  "system": {
-    "aaa": {
-      "authentication": {
-        "users": {
-          "user": [
-            {
-              "config": {
-                "username": "testuser"
-              },
-              "username": "testuser"
-            }
-          ]
-        }
-      }
-    }
-  }
-}
-```
-
 ## Procedure
 
 ### Test environment setup
@@ -44,7 +21,7 @@ console recovery after TACACS+ deprecation and SSH password login disablement.
   (`PasswordRequest`) with explicit `version` and `created_on` metadata, where the password meets
   the following restrictions:
   * Must be 24-32 characters long.
-  * Must use 4 of the 5 character classes (`[a-z]`, `[A-Z]`, `[0-9]`, `[!@#$%^&*(){}[]\|:;'"]`, `[ ]`).
+  * Must use 4 of the 5 character classes (`[a-z]`, `[A-Z]`, `[0-9]`, `[!@#$%^&*(){}[]\:;'"]`, `[ ]`).
 * **Verification transport note:** Serial console login is the normative target for local
   break-glass password verification because SSH password login is disabled by default on hardened
   devices. Where the testbed binding does not provide an authenticated serial console interface,
@@ -78,6 +55,29 @@ positive authentication fails so negative cases cannot falsely pass):
 * If SSH authentication settings were temporarily modified during setup, restore the exact pre-test
   SSH authentication protocol baseline so password-based SSH authentication is never left enabled
   on hardened devices.
+
+## Canonical OC
+
+```json
+{
+  "system": {
+    "aaa": {
+      "authentication": {
+        "users": {
+          "user": [
+            {
+              "config": {
+                "username": "testuser"
+              },
+              "username": "testuser"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+```
 
 ## OpenConfig Path and RPC Coverage
 
