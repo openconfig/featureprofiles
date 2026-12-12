@@ -527,12 +527,7 @@ func configureDUTEnvironment(t *testing.T, env *testEnvironment) {
 		}
 	}
 
-	if deviations.BGPMissingOCMaxPrefixesConfiguration(dut) {
-		for _, peer := range env.peers {
-			cfgplugins.DeviationAristaBGPNeighborMaxPrefixes(t, dut, peer.ateAttr.IPv4, 0)
-			cfgplugins.DeviationAristaBGPNeighborMaxPrefixes(t, dut, peer.ateAttr.IPv6, 0)
-		}
-	}
+	cfgplugins.DeviationAristaBGPGlobalMaxPrefixes(t, dut, "")
 }
 
 // configureATEEnvironment builds and pushes the 2-port OTG topology (Peer 1-Peer 3 emulated on
@@ -1099,10 +1094,7 @@ func runHealth135BGPMaxPrefixLimitViolation(t *testing.T, env *testEnvironment) 
 				t.Logf("Health-1.3.5 cleanup: deleting timers/config/restart-time on neighbor %s returned %v", nbrIP, err)
 			}
 		}
-		if deviations.BGPMissingOCMaxPrefixesConfiguration(env.dut) {
-			cfgplugins.DeviationAristaBGPNeighborMaxPrefixes(t, env.dut, peer1.ateAttr.IPv4, 0)
-			cfgplugins.DeviationAristaBGPNeighborMaxPrefixes(t, env.dut, peer1.ateAttr.IPv6, 0)
-		}
+		cfgplugins.DeviationAristaBGPGlobalMaxPrefixes(t, env.dut, "")
 		toggleBGPNeighborEnabled(t, env.dut, peer1.ateAttr.IPv4)
 		toggleBGPNeighborEnabled(t, env.dut, peer1.ateAttr.IPv6)
 	}
