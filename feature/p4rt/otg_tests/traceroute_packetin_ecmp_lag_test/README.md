@@ -135,7 +135,10 @@ on individual members of a LAG.
      IS-IS ECMP route.
 3. Configure the P4RT integrated-circuit node IDs on the DUT:
    * Use `p4rtutils.P4RTNodesByPort` to find the `INTEGRATED_CIRCUIT`
-     component that owns each of `port1`, `port2`, `port3`, and `port4`. On a
+     component that owns each of `port1`, `port2`, `port3`, and `port4`. The
+     helper reads `/interfaces/interface/state/hardware-port` for each port,
+     then walks `/components/component/state/parent` up to the component
+     whose `/components/component/state/type` is `INTEGRATED_CIRCUIT`. On a
      fixed form factor DUT this is usually a single component; on a modular
      DUT the ports can belong to several components on different linecards.
    * Assign each distinct component a unique node ID, starting at `1`, via
@@ -157,10 +160,16 @@ on individual members of a LAG.
      `port1`, `port2`, `port3`, and `port4`, respectively.
 5. Configure routing in the `DEFAULT` network instance:
    * IS-IS level 2 on `Port-Channel1` and `Port-Channel2` (point-to-point,
-     wide metrics, IPv4 and IPv6 unicast).
+     wide metrics, IPv4 and IPv6 unicast). Platforms that carry IPv6 in a
+     single IS-IS topology may use the `isis_single_topology_required`
+     deviation, and platforms that need the `<interface>.<subinterface>`
+     format for IS-IS `interface-id` may use the
+     `interface_ref_interface_id_format` deviation.
    * iBGP (local AS `64500`, router-id `192.0.2.1`) with neighbors
      `192.0.2.6` (`IPV4_UNICAST`) and `2001:db8:2::2` (`IPV6_UNICAST`), peer
-     AS `64500`.
+     AS `64500`, and `default-import-policy = ACCEPT_ROUTE` on each
+     neighbor's address family so the advertised prefixes are accepted
+     without a routing policy.
    * Reverse-direction static routes toward `ATE port 1` (used by
      `P4RT-5.4.5`): `198.18.2.0/24` -> next hop `192.0.2.2` and
      `2001:db8:182::/64` -> next hop `2001:db8:1::2`. Both next hops are
@@ -183,10 +192,14 @@ on individual members of a LAG.
      * Following `state/next-hop-group` from the AFT entry for
        `198.18.255.1/32` (and `2001:db8:18f::1/128`) to
        `.../afts/next-hop-groups/next-hop-group[id=<reported id>]` and its
-       next hops, the group contains two next hops whose
-       `.../afts/next-hops/next-hop/interface-ref/state/interface` values are
-       `Port-Channel1` and `Port-Channel2`. Next-hop-group IDs are read from
-       the AFT, never assumed.
+       next hops, the group contains exactly two next hops. Their
+       `.../afts/next-hops/next-hop/state/ip-address` values are `192.0.2.6`
+       and `192.0.2.10` (`2001:db8:2::2` and `2001:db8:3::2` for IPv6), and
+       their `.../afts/next-hops/next-hop/interface-ref/state/interface`
+       values are `Port-Channel1` and `Port-Channel2`. Platforms that do not
+       report the interface name in AFT skip the interface check via the
+       `skip_interface_name_check` deviation; the IP address check still
+       applies. Next-hop-group IDs are read from the AFT, never assumed.
 6. Configure the non-default transit network instance:
    * Create network instance `TE_VRF_111` (`type = L3VRF`) via
      `/network-instances/network-instance[name=TE_VRF_111]/config/name` and
@@ -201,7 +214,8 @@ on individual members of a LAG.
      lookup.
 7. Establish P4RT and gRIBI sessions:
    * For every node ID assigned in step 3, connect a primary P4RT client
-     (`device_id = <node ID>`, `election_id = {high: 0, low: 100}`), complete
+     (`device_id = <node ID>`, with an election ID higher than any election
+     ID already used on that device), complete
      `MasterArbitrationUpdate`, commit `wbb.p4info.pb.txt` via
      `P4Runtime.SetForwardingPipelineConfig` (`action = VERIFY_AND_COMMIT`),
      and program the two traceroute trap rules in `acl_wbb_ingress_table` via
@@ -224,6 +238,10 @@ on individual members of a LAG.
      To start from a clean AFT state, run `gRIBI.Flush` on `TE_VRF_111`
      first and then on `DEFAULT`, because entries in `TE_VRF_111` reference
      Next-Hop Groups in `DEFAULT`.
+   * Installing the TTL 1 / HopLimit 1 trap rules must not disturb the DUT's
+     own control plane. After the trap rules are installed, re-confirm that
+     both BGP sessions are still `ESTABLISHED` and both IS-IS adjacencies are
+     still `UP`, and repeat this check at the start of every subtest.
 
 ### PacketIn validation rules
 
@@ -246,20 +264,29 @@ The following rules apply to every subtest below.
   defined by the running subtest fails the subtest.
 * **DUT ingress counters:** Before and after each `TTL = 1` / `HopLimit = 1`
   transmission, read `/interfaces/interface/state/counters/in-pkts` on the
-  DUT ingress port(s) of the subtest, waiting with `gNMI.Watch` for the value
-  to settle. The increase must be at least the number of probes transmitted.
-  This proves the probes reached the DUT, so any missing `PacketIn` is a DUT
-  failure rather than an ATE transmit problem.
+  DUT ingress port(s) of the subtest. Counters are streamed with a
+  `TARGET_DEFINED` or `SAMPLE` subscription (not `ON_CHANGE`); use
+  `gNMI.Watch` on that subscription until the value stops changing. The
+  increase must be at least the number of probes transmitted. This proves
+  the probes reached the DUT, so any missing `PacketIn` is a DUT failure
+  rather than an ATE transmit problem.
 * **Delivery tolerance:** Control-plane rate limiting can drop a small number
   of punted packets. A subtest meets the delivery requirement when at least
-  `99%` of the transmitted `TTL = 1` / `HopLimit = 1` probes are received as
-  probe `PacketIn` messages (`158` of `160`) **and** at least `3` of the `5`
-  probes of every individual flow are received.
+  `158` of the `160` transmitted `TTL = 1` / `HopLimit = 1` probes
+  (`98.75%`) are received as probe `PacketIn` messages **and** at least `3`
+  of the `5` probes of every individual flow are received.
 * **Strict metadata:** Every probe `PacketIn` that matches a flow must carry
   both `ingress_port` (`metadata_id = 1`) and `target_egress_port`
   (`metadata_id = 2`), and both values must equal the expected values for its
   flow. A single mismatching `PacketIn` fails the subtest, regardless of the
   delivery tolerance.
+* **Egress ground truth without capture:** `P4RT-5.4.1` to `P4RT-5.4.4`
+  determine each flow's physical egress port from OTG packet capture on
+  `ATE port 2`, `ATE port 3`, and `ATE port 4`. If the ATE cannot capture on
+  LAG member ports, transmit the `TTL = 64` / `HopLimit = 64` flows one at a
+  time instead, and take `P_actual` as the DUT port (`port2`, `port3`, or
+  `port4`) whose `/interfaces/interface/state/counters/out-pkts` increased by
+  that flow's packet count.
 
 ### P4RT-5.4.1 - Per-Flow Traceroute PacketIn Egress Port Validation for Normal Routed IPv4 ECMP over LAGs
 
@@ -406,7 +433,9 @@ for AFT entries).
        `source-address = 198.51.100.111/32` -> action
        `network-instance = TE_VRF_111`.
      * `sequence-id = 3`: default catch-all rule with no match criteria ->
-       action `network-instance = DEFAULT`.
+       action `network-instance = DEFAULT`. Platforms that require the
+       default rule to match IPv4 and IPv6 ethertypes explicitly may use the
+       `pf_require_match_default_rule` deviation.
    * Apply `vrf_selection_policy_transit` to `port1` subinterface `0`:
      * Set
        `/network-instances/network-instance[name=DEFAULT]/policy-forwarding/interfaces/interface[interface-id=port1]/config/apply-vrf-selection-policy`.
@@ -429,8 +458,12 @@ for AFT entries).
      implicit default network instance fallback), provided that unmatched
      traffic is still forwarded in the `DEFAULT` network instance.
 2. Program hierarchical gRIBI AFT entries using `gRIBI.Modify` (`ADD`, with
-   `RIB_AND_FIB_ACK` and `FIB_PROGRAMMED` expected for every operation),
-   bottom-up. The top-level entry has a single recursive next hop (with a
+   `RIB_AND_FIB_ACK`), bottom-up. Expect `FIB_PROGRAMMED` for every
+   operation. Platforms that do not acknowledge Next-Hop or Next-Hop-Group
+   entries until an IPv4 entry references them
+   (`unreferenced_aft_fib_ack_unsupported`) may send the whole chain in one
+   batched `Modify` and check `FIB_PROGRAMMED` on the IPv4 entries only.
+   The top-level entry has a single recursive next hop (with a
    backup Next-Hop Group), and the ECMP split across the two LAGs happens in
    the Next-Hop Group of the recursively resolved address. All next hops below
    are IP-only; the DUT resolves the egress interface, so no `interface-ref`
@@ -443,7 +476,9 @@ for AFT entries).
      * `IPv4Entry(prefix = 192.0.2.101/32)` -> `NextHopGroup(id = 11)`.
    * `DEFAULT` VRF, backup:
      * `NextHop(index = 1000)`: `network-instance = DEFAULT` (look up the
-       packet in the `DEFAULT` network instance).
+       packet in the `DEFAULT` network instance). Platforms that require a
+       backup next hop without an interface to also decapsulate may use the
+       `backup_nhg_requires_vrf_with_decap` deviation.
      * `NextHopGroup(id = 1000)`: `{NextHop(index = 1000), weight = 1}`.
    * `DEFAULT` VRF, top level:
      * `NextHop(index = 1)`: `ip-address = 192.0.2.101` (recursive lookup in
@@ -481,8 +516,11 @@ for AFT entries).
      equals `11` and that the group lists exactly two next hops
      (`.../next-hop-group[id=Z]/next-hops/next-hop/state/index`). For each
      listed index, read
-     `/network-instances/network-instance[name=DEFAULT]/afts/next-hops/next-hop[index=<index>]/interface-ref/state/interface`;
-     the two values must be `Port-Channel1` and `Port-Channel2`.
+     `/network-instances/network-instance[name=DEFAULT]/afts/next-hops/next-hop[index=<index>]/state/ip-address`
+     and `.../next-hop[index=<index>]/interface-ref/state/interface`. The
+     two IP addresses must be `192.0.2.6` and `192.0.2.10`, and the two
+     interfaces must be `Port-Channel1` and `Port-Channel2`. Platforms using
+     `skip_interface_name_check` skip the interface check only.
 
 ### Tunneled transit teardown
 
@@ -644,13 +682,18 @@ attributed to exactly one member.
   * Fallback when the ATE cannot transmit port-level flows on an active LAG
     member: send the same flows as LAG-level flows from `ATE LAG-1`, and
     force the member by administratively disabling the other DUT member for
-    the duration of the phase (set
-    `/interfaces/interface[name=port3]/config/enabled` to `false` during
-    Phase A, and the same leaf of `port2` during Phase B). Restore the
-    disabled member with a deferred cleanup immediately after disabling it,
-    and wait for LACP to report it `collecting` and `distributing` again
-    before the next phase. The `in-pkts` check on the sending member still
-    applies.
+    the duration of each phase:
+    * Disable the other member with a leaf-level `gNMI.Set` `UPDATE` of
+      `/interfaces/interface[name=<member>]/config/enabled = false` (`port3`
+      during Phase A, `port2` during Phase B), and register a deferred
+      cleanup that re-enables it immediately after the update.
+    * Before sending any traffic, wait until the disabled member reports
+      `/interfaces/interface/state/oper-status = DOWN` and is no longer
+      `collecting` or `distributing` in `Port-Channel1`.
+    * At the end of the phase, re-enable the member with a leaf-level
+      `UPDATE` and wait until it is `UP` and `collecting` and `distributing`
+      again before starting the next phase.
+    * The `in-pkts` check on the sending member still applies.
 * Step 2 - Define per-member probe flows (disjoint flow keys)
   * **Phase A, `ATE port 2`** (source MAC `00:01:00:02:00:12`, destination MAC
     equal to the discovered MAC address of `Port-Channel1`), flows
@@ -674,17 +717,20 @@ attributed to exactly one member.
 * Step 3 - Confirm forwarding with `TTL = 64` / `HopLimit = 64`
   * Enable OTG capture on `ATE port 1`.
   * Run Phase A, then Phase B: transmit `10` packets per flow from its member
-    port.
+    port (frame size `256` bytes, rate `100 pps`).
+  * Stop traffic and stop the `ATE port 1` capture before Step 4, so that
+    `TTL = 64` packets cannot appear in the Step 4 capture.
   * Verify from the `ATE port 1` capture that all packets of every flow arrive
     (`0%` loss), with the source MAC rewritten by the DUT.
 * Step 4 - Transmit traceroute probes (`TTL = 1` / `HopLimit = 1`)
-  * Enable OTG capture on `ATE port 1`.
+  * Start a new OTG capture on `ATE port 1`.
   * Run Phase A: drain stale `PacketIn` messages, record the `in-pkts` counter
-    of `port2`, transmit `5` packets per Phase A flow with identical headers
-    except `IPv4 TTL = 1` / `IPv6 HopLimit = 1`, and collect all `PacketIn`
-    messages.
+    of `port2`, transmit `5` packets per Phase A flow (frame size `256` bytes,
+    rate `50 pps`) with identical headers except `IPv4 TTL = 1` /
+    `IPv6 HopLimit = 1`, and collect all `PacketIn` messages.
   * Run Phase B the same way on `ATE port 3`, recording the `in-pkts` counter
     of `port3`.
+  * Stop traffic and stop the `ATE port 1` capture.
 * Step 5 - Validation with pass/fail criteria (see
   [PacketIn validation rules](#packetin-validation-rules); flow key:
   destination IP, TCP source port, and IPv6 Flow Label where applicable)
@@ -692,7 +738,9 @@ attributed to exactly one member.
     * The `in-pkts` counter of `port2` increased by at least `80` during
       Phase A, and that of `port3` by at least `80` during Phase B.
     * The delivery requirement is met across both phases (at least `158` of
-      the `160` probes, and at least `3` of `5` probes per flow).
+      the `160` probes, and at least `3` of `5` probes per flow), and every
+      probe `PacketIn` carries `IPv4 TTL == 1` or `IPv6 HopLimit == 1` in
+      its payload.
     * The `ATE port 1` capture contains `0` probe packets.
     * Every `PacketIn` of a Phase A flow carries source MAC
       `00:01:00:02:00:12` and reports `ingress_port == "11"`, and every
@@ -717,11 +765,20 @@ and ATE to their baseline operational states:
    the P4RT stream channels.
 3. Run `gRIBI.Flush` on `TE_VRF_111` first and then on `DEFAULT`, and close the
    gRIBI client session.
-4. Remove any remaining `vrf_selection_policy_transit` configuration, the
-   `TE_VRF_111` network instance, the BGP, IS-IS, and static route
-   configuration, the LACP and aggregate interfaces (`Port-Channel1`,
-   `Port-Channel2`), and re-enable LLDP (`/lldp/config/enabled = true`) via
-   `gNMI.Set`.
+4. Remove the remaining configuration via `gNMI.Set`, in this order so that
+   nothing is deleted while another object still references it:
+   1. Any remaining `vrf_selection_policy_transit` interface binding, then
+      the policy itself.
+   2. The `TE_VRF_111` network instance.
+   3. The BGP, IS-IS, and static route protocol configuration in `DEFAULT`.
+   4. The `DEFAULT` network instance interface bindings for `port1`,
+      `Port-Channel1`, and `Port-Channel2` (including the
+      `<interface>.<subinterface>` form, for example `port1.0`, on platforms
+      that use it).
+   5. The `aggregate-id` on `port2`, `port3`, and `port4`.
+   6. The LACP configuration and the aggregate interfaces `Port-Channel1` and
+      `Port-Channel2`.
+   7. Re-enable LLDP (`/lldp/config/enabled = true`).
 
 ## Canonical OC
 
@@ -1150,6 +1207,11 @@ On a DUT with several integrated circuits, one `component` entry with a unique
                         "afi-safi": [
                           {
                             "afi-safi-name": "IPV4_UNICAST",
+                            "apply-policy": {
+                              "config": {
+                                "default-import-policy": "ACCEPT_ROUTE"
+                              }
+                            },
                             "config": {
                               "afi-safi-name": "IPV4_UNICAST",
                               "enabled": true
@@ -1169,6 +1231,11 @@ On a DUT with several integrated circuits, one `component` entry with a unique
                         "afi-safi": [
                           {
                             "afi-safi-name": "IPV6_UNICAST",
+                            "apply-policy": {
+                              "config": {
+                                "default-import-policy": "ACCEPT_ROUTE"
+                              }
+                            },
                             "config": {
                               "afi-safi-name": "IPV6_UNICAST",
                               "enabled": true
@@ -1189,6 +1256,7 @@ On a DUT with several integrated circuits, one `component` entry with a unique
             },
             {
               "config": {
+                "enabled": true,
                 "identifier": "ISIS",
                 "name": "DEFAULT"
               },
@@ -1402,10 +1470,16 @@ On a DUT with several integrated circuits, one `component` entry with a unique
 
 ```yaml
 paths:
+  /components/component/config/name:
+    platform_type: ["INTEGRATED_CIRCUIT"]
   /components/component/integrated-circuit/config/node-id:
     platform_type: ["INTEGRATED_CIRCUIT"]
   /components/component/integrated-circuit/state/node-id:
     platform_type: ["INTEGRATED_CIRCUIT"]
+  /components/component/state/parent:
+    platform_type: ["PORT", "INTEGRATED_CIRCUIT"]
+  /components/component/state/type:
+    platform_type: ["PORT", "INTEGRATED_CIRCUIT"]
   /interfaces/interface/aggregation/config/lag-type:
   /interfaces/interface/aggregation/config/min-links:
   /interfaces/interface/config/description:
@@ -1415,6 +1489,8 @@ paths:
   /interfaces/interface/config/type:
   /interfaces/interface/ethernet/config/aggregate-id:
   /interfaces/interface/state/counters/in-pkts:
+  /interfaces/interface/state/counters/out-pkts:
+  /interfaces/interface/state/hardware-port:
   /interfaces/interface/state/id:
   /interfaces/interface/state/oper-status:
   /interfaces/interface/subinterfaces/subinterface/config/enabled:
@@ -1465,24 +1541,34 @@ paths:
   /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/enabled:
   /network-instances/network-instance/protocols/protocol/bgp/global/config/as:
   /network-instances/network-instance/protocols/protocol/bgp/global/config/router-id:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/apply-policy/config/default-import-policy:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/afi-safi-name:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/enabled:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/enabled:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/neighbor-address:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/peer-as:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
+  /network-instances/network-instance/protocols/protocol/config/enabled:
   /network-instances/network-instance/protocols/protocol/config/identifier:
   /network-instances/network-instance/protocols/protocol/config/name:
+  /network-instances/network-instance/protocols/protocol/isis/global/afi-safi/af/config/afi-name:
   /network-instances/network-instance/protocols/protocol/isis/global/afi-safi/af/config/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/global/afi-safi/af/config/safi-name:
   /network-instances/network-instance/protocols/protocol/isis/global/config/level-capability:
   /network-instances/network-instance/protocols/protocol/isis/global/config/net:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/afi-safi/af/config/afi-name:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/afi-safi/af/config/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/afi-safi/af/config/safi-name:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/config/circuit-type:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/config/enabled:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/config/interface-id:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/interface-ref/config/interface:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/interface-ref/config/subinterface:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/adjacencies/adjacency/state/adjacency-state:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/config/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/config/level-number:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/config/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/levels/level/config/level-number:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/config/metric-style:
   /network-instances/network-instance/protocols/protocol/static-routes/static/config/prefix:
   /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/index:
