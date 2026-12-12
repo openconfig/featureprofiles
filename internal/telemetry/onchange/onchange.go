@@ -26,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -109,6 +110,13 @@ func Start(client gpb.GNMIClient, target string, paths []*gpb.Path) (*Collector,
 		return nil, fmt.Errorf("opening gNMI Subscribe stream: %w", err)
 	}
 	if err := stream.Send(SubscribeRequest(target, paths)); err != nil {
+		// On io.EOF the server has already ended the stream; Recv returns the
+		// status that explains why.
+		if errors.Is(err, io.EOF) {
+			if _, rerr := stream.Recv(); rerr != nil && !errors.Is(rerr, io.EOF) {
+				err = rerr
+			}
+		}
 		cancel()
 		return nil, fmt.Errorf("sending SubscribeRequest: %w", err)
 	}
@@ -199,26 +207,33 @@ func (c *Collector) snapshotLocked() Snapshot {
 }
 
 // await blocks until cond, evaluated with c.mu held after every state change,
-// returns true, until the stream ends, or until timeout expires. It returns
-// the result of the last evaluation of cond.
-func (c *Collector) await(timeout time.Duration, cond func() bool) bool {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+// returns true, until the stream ends, or until timeout expires. A timeout of
+// zero or less evaluates cond once without waiting. It returns the result of
+// the last evaluation of cond together with a copy of the collector state
+// taken under the same lock, so the two always agree.
+func (c *Collector) await(timeout time.Duration, cond func() bool) (bool, Snapshot) {
+	var expired <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		expired = timer.C
+	}
 	for {
 		c.mu.Lock()
 		ok := cond()
-		done := c.done
+		if ok || c.done || timeout <= 0 {
+			snap := c.snapshotLocked()
+			c.mu.Unlock()
+			return ok, snap
+		}
 		changed := c.changed
 		c.mu.Unlock()
-		if ok || done {
-			return ok
-		}
 		select {
 		case <-changed:
-		case <-timer.C:
+		case <-expired:
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			return cond()
+			return cond(), c.snapshotLocked()
 		}
 	}
 }
@@ -243,13 +258,14 @@ func (c *Collector) AwaitSync(timeout time.Duration) error {
 // evaluated after every received notification with a read-only view of the
 // collector state that is only valid during the call; cond must not modify or
 // retain it. The wait also ends early if the stream ends, which is reported in
-// the returned Snapshot's Ended field. It returns a copy of the final state
-// and whether cond was satisfied.
+// the returned Snapshot's Ended field. It returns a copy of the state against
+// which cond was last evaluated, taken under the same lock, and whether cond
+// was satisfied.
 func (c *Collector) AwaitCondition(timeout time.Duration, cond func(Snapshot) bool) (Snapshot, bool) {
-	ok := c.await(timeout, func() bool {
+	ok, snap := c.await(timeout, func() bool {
 		return cond(Snapshot{Values: c.values, Deletes: c.deletes, Synced: c.synced, Ended: c.done})
 	})
-	return c.Snapshot(), ok
+	return snap, ok
 }
 
 // History returns every value received for key, in order, including values
@@ -368,13 +384,22 @@ func (c *Collector) Close() {
 // ygot.PathToString, for example "/components/component[name=X]/state/parent".
 // The origin and target are not part of the result, so the same leaf always
 // produces the same string regardless of how the device splits it between the
-// prefix and the update path.
+// prefix and the update path. An optional YANG module prefix on an element
+// name, for example "openconfig-platform-port:hardware-port", is removed, so
+// augmented leaves match the unprefixed keys; key names and values are kept.
 func FullPath(prefix, p *gpb.Path) (string, error) {
 	if p == nil {
 		return "", errors.New("nil path")
 	}
-	joined := &gpb.Path{Elem: append(slices.Clone(prefix.GetElem()), p.GetElem()...)}
-	return ygot.PathToString(joined)
+	var elems []*gpb.PathElem
+	for _, e := range append(slices.Clone(prefix.GetElem()), p.GetElem()...) {
+		name := e.GetName()
+		if i := strings.LastIndex(name, ":"); i >= 0 {
+			name = name[i+1:]
+		}
+		elems = append(elems, &gpb.PathElem{Name: name, Key: e.GetKey()})
+	}
+	return ygot.PathToString(&gpb.Path{Elem: elems})
 }
 
 // MustPath parses a gNMI path string such as
@@ -401,11 +426,16 @@ func Key(elems ...*gpb.PathElem) string {
 }
 
 // E returns a path element named name. If kv is given it must be a key name
-// followed by its value.
+// followed by its value; any other number of arguments is a programming error
+// and panics.
 func E(name string, kv ...string) *gpb.PathElem {
 	e := &gpb.PathElem{Name: name}
-	if len(kv) == 2 {
+	switch len(kv) {
+	case 0:
+	case 2:
 		e.Key = map[string]string{kv[0]: kv[1]}
+	default:
+		panic(fmt.Sprintf("onchange.E(%q): got %d key/value arguments, want 0 or 2", name, len(kv)))
 	}
 	return e
 }
