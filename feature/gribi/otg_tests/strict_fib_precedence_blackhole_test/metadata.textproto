@@ -5,3 +5,39 @@ uuid: "3c78e2d4-fb53-446d-9187-51c851af1188"
 plan_id: "TE-1.22"
 description: "Traffic Blackhole on gRIBI Invalid Next-Hop (Strict FIB Precedence)"
 testbed: TESTBED_DUT_ATE_4LINKS
+
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    default_network_instance: "default"
+    default_bgp_instance_name: "BGP"
+    static_protocol_name: "STATIC"
+    interface_enabled: true
+    # Workaround: plain IPv6 gRIBI next-hop does not resolve on Arista, so the test uses a
+    # static /128 route + static neighbor and a MAC-override next-hop for IPv6 only.
+    # TODO: link Arista bug and replace with a dedicated deviation.
+    gribi_mac_override_static_arp_static_route: true
+  }
+}
+
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    ip_neighbor_missing: true
+  }
+}
+
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    explicit_interface_in_default_vrf: true
+    interface_enabled: true
+    default_bgp_instance_name: "BGP"
+  }
+}
