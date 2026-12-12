@@ -2,10 +2,12 @@
 package transceiver
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
+	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/samplestream"
 	"github.com/openconfig/ondatra"
@@ -31,6 +33,12 @@ type TunableParamters struct {
 	OperationalModeList    cfgplugins.OperationalModeList
 	FrequencyList          cfgplugins.FrequencyList
 	TargetOpticalPowerList cfgplugins.TargetOpticalPowerList
+}
+
+type TunableParams struct {
+	OpMode      uint16
+	Freq        uint64
+	OutputPower float64
 }
 
 type testcase struct {
@@ -312,6 +320,149 @@ func (c *interfaceStateCleanup) toggle(params *cfgplugins.ConfigParameters, enab
 	}
 	cfgplugins.ToggleInterfaceState(c.t, c.dut, params)
 	c.disabled = false
+}
+
+func TunableParamsTest(t *testing.T, tp *TunableParams) {
+	t.Helper()
+	dut, params, ochStreams, interfaceStreams := setupTunableParams(t, tp)
+	defer closeTunableParamsStreams(ochStreams, interfaceStreams)
+	for _, p := range dut.Ports() {
+		validateInterfaceTelemetry(t, dut, p, params, oc.Interface_OperStatus_UP, interfaceStreams[p.Name()])
+		validateOpticalChannelTelemetry(t, p, params, oc.Interface_OperStatus_UP, ochStreams[p.Name()])
+	}
+}
+
+// TunableParamsInterfaceFlapTest validates tunable parameter telemetry across an interface flap.
+func TunableParamsInterfaceFlapTest(t *testing.T, tp *TunableParams) {
+	t.Helper()
+	dut, params, ochStreams, interfaceStreams := setupTunableParams(t, tp)
+	defer closeTunableParamsStreams(ochStreams, interfaceStreams)
+
+	for _, p := range dut.Ports() {
+		validateInterfaceTelemetry(t, dut, p, params, oc.Interface_OperStatus_UP, interfaceStreams[p.Name()])
+		validateOpticalChannelTelemetry(t, p, params, oc.Interface_OperStatus_UP, ochStreams[p.Name()])
+	}
+
+	t.Logf("\n*** Bringing DOWN all interfaces\n\n\n")
+	params.Enabled = false
+	cfgplugins.ToggleInterfaceState(t, dut, params)
+	for _, p := range dut.Ports() {
+		validateInterfaceTelemetry(t, dut, p, params, oc.Interface_OperStatus_DOWN, interfaceStreams[p.Name()])
+		validateOpticalChannelTelemetry(t, p, params, oc.Interface_OperStatus_DOWN, ochStreams[p.Name()])
+	}
+
+	t.Logf("\n*** Bringing UP all interfaces\n\n\n")
+	params.Enabled = true
+	cfgplugins.ToggleInterfaceState(t, dut, params)
+	for _, p := range dut.Ports() {
+		validateInterfaceTelemetry(t, dut, p, params, oc.Interface_OperStatus_UP, interfaceStreams[p.Name()])
+		validateOpticalChannelTelemetry(t, p, params, oc.Interface_OperStatus_UP, ochStreams[p.Name()])
+	}
+}
+
+func setupTunableParams(t *testing.T, tp *TunableParams) (*ondatra.DUTDevice, *cfgplugins.ConfigParameters, map[string]*samplestream.SampleStream[*oc.Component], map[string]*samplestream.SampleStream[*oc.Interface]) {
+	t.Helper()
+	dut := ondatra.DUT(t, "dut")
+	fptest.ConfigureDefaultNetworkInstance(t, dut)
+
+	t.Logf("\n*** Configure interfaces with Operational Mode: %v, Optical Frequency: %v, Target Power: %v\n\n\n", tp.OpMode, tp.Freq, tp.OutputPower)
+	params := &cfgplugins.ConfigParameters{
+		Enabled:            true,
+		Frequency:          tp.Freq,
+		TargetOpticalPower: tp.OutputPower,
+		OperationalMode:    tp.OpMode,
+	}
+	batch := &gnmi.SetBatch{}
+	cfgplugins.NewInterfaceConfigAll(t, dut, batch, params)
+
+	// Restore the original configuration, captured before the first subtest
+	// changed anything, when this (sub)test finishes.
+	base := tunableParamsBaseline(t, dut, params)
+	snap, ochSnap := base.interfaces, base.opticalChannels
+	t.Cleanup(func() {
+		restoreBatch := &gnmi.SetBatch{}
+		cfgplugins.RestoreInterfacesConfig(t, dut, restoreBatch, snap)
+		for _, p := range dut.Ports() {
+			gnmi.BatchDelete(restoreBatch, gnmi.OC().TerminalDevice().Channel(params.OTNIndexes[p.Name()]).Config())
+			gnmi.BatchDelete(restoreBatch, gnmi.OC().TerminalDevice().Channel(params.ETHIndexes[p.Name()]).Config())
+			ochName := params.OpticalChannelNames[p.Name()]
+			// With explicit DCO config, the optical channel cannot be deleted while
+			// the transceiver exists, so keep the test config when there was no prior one.
+			if och, ok := ochSnap[ochName]; ok {
+				gnmi.BatchReplace(restoreBatch, gnmi.OC().Component(ochName).OpticalChannel().Config(), och)
+			} else if !deviations.ExplicitDcoConfig(dut) {
+				gnmi.BatchDelete(restoreBatch, gnmi.OC().Component(ochName).OpticalChannel().Config())
+			} else {
+				t.Logf("Cleanup: %s had no optical-channel config before the test and the device requires DCO config while the transceiver exists; leaving the test config in place", ochName)
+			}
+		}
+		restoreBatch.Set(t, dut)
+	})
+
+	batch.Set(t, dut)
+
+	ochStreams := make(map[string]*samplestream.SampleStream[*oc.Component])
+	interfaceStreams := make(map[string]*samplestream.SampleStream[*oc.Interface])
+	for _, p := range dut.Ports() {
+		ochStreams[p.Name()] = samplestream.New(t, dut, gnmi.OC().Component(params.OpticalChannelNames[p.Name()]).State(), samplingInterval)
+		interfaceStreams[p.Name()] = samplestream.New(t, dut, gnmi.OC().Interface(p.Name()).State(), samplingInterval)
+	}
+	return dut, params, ochStreams, interfaceStreams
+}
+
+// tunableBaseline is the DUT configuration that setupTunableParams overwrites.
+type tunableBaseline struct {
+	interfaces      cfgplugins.InterfaceConfigSnapshot
+	opticalChannels map[string]*oc.Component_OpticalChannel
+}
+
+var (
+	tunableBaselineMu sync.Mutex
+	tunableBaselines  = map[string]*tunableBaseline{}
+)
+
+// tunableParamsBaseline returns the DUT config captured on the first call, so
+// later subtests restore the original rather than a previous subtest's config.
+// params must already be resolved by NewInterfaceConfigAll.
+func tunableParamsBaseline(t *testing.T, dut *ondatra.DUTDevice, params *cfgplugins.ConfigParameters) *tunableBaseline {
+	t.Helper()
+	tunableBaselineMu.Lock()
+	defer tunableBaselineMu.Unlock()
+	if b, ok := tunableBaselines[dut.ID()]; ok {
+		return b
+	}
+	var names []string
+	for _, p := range dut.Ports() {
+		names = append(names, p.Name())
+	}
+	b := &tunableBaseline{
+		interfaces:      cfgplugins.SnapshotInterfacesConfig(t, dut, names),
+		opticalChannels: snapshotOpticalChannelConfigs(t, dut, params),
+	}
+	tunableBaselines[dut.ID()] = b
+	return b
+}
+
+func snapshotOpticalChannelConfigs(t *testing.T, dut *ondatra.DUTDevice, params *cfgplugins.ConfigParameters) map[string]*oc.Component_OpticalChannel {
+	t.Helper()
+	snap := make(map[string]*oc.Component_OpticalChannel)
+	for _, p := range dut.Ports() {
+		ochName := params.OpticalChannelNames[p.Name()]
+		// Lookup, not Get: the optical channel may have no config yet, which is not an error.
+		if och, present := gnmi.Lookup(t, dut, gnmi.OC().Component(ochName).OpticalChannel().Config()).Val(); present {
+			snap[ochName] = och
+		}
+	}
+	return snap
+}
+
+func closeTunableParamsStreams(ochStreams map[string]*samplestream.SampleStream[*oc.Component], interfaceStreams map[string]*samplestream.SampleStream[*oc.Interface]) {
+	for _, stream := range ochStreams {
+		stream.Close()
+	}
+	for _, stream := range interfaceStreams {
+		stream.Close()
+	}
 }
 
 // setToDefaults sets the flags to their default values if the flags are not set.
