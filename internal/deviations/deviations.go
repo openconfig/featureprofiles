@@ -2644,6 +2644,7 @@ func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 // /system/aaa/authentication/users/user/state/role as a native role name
 // instead of the configured OpenConfig identity.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
 func AAAUserRoleStateOCIdentityUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaUserRoleStateOcIdentityUnsupported()
 }
@@ -2652,6 +2653,7 @@ func AAAUserRoleStateOCIdentityUnsupported(dut *ondatra.DUTDevice) bool {
 // not support the TACACS+ server config/name and tacacs/config/source-address
 // leaves.
 // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
+// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
 func AAATacacsServerNameSourceAddressUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaTacacsServerNameSourceAddressUnsupported()
 }
@@ -2668,6 +2670,7 @@ func AAAAuthenticationMethodTacacsStateUnsupported(dut *ondatra.DUTDevice) bool 
 // /system/aaa/authorization configuration.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
+// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
 func AAAAuthorizationUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaAuthorizationUnsupported()
 }
@@ -2677,6 +2680,22 @@ func AAAAuthorizationUnsupported(dut *ondatra.DUTDevice) bool {
 // record type.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
+// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
 func AAAAccountingUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaAccountingUnsupported()
+}
+
+// AAATacacsSecretKeyPlaintextUnsupported returns true if the device rejects a
+// plaintext TACACS+ tacacs/config/secret-key and accepts only the key in Cisco
+// type-7 encrypted form.
+// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+func AAATacacsSecretKeyPlaintextUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAaaTacacsSecretKeyPlaintextUnsupported()
+}
+
+// AAAAuthenticationMethodConfigUnsupported returns true if the device does not
+// support configuring /system/aaa/authentication/config/authentication-method.
+// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+func AAAAuthenticationMethodConfigUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAaaAuthenticationMethodConfigUnsupported()
 }

@@ -1674,12 +1674,14 @@ message Metadata {
     // a native role name instead of the configured OpenConfig identity
     // (for example SYSTEM_ROLE_ADMIN).
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
     bool aaa_user_role_state_oc_identity_unsupported = 497;
 
     // Devices that do not support the TACACS+ server config/name and
     // tacacs/config/source-address leaves under
     // /system/aaa/server-groups/server-group/servers/server.
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
     bool aaa_tacacs_server_name_source_address_unsupported = 498;
 
     // Devices that do not report a TACACS+ method in
@@ -1691,13 +1693,29 @@ message Metadata {
     // Devices that do not support /system/aaa/authorization configuration.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
     bool aaa_authorization_unsupported = 500;
 
     // Devices that do not support /system/aaa/accounting configuration,
     // including accounting events and their record type.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
     bool aaa_accounting_unsupported = 501;
+
+    // Devices that reject a plaintext TACACS+ key in
+    // /system/aaa/server-groups/server-group/servers/server/tacacs/config/secret-key
+    // and accept only the key in Cisco type-7 encrypted form. Tests then
+    // configure the type-7 form of the key.
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+    bool aaa_tacacs_secret_key_plaintext_unsupported = 502;
+
+    // Devices that do not support configuring
+    // /system/aaa/authentication/config/authentication-method (gNMI Replace,
+    // Update and Delete fail). Tests that need the authentication method list
+    // are skipped.
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+    bool aaa_authentication_method_config_unsupported = 503;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;

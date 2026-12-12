@@ -394,7 +394,7 @@ func testTacacsServerConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ strin
 	server := tacacsServer{
 		address:   tacacsServerIP,
 		port:      tacacsPort,
-		secretKey: tacacsKey,
+		secretKey: tacacsSecretKey(dut),
 		timeout:   tacacsTimeout,
 	}
 	if nameAndSource {
@@ -439,6 +439,9 @@ func removeServerGroup(t *testing.T, dut *ondatra.DUTDevice, name string) {
 // testAuthenticationConfiguration implements SYS-3.1.3 AAA Authentication
 // Configuration Test.
 func testAuthenticationConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
+	if deviations.AAAAuthenticationMethodConfigUnsupported(dut) {
+		t.Skip("SYS-3.1.3: aaa_authentication_method_config_unsupported: /system/aaa/authentication/config/authentication-method cannot be configured on this platform")
+	}
 	restoreAuthenticationMethodOnCleanup(t, dut)
 
 	// SYS-3.1.3: TACACS+ primary, local fallback.
@@ -599,6 +602,9 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 	if !*eofServerEmbedded && *eofServerIPv4 == "" && *eofServerIPv6 == "" && *eofServerStatusURL == "" && *eofServerStatusURLIPv6 == "" {
 		t.Skip("SYS-3.1.6 skipped: no TACACS+ EOF server configured (--tacacs_eof_server_ipv4 with --tacacs_eof_server_status_url, or --tacacs_eof_server_embedded)")
 	}
+	if deviations.AAAAuthenticationMethodConfigUnsupported(dut) {
+		t.Skip("SYS-3.1.6: aaa_authentication_method_config_unsupported: the authentication-method list [\"tacacs_eof_group\", LOCAL] cannot be configured on this platform")
+	}
 	if *eofServerIPv4 == "" || (!*eofServerEmbedded && *eofServerStatusURL == "") {
 		t.Fatalf("SYS-3.1.6: incomplete EOF server configuration: --tacacs_eof_server_ipv4 is required, plus --tacacs_eof_server_status_url unless --tacacs_eof_server_embedded is set (got ipv4=%q, status_url=%q, embedded=%v)", *eofServerIPv4, *eofServerStatusURL, *eofServerEmbedded)
 	}
@@ -649,7 +655,7 @@ func testLocalFallbackOnTacacsEOF(t *testing.T, dut *ondatra.DUTDevice, password
 	// Lab TACACS+ server-groups are never deleted or restored by this test:
 	// the README requires the testbed to have none other than
 	// tacacs_eof_group, which verifyNoOtherTacacsServerGroups enforces.
-	gnmi.Update(t, dut, sgPath.Config(), eofServerGroup(ipv4, port))
+	gnmi.Update(t, dut, sgPath.Config(), eofServerGroup(dut, ipv4, port))
 	wantMethods := []oc.System_Aaa_Authentication_AuthenticationMethod_Union{
 		oc.UnionString(eofGroupName),
 		oc.AaaTypes_AAA_METHOD_TYPE_LOCAL,
@@ -714,7 +720,7 @@ func switchEOFServer(t *testing.T, dut *ondatra.DUTDevice, prev, next string, po
 	sgPath := gnmi.OC().System().Aaa().ServerGroup(eofGroupName)
 	// Add the new server before deleting the previous one so that the
 	// server-group referenced by authentication-method is never empty.
-	gnmi.Update(t, dut, sgPath.Config(), eofServerGroup(next, port))
+	gnmi.Update(t, dut, sgPath.Config(), eofServerGroup(dut, next, port))
 	gnmi.Delete(t, dut, sgPath.Server(prev).Config())
 	if _, ok := gnmi.Watch(t, dut, sgPath.Server(prev).Address().State(), stateTimeout, func(v *ygnmi.Value[string]) bool {
 		return !v.IsPresent()
@@ -1018,14 +1024,41 @@ func tacacsServerGroup(name string, servers ...tacacsServer) *oc.System_Aaa_Serv
 }
 
 // eofServerGroup builds tacacs_eof_group with a single EOF server.
-func eofServerGroup(address string, port uint16) *oc.System_Aaa_ServerGroup {
+func eofServerGroup(dut *ondatra.DUTDevice, address string, port uint16) *oc.System_Aaa_ServerGroup {
 	return tacacsServerGroup(eofGroupName, tacacsServer{
 		name:      eofServerName,
 		address:   address,
 		port:      port,
-		secretKey: tacacsKey,
+		secretKey: tacacsSecretKey(dut),
 		timeout:   eofTimeout,
 	})
+}
+
+// tacacsSecretKey returns the TACACS+ key to configure on the DUT: tacacsKey,
+// or its Cisco type-7 encrypted form when the
+// aaa_tacacs_secret_key_plaintext_unsupported deviation is set.
+func tacacsSecretKey(dut *ondatra.DUTDevice) string {
+	if deviations.AAATacacsSecretKeyPlaintextUnsupported(dut) {
+		return ciscoType7(tacacsKey)
+	}
+	return tacacsKey
+}
+
+// ciscoType7Xlat is the fixed translation table of the reversible Cisco
+// type-7 password encoding.
+const ciscoType7Xlat = "dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87"
+
+// ciscoType7 returns the Cisco type-7 encrypted form of key with seed 2: the
+// two-digit decimal seed followed by each byte of key XORed with the
+// translation table (starting at the seed), as two uppercase hex digits.
+func ciscoType7(key string) string {
+	const seed = 2
+	var b strings.Builder
+	fmt.Fprintf(&b, "%02d", seed)
+	for i := 0; i < len(key); i++ {
+		fmt.Fprintf(&b, "%02X", key[i]^ciscoType7Xlat[(seed+i)%len(ciscoType7Xlat)])
+	}
+	return b.String()
 }
 
 // setAuthenticationMethod replaces only the

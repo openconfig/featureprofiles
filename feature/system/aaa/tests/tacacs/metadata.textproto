@@ -38,3 +38,17 @@ platform_exceptions: {
     ssh_server_counters_unsupported: true
   }
 }
+
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    aaa_user_role_state_oc_identity_unsupported: true
+    aaa_tacacs_server_name_source_address_unsupported: true
+    aaa_tacacs_secret_key_plaintext_unsupported: true
+    aaa_authentication_method_config_unsupported: true
+    aaa_authorization_unsupported: true
+    aaa_accounting_unsupported: true
+  }
+}
