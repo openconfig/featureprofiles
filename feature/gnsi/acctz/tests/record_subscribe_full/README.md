@@ -1,58 +1,116 @@
 # ACCTZ-1.1: Record Subscribe Full
 
 ## Summary
-Test RecordSubscribe for all (since epoch) records
+
+Test `gnsi.acctz.v1.AcctzStream.RecordSubscribe` for full history replay (`RecordRequest.timestamp = 0`)
+covering permitted and denied gRPC RPCs authenticated over mTLS and authorized via `gnsi.Authz`.
+
+## Testbed type
+
+* [`featureprofiles/topologies/dut.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed)
+
+## Canonical OC
+
+```json
+{
+  "system": {
+    "grpc-servers": {
+      "grpc-server": [
+        {
+          "config": {
+            "enable": true,
+            "name": "DEFAULT"
+          },
+          "name": "DEFAULT"
+        }
+      ]
+    }
+  }
+}
+```
 
 ## Procedure
 
-- For each of the supported service types in gnsi.acctz.v1.GrpcService.GrpcServiceType:
-	- Alternate connecting to the IPv4 and Ipv6 addresses of the DUT, recording the local and remote IP addresses and port numbers,
-	- Call a few RPCs that will generate accounting records and that, by authorization configuration, should be permitted and a few that should be denied, and some that include arbitrary arguments (eg: interface description), pause for 1 second after the first RPC of this test to ensure its timestamp differs from subsequent RPCs.
-- Establish gNSI connection to the DUT.
-- Call gnsi.acctz.v1.Acctz.RecordSubscribe with RecordRequest.timestamp = 0; this might return records that preceded the beginning of this test.
-- Verify that RecordResponse.history_istruncated is false.
-- Verify that accurate accounting records are returned for the commands/RPCs that were run, both permitted and denied.
-	- If start/stop accounting is supported, each connection's accounting should be preceded by a start (login) record for the service and the records associated with the RPCs sent during the connection should be followed by a logout record.
-	- For each RecordResponse returned, check/confirm that:
-		- session_info. :
-			- .{layer4_proto, local_address, local_port, remote_address, remote_port}, ip_proto must match those recorded earlier
-			- .channel_id = 0 for ssh and grpc.
-			- .tty must be populated and correct, if applicable to the platform & access method, else omitted
-			- .status must equal the operation, else UNSPECIFIED if there isn't a corresponding enumeration.  It must equal ONCE for connections where each RPC/command is authenticated (eg: gRPC metadata authen). If the operation was not LOGIN, ONCE, or ENABLE, authen must be omitted, else it must be populated:
-				- .authen.type must equal the authentication method used.
-				- .authen.status must equal the status of the authentication operation.  if FAIL or ERROR, cause should be populated, if SUCCESS, cause might be populated.
-			- .user.identity must match the username used to authenticate to the DUT
-			- .user.privilege_level must match the user’s privilege level, if applicable to the platform
-		- timestamp is after (greater than) RecordRequest.timestamp
-		- session_info.service_request must be a GrpcService.
-		- grpc_service. : 
-			- .service_type must equal the service used
-			- .rpc_name must equal the path of the RPC call made
-			- .payloads must equal the payload of the RPC sent.
-			- If any of the payloads is truncated, payload_istruncated must be true, else false.
-		- for authorization:
-			- .status must equal to the expected and actual authorization status for the RPC
-			- if .status is PERMIT, .detail  might be populated with additional information
-			- if .status is DENY or ERROR, .detail should be populated with the reason
- 
-- task_ids might be populate with platform-specific information
+### Test environment setup
+
+* Configure the DUT so supported gRPC services (`gNMI`, `gNOI`, `gNSI`, and where supported
+  `gRIBI` and `P4RT`) are enabled and authenticated via **mTLS** (`AUTHN_TYPE_TLSCERT`, X.509 /
+  SPIFFE client identity). Do not use gRPC metadata username/password authentication or TACACS+.
+* Capture the DUT's baseline `gnsi.Authz` policy via `gnsi.authz.v1.Authz.Get` (synthesizing a
+  clean allow-all baseline policy if none is installed, and stripping any stale test deny rule from
+  a prior interrupted run). Register cleanup before any policy mutation so the baseline policy is
+  always restored.
+
+### Test execution
+
+* **Phase 1 (Permitted RPCs):** For each supported service type in
+  `gnsi.acctz.v1.GrpcService.GrpcServiceType` (`gNMI`, `gNOI`, `gNSI`, and where supported `gRIBI`
+  and `P4RT`), connect over mTLS (alternating IPv4 and IPv6 where supported) and invoke read-only
+  RPCs permitted by the baseline `gnsi.Authz` policy (for example, `gNMI.Capabilities`,
+  `gNOI.System.Ping` or `gNOI.System.Time`, `gNSI.Authz.Get`, `gRIBI.Get`, and
+  `P4Runtime.Capabilities`). Pause for at least 1 second after the first RPC so its timestamp
+  differs from subsequent RPCs.
+* **Phase 2 (Denied RPCs via `gnsi.Authz`):** Apply a surgical temporary `gnsi.Authz` policy via
+  `gnsi.authz.v1.Authz.Rotate` adding a `deny_rules` entry scoped strictly to the tested read-only
+  RPC paths (never denying `Authz.Rotate`, `gNMI.{Get,Set,Subscribe}`, or
+  `AcctzStream.RecordSubscribe`). Re-invoke the same RPCs over mTLS, assert that each returns
+  `PERMISSION_DENIED`, and immediately restore the baseline `gnsi.Authz` policy. (Alternatively, a
+  separate deny-all SPIFFE client certificate may be used where supported.)
+* Establish a gNSI mTLS connection to the DUT.
+* Call `gnsi.acctz.v1.AcctzStream.RecordSubscribe` with `RecordRequest.timestamp = 0`; this may
+  return historical records that preceded the start of this test.
+* Verify that `RecordResponse.history_istruncated` is `false`.
+* Verify that accurate accounting records are returned for all permitted and denied RPCs executed
+  during this test:
+  * If start/stop accounting is supported, each session's accounting may be bracketed by
+    `SESSION_STATUS_LOGIN` and `SESSION_STATUS_LOGOUT` records.
+  * For each matching `RecordResponse`, verify:
+    * `session_info`:
+      * `{ip_proto, local_address, local_port, remote_address, remote_port}` match the connection
+        when populated.
+      * `channel_id` is a non-empty `string` identifying the session/channel (where supported).
+      * `tty` is omitted for gRPC sessions.
+      * `status` equals `SESSION_STATUS_ONCE` for per-RPC gRPC accounting (or the corresponding
+        session operation enum). When `authn` is populated, `authn.type` equals
+        `AUTHN_TYPE_TLSCERT` and `authn.status` equals `AUTHN_STATUS_SUCCESS` (if `FAIL` or `ERROR`,
+        `authn.cause` should be populated).
+      * `user.identity` matches the authenticated mTLS client certificate identity (SPIFFE ID or
+        X.509 principal per `acctz.proto`).
+      * `user.role` matches the user's role if applicable to the platform.
+    * `timestamp` is greater than `RecordRequest.timestamp` and distinct across sequential test RPCs.
+    * Top-level `service_request` is `grpc_service` (`RecordResponse.grpc_service`):
+      * `grpc_service.service_type` matches the gRPC service invoked.
+      * `grpc_service.rpc_name` matches the full gRPC method path invoked.
+      * `grpc_service.payload` (`oneof payload { proto_val, string_val }`) matches the request
+        payload when populated, with `payload_istruncated` set to `true` if truncated, else `false`.
+      * `grpc_service.authz.status` equals `AUTHZ_STATUS_PERMIT` for Phase 1 and
+        `AUTHZ_STATUS_DENY` for Phase 2.
+      * If `authz.status` is `AUTHZ_STATUS_PERMIT`, `authz.detail` may be populated; if
+        `AUTHZ_STATUS_DENY` or `AUTHZ_STATUS_ERROR`, `authz.detail` must be populated with the
+        denial reason.
+    * `task_ids` may be populated with platform-specific information.
+
+### Cleanup
+
+* Ensure the DUT's baseline `gnsi.Authz` policy is restored unconditionally.
 
 ## OpenConfig Path and RPC Coverage
 
-The below yaml defines the OC paths intended to be covered by this test.  OC paths used for test setup are not listed here.
-
-TODO(OCRPC): Record may not be complete
+The below yaml defines the OC paths intended to be covered by this test. OC paths used for test
+setup are not listed here.
 
 ```yaml
 paths:
-    ### Prefix:
-    # Accounting does not currently support any telemetry; see https://github.com/openconfig/gnsi/issues/97 where it might become /system/aaa/acctz/XXX
+  # Accounting does not currently support telemetry paths; see https://github.com/openconfig/gnsi/issues/97
 rpcs:
   gnsi:
-    acctz.v1.Acctz.RecordSubscribe:
+    acctz.v1.AcctzStream.RecordSubscribe:
       "RecordRequest.timestamp=0": true
-      "RecordResponse.service_request = GrpcService": true
+      "RecordResponse.service_request=GrpcService": true
+    authz.v1.Authz.Get:
+    authz.v1.Authz.Rotate:
 ```
 
 ## Minimum DUT
+
 vRX
