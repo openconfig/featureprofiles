@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -1062,6 +1063,111 @@ func ApplyVrfSelectionPolicyToInterfaceOC(t *testing.T, pf *oc.NetworkInstance_P
 	iface.ApplyVrfSelectionPolicy = ygot.String(appliedPolicyName)
 	iface.GetOrCreateInterfaceRef().Interface = ygot.String(interfaceID)
 	iface.GetOrCreateInterfaceRef().Subinterface = ygot.Uint32(0)
+}
+
+// PolicyForwardingInterfaceID returns the
+// /network-instances/network-instance/policy-forwarding/interfaces/interface/config/interface-id
+// used for subinterface subif of interface intf: "<intf>.<subif>" when the
+// InterfaceRefInterfaceIDFormat or InterfaceIDFormatRequiredForPolicyForwarding
+// deviation is set, otherwise "<intf>".
+func PolicyForwardingInterfaceID(dut *ondatra.DUTDevice, intf string, subif uint32) string {
+	if deviations.InterfaceRefInterfaceIDFormat(dut) || deviations.InterfaceIDFormatRequiredForPolicyForwarding(dut) {
+		return fmt.Sprintf("%s.%d", intf, subif)
+	}
+	return intf
+}
+
+// VrfSelectionSrcRule is one VRF_SELECTION_POLICY rule that steers packets
+// whose source address matches SourceAddress (an IPv4 or IPv6 prefix) into
+// network instance NetworkInstance.
+type VrfSelectionSrcRule struct {
+	SeqID           uint32
+	SourceAddress   string
+	NetworkInstance string
+}
+
+// VrfSelectionPolicyConfig is the configuration of NewVrfSelectionPolicy.
+type VrfSelectionPolicyConfig struct {
+	// NetworkInstance is the network instance holding the policy, normally
+	// deviations.DefaultNetworkInstance(dut).
+	NetworkInstance string
+	PolicyName      string
+	Rules           []VrfSelectionSrcRule
+	// Interfaces are the interfaces whose subinterface 0 the policy is bound
+	// to with apply-vrf-selection-policy.
+	Interfaces []string
+}
+
+// NewVrfSelectionPolicy appends to sb a gNMI update that configures a
+// VRF_SELECTION_POLICY whose rules match the IPv4 or IPv6 source address
+// and steer into a network instance, and binds it to subinterface 0 of each of
+// cfg.Interfaces. The policy-forwarding interface-id honours the
+// InterfaceRefInterfaceIDFormat and InterfaceIDFormatRequiredForPolicyForwarding
+// deviations (see PolicyForwardingInterfaceID), interface-ref is omitted when
+// the InterfaceRefConfigUnsupported deviation is set, and explicit IPv4/IPv6
+// default rules targeting cfg.NetworkInstance are appended when the
+// PfRequireMatchDefaultRule deviation is set. The caller applies the batch.
+func NewVrfSelectionPolicy(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch, cfg VrfSelectionPolicyConfig) *gnmi.SetBatch {
+	t.Helper()
+	_, ni, pf := SetupPolicyForwardingInfraOC(cfg.NetworkInstance)
+	policy := pf.GetOrCreatePolicy(cfg.PolicyName)
+	policy.SetType(oc.Policy_Type_VRF_SELECTION_POLICY)
+	var maxSeq uint32
+	var hasIPv4, hasIPv6 bool
+	for _, r := range cfg.Rules {
+		pfx, err := netip.ParsePrefix(r.SourceAddress)
+		if err != nil {
+			t.Fatalf("NewVrfSelectionPolicy: rule %d source-address %q: %v", r.SeqID, r.SourceAddress, err)
+		}
+		rule := policy.GetOrCreateRule(r.SeqID)
+		if pfx.Addr().Is4() {
+			hasIPv4 = true
+			rule.GetOrCreateIpv4().SetSourceAddress(r.SourceAddress)
+		} else {
+			hasIPv6 = true
+			rule.GetOrCreateIpv6().SetSourceAddress(r.SourceAddress)
+		}
+		rule.GetOrCreateAction().SetNetworkInstance(r.NetworkInstance)
+		if r.SeqID > maxSeq {
+			maxSeq = r.SeqID
+		}
+	}
+	if deviations.PfRequireMatchDefaultRule(dut) {
+		// Append default fallback rules per configured address family so unmatched
+		// packets are routed in cfg.NetworkInstance instead of dropped. Juniper
+		// PTX10008 rejects l2/ethertype, so Juniper uses an unconditional IPv4
+		// catch-all plus ipv6 source-address "::/0"; other vendors follow the
+		// documented L2 ethertype match contract for pf_require_match_default_rule.
+		nextSeq := maxSeq
+		if hasIPv4 {
+			nextSeq += seqIDBase
+			r4 := policy.GetOrCreateRule(nextSeq)
+			if dut.Vendor() != ondatra.JUNIPER {
+				r4.GetOrCreateL2().SetEthertype(ethertypeIPv4)
+			}
+			r4.GetOrCreateAction().SetNetworkInstance(cfg.NetworkInstance)
+		}
+		if hasIPv6 {
+			nextSeq += seqIDBase
+			r6 := policy.GetOrCreateRule(nextSeq)
+			if dut.Vendor() == ondatra.JUNIPER {
+				r6.GetOrCreateIpv6().SetSourceAddress("::/0")
+			} else {
+				r6.GetOrCreateL2().SetEthertype(ethertypeIPv6)
+			}
+			r6.GetOrCreateAction().SetNetworkInstance(cfg.NetworkInstance)
+		}
+	}
+	for _, name := range cfg.Interfaces {
+		intf := pf.GetOrCreateInterface(PolicyForwardingInterfaceID(dut, name, 0))
+		intf.SetApplyVrfSelectionPolicy(cfg.PolicyName)
+		if !deviations.InterfaceRefConfigUnsupported(dut) {
+			intf.GetOrCreateInterfaceRef().Interface = ygot.String(name)
+			intf.GetOrCreateInterfaceRef().Subinterface = ygot.Uint32(0)
+		}
+	}
+	gnmi.BatchUpdate(sb, gnmi.OC().NetworkInstance(cfg.NetworkInstance).Config(), ni)
+	return sb
 }
 
 func NewPolicyForwardingEncapGre(t *testing.T, dut *ondatra.DUTDevice, pf *oc.NetworkInstance_PolicyForwarding, policyName string, interfaceName string, targetName string, rules []PolicyForwardingRule) {

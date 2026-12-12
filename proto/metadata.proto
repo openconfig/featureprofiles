@@ -1670,6 +1670,20 @@ message Metadata {
     // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
     bool bgp_distance_preempts_bgp_best_path = 496;
 
+    // Device does not support IPv4 and IPv6 match conditions (rules) within a
+    // single policy-forwarding policy (e.g. a single VRF_SELECTION_POLICY bound
+    // via apply-vrf-selection-policy).
+    // Nokia: https://issuetracker.google.com/issues/575138433
+    // Cisco: https://issuetracker.google.com/issues/576309973
+    bool mixed_af_policy_forwarding_unsupported = 497;
+
+    // Device does not populate operational state under
+    // /network-instances/network-instance/policy-forwarding/interfaces/interface/state
+    // (for example state/apply-vrf-selection-policy) even when the interface
+    // bindings are committed in config.
+    // Cisco: https://issuetracker.google.com/issues/595873599
+    bool policy_forwarding_interface_state_unsupported = 498;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }

@@ -2639,3 +2639,21 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
+
+// MixedAFPolicyForwardingUnsupported returns true if the device does not support IPv4 and IPv6
+// match conditions (rules) within a single policy-forwarding policy, e.g. a single
+// VRF_SELECTION_POLICY bound via apply-vrf-selection-policy.
+// Nokia: https://issuetracker.google.com/issues/575138433
+// Cisco: https://issuetracker.google.com/issues/576309973
+func MixedAFPolicyForwardingUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMixedAfPolicyForwardingUnsupported()
+}
+
+// PolicyForwardingInterfaceStateUnsupported returns true if the device does not populate
+// operational state under
+// /network-instances/network-instance/policy-forwarding/interfaces/interface/state
+// (e.g. state/apply-vrf-selection-policy).
+// Cisco: https://issuetracker.google.com/issues/595873599
+func PolicyForwardingInterfaceStateUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetPolicyForwardingInterfaceStateUnsupported()
+}
