@@ -11,29 +11,6 @@ reject/accept telemetry counters, and accounting the authenticated session via `
 
 * [`featureprofiles/topologies/dut.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed)
 
-## Canonical OC
-
-```json
-{
-  "system": {
-    "aaa": {
-      "authentication": {
-        "users": {
-          "user": [
-            {
-              "config": {
-                "username": "testuser"
-              },
-              "username": "testuser"
-            }
-          ]
-        }
-      }
-    }
-  }
-}
-```
-
 ## Procedure
 
 ### Test environment setup
@@ -51,7 +28,7 @@ reject/accept telemetry counters, and accounting the authenticated session via `
 * Create local user `testuser` and rotate its password using
   `gnsi.credentialz.v1.Credentialz.RotateAccountCredentials` with a password meeting:
   * 24-32 characters long.
-  * 4 of the 5 character classes (`[a-z]`, `[A-Z]`, `[0-9]`, `[!@#$%^&*(){}[]\|:;'"]`, `[ ]`).
+  * 4 of the 5 character classes (`[a-z]`, `[A-Z]`, `[0-9]`, `[!@#$%^&*(){}[]\:;'"]`, `[ ]`).
 * Capture the DUT's pre-test SSH authentication types policy, then set DUT SSH authentication types
   to permit only public key (`AUTHENTICATION_TYPE_PUBKEY`) using
   `gnsi.credentialz.v1.Credentialz.RotateHostParameters`.
@@ -93,6 +70,29 @@ Perform the following tests and assert the expected result:
 * Restore the DUT's pre-test SSH authentication types baseline (do not unconditionally enable
   `AUTHENTICATION_TYPE_PASSWORD` or `AUTHENTICATION_TYPE_KBDINTERACTIVE` on hardened deployments
   where SSH password authentication is disabled).
+
+## Canonical OC
+
+```json
+{
+  "system": {
+    "aaa": {
+      "authentication": {
+        "users": {
+          "user": [
+            {
+              "config": {
+                "username": "testuser"
+              },
+              "username": "testuser"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+```
 
 ## OpenConfig Path and RPC Coverage
 
