@@ -17,6 +17,7 @@ package onchange
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -31,13 +32,17 @@ import (
 // context is cancelled, so Close ends the receive goroutine.
 type fakeStream struct {
 	grpc.ClientStream
-	ctx   context.Context
-	sent  []*gpb.SubscribeRequest
-	resps chan *gpb.SubscribeResponse
-	errs  chan error
+	ctx     context.Context
+	sent    []*gpb.SubscribeRequest
+	sendErr error // Returned by Send, if set.
+	resps   chan *gpb.SubscribeResponse
+	errs    chan error
 }
 
 func (s *fakeStream) Send(r *gpb.SubscribeRequest) error {
+	if s.sendErr != nil {
+		return s.sendErr
+	}
 	s.sent = append(s.sent, r)
 	return nil
 }
@@ -114,6 +119,77 @@ func TestFullPath(t *testing.T) {
 				t.Errorf("FullPath() = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestFullPathStripsModulePrefixes(t *testing.T) {
+	prefix := &gpb.Path{Elem: []*gpb.PathElem{
+		{Name: "openconfig-interfaces:interfaces"},
+		{Name: "interface", Key: map[string]string{"name": "a:b"}},
+	}}
+	path := &gpb.Path{Elem: []*gpb.PathElem{{Name: "state"}, {Name: "openconfig-platform-port:hardware-port"}}}
+	got, err := FullPath(prefix, path)
+	if err != nil {
+		t.Fatalf("FullPath() returned error: %v", err)
+	}
+	// Module prefixes are removed from element names; key values keep ':'.
+	if want := Key(E("interfaces"), E("interface", "name", "a:b"), E("state"), E("hardware-port")); got != want {
+		t.Errorf("FullPath() = %q, want %q", got, want)
+	}
+}
+
+func TestEPanicsOnOddKeyValues(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Errorf("E(\"component\", \"name\") did not panic, want a panic for a key without a value")
+		}
+	}()
+	E("component", "name")
+}
+
+func TestStartReportsRecvErrorAfterSendEOF(t *testing.T) {
+	client, stream := newFake()
+	stream.sendErr = io.EOF
+	wantErr := errors.New("permission denied")
+	stream.errs <- wantErr
+	if _, err := Start(client, "", nil); !errors.Is(err, wantErr) {
+		t.Errorf("Start() error = %v, want it to wrap %v", err, wantErr)
+	}
+}
+
+func TestAwaitConditionZeroTimeout(t *testing.T) {
+	client, _ := newFake()
+	c, err := Start(client, "", nil)
+	if err != nil {
+		t.Fatalf("Start() returned error: %v", err)
+	}
+	defer c.Close()
+	if _, ok := c.AwaitCondition(0, func(Snapshot) bool { return true }); !ok {
+		t.Errorf("AwaitCondition(0, true) = false, want true")
+	}
+	if _, ok := c.AwaitCondition(0, func(Snapshot) bool { return false }); ok {
+		t.Errorf("AwaitCondition(0, false) = true, want false")
+	}
+}
+
+// TestAwaitConditionSnapshotMatchesResult checks that the returned Snapshot is
+// the state cond was evaluated against, even when a delete arrives right after
+// the update that satisfied cond.
+func TestAwaitConditionSnapshotMatchesResult(t *testing.T) {
+	p1 := Key(E("components"), E("component", "name", "P1"), E("state"), E("parent"))
+	for i := 0; i < 50; i++ {
+		client, stream := newFake()
+		c, err := Start(client, "", nil)
+		if err != nil {
+			t.Fatalf("Start() returned error: %v", err)
+		}
+		stream.resps <- update(nil, "/components/component[name=P1]/state/parent", "IC1")
+		stream.resps <- del("/components/component[name=P1]")
+		snap, ok := c.AwaitCondition(50*time.Millisecond, func(s Snapshot) bool { return s.Values[p1] != nil })
+		if ok && snap.Values[p1] == nil {
+			t.Fatalf("iteration %d: AwaitCondition() = true, but the returned Snapshot has no %s", i, p1)
+		}
+		c.Close()
 	}
 }
 

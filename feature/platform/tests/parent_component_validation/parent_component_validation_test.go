@@ -296,12 +296,13 @@ func leafUint(tv *gpb.TypedValue) (uint64, bool) {
 }
 
 // missingPortParents returns the sorted baseline PORT components that have no
-// /components/component/state/parent value in values. parentKeys maps each
-// baseline PORT to the full path of its parent leaf.
+// usable /components/component/state/parent value in values: none, a value
+// that is not a string, or an empty string. parentKeys maps each baseline
+// PORT to the full path of its parent leaf.
 func missingPortParents(values map[string]*gpb.TypedValue, parentKeys map[string]string) []string {
 	var missing []string
 	for port, key := range parentKeys {
-		if _, ok := leafString(values[key]); !ok {
+		if s, ok := leafString(values[key]); !ok || s == "" {
 			missing = append(missing, port)
 		}
 	}
@@ -312,15 +313,20 @@ func missingPortParents(values map[string]*gpb.TypedValue, parentKeys map[string
 // portParentCheckErrors implements the README "PORT parent check": for every
 // PORT component in the baseline PORT list, every received
 // /components/component/state/parent value equals the baseline value, and no
-// delete is received for that leaf or for one of its ancestors. history
-// returns every value received for a full path. Missing values are not
-// reported here.
+// delete is received for that leaf or for one of its ancestors. A received
+// value that is not a string, or is empty, is also an error. history returns
+// every value received for a full path. Missing values are not reported here.
 func portParentCheckErrors(history func(key string) []*gpb.TypedValue, deletes []string, st *portParentState) []string {
 	var errs []string
 	for port, want := range st.portParents {
 		key := st.parentKeys[port]
 		for _, v := range history(key) {
-			if got, ok := leafString(v); ok && got != want {
+			switch got, ok := leafString(v); {
+			case !ok:
+				errs = append(errs, fmt.Sprintf("PORT %s parent has an unexpected value %v (type %T), want baseline %q", port, v, v.GetValue(), want))
+			case got == "":
+				errs = append(errs, fmt.Sprintf("PORT %s parent is empty, want baseline %q", port, want))
+			case got != want:
 				errs = append(errs, fmt.Sprintf("PORT %s parent = %q, want baseline %q", port, got, want))
 			}
 		}
@@ -519,14 +525,22 @@ type enabledToggle struct {
 // t.Cleanup handler that restores it if the subtest ends after a successful
 // Set to false and before the step restored it. A failure inside the cleanup
 // is reported with t.Errorf, and enabled=true is then tried once more.
-func newEnabledToggle(t *testing.T, step, what string, yc *ygnmi.Client, cfg ygnmi.ConfigQuery[bool], fullSet func(testing.TB, bool), confirmEnabled func(testing.TB) bool) *enabledToggle {
+//
+// The baseline is read with gnmi.Lookup, so that Ondatra uses gNMI Get for
+// the config query when the binding requests it (useGetForConfig); some
+// devices reject config paths in a Subscribe. A failed read is not fatal: the
+// baseline is then unknown and the leaf is restored to true, as the README
+// specifies.
+func newEnabledToggle(t *testing.T, dut *ondatra.DUTDevice, step, what string, yc *ygnmi.Client, cfg ygnmi.ConfigQuery[bool], fullSet func(testing.TB, bool), confirmEnabled func(testing.TB) bool) *enabledToggle {
 	t.Helper()
 	e := &enabledToggle{t: t, step: step, what: what, cfg: cfg, yc: yc, fullSet: fullSet, confirmEnabled: confirmEnabled}
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
-	v, err := ygnmi.Lookup(ctx, yc, cfg)
-	cancel()
-	if err != nil {
-		t.Logf("%s: %s config/enabled baseline could not be read (%v); it is restored to true", step, what, err)
+	var v *ygnmi.Value[bool]
+	if msg := testt.CaptureFatal(t, func(tb testing.TB) { v = gnmi.Lookup(tb, dut, cfg) }); msg != nil || v == nil {
+		reason := "no value returned"
+		if msg != nil {
+			reason = *msg
+		}
+		t.Logf("%s: %s config/enabled baseline could not be read (%s); it is restored to true", step, what, reason)
 	} else {
 		e.known = true
 		e.value, e.configured = v.Val()
@@ -922,6 +936,15 @@ func testStateChanges(t *testing.T, dut *ondatra.DUTDevice, st *portParentState)
 		case !want && v == nil:
 			t.Logf("%s: transceiver %s transceiver/state/enabled was not reported during the %v wait, accepted as disabled", step, st.xcvr, stateChangeTimeout)
 		default:
+			// The device may have removed the transceiver container without a
+			// leaf-level delete, which a watch does not observe. One final
+			// non-fatal read accepts a leaf that is no longer reported.
+			if !want {
+				if _, nowPresent, err := lookupLeaf(st.yc, q); err == nil && !nowPresent {
+					t.Logf("%s: transceiver %s transceiver/state/enabled is no longer reported after the %v wait, accepted as disabled", step, st.xcvr, stateChangeTimeout)
+					return
+				}
+			}
 			t.Errorf("%s: transceiver %s transceiver/state/enabled = %v (reported %v), want %v within %v", step, st.xcvr, got, present, want, stateChangeTimeout)
 		}
 	}
@@ -946,7 +969,7 @@ func testStateChanges(t *testing.T, dut *ondatra.DUTDevice, st *portParentState)
 		t.Logf("PLT-1.2.3 Step 1: skipped: interface %s was administratively down in the baseline", p1.intf)
 	} else {
 		step1Ran = true
-		intfEnabled := newEnabledToggle(t, "PLT-1.2.3 Step 1", "interface "+p1.intf, st.yc,
+		intfEnabled := newEnabledToggle(t, dut, "PLT-1.2.3 Step 1", "interface "+p1.intf, st.yc,
 			gnmi.OC().Interface(p1.intf).Enabled().Config(),
 			func(tb testing.TB, enabled bool) {
 				tb.Logf("PLT-1.2.3 Step 1: gNMI Set UPDATE interface %s config name, type and enabled=%v", p1.intf, enabled)
@@ -1017,7 +1040,7 @@ func testStateChanges(t *testing.T, dut *ondatra.DUTDevice, st *portParentState)
 				return ok
 			}
 		}
-		xcvrEnabled := newEnabledToggle(t, "PLT-1.2.3 Step 2", "transceiver "+st.xcvr, st.yc,
+		xcvrEnabled := newEnabledToggle(t, dut, "PLT-1.2.3 Step 2", "transceiver "+st.xcvr, st.yc,
 			gnmi.OC().Component(st.xcvr).Transceiver().Enabled().Config(),
 			func(tb testing.TB, enabled bool) {
 				tb.Logf("PLT-1.2.3 Step 2: gNMI Set UPDATE transceiver %s config name and enabled=%v", st.xcvr, enabled)
@@ -1104,8 +1127,13 @@ func testInvalidReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 		t.Logf("PLT-1.2.4 Step 2: Reboot of %q rejected with %v: %v", invalidComponent, c, status.Convert(err).Message())
 	}
 	bootTime, bootOK, err := lookupLeaf(st.yc, gnmi.OC().System().BootTime().State())
-	if err != nil || bootTime != st.bootTime {
-		t.Errorf("PLT-1.2.4 Step 2: /system/state/boot-time = %d (present %v, error %v), want baseline %d", bootTime, bootOK, err, st.bootTime)
+	switch {
+	case err != nil:
+		t.Errorf("PLT-1.2.4 Step 2: reading /system/state/boot-time failed: %v; want baseline %d", err, st.bootTime)
+	case !bootOK:
+		t.Errorf("PLT-1.2.4 Step 2: /system/state/boot-time is not reported, want baseline %d", st.bootTime)
+	case bootTime != st.bootTime:
+		t.Errorf("PLT-1.2.4 Step 2: /system/state/boot-time = %d, want baseline %d", bootTime, st.bootTime)
 	}
 	// One wildcard Get for all CONTROLLER_CARD reboot times.
 	checked := 0
@@ -1125,12 +1153,15 @@ func testInvalidReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 				t.Errorf("PLT-1.2.4 Step 2: CONTROLLER_CARD %s not reported, want baseline reboot time %d", name, want.rebootTime)
 				continue
 			}
-			leaf, got := "boot-time", c.GetBootTime()
+			leaf, gotPtr := "boot-time", c.BootTime
 			if !want.useBootTime {
-				leaf, got = "last-reboot-time", c.GetLastRebootTime()
+				leaf, gotPtr = "last-reboot-time", c.LastRebootTime
 			}
-			if got != want.rebootTime {
-				t.Errorf("PLT-1.2.4 Step 2: CONTROLLER_CARD %s %s = %d, want baseline %d", name, leaf, got, want.rebootTime)
+			switch {
+			case gotPtr == nil:
+				t.Errorf("PLT-1.2.4 Step 2: CONTROLLER_CARD %s %s is not reported, want baseline %d", name, leaf, want.rebootTime)
+			case *gotPtr != want.rebootTime:
+				t.Errorf("PLT-1.2.4 Step 2: CONTROLLER_CARD %s %s = %d, want baseline %d", name, leaf, *gotPtr, want.rebootTime)
 			}
 		}
 	}
@@ -1230,6 +1261,12 @@ func testChassisReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 	if err != nil {
 		t.Fatalf("PLT-1.2.5 Step 3: dialing gNMI within %v: %v", rpcTimeout, err)
 	}
+	// postYC uses the post-reboot connection for the non-fatal gNMI reads in
+	// Step 4, instead of the client created before the reboot.
+	postYC, err := ygnmi.NewClient(client, ygnmi.WithTarget(dut.Name()))
+	if err != nil {
+		t.Fatalf("PLT-1.2.5 Step 3: creating ygnmi client on the post-reboot connection: %v", err)
+	}
 	sent := time.Now()
 	post, err := onchange.Start(client, dut.Name(), subscriptionPaths)
 	if err != nil {
@@ -1254,11 +1291,12 @@ func testChassisReboot(t *testing.T, dut *ondatra.DUTDevice, st *portParentState
 
 	// PLT-1.2.5 Step 4: Validate the PORT parent telemetry. PORTs without a
 	// parent are classified with one non-fatal wildcard gNMI Get of
-	// /components/component, so that Step 5 still runs if it fails.
+	// /components/component on the post-reboot connection, so that Step 5
+	// still runs if it fails.
 	t.Log("PLT-1.2.5 Step 4: Validate the PORT parent telemetry")
 	missing := missingPortParents(snap.Values, st.parentKeys)
 	if len(missing) > 0 {
-		comps, err := lookupComponents(st.yc)
+		comps, err := lookupComponents(postYC)
 		if err != nil {
 			t.Errorf("PLT-1.2.5 Step 4: classification unavailable: reading /components/component failed: %v", err)
 		}
