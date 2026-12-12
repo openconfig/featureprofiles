@@ -32,7 +32,7 @@ require (
 	github.com/openconfig/gribigo v0.1.1
 	github.com/openconfig/kne v0.3.5
 	github.com/openconfig/models-ci v1.0.2-0.20231113233730-f0986391428e
-	github.com/openconfig/ondatra v0.15.3
+	github.com/openconfig/ondatra v0.15.4
 	github.com/openconfig/qualification-reporter v0.1.3
 	github.com/openconfig/testt v0.0.0-20251119232631-fbbd49c39452
 	github.com/openconfig/ygnmi v0.15.0
