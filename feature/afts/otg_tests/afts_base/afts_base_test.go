@@ -21,8 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
@@ -621,22 +619,12 @@ func (tc *testCase) fetchAFT(t *testing.T, aftSession1, aftSession2 *aftcache.AF
 		return nil, fmt.Errorf("error getting AFT from session 2: %v", err)
 	}
 
-	// Extract only wantPrefixes from both sessions for comparison
-	filteredAFT1 := tc.filterAFTByPrefixes(aft1, wantPrefixes)
-	filteredAFT2 := tc.filterAFTByPrefixes(aft2, wantPrefixes)
-
-	sortSlices := cmpopts.SortSlices(func(a, b uint64) bool { return a < b })
-	if diff := cmp.Diff(filteredAFT1, filteredAFT2, sortSlices); diff != "" {
-		return nil, fmt.Errorf("afts from two sessions are not consistent for wantPrefixes: %s", diff)
+	// Compare wantPrefixes and their referenced NHGs/NHs directly across both
+	// sessions without cloning full maps.
+	if err := aftcache.CompareAFTs(aft1, aft2, wantPrefixes); err != nil {
+		return nil, err
 	}
 	return aft1, nil
-}
-
-// filterAFTByPrefixes extracts only the specified prefixes and their associated NHGs/NHs from AFT data.
-// Since aftNextHopGroup and aftNextHop are unexported, we create a new AFTData by copying
-// only the wanted prefixes and their dependencies from the full AFT.
-func (tc *testCase) filterAFTByPrefixes(aft *aftcache.AFTData, wantPrefixes map[string]bool) *aftcache.AFTData {
-	return aft.FilterByPrefixes(wantPrefixes)
 }
 
 func (tc *testCase) otgInterfaceState(t *testing.T, portName string, state gosnappi.StatePortLinkStateEnum) {
