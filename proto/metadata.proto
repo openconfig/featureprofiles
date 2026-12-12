@@ -1663,12 +1663,38 @@ message Metadata {
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
-
+    
     // Device maps BGP external/internal route-distance to its route preference
     // and evaluates it as the first BGP best-path selection criterion, before
     // local preference and AS-path length.
     // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
     bool bgp_distance_preempts_bgp_best_path = 496;
+
+    // Device resets an Ethernet port to switchport mode when
+    // /interfaces/interface/config is replaced, so routed mode must be
+    // re-applied by CLI afterwards and switchport mode restored on cleanup.
+    // Arista: https://partnerissuetracker.corp.google.com/issues/TODO
+    bool interface_replace_resets_switchport = 497;
+
+    // Device returns an invalid nil-valued update when looking up the existing
+    // BGP configuration, so it cannot be saved and restored.
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/TODO
+    bool bgp_config_lookup_unsupported = 498;
+
+    // Device does not deliver /afts/.../ipv4-entry and ipv6-entry state through
+    // a ygnmi Watch; AFT prefixes must be read from a SAMPLE subscription.
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/TODO
+    bool aft_entry_state_watch_unsupported = 499;
+
+    // Device repeats the same source timestamp on SAMPLE notifications until
+    // its underlying counter snapshot is refreshed.
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/TODO
+    bool stale_counter_timestamp = 500;
+
+    // Network-instance name expected by the gRIBI API for the default network
+    // instance, when it differs from default_network_instance.
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/TODO
+    string gribi_default_network_instance = 501;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
