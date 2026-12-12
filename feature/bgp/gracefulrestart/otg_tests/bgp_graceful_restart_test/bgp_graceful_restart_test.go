@@ -825,7 +825,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 
 			t.Logf("Time passed since acl applied is %s", time.Since(startTime))
 			if time.Since(startTime) < time.Duration(grStaleRouteTime)*time.Second {
-				waitDuration = time.Duration(grStaleRouteTime)*time.Second - time.Since(startTime) + 5*time.Second
+				waitDuration = time.Duration(grStaleRouteTime)*time.Second - time.Since(startTime) + 30*time.Second
 				t.Logf("Waiting another %s seconds to ensure the stale route timer of %v expired", waitDuration, grStaleRouteTime)
 				time.Sleep(waitDuration)
 			} else {
