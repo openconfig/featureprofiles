@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,8 +25,10 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gribi"
+	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/iputil"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/gribigo/client"
 	"github.com/openconfig/gribigo/constants"
 	"github.com/openconfig/gribigo/fluent"
@@ -47,11 +51,14 @@ const (
 	numVRFs              = 1021
 	trafficDuration      = 15 * time.Second
 	nextHopID            = uint64(10001)
-	nextHopGroupID       = uint64(20001)
-	outerIPv6Src         = "2001:db8:300::1"
-	outerIPv6Dst         = "6001:0:0:1::1"
+	nextHopGroupID       = uint64(50001)
+	outerIPv6Src         = "2001:db8:100::1" // Profile 7/8 outer IPv6 source base
+	outerIPv6Dst         = "2001:db8:200::1" // Profile 7/8 outer IPv6 destination base
+	outerIPv4Src         = "198.51.100.1"    // RFC 5737 TEST-NET-2: 32 IPs x step 0.0.0.4 => 198.51.100.1 - 198.51.100.125
+	outerIPv4Dst         = "100.65.0.1"      // Profile 6 outer IPv4 destination base
 	outerDstUDPPort      = 6635
 	outerDSCP            = 26
+	innerFlowDSCP        = 10
 	outerTTL             = 64
 	innerTTL             = uint32(100)
 	mplsLabel            = 100
@@ -74,8 +81,8 @@ const (
 	ateV6AddrPfx2        = "5001:0:0:1::2"
 	dstIP                = "192.168.1.1"
 	dstMac               = "02:00:00:00:00:01"
-	baseIPv6             = "3001:0:0:1::1" // starting prefix for IPv6
-	baseIPv4             = "198.51.0.1"    // starting prefix for IPv4
+	baseIPv6             = "2001:db8:64::1" // inner IPv6 flow/prefix base for scale profiles
+	baseIPv4             = "100.64.0.1"     // inner IPv4 flow/prefix base for scale profiles
 	intStepV6            = "0:0:0:1::"
 	intStepV4            = "0.0.0.4"
 	totalPrefixes        = 20000
@@ -85,6 +92,13 @@ const (
 	batchTimeout         = 180 * time.Second
 	gribiBatchSize       = 2000
 	allowedLossPct       = 1.0
+	p67VRFCount          = 1000
+	p8VRFCount           = 20
+	uniqueSrcIPs         = 32
+	maxNHCountSupport    = 50   // Currently, the maximum supported number of next hops (NHs) per MPLS-over-UDP (MoUDP) Next-Hop Group (NHG) is 256 (but only working with count 50). Support for 1024 next hops per NHG will be available in a future release.
+	maxP67NHGSupport     = 3328 // NHG limit for Profiles 6/7 with MPLSOverUDP4000NHGUnsupported.
+	maxP8NHForwarding    = 25   // NH/NHG limit for Profile 8 with MPLSOverUDPLargeNHGScaleUnsupported.
+	maxP8TotalNHs        = 300  // Total NH limit for Profile 8 with MPLSOverUDPLargeNHGScaleUnsupported.
 )
 
 // DUT and ATE port attributes
@@ -121,13 +135,15 @@ var (
 	}
 	portsTrafficDistribution = []uint64{50, 50}
 	profiles                 = map[vrfProfile]profileConfig{
-		profileSingleVRF:      {20000, 1}, // 20k NHGs × 1 NH
-		profileMultiVRF:       {20000, 1}, // same as profile 1
-		profileMultiVRFSkew:   {20000, 1}, // same as profile 1
-		profileSingleVRFECMP:  {2500, 8},  // 2.5k NHGs × 8 NHs = 20k NHs
-		profileSingleVRFgRIBI: {20000, 1}, // QPS scaling
+		profileSingleVRF:        {20000, 1}, // 20k NHGs × 1 NH
+		profileMultiVRF:         {20000, 1}, // same as profile 1
+		profileMultiVRFSkew:     {20000, 1}, // same as profile 1
+		profileSingleVRFECMP:    {2500, 8},  // 2.5k NHGs × 8 NHs = 20k NHs
+		profileSingleVRFgRIBI:   {20000, 1}, // QPS scaling
+		profileMultiVRFIPv4ECMP: {4000, 8},  // 4,000 NHGs × 8 NHs/NHG
+		profileMultiVRFIPv6ECMP: {4000, 8},  // 4,000 NHGs × 8 NHs/NHG
+		profileMultiNHGIPv6:     {20, 1024}, // 20 NHGs × 1024 NHs/NHG
 	}
-	pfx1V6Lists = []string{}
 )
 
 type profileConfig struct {
@@ -141,6 +157,8 @@ type flowAttr struct {
 	srcPort  []string // source OTG ports
 	dstPorts []string // destination OTG ports
 	srcMac   string   // source MAC address
+	// noMixTaggedUntagged mirrors deviations.NoMixOfTaggedAndUntaggedSubinterfaces so flow VLANs match DUT subinterface VLANs.
+	noMixTaggedUntagged bool
 }
 
 // testArgs holds the objects needed by a test case.
@@ -159,6 +177,8 @@ type packetResult struct {
 	ipTTL      uint8
 	srcIP      string
 	dstIP      string
+	dscp       uint8
+	outerIPv4  bool // true if the outer header must be IPv4 (Profile 6), false for IPv6
 }
 
 type testCase struct {
@@ -184,6 +204,9 @@ const (
 	profileMultiVRFSkew
 	profileSingleVRFECMP
 	profileSingleVRFgRIBI
+	profileMultiVRFIPv4ECMP
+	profileMultiVRFIPv6ECMP
+	profileMultiNHGIPv6
 )
 
 // configureDUT configures the DUT with base port interfaces, subinterfaces, and VRF assignments. It also applies required hardware initialization, vendor-specific port settings, and static ARP entries needed for gRIBI next-hop resolution. It returns the list of configured VRF names.
@@ -197,6 +220,7 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) []string {
 
 	vrfBatch := new(gnmi.SetBatch)
 	configureHardwareInit(t, dut)
+	configureMPLSoUDPTunnelPort(t, dut)
 	// Create VRFs + PBF (true enables policy-based forwarding rules)
 	vrfsList := cfgplugins.CreateVRFs(t, dut, vrfBatch, cfgplugins.VRFConfig{VRFCount: numVRFs})
 	portList := []*ondatra.Port{dp1, dp2, dp3, dp4}
@@ -234,16 +258,16 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) []string {
 		gnmi.Replace(t, dut, dutConfNIPath.Type().Config(), oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_DEFAULT_INSTANCE)
 	}
 	// configure 16 L3 subinterfaces under DUT port#1 & 2 and assign them to DEFAULT vrf
-	configureDUTSubinterfaces(t, vrfBatch, new(oc.Root), dut, dp1, dutV4AddrPfx1, dutV6AddrPfx1, startVLANPort1, true)
-	configureDUTSubinterfaces(t, vrfBatch, new(oc.Root), dut, dp2, dutV4AddrPfx2, dutV6AddrPfx2, startVLANPort2, false)
+	configureDUTSubinterfaces(t, vrfBatch, new(oc.Root), dut, dp1, dutV4AddrPfx1, dutV6AddrPfx1, startVLANPort1)
+	configureDUTSubinterfaces(t, vrfBatch, new(oc.Root), dut, dp2, dutV4AddrPfx2, dutV6AddrPfx2, startVLANPort2)
 
 	// configure an L3 subinterface without vlan tagging under DUT port#3 & 4
 	createDUTSubinterface(t, vrfBatch, new(oc.Root), dut, dp3, 0, 0, dutPort3.IPv4, dutPort3.IPv6)
 	createDUTSubinterface(t, vrfBatch, new(oc.Root), dut, dp4, 0, 0, dutPort4.IPv4, dutPort4.IPv6)
 	for indx := 0; indx < numVRFs+1; indx++ {
 		if indx != 0 {
-			cfgplugins.AssignInterfaceToNetworkInstance(t, vrfBatch, dut, dp1.Name(), &cfgplugins.NetworkInstanceParams{Name: fmt.Sprintf("VRF_%04d", indx), Default: false}, uint32(indx))
-			cfgplugins.AssignInterfaceToNetworkInstance(t, vrfBatch, dut, dp2.Name(), &cfgplugins.NetworkInstanceParams{Name: fmt.Sprintf("VRF_%04d", indx), Default: false}, uint32(indx))
+			cfgplugins.AssignInterfaceToNetworkInstance(t, vrfBatch, dut, dp1.Name(), &cfgplugins.NetworkInstanceParams{Name: fmt.Sprintf("VRF_%04d", indx), Default: false}, uint32(indx), true)
+			cfgplugins.AssignInterfaceToNetworkInstance(t, vrfBatch, dut, dp2.Name(), &cfgplugins.NetworkInstanceParams{Name: fmt.Sprintf("VRF_%04d", indx), Default: false}, uint32(indx), true)
 		}
 	}
 	vrfBatch.Set(t, dut)
@@ -286,7 +310,7 @@ func createDUTSubinterface(t *testing.T, vrfBatch *gnmi.SetBatch, d *oc.Root, du
 }
 
 // configureDUTSubinterfaces creates multiple VLAN-based subinterfaces on the given DUT port. Each subinterface is assigned IPv4 and IPv6 addresses derived from the provided prefix formats and staged into the GNMI SetBatch.
-func configureDUTSubinterfaces(t *testing.T, vrfBatch *gnmi.SetBatch, d *oc.Root, dut *ondatra.DUTDevice, dutPort *ondatra.Port, prefixFmtV4, prefixFmtV6 string, startVLANPort int, pfx bool) {
+func configureDUTSubinterfaces(t *testing.T, vrfBatch *gnmi.SetBatch, d *oc.Root, dut *ondatra.DUTDevice, dutPort *ondatra.Port, prefixFmtV4, prefixFmtV6 string, startVLANPort int) {
 	t.Helper()
 	// The 32 logical ingress interfaces (16 VLANs × 2 ports) are mapped to VRFs as per scale profiles for traffic classification and forwarding validation.
 	// Each VLAN subinterface is configured with both IPv4 and IPv6 addresses derived from prefixFmtV4 and prefixFmtV6 patterns.
@@ -298,9 +322,6 @@ func configureDUTSubinterfaces(t *testing.T, vrfBatch *gnmi.SetBatch, d *oc.Root
 	if err != nil {
 		t.Fatalf("failed to generate DUT IPv6s: %v", err)
 	}
-	if pfx {
-		pfx1V6Lists = dutIPsV6
-	}
 	for i := range numVRFs {
 		index := uint32(i + 1)
 		vlanID := uint16(startVLANPort + i)
@@ -308,6 +329,25 @@ func configureDUTSubinterfaces(t *testing.T, vrfBatch *gnmi.SetBatch, d *oc.Root
 			vlanID++
 		}
 		createDUTSubinterface(t, vrfBatch, d, dut, dutPort, index, vlanID, dutIPs[i], dutIPsV6[i])
+	}
+}
+
+// configureMPLSoUDPTunnelPort sets the outer UDP destination port used for MPLS-over-UDP
+// encapsulation. Devices with GribiEncapHeaderUnsupported ignore the dst-udp-port
+// programmed in the gRIBI encap header and send outer UDP destination port 0, so per the
+// test README the tunnel type "mpls-over-udp udp destination port 6635" is set via CLI.
+func configureMPLSoUDPTunnelPort(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	if !deviations.GribiEncapHeaderUnsupported(dut) {
+		return
+	}
+	switch dut.Vendor() {
+	case ondatra.ARISTA:
+		helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("tunnel type mpls-over-udp udp destination port %d\n", outerDstUDPPort))
+	case ondatra.CISCO:
+		helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("nve overlay-encap guev1 udp-port destination mpls %d\n", outerDstUDPPort))
+	default:
+		t.Fatalf("Unsupported vendor %s for native command support for deviation 'GribiEncapHeaderUnsupported'", dut.Vendor())
 	}
 }
 
@@ -415,71 +455,101 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice) 
 	return ateConfig, interfaceNamesList
 }
 
-// programBasicEntries programs baseline gRIBI entries including NextHops, NextHopGroups, and IPv6 routes in the default network instance. It sets up ECMP forwarding across port3 and port4 for MPLS-in-UDP testing.
-func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client, vrfs []string) ([]string, []uint64) {
+// programBasicEntries programs baseline gRIBI entries including NextHops,
+// NextHopGroups, and tunnel-resolution IPv4/IPv6 routes in the default
+// network instance. It sets up ECMP forwarding across port3 and port4 for
+// MPLS-in-UDP testing.
+func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client, tunnelCount int) ([]string, []string) {
 	t.Helper()
-	t.Log("Setting up routing infrastructure for MPLS-in-UDP with unique NH IDs and NH/NHG in default NI")
-	var tDstLists []string
-	var labelLists []uint64
+	if tunnelCount <= 0 {
+		t.Fatalf("tunnelCount must be > 0, got %d", tunnelCount)
+	}
+	defaultNI := deviations.DefaultNetworkInstance(dut)
+	var (
+		tV4DstLists []string
+		tV6DstLists []string
+	)
+	// Generate tunnel destination IPs.
+	tunnelPrefixV6, err := iputil.GenerateIPv6sWithStep(outerIPv6Dst, tunnelCount, intStepV6)
+	if err != nil {
+		t.Fatalf("failed to generate IPv6 tunnel destinations: %v", err)
+	}
+	tV6DstLists = append(tV6DstLists, tunnelPrefixV6...)
+	tunnelPrefixV4, err := iputil.GenerateIPsWithStep(outerIPv4Dst, tunnelCount, intStepV4)
+	if err != nil {
+		t.Fatalf("failed to generate IPv4 tunnel destinations: %v", err)
+	}
+	tV4DstLists = append(tV4DstLists, tunnelPrefixV4...)
 	otgDummyIPs := map[string]string{
 		dut.Port(t, "port3").Name(): otgPort3DummyIP.IPv4,
 		dut.Port(t, "port4").Name(): otgPort4DummyIP.IPv4,
 	}
-
-	defaultNI := deviations.DefaultNetworkInstance(dut)
-	tunnelPrefix, err := iputil.GenerateIPv6sWithStep(outerIPv6Dst, len(vrfs), intStepV6)
-	if err != nil {
-		t.Fatalf("failed to generate DUT IPv6s: %v", err)
+	// ------------------------------------------------------------------
+	// Create only TWO NHs.
+	// ------------------------------------------------------------------
+	nhIDs := []uint64{
+		nhBaseValue,
+		nhBaseValue + 1,
 	}
-	tDstLists = append(tDstLists, tunnelPrefix...)
-	var allEntries []fluent.GRIBIEntry
-	// iterate VRFs and program unique NH, NHG in default NI; program IPv6 prefix in the VRF
-	for vrfIdx := range vrfs {
-		// generate unique NH IDs for the two egress ports for this VRF
-		nhIDs := []uint64{
-			nhBaseValue + uint64(vrfIdx*5) + 0, // port3
-			nhBaseValue + uint64(vrfIdx*5) + 1, // port4
+	allEntries := make([]fluent.GRIBIEntry, 0, tunnelCount*2+3)
+	for i, portName := range []string{"port3", "port4"} {
+		port := dut.Port(t, portName)
+		switch {
+		case deviations.GRIBIMACOverrideWithStaticARP(dut):
+			nh, _ := gribi.NHEntry(nhIDs[i], "MACwithIp", defaultNI, fluent.InstalledInFIB,
+				&gribi.NHOptions{
+					Dest: otgDummyIPs[port.Name()],
+					Mac:  dstMac,
+				})
+			allEntries = append(allEntries, nh)
+		case deviations.GRIBIMACOverrideStaticARPStaticRoute(dut):
+			nh, _ := gribi.NHEntry(nhIDs[i], "MACwithInterface", defaultNI, fluent.InstalledInFIB,
+				&gribi.NHOptions{
+					Interface: port.Name(),
+					Mac:       dstMac,
+					Dest:      dstIP,
+				},
+			)
+			allEntries = append(allEntries, nh)
+		default:
+			nh, _ := gribi.NHEntry(nhIDs[i], "MACwithInterface", defaultNI, fluent.InstalledInFIB,
+				&gribi.NHOptions{
+					Interface: port.Name(),
+					Mac:       dstMac,
+				},
+			)
+			allEntries = append(allEntries, nh)
 		}
-		nhgID := nhgBaseValue + uint64(vrfIdx) // unique NHG per VRF
-
-		for i, portName := range []string{"port3", "port4"} {
-			port := dut.Port(t, portName)
-			otgDummyIP := otgDummyIPs[port.Name()]
-			// Use MACwithInterface or MACwithIp depending on deviations; important: network instance = defaultNI
-			switch {
-			case deviations.GRIBIMACOverrideWithStaticARP(dut):
-				nh, _ := gribi.NHEntry(nhIDs[i], "MACwithIp", defaultNI, fluent.InstalledInFIB, &gribi.NHOptions{Dest: otgDummyIP, Mac: dstMac})
-				allEntries = append(allEntries, nh)
-
-			case deviations.GRIBIMACOverrideStaticARPStaticRoute(dut):
-				nh, _ := gribi.NHEntry(nhIDs[i], "MACwithInterface", defaultNI, fluent.InstalledInFIB, &gribi.NHOptions{Interface: port.Name(), Mac: dstMac, Dest: dstIP})
-				allEntries = append(allEntries, nh)
-
-			default:
-				nh, _ := gribi.NHEntry(nhIDs[i], "MACwithInterface", defaultNI, fluent.InstalledInFIB, &gribi.NHOptions{Interface: port.Name(), Mac: dstMac})
-				allEntries = append(allEntries, nh)
-			}
-		}
-
-		// Build NHG in default NI (pointing to the two NHs)
-		nhMap := map[uint64]uint64{nhIDs[0]: 1, nhIDs[1]: 1}
-		nhg, _ := gribi.NHGEntry(nhgID, nhMap, defaultNI, fluent.InstalledInFIB)
-		allEntries = append(allEntries, nhg)
-		labelLists = append(labelLists, mplsLabel+uint64(vrfIdx))
-		ipv6Entry := fluent.IPv6Entry().WithPrefix(tunnelPrefix[vrfIdx] + routeV6PrfLen).WithNetworkInstance(defaultNI).WithNextHopGroup(nhgID)
-		allEntries = append(allEntries, ipv6Entry)
 	}
-	// Install NH + NHG in DEFAULT NI
-	batches := splitEntries(allEntries, gribiBatchSize)
-	for _, batch := range batches {
+	// ------------------------------------------------------------------
+	// Create ONE NHG.
+	// ------------------------------------------------------------------
+	underlayNHGID := nhgBaseValue
+	nhMap := map[uint64]uint64{
+		nhIDs[0]: 1,
+		nhIDs[1]: 1,
+	}
+	nhg, _ := gribi.NHGEntry(underlayNHGID, nhMap, defaultNI, fluent.InstalledInFIB)
+	allEntries = append(allEntries, nhg)
+	// ------------------------------------------------------------------
+	// Install tunnel-resolution routes.
+	// Every tunnel destination points to the SAME NHG.
+	// ------------------------------------------------------------------
+	for i := 0; i < tunnelCount; i++ {
+		allEntries = append(allEntries,
+			fluent.IPv4Entry().WithNetworkInstance(defaultNI).WithPrefix(tunnelPrefixV4[i]+routeV4PrfLen).WithNextHopGroup(underlayNHGID),
+			fluent.IPv6Entry().WithNetworkInstance(defaultNI).WithPrefix(tunnelPrefixV6[i]+routeV6PrfLen).WithNextHopGroup(underlayNHGID),
+		)
+	}
+	for _, batch := range splitEntries(allEntries, gribiBatchSize) {
 		c.AddEntries(t, batch, nil)
 	}
-	t.Log("programBasicEntries completed")
-	return tDstLists, labelLists
+	t.Logf("Installed %d tunnel-resolution routes using NHG %d", tunnelCount*2, underlayNHGID)
+	return tV4DstLists, tV6DstLists
 }
 
 // programMPLSinUDPEntries programs gRIBI NextHop and NextHopGroup entries for MPLS-in-UDP encapsulation using IPv6 outer headers. It creates a shared encapsulating NextHop and multiple NHGs that reference it.
-func programMPLSinUDPEntries(t *testing.T, dut *ondatra.DUTDevice, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs int, vrfs []string, outerIPv6Src, outerIPv6Dst string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) []fluent.GRIBIEntry {
+func programMPLSinUDPEntries(t *testing.T, dut *ondatra.DUTDevice, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs int, vrfs []string, outerIPv6Src, outerIPv6Dst string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) ([]fluent.GRIBIEntry, []uint64) {
 	t.Helper()
 	entries := make([]fluent.GRIBIEntry, 0, 1+2*totalNHGs*len(vrfs))
 	entries = append(entries,
@@ -505,7 +575,7 @@ func programMPLSinUDPEntries(t *testing.T, dut *ondatra.DUTDevice, nextHopID, ne
 		}
 	}
 
-	return entries
+	return entries, []uint64{labelValue}
 }
 
 // expectedMPLSinUDPOpResults builds the expected gRIBI OperationResults for MPLS-in-UDP Profile 5 validation. It generates the baseline Add and Delete results.
@@ -572,7 +642,7 @@ func expectedMPLSinUDPOpResults(t *testing.T, nextHopID, nextHopGroupID uint64, 
 }
 
 // programProfile4MPLSinUDP programs gRIBI entries for MPLS-in-UDP encapsulation. It installs a NextHop that performs MPLS-in-UDP encapsulation with the provided outer IPv6 and UDP header attributes, associates multiple NextHopGroups (NHGs) with that NextHop, and finally installs IPv6 /128 routes pointing to each NHG.
-func programProfile4MPLSinUDP(t *testing.T, dut *ondatra.DUTDevice, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs, nhsPerNHG int, vrfs []string, outerIPv6Src, outerIPv6Dst string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) []fluent.GRIBIEntry {
+func programProfile4MPLSinUDP(t *testing.T, dut *ondatra.DUTDevice, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs, nhsPerNHG int, vrfs []string, outerIPv6Src, outerIPv6Dst string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) ([]fluent.GRIBIEntry, []uint64) {
 	t.Helper()
 	entries := make([]fluent.GRIBIEntry, 0)
 	// One tunnel destination per VRF (shared across NHGs)
@@ -613,7 +683,7 @@ func programProfile4MPLSinUDP(t *testing.T, dut *ondatra.DUTDevice, nextHopID, n
 			nhgVal++
 		}
 	}
-	return entries
+	return entries, []uint64{labelValue}
 }
 
 // expectedProfile4MPLSinUDPOpResults builds the expected gRIBI OperationResults for MPLS-in-UDP Profile 4 validation.
@@ -742,8 +812,113 @@ func buildProfile4IPv6Routes(t *testing.T, dut *ondatra.DUTDevice, totalNHGs, ro
 	return entries, vrfV6PfxMap
 }
 
+// buildProfileRoutes builds IPv4 or IPv6 route entries distributed across the specified VRFs and maps each route to a NextHopGroup. It returns the gRIBI route entries and a map of VRFs to their generated destination prefixes.
+func buildProfileRoutes(t *testing.T, dut *ondatra.DUTDevice, totalNHs, routesPerNHG int, baseIP, flowType string, vrfs []string, nextHopGroupID uint64) ([]fluent.GRIBIEntry, map[string][]string) {
+	t.Helper()
+	if len(vrfs) == 0 {
+		t.Fatal("no VRFs supplied")
+	}
+	if routesPerNHG <= 0 {
+		t.Fatal("routesPerNHG must be greater than zero")
+	}
+	if totalNHs%routesPerNHG != 0 {
+		t.Fatalf("invalid configuration: totalNHs=%d must be divisible by routesPerNHG=%d", totalNHs, routesPerNHG)
+	}
+	totalNHGs := totalNHs / routesPerNHG
+	// Distribute NHGs across VRFs.
+	vrfCount := len(vrfs)
+	if totalNHGs < vrfCount {
+		t.Fatalf("invalid configuration: totalNHGs (%d) must be >= VRFs (%d)", totalNHGs, vrfCount)
+	}
+	baseNHGsPerVRF := totalNHGs / vrfCount
+	extraNHGs := totalNHGs % vrfCount
+	maxNHGsPerVRF := baseNHGsPerVRF
+	if extraNHGs > 0 {
+		maxNHGsPerVRF++
+	}
+	numPrefixes := maxNHGsPerVRF * routesPerNHG
+	var (
+		reusablePrefixes []string
+		routePfxLen      string
+		err              error
+	)
+	if flowType == "ipv6" {
+		reusablePrefixes, err = iputil.GenerateIPv6sWithStep(baseIP, numPrefixes, intStepV6)
+		routePfxLen = routeV6PrfLen
+	} else {
+		reusablePrefixes, err = iputil.GenerateIPsWithStep(baseIP, numPrefixes, intStepV4)
+		routePfxLen = routeV4PrfLen
+	}
+	if err != nil {
+		t.Fatalf("failed to generate reusable %s prefixes: %v", flowType, err)
+	}
+	entries := make([]fluent.GRIBIEntry, 0, totalNHs)
+	vrfPrefixMap := make(map[string][]string)
+	nhgID := nextHopGroupID
+	for vrfIdx := 0; vrfIdx < vrfCount; vrfIdx++ {
+		currentNHGs := baseNHGsPerVRF
+		if vrfIdx < extraNHGs {
+			currentNHGs++
+		}
+		for nhgIdx := 0; nhgIdx < currentNHGs; nhgIdx++ {
+			startIdx := nhgIdx * routesPerNHG
+			endIdx := startIdx + routesPerNHG
+			for _, prefix := range reusablePrefixes[startIdx:endIdx] {
+				vrfPrefixMap[vrfs[vrfIdx]] = append(vrfPrefixMap[vrfs[vrfIdx]], prefix)
+				fullPrefix := prefix + routePfxLen
+				if flowType == "ipv6" {
+					entries = append(entries, fluent.IPv6Entry().WithNetworkInstance(vrfs[vrfIdx]).WithPrefix(fullPrefix).WithNextHopGroup(nhgID).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)))
+				} else {
+					entries = append(entries, fluent.IPv4Entry().WithNetworkInstance(vrfs[vrfIdx]).WithPrefix(fullPrefix).WithNextHopGroup(nhgID).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)))
+				}
+			}
+			nhgID++
+		}
+	}
+	return entries, vrfPrefixMap
+}
+
+// buildProfile8IPv6Routes builds IPv6 route entries for Profile 8 by distributing NextHopGroups across the specified VRFs. It returns the generated gRIBI IPv6 entries and a map of VRFs to their IPv6 prefixes.
+func buildProfile8IPv6Routes(t *testing.T, dut *ondatra.DUTDevice, totalNHGs, routesPerNHG int, baseIPv6 string, vrfs []string, nextHopGroupID uint64) ([]fluent.GRIBIEntry, map[string][]string) {
+	t.Helper()
+	if len(vrfs) == 0 {
+		t.Fatal("no VRFs supplied")
+	}
+	vrfCount := len(vrfs)
+	if totalNHGs < vrfCount {
+		t.Fatalf("invalid configuration: totalNHGs (%d) must be >= VRFs (%d)", totalNHGs, vrfCount)
+	}
+	baseNHGsPerVRF := totalNHGs / vrfCount
+	extraNHGs := totalNHGs % vrfCount
+	//--------------------------------------------------------
+	// Generate one unique IPv6 prefix per route.
+	//--------------------------------------------------------
+	ipv6List, err := iputil.GenerateIPv6sWithStep(baseIPv6, routesPerNHG, intStepV6)
+	if err != nil {
+		t.Fatalf("GenerateIPv6sWithStep failed: %v", err)
+	}
+	entries := make([]fluent.GRIBIEntry, 0, totalPrefixes)
+	vrfV6PfxMap := make(map[string][]string)
+	nhgBase := nextHopGroupID
+	for vrfIdx := 0; vrfIdx < vrfCount; vrfIdx++ {
+		currentNHGs := baseNHGsPerVRF
+		if vrfIdx < extraNHGs {
+			currentNHGs++
+		}
+		for nhg := 0; nhg < currentNHGs; nhg++ {
+			nhgID := nhgBase + uint64(nhg)
+			for _, ip := range ipv6List {
+				vrfV6PfxMap[vrfs[vrfIdx]] = append(vrfV6PfxMap[vrfs[vrfIdx]], ip)
+				entries = append(entries, fluent.IPv6Entry().WithNetworkInstance(vrfs[vrfIdx]).WithPrefix(ip+routeV6PrfLen).WithNextHopGroup(nhgID).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)))
+			}
+		}
+		nhgBase += uint64(currentNHGs)
+	}
+	return entries, vrfV6PfxMap
+}
+
 // programMPLSinUDPMultiEntries builds gRIBI entries for MPLS-in-UDP multi-VRF programming.
-func programMPLSinUDPMultiEntries(t *testing.T, dut *ondatra.DUTDevice, vrfs []string, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs int, outerIPv6Src, outerIPv6Dst string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) ([]fluent.GRIBIEntry, map[string][]string) {
+func programMPLSinUDPMultiEntries(t *testing.T, dut *ondatra.DUTDevice, vrfs []string, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs int, outerIPv6Src, outerIPv6Dst string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) ([]fluent.GRIBIEntry, map[string][]string, []uint64) {
 	t.Helper()
 	vrfMultiPfxMap := make(map[string][]string)
 	defaultNI := deviations.DefaultNetworkInstance(dut)
@@ -782,7 +957,7 @@ func programMPLSinUDPMultiEntries(t *testing.T, dut *ondatra.DUTDevice, vrfs []s
 		}
 	}
 
-	return entries, vrfMultiPfxMap
+	return entries, vrfMultiPfxMap, []uint64{labelValue}
 }
 
 // expectedMPLSinUDPMultiOpResults builds the expected Add and Delete OperationResults for MPLS-in-UDP multi-VRF programming.
@@ -816,6 +991,192 @@ func expectedMPLSinUDPMultiOpResults(t *testing.T, vrfs []string, nextHopID, nex
 	return adds, dels
 }
 
+// programProfileMultiVRFECMP builds Profile ECMP gRIBI NextHop and NextHopGroup entries across the specified VRFs. It returns the generated gRIBI entries and the outer source IP addresses used for encapsulation.
+func programProfileMultiVRFECMP(t *testing.T, dut *ondatra.DUTDevice, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs, nhsPerNHG int, vrfs, vrfOuterDst []string, outerSrc, flowType string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) ([]fluent.GRIBIEntry, []string, []uint64) {
+	t.Helper()
+	var (
+		srcIPs     []string
+		labelLists []uint64
+		err        error
+	)
+	if len(vrfs) == 0 {
+		t.Fatal("no VRFs provided")
+	}
+	if totalNHGs <= 0 || nhsPerNHG <= 0 {
+		t.Fatal("totalNHGs and nhsPerNHG must be greater than zero")
+	}
+	vrfCount := len(vrfs)
+	if totalNHGs < vrfCount {
+		vrfCount = totalNHGs
+	}
+	baseNHGsPerVRF := totalNHGs / vrfCount
+	extraNHGs := totalNHGs % vrfCount
+	totalNHs := totalNHGs * nhsPerNHG
+	entries := make([]fluent.GRIBIEntry, 0, totalNHs+totalNHGs)
+	// Generate uniqueSrcIPs tunnel source IPs and reuse/rotate them across NHs.
+	if flowType == "ipv6" {
+		srcIPs, err = iputil.GenerateIPv6sWithStep(outerSrc, uniqueSrcIPs, intStepV6)
+	} else {
+		srcIPs, err = iputil.GenerateIPsWithStep(outerSrc, uniqueSrcIPs, intStepV4)
+	}
+	if err != nil {
+		t.Fatalf("Generate source IPs failed: %v", err)
+	}
+	nhVal := nextHopID
+	nhgVal := nextHopGroupID
+	label := labelValue
+	srcIPIdx := 0
+	for vrfIdx := 0; vrfIdx < vrfCount; vrfIdx++ {
+		nhgsVRF := baseNHGsPerVRF
+		if vrfIdx < extraNHGs {
+			nhgsVRF++
+		}
+		baseNH := nhVal
+		for nhgsIdx := 0; nhgsIdx < nhgsVRF; nhgsIdx++ {
+			currentLabel := label
+			label++
+			labelLists = append(labelLists, currentLabel)
+			for nhsIdx := 0; nhsIdx < nhsPerNHG; nhsIdx++ {
+				currentSrcIP := srcIPs[srcIPIdx%uniqueSrcIPs]
+				if flowType == "ipv6" {
+					entries = append(entries,
+						fluent.NextHopEntry().
+							WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
+							WithIndex(nhVal).
+							AddEncapHeader(
+								fluent.MPLSEncapHeader().WithLabels(currentLabel),
+								fluent.UDPV6EncapHeader().
+									WithSrcIP(currentSrcIP).
+									WithDstIP(vrfOuterDst[vrfIdx]).
+									WithDstUDPPort(uint64(outerDstUDPPort)).
+									WithIPTTL(uint64(outerTTL)).
+									WithDSCP(uint64(outerDSCP)),
+							),
+					)
+
+				} else {
+					entries = append(entries,
+						fluent.NextHopEntry().
+							WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
+							WithIndex(nhVal).
+							AddEncapHeader(
+								fluent.MPLSEncapHeader().WithLabels(currentLabel),
+								fluent.UDPV4EncapHeader().
+									WithSrcIP(currentSrcIP).
+									WithDstIP(vrfOuterDst[vrfIdx]).
+									WithDstUDPPort(uint64(outerDstUDPPort)).
+									WithIPTTL(uint64(outerTTL)).
+									WithDSCP(uint64(outerDSCP)),
+							),
+					)
+				}
+				nhVal++
+				srcIPIdx++
+			}
+			//------------------------------------------------
+			// NHG
+			//------------------------------------------------
+			nhg := fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).WithID(nhgVal)
+			for n := 0; n < nhsPerNHG; n++ {
+				nhg.AddNextHop(baseNH+uint64(nhgsIdx*nhsPerNHG+n), 1)
+			}
+			entries = append(entries, nhg)
+			nhgVal++
+		}
+	}
+	return entries, srcIPs, labelLists
+}
+
+// programProfile8MultiVRFIPv6MoUDP builds Profile 8 gRIBI NextHop and NextHopGroup entries for IPv6 MoUDP encapsulation across multiple VRFs. It programs 64 reusable source IPv6 addresses, 16 destination IPv6 addresses per NHG, and 16 unique MPLS labels per NHG, and returns the generated gRIBI entries and reusable source IPv6 addresses.
+func programProfile8MultiVRFIPv6MoUDP(t *testing.T, dut *ondatra.DUTDevice, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs, nhsPerNHG int, vrfs []string, outerIPv6Src string, tunnelDstIPs []string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) ([]fluent.GRIBIEntry, []string, []uint64) {
+	t.Helper()
+	var labelList []uint64
+	if len(vrfs) == 0 {
+		t.Fatal("no VRFs provided")
+	}
+	const (
+		srcIPsPerBlock = 64
+		labelsPerNHG   = 16
+		dstIPsPerNHG   = 16
+	)
+	if nhsPerNHG <= 0 {
+		t.Fatal("nhsPerNHG must be > 0")
+	}
+	membersPerLabel := make([]int, labelsPerNHG)
+	baseMembersPerLabel := nhsPerNHG / labelsPerNHG
+	extraMembers := nhsPerNHG % labelsPerNHG
+	for i := 0; i < labelsPerNHG; i++ {
+		membersPerLabel[i] = baseMembersPerLabel
+		if i < extraMembers {
+			membersPerLabel[i]++
+		}
+	}
+	vrfCount := len(vrfs)
+	if totalNHGs < vrfCount {
+		vrfCount = totalNHGs
+	}
+	//--------------------------------------------------------
+	// 64 reusable source IPs
+	//--------------------------------------------------------
+	srcIPs, err := iputil.GenerateIPv6sWithStep(outerIPv6Src, srcIPsPerBlock, intStepV6)
+	if err != nil {
+		t.Fatalf("GenerateIPv6sWithStep(src) failed: %v", err)
+	}
+	requiredDstIPs := totalNHGs * dstIPsPerNHG
+	if len(tunnelDstIPs) < requiredDstIPs {
+		t.Fatalf("insufficient tunnel destination IPs for Profile 8: got %d, want >= %d", len(tunnelDstIPs), requiredDstIPs)
+	}
+	dstIPs := tunnelDstIPs[:requiredDstIPs]
+	entries := make([]fluent.GRIBIEntry, 0)
+	nhID := nextHopID
+	nhgID := nextHopGroupID
+	globalLabel := labelValue
+	nhgGlobal := 0
+	for vrfIdx := 0; vrfIdx < vrfCount; vrfIdx++ {
+		baseNH := nhID
+		dstBase := nhgGlobal * dstIPsPerNHG
+		for labelIdx := 0; labelIdx < labelsPerNHG; labelIdx++ {
+			// With fewer than labelsPerNHG members, skip labels that would have
+			// no NHs so capture validation only accepts programmed labels.
+			if membersPerLabel[labelIdx] == 0 {
+				continue
+			}
+			label := globalLabel
+			globalLabel++
+			labelList = append(labelList, label)
+			dstIP := dstIPs[dstBase+labelIdx]
+			for range membersPerLabel[labelIdx] {
+				entries = append(entries,
+					fluent.NextHopEntry().
+						WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
+						WithIndex(nhID).
+						AddEncapHeader(
+							fluent.MPLSEncapHeader().WithLabels(label),
+							fluent.UDPV6EncapHeader().
+								WithSrcIP(srcIPs[(nhID-baseNH)%srcIPsPerBlock]).
+								WithDstIP(dstIP).
+								WithDstUDPPort(uint64(outerDstUDPPort)).
+								WithIPTTL(uint64(outerTTL)).
+								WithDSCP(uint64(outerDSCP)),
+						),
+				)
+				nhID++
+			}
+		}
+		//------------------------------------------------
+		// Build one NHG with the NHs programmed above.
+		//------------------------------------------------
+		nhgEntry := fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).WithID(nhgID)
+		for i := uint64(0); i < nhID-baseNH; i++ {
+			nhgEntry.AddNextHop(baseNH+i, 1)
+		}
+		entries = append(entries, nhgEntry)
+		nhgID++
+		nhgGlobal++
+	}
+	return entries, srcIPs, labelList
+}
+
 // staticARPWithUniversalIP programs static routes with interface-based next-hops and corresponding static ARP entries for a single destination IP across multiple VRFs and ports.
 func staticARPWithUniversalIP(t *testing.T, dut *ondatra.DUTDevice, vrfsList, portList []string, sDstIP, sRoutePrfLen, sDstMac, protoType string, indx int) {
 	t.Helper()
@@ -845,62 +1206,131 @@ func staticARPWithUniversalIP(t *testing.T, dut *ondatra.DUTDevice, vrfsList, po
 }
 
 // validateMPLSPacketCapture analyzes a packet capture on the given OTG port and validates MPLS-in-UDP encapsulation against the expected parameters. Returns an error if validation fails.
-func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName string, pr *packetResult, tDstLists []string, labelLists []uint64) error {
+func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName string, pr *packetResult, tDstLists, srcLists []string, labelLists []uint64) error {
 	t.Helper()
 	t.Logf("=== PACKET CAPTURE VALIDATION START for port %s ===", otgPortName)
-
-	// Get raw packet bytes
+	// Get raw packet bytes.
 	packetBytes := ate.OTG().GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(otgPortName))
 	if len(packetBytes) == 0 {
 		return fmt.Errorf("no packet data captured on port %s", otgPortName)
 	}
 	t.Logf("Captured %d bytes from port %s", len(packetBytes), otgPortName)
-
-	// Write capture to temporary pcap file
+	// Write capture to temporary pcap file.
 	tmpFile, err := os.CreateTemp("", "*.pcap")
 	if err != nil {
 		return fmt.Errorf("could not create temporary pcap file: %v", err)
 	}
+	defer os.Remove(tmpFile.Name())
 	defer tmpFile.Close()
 	if _, err := tmpFile.Write(packetBytes); err != nil {
 		return fmt.Errorf("could not write packet data: %v", err)
 	}
-
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("could not close temporary pcap file: %v", err)
+	}
 	handle, err := pcap.OpenOffline(tmpFile.Name())
 	if err != nil {
 		return fmt.Errorf("could not open pcap file: %v", err)
 	}
 	defer handle.Close()
-	defer os.Remove(tmpFile.Name())
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-
 	var packetCount, mplsPacketCount, validMplsPacketCount int
 	for packet := range packetSource.Packets() {
 		packetCount++
+		// Validate outer UDP header.
 		udpLayer := packet.Layer(layers.LayerTypeUDP)
-		ipv6Layer := packet.Layer(layers.LayerTypeIPv6)
-		// Skip packets that are not UDP-over-IPv6. For debugging, we log only the first 5 skipped packets to avoid flooding the test logs if the capture contains many irrelevant packets (e.g., ARP, ICMP).
-		if udpLayer == nil || ipv6Layer == nil {
+		if udpLayer == nil {
 			if packetCount <= 5 {
-				t.Logf("Packet %d: Skipping non-UDP-IPv6 packet", packetCount)
+				t.Logf("Packet %d: Skipping non-UDP packet", packetCount)
 			}
 			continue
 		}
 		mplsPacketCount++
-
-		// Validate IPv6 header
-		v6 := ipv6Layer.(*layers.IPv6)
-		if !slices.Contains(tDstLists, v6.DstIP.String()) {
-			return fmt.Errorf("packet %d: got dstIP %s, want %s", packetCount, v6.DstIP, pr.dstIP)
+		// Enforce the expected outer IP version using the outermost network layer.
+		// packet.Layer(IPv4/IPv6) would also match the inner (decapsulated) header,
+		// e.g. inner IPv4 carried in an IPv6 tunnel.
+		// Profile 6 uses IPv4; all other profiles use IPv6.
+		var (
+			v4Layer *layers.IPv4
+			v6Layer *layers.IPv6
+		)
+		switch nl := packet.NetworkLayer().(type) {
+		case *layers.IPv4:
+			v4Layer = nl
+		case *layers.IPv6:
+			v6Layer = nl
+		default:
+			return fmt.Errorf("packet %d: UDP packet has no outer IPv4/IPv6 header", packetCount)
 		}
-		if v6.SrcIP.String() != pr.srcIP {
-			return fmt.Errorf("packet %d: got srcIP %s, want %s", packetCount, v6.SrcIP, pr.srcIP)
+		var (
+			gotDSCP      uint8
+			outerPayload []byte
+			outerProto   layers.IPProtocol
+		)
+		if pr.outerIPv4 {
+			if v4Layer == nil {
+				return fmt.Errorf("packet %d: expected IPv4 outer header for Profile 6, got IPv6", packetCount)
+			}
+			v4 := v4Layer
+			// Validate IPv4 destination.
+			if !slices.Contains(tDstLists, v4.DstIP.String()) {
+				return fmt.Errorf("packet %d: got IPv4 dstIP %s, want one of %v", packetCount, v4.DstIP, tDstLists)
+			}
+			// Validate IPv4 source.
+			if len(srcLists) != 0 {
+				if !slices.Contains(srcLists, v4.SrcIP.String()) {
+					return fmt.Errorf("packet %d: got IPv4 src %s, want one of %v", packetCount, v4.SrcIP, srcLists)
+				}
+			} else if v4.SrcIP.String() != pr.srcIP {
+				return fmt.Errorf("packet %d: got IPv4 srcIP %s, want %s", packetCount, v4.SrcIP, pr.srcIP)
+			}
+			if v4.TTL != pr.ipTTL {
+				return fmt.Errorf("packet %d: got IPv4 TTL %d, want %d", packetCount, v4.TTL, pr.ipTTL)
+			}
+			// Extract IPv4 DSCP (upper 6 bits of TOS).
+			gotDSCP = v4.TOS >> 2
+			outerPayload, outerProto = v4.LayerPayload(), v4.Protocol
+		} else {
+			if v6Layer == nil {
+				return fmt.Errorf("packet %d: expected IPv6 outer header, got IPv4", packetCount)
+			}
+			v6 := v6Layer
+			// Validate IPv6 destination.
+			if !slices.Contains(tDstLists, v6.DstIP.String()) {
+				return fmt.Errorf("packet %d: got IPv6 dstIP %s, want one of %v", packetCount, v6.DstIP, tDstLists)
+			}
+			// Validate IPv6 source.
+			if len(srcLists) != 0 {
+				if !slices.Contains(srcLists, v6.SrcIP.String()) {
+					return fmt.Errorf("packet %d: got IPv6 src %s, want one of %v", packetCount, v6.SrcIP, srcLists)
+				}
+			} else if v6.SrcIP.String() != pr.srcIP {
+				return fmt.Errorf("packet %d: got IPv6 srcIP %s, want %s", packetCount, v6.SrcIP, pr.srcIP)
+			}
+			if v6.HopLimit != pr.ipTTL {
+				return fmt.Errorf("packet %d: got IPv6 hopLimit %d, want %d", packetCount, v6.HopLimit, pr.ipTTL)
+			}
+			// Extract IPv6 DSCP (upper 6 bits of Traffic Class).
+			gotDSCP = v6.TrafficClass >> 2
+			outerPayload, outerProto = v6.LayerPayload(), v6.NextHeader
 		}
-		if v6.HopLimit != pr.ipTTL {
-			return fmt.Errorf("packet %d: got hopLimit %d, want %d", packetCount, v6.HopLimit, pr.ipTTL)
+		// Validate outer UDP header, decoded directly from the outer IP payload so the
+		// tunnel UDP header is always checked (never an inner UDP header).
+		if outerProto != layers.IPProtocolUDP {
+			return fmt.Errorf("packet %d: outer IP next protocol is %v, want UDP", packetCount, outerProto)
 		}
-		// Extract UDP payload (MPLS header)
-		payload := udpLayer.LayerPayload()
+		if len(outerPayload) < 8 {
+			return fmt.Errorf("packet %d: outer UDP header truncated (len=%d)", packetCount, len(outerPayload))
+		}
+		if gotDstPort := binary.BigEndian.Uint16(outerPayload[2:4]); gotDstPort != pr.udpDstPort {
+			return fmt.Errorf("packet %d: got UDP destination port %d, want %d", packetCount, gotDstPort, pr.udpDstPort)
+		}
+		// Validate outer IP DSCP.
+		if gotDSCP != pr.dscp {
+			return fmt.Errorf("packet %d: got outer IP DSCP %d, want %d", packetCount, gotDSCP, pr.dscp)
+		}
+		// Extract outer UDP payload (MPLS header).
+		payload := outerPayload[8:]
 		if len(payload) < 4 {
 			return fmt.Errorf("packet %d: UDP payload too short (len=%d)", packetCount, len(payload))
 		}
@@ -908,10 +1338,9 @@ func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName
 		label := (mplsHeader >> 12) & 0xFFFFF
 		bos := (mplsHeader >> 8) & 0x1
 		mplsTTL := mplsHeader & 0xFF
-
-		// Label validation
+		// Validate MPLS label.
 		if !slices.Contains(labelLists, uint64(label)) {
-			return fmt.Errorf("packet %d: got MPLS label %d, want %d", packetCount, label, pr.mplsLabel)
+			return fmt.Errorf("packet %d: got MPLS label %d, want one of %v", packetCount, label, labelLists)
 		}
 		if bos != 1 {
 			return fmt.Errorf("packet %d: BOS bit = %d, want 1", packetCount, bos)
@@ -920,33 +1349,26 @@ func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName
 		if uint32(mplsTTL) != expectedMPLSTTL {
 			return fmt.Errorf("packet %d: got MPLS TTL %d, want %d", packetCount, mplsTTL, expectedMPLSTTL)
 		}
-
 		validMplsPacketCount++
 		if validMplsPacketCount <= 2 {
-			// Validate the first two packets only and limit logging to reduce log storage.
 			t.Logf("Packet %d: MPLS validation PASSED", packetCount)
 		}
 	}
-
-	// Summary
+	// Summary.
 	t.Logf("=== PACKET CAPTURE VALIDATION SUMMARY ===")
-	t.Logf("Total packets: %d, UDP-IPv6: %d, Valid MPLS-in-UDP: %d", packetCount, mplsPacketCount, validMplsPacketCount)
-
-	// Validation checks
+	t.Logf("Total packets: %d, UDP packets: %d, Valid MPLS-in-UDP: %d", packetCount, mplsPacketCount, validMplsPacketCount)
+	// Validation checks.
 	switch {
 	case packetCount == 0:
 		return fmt.Errorf("no packets captured on port %s", otgPortName)
-
 	case mplsPacketCount == 0:
-		return fmt.Errorf("no UDP-IPv6 packets found on port %s", otgPortName)
-
+		return fmt.Errorf("no UDP packets found on port %s", otgPortName)
 	case validMplsPacketCount == 0:
 		return fmt.Errorf("no valid MPLS-in-UDP packets found on port %s", otgPortName)
 	default:
-		// Strict tolerance aligned with README: target minimal loss (e.g., <=1%).
+		// Strict tolerance aligned with README: target minimal loss (<=1%).
 		allowedFailures := int(math.Ceil(float64(mplsPacketCount) * allowedLossPct / 100.0))
 		invalid := mplsPacketCount - validMplsPacketCount
-
 		if invalid > allowedFailures {
 			return fmt.Errorf("too many invalid packets: %d/%d (allowed %d failures = %.2f%%)", invalid, mplsPacketCount, allowedFailures, allowedLossPct)
 		}
@@ -958,17 +1380,14 @@ func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName
 // mustNewGRIBIClient creates a gRIBI client, starts the session, and fails the test if the client cannot be created or started.
 func mustNewGRIBIClient(t *testing.T, dut *ondatra.DUTDevice) *gribi.Client {
 	t.Helper()
-
 	c := &gribi.Client{
 		DUT:         dut,
 		FIBACK:      true,
 		Persistence: true,
 	}
-
 	if err := c.Start(t); err != nil {
 		t.Fatalf("gRIBI connection failed: %v", err)
 	}
-
 	c.BecomeLeader(t)
 	return c
 }
@@ -1016,6 +1435,21 @@ func TestMPLSinUDPScale(t *testing.T) {
 			t.Fatalf("configureVrfProfiles failed: %v", err)
 		}
 	})
+	t.Run("Profile-6-Multi-VRF IPv4 Tunnels - 8-way ECMP", func(t *testing.T) {
+		if err := configureVRFProfiles(ctx, t, ateConfig, dut, ate, vrfsList[1:p67VRFCount+1], profileMultiVRFIPv4ECMP, false, dutPort1Mac); err != nil {
+			t.Fatalf("configureVrfProfiles failed: %v", err)
+		}
+	})
+	t.Run("Profile-7-Multi-VRF IPv6 Tunnels - 8-way ECMP", func(t *testing.T) {
+		if err := configureVRFProfiles(ctx, t, ateConfig, dut, ate, vrfsList[1:p67VRFCount+1], profileMultiVRFIPv6ECMP, false, dutPort1Mac); err != nil {
+			t.Fatalf("configureVrfProfiles failed: %v", err)
+		}
+	})
+	t.Run("Profile-8-Multi-NHG MoUDP IPv6 Tunnels - 1024 Tunnels per NHG", func(t *testing.T) {
+		if err := configureVRFProfiles(ctx, t, ateConfig, dut, ate, vrfsList[1:p8VRFCount+1], profileMultiNHGIPv6, false, dutPort1Mac); err != nil {
+			t.Fatalf("configureVrfProfiles failed: %v", err)
+		}
+	})
 }
 
 // configureVRFProfiles programs and validates MPLS-in-UDP forwarding behavior for multiple VRF-based test profiles (Profile 1–5).
@@ -1037,27 +1471,58 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 	}
 	totalNHGs := cfg.totalNHGs
 	nhsPerNHG := cfg.nhsPerNHG
+	if (profile == profileMultiVRFIPv4ECMP || profile == profileMultiVRFIPv6ECMP) && deviations.MPLSOverUDP4000NHGUnsupported(dut) && totalNHGs > maxP67NHGSupport {
+		t.Logf("%s vendor deviation: Profile %d requested %d NHGs; reducing to supported limit of %d NHGs", dut.Vendor(), profile, totalNHGs, maxP67NHGSupport)
+		totalNHGs = maxP67NHGSupport
+	}
+	if profile == profileMultiNHGIPv6 && deviations.MPLSOverUDPNHG1024NextHopsUnsupported(dut) && nhsPerNHG > maxNHCountSupport {
+		t.Logf("%s vendor deviation: Profile 8 requested %d NH/NHG; reducing to supported limit of %d NH/NHG", dut.Vendor(), nhsPerNHG, maxNHCountSupport)
+		nhsPerNHG = maxNHCountSupport
+	}
+	if profile == profileMultiNHGIPv6 && deviations.MPLSOverUDPNHG1024NextHopsUnsupported(dut) {
+		if nhsPerNHG > maxP8NHForwarding {
+			t.Logf("%s vendor deviation: Profile 8 requested %d NH/NHG; reducing to supported limit of %d NH/NHG", dut.Vendor(), nhsPerNHG, maxP8NHForwarding)
+			nhsPerNHG = maxP8NHForwarding
+		}
+		maxNHGsByTotalNH := max(maxP8TotalNHs/nhsPerNHG, 1)
+		if totalNHGs > maxNHGsByTotalNH {
+			t.Logf("%s vendor deviation: Profile 8 reducing NHGs from %d to %d (max total NHs=%d, NH/NHG=%d)", dut.Vendor(), totalNHGs, maxNHGsByTotalNH, maxP8TotalNHs, nhsPerNHG)
+			totalNHGs = maxNHGsByTotalNH
+		}
+	}
+	// DUT subinterface VLANs are shifted by one only when NoMixOfTaggedAndUntaggedSubinterfaces is set;
+	// flows must follow the same mapping.
+	fa4.noMixTaggedUntagged = deviations.NoMixOfTaggedAndUntaggedSubinterfaces(dut)
+	fa6.noMixTaggedUntagged = deviations.NoMixOfTaggedAndUntaggedSubinterfaces(dut)
 	totalNHs := totalNHGs * nhsPerNHG
-	tDstLists, labelLists := programBasicEntries(t, dut, c, vrfs)
+	tunnelCount := len(vrfs)
+	if profile == profileMultiNHGIPv6 {
+		const dstIPsPerNHG = 16
+		tunnelCount = totalNHGs * dstIPsPerNHG
+	}
+	tV4DstLists, tV6DstLists := programBasicEntries(t, dut, c, tunnelCount)
 	var (
-		entries   []fluent.GRIBIEntry
-		wantAdds  []*client.OpResult
-		wantDels  []*client.OpResult
-		flows     []gosnappi.Flow
-		vrfPfxMap map[string][]string
+		entries    []fluent.GRIBIEntry
+		wantAdds   []*client.OpResult
+		wantDels   []*client.OpResult
+		flows      []gosnappi.Flow
+		vrfPfxMap  map[string][]string
+		srcLists   []string
+		labelLists []uint64
+		routeVRFs  = vrfs
 	)
 	// === Program MPLS-in-UDP NH & NHG entries ===
 	switch profile {
 	case profileMultiVRF:
-		entries, vrfPfxMap = programMPLSinUDPMultiEntries(t, dut, vrfs, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
+		entries, vrfPfxMap, labelLists = programMPLSinUDPMultiEntries(t, dut, vrfs, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
 		wantAdds, wantDels = expectedMPLSinUDPMultiOpResults(t, vrfs, nextHopID, nextHopGroupID, totalNHGs)
-		flows = append(flows, fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], outerDSCP, startVLANPort1, vrfPfxMap, false, tDstLists)...)
+		flows = append(flows, fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfPfxMap, false, tV6DstLists)...)
 	case profileMultiVRFSkew:
-		entries, vrfPfxMap = programMPLSinUDPSkewedEntries(t, dut, vrfs, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
+		entries, vrfPfxMap, labelLists = programMPLSinUDPSkewedEntries(t, dut, vrfs, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
 		wantAdds, wantDels = expectedMPLSinUDPSkewedResults(t, nextHopID, nextHopGroupID, totalNHGs)
-		flows = append(flows, fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], outerDSCP, startVLANPort1, vrfPfxMap, true, tDstLists)...)
+		flows = append(flows, fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfPfxMap, true, tV6DstLists)...)
 	case profileSingleVRFECMP:
-		entries = programProfile4MPLSinUDP(t, dut, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, nhsPerNHG, vrfs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
+		entries, labelLists = programProfile4MPLSinUDP(t, dut, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, nhsPerNHG, vrfs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
 		// === Add IPv4 + IPv6 route entries ===
 		v4Entries, vrfV4PfxMap := buildProfile4IPv4Routes(t, dut, totalNHs/2, nhsPerNHG, baseIPv4, vrfs, nextHopGroupID)
 		v6Entries, vrfV6PfxMap := buildProfile4IPv6Routes(t, dut, totalNHs/2, nhsPerNHG, baseIPv6, vrfs, nextHopGroupID)
@@ -1065,10 +1530,35 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		entries = append(entries, v6Entries...)
 		// === Expected OpResults ===
 		wantAdds, wantDels = expectedProfile4MPLSinUDPOpResults(t, nextHopID, nextHopGroupID, totalNHGs, totalPrefixes, nhsPerNHG, baseIPv4, baseIPv6, vrfs)
-		flows = append(flows, append(fa4.createFlow(t, ateConfig, "ipv4", fmt.Sprintf("ip4mpls_p%d", profile), dstmac, fa4.srcPort[0], outerDSCP, startVLANPort1, vrfV4PfxMap, false, tDstLists), fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], outerDSCP, startVLANPort1, vrfV6PfxMap, false, tDstLists)...)...)
+		flows = append(flows, append(fa4.createFlow(t, ateConfig, "ipv4", fmt.Sprintf("ip4mpls_p%d", profile), dstmac, fa4.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV4PfxMap, false, tV6DstLists), fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV6PfxMap, false, tV6DstLists)...)...)
+	case profileMultiVRFIPv4ECMP:
+		entries, srcLists, labelLists = programProfileMultiVRFECMP(t, dut, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, nhsPerNHG, vrfs, tV4DstLists, outerIPv4Src, "ipv4", outerDstUDPPort, outerTTL, outerDSCP)
+		// === Add IPv4 route entries ===
+		v4Entries, vrfV4PfxMap := buildProfileRoutes(t, dut, totalNHs, nhsPerNHG, baseIPv4, "ipv4", vrfs, nextHopGroupID)
+		entries = append(entries, v4Entries...)
+		flows = append(flows, fa4.createFlow(t, ateConfig, "ipv4", fmt.Sprintf("ip4mpls_p%d", profile), dstmac, fa4.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV4PfxMap, false, tV4DstLists)...)
+	case profileMultiVRFIPv6ECMP:
+		entries, srcLists, labelLists = programProfileMultiVRFECMP(t, dut, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, nhsPerNHG, vrfs, tV6DstLists, outerIPv6Src, "ipv6", outerDstUDPPort, outerTTL, outerDSCP)
+		// === Add IPv6 route entries ===
+		v6Entries, vrfV6PfxMap := buildProfileRoutes(t, dut, totalNHs, nhsPerNHG, baseIPv6, "ipv6", vrfs, nextHopGroupID)
+		entries = append(entries, v6Entries...)
+		flows = append(flows, fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV6PfxMap, false, tV6DstLists)...)
+	case profileMultiNHGIPv6:
+		if len(vrfs) < p8VRFCount {
+			return fmt.Errorf("profile 8 requires at least %d VRFs, got %d", p8VRFCount, len(vrfs))
+		}
+		if len(vrfs) < totalNHGs {
+			return fmt.Errorf("profile 8 requires at least %d VRFs for current NHG count, got %d", totalNHGs, len(vrfs))
+		}
+		routeVRFs = vrfs[:totalNHGs]
+		entries, srcLists, labelLists = programProfile8MultiVRFIPv6MoUDP(t, dut, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, nhsPerNHG, routeVRFs, outerIPv6Src, tV6DstLists, outerDstUDPPort, outerTTL, outerDSCP)
+		// === Add IPv6 route entries ===
+		v6Entries, vrfV6PfxMap := buildProfile8IPv6Routes(t, dut, totalNHGs, nhsPerNHG, baseIPv6, routeVRFs, nextHopGroupID)
+		entries = append(entries, v6Entries...)
+		flows = append(flows, fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV6PfxMap, false, tV6DstLists)...)
 	default:
 		// Profile 1 (single VRF) and Profile 5 fall here
-		entries = programMPLSinUDPEntries(t, dut, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, vrfs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
+		entries, labelLists = programMPLSinUDPEntries(t, dut, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, vrfs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
 		// === Add IPv4 + IPv6 route entries ===
 		v4Entries, vrfV4PfxMap := buildIPv4Routes(t, dut, totalPrefixes/2, baseIPv4, vrfs, nextHopGroupID)
 		v6Entries, vrfV6PfxMap := buildIPv6Routes(t, dut, totalPrefixes/2, baseIPv6, vrfs, nextHopGroupID)
@@ -1076,9 +1566,8 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		entries = append(entries, v6Entries...)
 		// === Expected OpResults ===
 		wantAdds, wantDels = expectedMPLSinUDPOpResults(t, nextHopID, nextHopGroupID, totalNHGs, totalPrefixes, baseIPv4, baseIPv6, vrfs)
-		flows = append(flows, append(fa4.createFlow(t, ateConfig, "ipv4", fmt.Sprintf("ip4mpls_p%d", profile), dstmac, fa4.srcPort[0], outerDSCP, startVLANPort1, vrfV4PfxMap, false, tDstLists), fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], outerDSCP, startVLANPort1, vrfV6PfxMap, false, tDstLists)...)...)
+		flows = append(flows, append(fa4.createFlow(t, ateConfig, "ipv4", fmt.Sprintf("ip4mpls_p%d", profile), dstmac, fa4.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV4PfxMap, false, tV6DstLists), fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV6PfxMap, false, tV6DstLists)...)...)
 	}
-
 	testCaseArgs := &testCase{
 		name:                fmt.Sprintf("Profile%d: MPLS-in-UDP Traffic Encap (Single VRF, %d NHGs × %d NHs, %d total prefixes split v4/v6)", profile, totalNHGs, nhsPerNHG, totalPrefixes),
 		entries:             entries,
@@ -1092,14 +1581,12 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		wantOuterDstUDPPort: outerDstUDPPort,
 		wantOuterTTL:        outerTTL,
 	}
-
 	tArgs := &testArgs{
 		client: c,
 		dut:    dut,
 		ate:    ate,
 		topo:   ateConfig,
 	}
-
 	// === Add Entries ===
 	t.Logf("Programming Profile %d: %d NHGs × %d NHs/NHG = %d total NHs, %d prefixes", profile, totalNHGs, nhsPerNHG, totalNHs, totalPrefixes)
 	batches := splitEntries(testCaseArgs.entries, gribiBatchSize)
@@ -1107,11 +1594,32 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 	for _, batch := range batches {
 		c.AddEntries(t, batch, nil)
 	}
+	expectedPrefixes := totalPrefixes
+	switch profile {
+	case profileMultiVRFIPv4ECMP,
+		profileMultiVRFIPv6ECMP:
+		expectedPrefixes = totalNHs
+	case profileMultiNHGIPv6:
+		expectedPrefixes = totalNHGs * nhsPerNHG
+	}
 	routeTime := time.Now()
-	for time.Since(routeTime) < batchTimeout {
-		got := len(gnmi.GetAll(t, dut, gnmi.OC().NetworkInstanceAny().Afts().Ipv6EntryAny().State()))
-		if got > totalPrefixes {
+	var addrEntries int
+	pollVRFs := nonDefaultVRFs(routeVRFs, deviations.DefaultNetworkInstance(dut))
+	for {
+		switch profile {
+		case profileMultiVRFIPv4ECMP:
+			addrEntries = countAFTPrefixEntriesInVRFs(t, dut, pollVRFs, true)
+		case profileMultiVRFIPv6ECMP, profileMultiNHGIPv6:
+			addrEntries = countAFTPrefixEntriesInVRFs(t, dut, pollVRFs, false)
+		default:
+			addrEntries = countAFTPrefixEntriesInVRFs(t, dut, nil, false)
+		}
+		if addrEntries >= expectedPrefixes {
+			t.Logf("Profile %d: %d/%d AFT prefixes installed after %v", profile, addrEntries, expectedPrefixes, time.Since(routeTime))
 			break
+		}
+		if time.Since(routeTime) >= batchTimeout {
+			return fmt.Errorf("profile %d: timed out after %v waiting for AFT prefixes: got %d, want >= %d", profile, batchTimeout, addrEntries, expectedPrefixes)
 		}
 		time.Sleep(trafficDuration)
 	}
@@ -1126,17 +1634,35 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		ipTTL:      testCaseArgs.wantOuterTTL,
 		srcIP:      testCaseArgs.wantOuterSrcIP,
 		dstIP:      testCaseArgs.wantOuterDstIP,
+		dscp:       uint8(outerDSCP),
+		outerIPv4:  profile == profileMultiVRFIPv4ECMP,
+	}
+	switch profile {
+	case profileMultiVRFIPv4ECMP, profileMultiVRFIPv6ECMP:
+		// Profile 6 and Profile 7:
+		// Verify each NHG contains nhsPerNHG (8) next-hop members.
+		validateProfileNHGMembers(t, dut, deviations.DefaultNetworkInstance(dut), nextHopGroupID, nextHopID, totalNHGs, nhsPerNHG)
+	case profileMultiNHGIPv6:
+		// Profile 8:
+		// Verify each NHG contains nhsPerNHG (1024, or the deviation-limited count) next-hop members.
+		validateProfileNHGMembers(t, dut, deviations.DefaultNetworkInstance(dut), nextHopGroupID, nextHopID, totalNHGs, nhsPerNHG)
 	}
 	clearCapture(t, ate.OTG(), ateConfig)
 	enableCapture(t, ate.OTG(), ateConfig, testCaseArgs.capturePorts)
 	sendTraffic(t, tArgs, testCaseArgs.flows, true)
 	for _, port := range testCaseArgs.capturePorts {
-		err := validateMPLSPacketCapture(t, ate, port, expectedPkt, tDstLists, labelLists)
-		if err != nil {
-			return fmt.Errorf("profile %d capture validation failed: %v", profile, err)
+		if profile == profileMultiVRFIPv4ECMP {
+			err := validateMPLSPacketCapture(t, ate, port, expectedPkt, tV4DstLists, srcLists, labelLists)
+			if err != nil {
+				return fmt.Errorf("profile %d capture validation failed: %v", profile, err)
+			}
+		} else {
+			err := validateMPLSPacketCapture(t, ate, port, expectedPkt, tV6DstLists, srcLists, labelLists)
+			if err != nil {
+				return fmt.Errorf("profile %d capture validation failed: %v", profile, err)
+			}
 		}
 	}
-
 	// Validate forwarding (allow the helper to return an error for test assertions)
 	if err := validateTrafficFlows(t, tArgs, testCaseArgs.flows, true); err != nil {
 		return fmt.Errorf("profile %d traffic validation failed: %v", profile, err)
@@ -1144,14 +1670,11 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 	// === Profile 5 specific QPS scaling ===
 	if profile == profileSingleVRFgRIBI {
 		t.Log("Starting Profile 5 high-rate gRIBI ops at ~1k ops/sec")
-
 		// build 60k ops (20k × 3 per entry)
 		ops, _ := buildProfile5Ops(t, dut, totalPrefixes, nextHopGroupID, baseIPv6, vrfs)
-
 		// pump ops at rate in a goroutine while sending dataplane traffic
 		var pumpWg sync.WaitGroup
 		errCh := make(chan error, 1)
-
 		pumpWg.Add(1)
 		go func() {
 			defer pumpWg.Done()
@@ -1165,7 +1688,6 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		if err := <-errCh; err != nil {
 			t.Fatalf("pumpOpsAtRate failed: %v", err)
 		}
-
 		if err := validateTrafficFlows(t, tArgs, testCaseArgs.flows, true); err != nil {
 			return fmt.Errorf("profile %d traffic validation failed: %v", profile, err)
 		}
@@ -1200,10 +1722,58 @@ func splitEntries(entries []fluent.GRIBIEntry, batchSize int) [][]fluent.GRIBIEn
 	return batches
 }
 
+// nonDefaultVRFs returns only VRFs that are not the DEFAULT network instance.
+func nonDefaultVRFs(vrfs []string, defaultNI string) []string {
+	filtered := make([]string, 0, len(vrfs))
+	for _, vrf := range vrfs {
+		if vrf == defaultNI || strings.EqualFold(vrf, "DEFAULT") {
+			continue
+		}
+		filtered = append(filtered, vrf)
+	}
+	return filtered
+}
+
+// countAFTPrefixEntriesInVRFs counts IPv4/IPv6 AFT prefix entries in the
+// provided VRFs, or in all network instances when vrfs is empty. It uses a
+// single wildcard LookupAll, which returns no values (rather than failing the
+// test) while entries are still being installed.
+func countAFTPrefixEntriesInVRFs(t *testing.T, dut *ondatra.DUTDevice, vrfs []string, ipv4 bool) int {
+	t.Helper()
+	var paths []*gpb.Path
+	if ipv4 {
+		for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstanceAny().Afts().Ipv4EntryAny().State()) {
+			paths = append(paths, v.Path)
+		}
+	} else {
+		for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstanceAny().Afts().Ipv6EntryAny().State()) {
+			paths = append(paths, v.Path)
+		}
+	}
+	if len(vrfs) == 0 {
+		return len(paths)
+	}
+	wantVRFs := make(map[string]bool, len(vrfs))
+	for _, vrf := range vrfs {
+		wantVRFs[vrf] = true
+	}
+	count := 0
+	for _, p := range paths {
+		for _, elem := range p.GetElem() {
+			if elem.GetName() == "network-instance" {
+				if wantVRFs[elem.GetKey()["name"]] {
+					count++
+				}
+				break
+			}
+		}
+	}
+	return count
+}
+
 // buildProfile5Ops generates ADD and DELETE IPv6 route entries for Profile 5 QPS scaling validation.
 func buildProfile5Ops(t *testing.T, dut *ondatra.DUTDevice, totalPrefixes int, nhgBase uint64, baseIPv6 string, vrfs []string) (adds, dels []fluent.GRIBIEntry) {
 	t.Helper()
-
 	// Generate IPv6 routes for all VRFs
 	for _, vrf := range vrfs {
 		// Generate IPv6 prefixes explicitly
@@ -1211,7 +1781,6 @@ func buildProfile5Ops(t *testing.T, dut *ondatra.DUTDevice, totalPrefixes int, n
 		if err != nil {
 			t.Fatalf("failed to generate IPv6 prefixes: %v", err)
 		}
-
 		for i, ip := range ipv6s {
 			prefix := ip + routeV6PrfLen
 			nhgID := nhgBase + uint64(i%2)
@@ -1233,7 +1802,6 @@ func pumpOpsAtRate(t *testing.T, ctx context.Context, c *gribi.Client, ops []flu
 	t.Helper()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-
 	for start := 0; start < len(ops); start += targetOps {
 		end := start + targetOps
 		if end > len(ops) {
@@ -1273,7 +1841,6 @@ func buildIPv4Routes(t *testing.T, dut *ondatra.DUTDevice, totalNHGs int, baseIP
 			entries = append(entries, fluent.IPv4Entry().WithNetworkInstance(vrf).WithPrefix(ip+routeV4PrfLen).WithNextHopGroup(nextHopGroupID).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)))
 		}
 	}
-
 	return entries, vrfV4PfxMap
 }
 
@@ -1299,25 +1866,20 @@ func buildIPv6Routes(t *testing.T, dut *ondatra.DUTDevice, num int, baseIPv6 str
 			entries = append(entries, fluent.IPv6Entry().WithNetworkInstance(vrf).WithPrefix(ip+routeV6PrfLen).WithNextHopGroup(nhgID).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)))
 		}
 	}
-
 	return entries, vrfV6PfxMap
 }
 
 // generateSkewPattern returns a slice of NHG counts per VRF whose sum equals totalNHGs.
 func generateSkewPattern(numVRFs, totalNHGs int) []int {
 	pattern := make([]int, numVRFs)
-
 	if numVRFs == 0 || totalNHGs == 0 {
 		return pattern
 	}
-
 	// Define heavier VRFs: e.g., top 3 get more
 	heavyCount := max(1, numVRFs/4)
 	lightCount := numVRFs - heavyCount
-
 	// Calculate total weight: heavy VRFs 2x, light VRFs 1x
 	totalWeight := heavyCount*2 + lightCount*1
-
 	assigned := 0
 	for i := 0; i < numVRFs; i++ {
 		if i < heavyCount {
@@ -1327,14 +1889,12 @@ func generateSkewPattern(numVRFs, totalNHGs int) []int {
 		}
 		assigned += pattern[i]
 	}
-
 	// Fix rounding drift
 	leftover := totalNHGs - assigned
 	for i := 0; leftover > 0; i = (i + 1) % numVRFs {
 		pattern[i]++
 		leftover--
 	}
-
 	return pattern
 }
 
@@ -1355,7 +1915,7 @@ func expandVRFsBySkew(t *testing.T, vrfs []string, skewPattern []int) []string {
 }
 
 // programMPLSinUDPSkewedEntries programs MPLS-in-UDP entries for Profile 3 using a skewed NHG distribution across VRFs.
-func programMPLSinUDPSkewedEntries(t *testing.T, dut *ondatra.DUTDevice, vrfs []string, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs int, outerIPv6Src, outerIPv6Dst string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) ([]fluent.GRIBIEntry, map[string][]string) {
+func programMPLSinUDPSkewedEntries(t *testing.T, dut *ondatra.DUTDevice, vrfs []string, nextHopID, nextHopGroupID, labelValue uint64, totalNHGs int, outerIPv6Src, outerIPv6Dst string, outerDstUDPPort uint16, outerTTL, outerDSCP uint8) ([]fluent.GRIBIEntry, map[string][]string, []uint64) {
 	t.Helper()
 	entries := make([]fluent.GRIBIEntry, 0, totalNHGs)
 	vrfSkewPfxMap := make(map[string][]string)
@@ -1382,7 +1942,6 @@ func programMPLSinUDPSkewedEntries(t *testing.T, dut *ondatra.DUTDevice, vrfs []
 					WithDSCP(uint64(outerDSCP)),
 			),
 	)
-
 	for idx := 0; idx < totalNHGs; idx++ {
 		vrfName := updatedVrfsList[idx]
 		nextHopGroupID := nextHopGroupID + uint64(idx+totalNHGs)
@@ -1393,7 +1952,7 @@ func programMPLSinUDPSkewedEntries(t *testing.T, dut *ondatra.DUTDevice, vrfs []
 		entries = append(entries, fluent.IPv6Entry().WithNetworkInstance(vrfName).WithPrefix(prefixStr).WithNextHopGroup(nextHopGroupID).WithNextHopGroupNetworkInstance(defaultNI))
 		vrfSkewPfxMap[vrfName] = append(vrfSkewPfxMap[vrfName], prefixIPv6s[idx])
 	}
-	return entries, vrfSkewPfxMap
+	return entries, vrfSkewPfxMap, []uint64{labelValue}
 }
 
 // expectedMPLSinUDPSkewedResults builds the expected Add/Delete OperationResults for Profile 3 skewed MPLS-in-UDP programming.
@@ -1407,7 +1966,6 @@ func expectedMPLSinUDPSkewedResults(t *testing.T, nextHopID, nextHopGroupID uint
 	}
 	adds = append(adds, fluent.OperationResult().WithNextHopOperation(nextHopID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
 	dels = append(dels, fluent.OperationResult().WithNextHopOperation(nextHopID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-
 	for i := 0; i < totalNHGs; i++ {
 		nextHopGroupID := nextHopGroupID + uint64(i+totalNHGs)
 		adds = append(adds, fluent.OperationResult().WithNextHopGroupOperation(nextHopGroupID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
@@ -1418,7 +1976,6 @@ func expectedMPLSinUDPSkewedResults(t *testing.T, nextHopID, nextHopGroupID uint
 		adds = append(adds, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
 		dels = append(dels, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
 	}
-
 	slices.Reverse(dels)
 	return adds, dels
 }
@@ -1431,27 +1988,22 @@ type vrfEntry struct {
 // sortedVRFSkewList returns a deterministically ordered slice of vrfEntry derived from the given VRF → prefix list map.
 func sortedVRFSkewList(vrfSkewList map[string][]string) []vrfEntry {
 	vrfNames := make([]string, 0, len(vrfSkewList))
-
 	// collect keys
 	for vrf := range vrfSkewList {
 		vrfNames = append(vrfNames, vrf)
 	}
-
 	// sort VRF names
 	sort.Strings(vrfNames)
-
 	// build ordered list
 	ordered := make([]vrfEntry, 0, len(vrfNames))
 	for _, vrf := range vrfNames {
 		prefixes := make([]string, len(vrfSkewList[vrf]))
 		copy(prefixes, vrfSkewList[vrf])
-
 		ordered = append(ordered, vrfEntry{
 			VRF:      vrf,
 			Prefixes: prefixes,
 		})
 	}
-
 	return ordered
 }
 
@@ -1464,7 +2016,6 @@ func validateTrafficFlows(t *testing.T, args *testArgs, flows []gosnappi.Flow, e
 	time.Sleep(trafficDuration)
 	otg.StopTraffic(t)
 	otgutils.LogPortMetrics(t, otg, args.topo)
-
 	for _, flow := range flows {
 		outPkts := float32(gnmi.Get(t, otg, gnmi.OTG().Flow(flow.Name()).Counters().OutPkts().State()))
 		inPkts := float32(gnmi.Get(t, otg, gnmi.OTG().Flow(flow.Name()).Counters().InPkts().State()))
@@ -1472,16 +2023,12 @@ func validateTrafficFlows(t *testing.T, args *testArgs, flows []gosnappi.Flow, e
 		if outPkts == 0 {
 			return fmt.Errorf("flow %s: OutPkts=0, traffic not generated", flow.Name())
 		}
-
 		lossPct := ((outPkts - inPkts) * 100) / outPkts
-
 		t.Logf("Flow %s: Out=%v In=%v Loss=%v", flow.Name(), outPkts, inPkts, lossPct)
-
 		if lossPct > trafficLossTolerance {
 			return fmt.Errorf("flow %s: loss %v > allowed %d", flow.Name(), lossPct, trafficLossTolerance)
 		}
 	}
-
 	// ECMP validation ONLY when traffic is expected to pass
 	if expectPass {
 		rxPorts := []string{args.topo.Ports().Items()[2].Name(), args.topo.Ports().Items()[3].Name()}
@@ -1493,26 +2040,132 @@ func validateTrafficFlows(t *testing.T, args *testArgs, flows []gosnappi.Flow, e
 			}
 		}
 	}
-
 	return nil
+}
+
+// validateProfileNHGMembers validates that each next-hop group contains the
+// expected number of next-hop members (nhsPerNHG from the profile config).
+//
+// Profile requirements:
+//
+//	Profile 6:  4000 NHGs with 8 NH members.
+//	Profile 7:  4000 NHGs with 8 NH members.
+//	Profile 8:  20 NHGs with 1024 NH members (50 with MPLSOverUDPNHG1024NextHopsUnsupported).
+//
+// The AFT NHG "id" and NH "index" are device-assigned and are not guaranteed to
+// match the gRIBI IDs, so NHGs are matched on "programmed-id" and NH members on
+// "programmed-index" (falling back to "id"/member count when not reported).
+// AFT state is polled until every NHG appears with at least
+// expectedMembersPerNHG members or batchTimeout expires. When programmed-index
+// is reported, each NHG must reference exactly the gRIBI NH IDs programmed for
+// it. Some platforms report additional expanded members (for example after
+// recursive/underlay resolution), which are allowed.
+func validateProfileNHGMembers(t *testing.T, dut *ondatra.DUTDevice, networkInstance string, nextHopGroupBase, nextHopBase uint64, totalNHGs, expectedMembersPerNHG int) {
+	t.Helper()
+	nhgEnd := nextHopGroupBase + uint64(totalNHGs)
+	var foundNHGs map[uint64][]uint64 // gRIBI NHG ID -> AFT NH member indices
+	start := time.Now()
+	for {
+		foundNHGs = make(map[uint64][]uint64)
+		nhgState := gnmi.GetAll(t, dut, gnmi.OC().NetworkInstance(networkInstance).Afts().NextHopGroupAny().State())
+		for _, nhg := range nhgState {
+			id := nhg.GetProgrammedId()
+			if id == 0 {
+				id = nhg.GetId()
+			}
+			if id >= nextHopGroupBase && id < nhgEnd {
+				foundNHGs[id] = slices.Collect(maps.Keys(nhg.NextHop))
+			}
+		}
+		// An NHG can appear in AFT before its next-hop members are populated
+		// (reported with 0 members), so wait until every NHG is present AND
+		// has enough members, not just until all NHG IDs exist.
+		ready := 0
+		for _, members := range foundNHGs {
+			if len(members) >= expectedMembersPerNHG {
+				ready++
+			}
+		}
+		if ready >= totalNHGs || time.Since(start) >= batchTimeout {
+			break
+		}
+		t.Logf("Waiting for NHGs in AFT: %d/%d present, %d/%d with expected members (total NHGs in AFT: %d)", len(foundNHGs), totalNHGs, ready, totalNHGs, len(nhgState))
+		time.Sleep(5 * time.Second)
+	}
+	// Map AFT NH index -> gRIBI programmed index.
+	programmedIdx := make(map[uint64]uint64)
+	for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstance(networkInstance).Afts().NextHopAny().State()) {
+		nh, ok := v.Val()
+		if !ok || nh.GetProgrammedIndex() == 0 {
+			continue
+		}
+		programmedIdx[nh.GetIndex()] = nh.GetProgrammedIndex()
+	}
+	validMembers := func(nhgID uint64, members []uint64) string {
+		if len(members) < expectedMembersPerNHG {
+			return fmt.Sprintf("member count got %d, want at least %d", len(members), expectedMembersPerNHG)
+		}
+		wantStart := nextHopBase + (nhgID-nextHopGroupBase)*uint64(expectedMembersPerNHG)
+		wantEnd := wantStart + uint64(expectedMembersPerNHG)
+		reported := false
+		covered := make(map[uint64]bool)
+		for _, idx := range members {
+			pIdx, ok := programmedIdx[idx]
+			if !ok {
+				continue
+			}
+			reported = true
+			if pIdx >= wantStart && pIdx < wantEnd {
+				covered[pIdx] = true
+			}
+		}
+		// Without programmed-index the gRIBI NH IDs cannot be correlated, so
+		// only the member count is validated.
+		if !reported {
+			return ""
+		}
+		if len(covered) != expectedMembersPerNHG {
+			return fmt.Sprintf("programmed NH coverage got %d/%d in expected range [%d, %d), total members=%d", len(covered), expectedMembersPerNHG, wantStart, wantEnd, len(members))
+		}
+		return ""
+	}
+	if len(foundNHGs) != totalNHGs {
+		t.Errorf("NHG count mismatch in range [%d, %d): got %d, want %d", nextHopGroupBase, nhgEnd, len(foundNHGs), totalNHGs)
+	}
+	var missing, mismatched int
+	for id := nextHopGroupBase; id < nhgEnd; id++ {
+		members, ok := foundNHGs[id]
+		if !ok {
+			if missing < 10 {
+				t.Errorf("NHG %d missing from AFT state", id)
+			}
+			missing++
+			continue
+		}
+		if reason := validMembers(id, members); reason != "" {
+			if mismatched < 10 {
+				t.Errorf("NHG %d member validation failed: %s", id, reason)
+			}
+			mismatched++
+		}
+	}
+	if missing > 0 || mismatched > 0 {
+		t.Errorf("NHG validation summary: %d missing, %d with invalid members (out of %d)", missing, mismatched, totalNHGs)
+	}
 }
 
 // sendTraffic configures and transmits the provided traffic flows on the ATE.
 func sendTraffic(t *testing.T, args *testArgs, flows []gosnappi.Flow, capture bool) {
 	t.Helper()
 	otg := args.ate.OTG()
-
 	args.topo.Flows().Clear().Items()
 	args.topo.Flows().Append(flows...)
-
 	otg.PushConfig(t, args.topo)
 	otg.StartProtocols(t)
-
 	if capture {
 		startCapture(t, args.ate)
 		defer stopCapture(t, args.ate)
 	}
-
 	otg.StartTraffic(t)
 	time.Sleep(trafficDuration)
 	otg.StopTraffic(t)
@@ -1521,62 +2174,113 @@ func sendTraffic(t *testing.T, args *testArgs, flows []gosnappi.Flow, capture bo
 
 // createFlow creates a traffic flow for MPLS-in-UDP testing.
 func (fa *flowAttr) createFlow(t *testing.T, cfg gosnappi.Config, flowType, name, dstmac, srcPort string, dscp, vlanID uint32, vrfDataLists map[string][]string, skewPattern bool, tDstLists []string) []gosnappi.Flow {
+	t.Helper()
+	ateSrcV4ByVRF, err := iputil.GenerateIPsWithStep(ateV4AddrPfx1, numVRFs, intStepV4)
+	if err != nil {
+		t.Fatalf("failed to generate ATE IPv4 source IPs: %v", err)
+	}
+	ateSrcV6ByVRF, err := iputil.GenerateIPv6sWithStep(ateV6AddrPfx1, numVRFs, intStepV6)
+	if err != nil {
+		t.Fatalf("failed to generate ATE IPv6 source IPs: %v", err)
+	}
+	lookupSrcIP := func(vrf string, ipv6 bool) string {
+		if strings.EqualFold(vrf, "DEFAULT") {
+			if ipv6 {
+				return atePort1.IPv6
+			}
+			return atePort1.IPv4
+		}
+		if !strings.HasPrefix(vrf, "VRF_") {
+			t.Fatalf("unexpected VRF name format: %s", vrf)
+		}
+		idx, convErr := strconv.Atoi(strings.TrimPrefix(vrf, "VRF_"))
+		if convErr != nil || idx < 1 || idx > numVRFs {
+			t.Fatalf("invalid VRF index in name %q: %v", vrf, convErr)
+		}
+		if ipv6 {
+			return ateSrcV6ByVRF[idx-1]
+		}
+		return ateSrcV4ByVRF[idx-1]
+	}
 	orderedVRFs := sortedVRFSkewList(vrfDataLists)
-	var (
-		flows    []gosnappi.Flow
-		pfxCount int
-	)
+	hasDefault := false
+	for _, vrf := range orderedVRFs {
+		if strings.EqualFold(vrf.VRF, strings.ToLower("DEFAULT")) {
+			hasDefault = true
+			break
+		}
+	}
+	if !hasDefault && fa.noMixTaggedUntagged {
+		vlanID++
+	}
+	var flows []gosnappi.Flow
 	for _, vrf := range orderedVRFs {
 		tDstLists = append(tDstLists, vrf.Prefixes...)
-		pfxCount = len(vrf.Prefixes)
 	}
-
-	// Helper to apply common flow attributes
-	applyCommon := func(flow gosnappi.Flow) {
+	packetBudget := func(entryCount int) uint32 {
+		return uint32(max(fixedCount, entryCount))
+	}
+	// Helper to apply common flow attributes.
+	// Packet count is scaled to the lockstep entry count so large multi-VRF
+	// flows exercise all programmed prefixes.
+	applyCommon := func(flow gosnappi.Flow, entryCount int) {
 		flow.Metrics().SetEnable(true)
 		flow.Rate().SetPps(ratePPS)
 		flow.Size().SetFixed(pktSize)
-		flow.Duration().FixedPackets().SetPackets(fixedCount)
+		flow.Duration().FixedPackets().SetPackets(packetBudget(entryCount))
 		flow.TxRx().Port().SetTxName(srcPort).SetRxNames(fa.dstPorts)
-
 		eth := flow.Packet().Add().Ethernet()
 		eth.Src().SetValue(fa.srcMac)
 		eth.Dst().SetValue(dstmac)
 	}
-
 	// Helper to add UDP
 	addUDP := func(flow gosnappi.Flow) {
 		udp := flow.Packet().Add().Udp()
 		udp.SrcPort().SetValues(randRange(5555, 6000, 6000-5555+1))
 		udp.DstPort().SetValues(randRange(6666, 7000, 7000-6666+1))
 	}
-
 	if len(vrfDataLists) > 2 {
-
 		var (
-			nonDefaultDst         []string
-			nonDefVlanIDs         []uint32
+			nonDefaultDst []string
+			defaultDst    []string
+			nonDefVlanIDs []uint32
+			skewPfxCounts []int
+			// IPv6 helpers (used only for IPv6 flows)
 			nonDefaultPfx1V6Lists []string
-			defaultDst            []string
 			defaultPfx1V6Lists    []string
-			skewPfxCounts         []int
+			// IPv4 helpers (used only for IPv4 flows)
+			nonDefaultPfx1V4Lists []string
+			defaultPfx1V4Lists    []string
 		)
-
-		if skewPattern {
-			for _, vrf := range orderedVRFs {
-				skewPfxCounts = append(skewPfxCounts, len(vrf.Prefixes))
+		if flowType == "ipv6" {
+			if skewPattern {
+				for _, vrf := range orderedVRFs {
+					skewPfxCounts = append(skewPfxCounts, len(vrf.Prefixes))
+				}
 			}
-			for pfxId, pfx := range pfx1V6Lists {
-				for i := 0; i < skewPfxCounts[pfxId]; i++ {
-					nonDefaultPfx1V6Lists = append(nonDefaultPfx1V6Lists, pfx)
+			for vrfIdx, entry := range orderedVRFs {
+				if strings.ToUpper(entry.VRF) == "DEFAULT" {
+					continue
+				}
+				repeatCount := len(entry.Prefixes)
+				if skewPattern {
+					repeatCount = skewPfxCounts[vrfIdx]
+				}
+				srcV6 := lookupSrcIP(entry.VRF, true)
+				for i := 0; i < repeatCount; i++ {
+					nonDefaultPfx1V6Lists = append(nonDefaultPfx1V6Lists, srcV6)
 					nonDefVlanIDs = append(nonDefVlanIDs, vlanID)
 				}
 				vlanID++
 			}
 		} else {
-			for _, pfx := range pfx1V6Lists {
-				for i := 0; i < pfxCount; i++ {
-					nonDefaultPfx1V6Lists = append(nonDefaultPfx1V6Lists, pfx)
+			for _, entry := range orderedVRFs {
+				if strings.ToUpper(entry.VRF) == "DEFAULT" {
+					continue
+				}
+				srcV4 := lookupSrcIP(entry.VRF, false)
+				for i := 0; i < len(entry.Prefixes); i++ {
+					nonDefaultPfx1V4Lists = append(nonDefaultPfx1V4Lists, srcV4)
 					nonDefVlanIDs = append(nonDefVlanIDs, vlanID)
 				}
 				vlanID++
@@ -1585,54 +2289,67 @@ func (fa *flowAttr) createFlow(t *testing.T, cfg gosnappi.Config, flowType, name
 		for _, entry := range orderedVRFs {
 			if strings.ToUpper(entry.VRF) == "DEFAULT" {
 				defaultDst = append(defaultDst, entry.Prefixes...)
-				for i := 0; i < len(entry.Prefixes); i++ {
-					defaultPfx1V6Lists = append(defaultPfx1V6Lists, dutPort1.IPv6)
+				if flowType == "ipv6" {
+					for i := 0; i < len(entry.Prefixes); i++ {
+						defaultPfx1V6Lists = append(defaultPfx1V6Lists, lookupSrcIP(entry.VRF, true))
+					}
+				} else {
+					for i := 0; i < len(entry.Prefixes); i++ {
+						defaultPfx1V4Lists = append(defaultPfx1V4Lists, lookupSrcIP(entry.VRF, false))
+					}
 				}
 				continue
 			}
 			nonDefaultDst = append(nonDefaultDst, entry.Prefixes...)
 		}
-
 		// ---- NON-DEFAULT aggregated flow (WITH VLAN) ----
 		if len(nonDefaultDst) > 0 {
 			flow := cfg.Flows().Add().SetName(fmt.Sprintf("%s_non_default", name))
-
-			applyCommon(flow)
-
+			applyCommon(flow, len(nonDefaultDst))
 			flow.Packet().Add().Vlan().Id().SetValues(nonDefVlanIDs)
-			v6 := flow.Packet().Add().Ipv6()
-			v6.Src().SetValues(nonDefaultPfx1V6Lists)
-			v6.Dst().SetValues(nonDefaultDst)
-			v6.HopLimit().SetValue(innerTTL)
-			v6.TrafficClass().SetValue(dscp << 2)
-
+			if flowType == "ipv6" {
+				v6 := flow.Packet().Add().Ipv6()
+				v6.Src().SetValues(nonDefaultPfx1V6Lists)
+				v6.Dst().SetValues(nonDefaultDst)
+				v6.HopLimit().SetValue(innerTTL)
+				v6.TrafficClass().SetValue(dscp << 2)
+			} else {
+				v4 := flow.Packet().Add().Ipv4()
+				v4.Src().SetValues(nonDefaultPfx1V4Lists)
+				v4.Dst().SetValues(nonDefaultDst)
+				v4.TimeToLive().SetValue(innerTTL)
+				v4.Priority().Dscp().Phb().SetValue(dscp)
+			}
 			addUDP(flow)
 			flows = append(flows, flow)
 		}
-
 		// ---- DEFAULT VRF aggregated flow (NO VLAN) ----
 		if len(defaultDst) > 0 {
 			flow := cfg.Flows().Add().SetName(fmt.Sprintf("%s_default", name))
-
-			applyCommon(flow)
-
-			v6 := flow.Packet().Add().Ipv6()
-			v6.Src().SetValues(defaultPfx1V6Lists)
-			v6.Dst().SetValues(defaultDst)
-			v6.HopLimit().SetValue(innerTTL)
-			v6.TrafficClass().SetValue(dscp << 2)
-
+			applyCommon(flow, len(defaultDst))
+			if flowType == "ipv6" {
+				v6 := flow.Packet().Add().Ipv6()
+				v6.Src().SetValues(defaultPfx1V6Lists)
+				v6.Dst().SetValues(defaultDst)
+				v6.HopLimit().SetValue(innerTTL)
+				v6.TrafficClass().SetValue(dscp << 2)
+			} else {
+				v4 := flow.Packet().Add().Ipv4()
+				v4.Src().SetValues(defaultPfx1V4Lists)
+				v4.Dst().SetValues(defaultDst)
+				v4.TimeToLive().SetValue(innerTTL)
+				v4.Priority().Dscp().Phb().SetValue(dscp)
+			}
 			addUDP(flow)
 			flows = append(flows, flow)
 		}
-
 		return flows
 	}
 	// ---- Per-VRF flow case ----
 	for idx, entry := range orderedVRFs {
 		flow := cfg.Flows().Add().SetName(fmt.Sprintf("%s_%s_%d", name, entry.VRF, idx))
-		applyCommon(flow)
 		dstCount := len(entry.Prefixes)
+		applyCommon(flow, dstCount)
 		isDefault := strings.ToUpper(entry.VRF) == "DEFAULT"
 		// ---- VLAN ONLY for non-default VRFs ----
 		if !isDefault {
@@ -1641,11 +2358,11 @@ func (fa *flowAttr) createFlow(t *testing.T, cfg gosnappi.Config, flowType, name
 		if flowType == "ipv6" {
 			v6 := flow.Packet().Add().Ipv6()
 			if isDefault {
-				v6.Src().SetValue(dutPort1.IPv6)
+				v6.Src().SetValue(lookupSrcIP(entry.VRF, true))
 			} else {
 				srcV6List := make([]string, dstCount)
 				for i := range srcV6List {
-					srcV6List[i] = dutV6AddrPfx1
+					srcV6List[i] = lookupSrcIP(entry.VRF, true)
 				}
 				v6.Src().SetValues(srcV6List)
 			}
@@ -1655,11 +2372,11 @@ func (fa *flowAttr) createFlow(t *testing.T, cfg gosnappi.Config, flowType, name
 		} else {
 			v4 := flow.Packet().Add().Ipv4()
 			if isDefault {
-				v4.Src().SetValue(dutPort1.IPv4)
+				v4.Src().SetValue(lookupSrcIP(entry.VRF, false))
 			} else {
 				srcV4List := make([]string, dstCount)
 				for i := range srcV4List {
-					srcV4List[i] = dutV4AddrPfx1
+					srcV4List[i] = lookupSrcIP(entry.VRF, false)
 				}
 				v4.Src().SetValues(srcV4List)
 			}
@@ -1739,7 +2456,6 @@ func staticARPWithSecondaryIP(t *testing.T, dut *ondatra.DUTDevice) {
 	p3 := dut.Port(t, "port3")
 	gnmi.Update(t, dut, gnmi.OC().Interface(p3.Name()).Config(), dutPort3DummyIP.NewOCInterface(p3.Name(), dut))
 	gnmi.Update(t, dut, gnmi.OC().Interface(p3.Name()).Config(), configStaticArp(p3.Name(), otgPort3DummyIP.IPv4, dstMac, "ipv4"))
-
 	p4 := dut.Port(t, "port4")
 	gnmi.Update(t, dut, gnmi.OC().Interface(p4.Name()).Config(), dutPort4DummyIP.NewOCInterface(p4.Name(), dut))
 	gnmi.Update(t, dut, gnmi.OC().Interface(p4.Name()).Config(), configStaticArp(p4.Name(), otgPort4DummyIP.IPv4, dstMac, "ipv4"))
