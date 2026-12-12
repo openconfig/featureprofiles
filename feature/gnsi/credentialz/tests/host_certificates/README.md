@@ -10,21 +10,6 @@ password authentication, and updates OpenConfig host certificate telemetry.
 
 * [`featureprofiles/topologies/dut.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed)
 
-## Canonical OC
-
-```json
-{
-  "system": {
-    "ssh-server": {
-      "config": {
-        "enable": true,
-        "protocol-version": "V2"
-      }
-    }
-  }
-}
-```
-
 ## Procedure
 
 ### Test environment setup
@@ -57,8 +42,27 @@ Perform the following test and assert the expected result:
 
 ### Cleanup
 
-* Restore the DUT's pre-test host authentication artifacts if the DUT host private key was modified
-  during setup.
+* Restore the DUT's pre-test host authentication artifacts unconditionally upon test completion—both
+  the SSH host certificate (even when the DUT's existing host private key was reused during setup)
+  and the host private key if it was modified—so the DUT is not left presenting an ephemeral
+  test-CA-signed host certificate. Where `gnsi.Credentialz` cannot read back an existing host
+  certificate, clear or re-rotate the test certificate to the platform's baseline state via
+  `RotateHostParameters` or platform teardown.
+
+## Canonical OC
+
+```json
+{
+  "system": {
+    "ssh-server": {
+      "config": {
+        "enable": true,
+        "protocol-version": "V2"
+      }
+    }
+  }
+}
+```
 
 ## OpenConfig Path and RPC Coverage
 
