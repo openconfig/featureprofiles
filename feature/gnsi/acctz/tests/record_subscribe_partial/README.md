@@ -10,26 +10,6 @@ verify partial history filtering across permitted and denied mTLS gRPC RPCs auth
 
 * [`featureprofiles/topologies/dut.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed)
 
-## Canonical OC
-
-```json
-{
-  "system": {
-    "grpc-servers": {
-      "grpc-server": [
-        {
-          "config": {
-            "enable": true,
-            "name": "DEFAULT"
-          },
-          "name": "DEFAULT"
-        }
-      ]
-    }
-  }
-}
-```
-
 ## Procedure
 
 ### Test environment setup
@@ -70,6 +50,26 @@ verify partial history filtering across permitted and denied mTLS gRPC RPCs auth
 
 * Ensure the DUT's baseline `gnsi.Authz` policy is restored unconditionally.
 
+## Canonical OC
+
+```json
+{
+  "system": {
+    "grpc-servers": {
+      "grpc-server": [
+        {
+          "config": {
+            "enable": true,
+            "name": "DEFAULT"
+          },
+          "name": "DEFAULT"
+        }
+      ]
+    }
+  }
+}
+```
+
 ## OpenConfig Path and RPC Coverage
 
 The below yaml defines the OC paths intended to be covered by this test. OC paths used for test
@@ -83,7 +83,7 @@ rpcs:
   gnsi:
     acctz.v1.AcctzStream.RecordSubscribe:
       "RecordRequest.timestamp!=0": true
-      "RecordResponse.service_request=GrpcService": true
+      "RecordResponse.grpc_service": true
     authz.v1.Authz.Get:
     authz.v1.Authz.Rotate:
 ```
