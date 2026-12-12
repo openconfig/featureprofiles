@@ -1188,6 +1188,7 @@ type Metadata_Deviations struct {
 	TelemetryNotSupportedForLowPriorityNh bool `protobuf:"varint,332,opt,name=telemetry_not_supported_for_low_priority_nh,json=telemetryNotSupportedForLowPriorityNh,proto3" json:"telemetry_not_supported_for_low_priority_nh,omitempty"`
 	// Devices that do not support match-as-path-set
 	// Arista b/434583178
+	// Juniper b/532969574
 	MatchAsPathSetUnsupported bool `protobuf:"varint,333,opt,name=match_as_path_set_unsupported,json=matchAsPathSetUnsupported,proto3" json:"match_as_path_set_unsupported,omitempty"`
 	// Same apply-policy under peer-group and peer-group/afi-safi unsupported
 	// Arista b/413225712
@@ -1730,8 +1731,48 @@ type Metadata_Deviations struct {
 	// local preference and AS-path length.
 	// Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
 	BgpDistancePreemptsBgpBestPath bool `protobuf:"varint,496,opt,name=bgp_distance_preempts_bgp_best_path,json=bgpDistancePreemptsBgpBestPath,proto3" json:"bgp_distance_preempts_bgp_best_path,omitempty"`
-	unknownFields                  protoimpl.UnknownFields
-	sizeCache                      protoimpl.SizeCache
+	// Devices that report /system/aaa/authentication/users/user/state/role as
+	// a native role name instead of the configured OpenConfig identity
+	// (for example SYSTEM_ROLE_ADMIN).
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+	AaaUserRoleStateOcIdentityUnsupported bool `protobuf:"varint,497,opt,name=aaa_user_role_state_oc_identity_unsupported,json=aaaUserRoleStateOcIdentityUnsupported,proto3" json:"aaa_user_role_state_oc_identity_unsupported,omitempty"`
+	// Devices that do not support the TACACS+ server config/name and
+	// tacacs/config/source-address leaves under
+	// /system/aaa/server-groups/server-group/servers/server.
+	// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+	AaaTacacsServerNameSourceAddressUnsupported bool `protobuf:"varint,498,opt,name=aaa_tacacs_server_name_source_address_unsupported,json=aaaTacacsServerNameSourceAddressUnsupported,proto3" json:"aaa_tacacs_server_name_source_address_unsupported,omitempty"`
+	// Devices that do not report a TACACS+ method in
+	// /system/aaa/authentication/state/authentication-method after it is
+	// configured.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+	AaaAuthenticationMethodTacacsStateUnsupported bool `protobuf:"varint,499,opt,name=aaa_authentication_method_tacacs_state_unsupported,json=aaaAuthenticationMethodTacacsStateUnsupported,proto3" json:"aaa_authentication_method_tacacs_state_unsupported,omitempty"`
+	// Devices that do not support /system/aaa/authorization configuration.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+	// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+	AaaAuthorizationUnsupported bool `protobuf:"varint,500,opt,name=aaa_authorization_unsupported,json=aaaAuthorizationUnsupported,proto3" json:"aaa_authorization_unsupported,omitempty"`
+	// Devices that do not support /system/aaa/accounting configuration,
+	// including accounting events and their record type.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
+	// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+	AaaAccountingUnsupported bool `protobuf:"varint,501,opt,name=aaa_accounting_unsupported,json=aaaAccountingUnsupported,proto3" json:"aaa_accounting_unsupported,omitempty"`
+	// Devices that reject a plaintext TACACS+ key in
+	// /system/aaa/server-groups/server-group/servers/server/tacacs/config/secret-key
+	// and accept only the key in Cisco type-7 encrypted form. Tests then
+	// configure the type-7 form of the key.
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+	AaaTacacsSecretKeyPlaintextUnsupported bool `protobuf:"varint,502,opt,name=aaa_tacacs_secret_key_plaintext_unsupported,json=aaaTacacsSecretKeyPlaintextUnsupported,proto3" json:"aaa_tacacs_secret_key_plaintext_unsupported,omitempty"`
+	// Devices that do not support configuring
+	// /system/aaa/authentication/config/authentication-method (gNMI Replace,
+	// Update and Delete fail). Tests that need the authentication method list
+	// are skipped.
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+	AaaAuthenticationMethodConfigUnsupported bool `protobuf:"varint,503,opt,name=aaa_authentication_method_config_unsupported,json=aaaAuthenticationMethodConfigUnsupported,proto3" json:"aaa_authentication_method_config_unsupported,omitempty"`
+	unknownFields                            protoimpl.UnknownFields
+	sizeCache                                protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -4963,6 +5004,55 @@ func (x *Metadata_Deviations) GetBgpDistancePreemptsBgpBestPath() bool {
 	return false
 }
 
+func (x *Metadata_Deviations) GetAaaUserRoleStateOcIdentityUnsupported() bool {
+	if x != nil {
+		return x.AaaUserRoleStateOcIdentityUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaTacacsServerNameSourceAddressUnsupported() bool {
+	if x != nil {
+		return x.AaaTacacsServerNameSourceAddressUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaAuthenticationMethodTacacsStateUnsupported() bool {
+	if x != nil {
+		return x.AaaAuthenticationMethodTacacsStateUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaAuthorizationUnsupported() bool {
+	if x != nil {
+		return x.AaaAuthorizationUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaAccountingUnsupported() bool {
+	if x != nil {
+		return x.AaaAccountingUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaTacacsSecretKeyPlaintextUnsupported() bool {
+	if x != nil {
+		return x.AaaTacacsSecretKeyPlaintextUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetAaaAuthenticationMethodConfigUnsupported() bool {
+	if x != nil {
+		return x.AaaAuthenticationMethodConfigUnsupported
+	}
+	return false
+}
+
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5019,7 +5109,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\x99\x9a\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\x8e\x9f\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5031,7 +5121,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\x8e\x8e\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\x83\x93\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5494,7 +5584,14 @@ const file_metadata_proto_rawDesc = "" +
 	"*p4rt_device_down_rpc_not_found_unsupported\x18\xed\x03 \x01(\bR$p4rtDeviceDownRpcNotFoundUnsupported\x12`\n" +
 	",subintf_counters_inmulticastpkts_unsupported\x18\xee\x03 \x01(\bR)subintfCountersInmulticastpktsUnsupported\x12d\n" +
 	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupported\x12L\n" +
-	"#bgp_distance_preempts_bgp_best_path\x18\xf0\x03 \x01(\bR\x1ebgpDistancePreemptsBgpBestPathJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"#bgp_distance_preempts_bgp_best_path\x18\xf0\x03 \x01(\bR\x1ebgpDistancePreemptsBgpBestPath\x12[\n" +
+	"+aaa_user_role_state_oc_identity_unsupported\x18\xf1\x03 \x01(\bR%aaaUserRoleStateOcIdentityUnsupported\x12g\n" +
+	"1aaa_tacacs_server_name_source_address_unsupported\x18\xf2\x03 \x01(\bR+aaaTacacsServerNameSourceAddressUnsupported\x12j\n" +
+	"2aaa_authentication_method_tacacs_state_unsupported\x18\xf3\x03 \x01(\bR-aaaAuthenticationMethodTacacsStateUnsupported\x12C\n" +
+	"\x1daaa_authorization_unsupported\x18\xf4\x03 \x01(\bR\x1baaaAuthorizationUnsupported\x12=\n" +
+	"\x1aaaa_accounting_unsupported\x18\xf5\x03 \x01(\bR\x18aaaAccountingUnsupported\x12\\\n" +
+	"+aaa_tacacs_secret_key_plaintext_unsupported\x18\xf6\x03 \x01(\bR&aaaTacacsSecretKeyPlaintextUnsupported\x12_\n" +
+	",aaa_authentication_method_config_unsupported\x18\xf7\x03 \x01(\bR(aaaAuthenticationMethodConfigUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +

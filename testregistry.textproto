@@ -1496,6 +1496,7 @@ test: {
   id: "SYS-3.1"
   description: "AAA and TACACS+ Configuration Verification Test Suite"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/aaa/tests/tacacs/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/aaa/tests/tacacs/tacacs_test.go"
 }
 test: {
   id: "SYS-4.1"
