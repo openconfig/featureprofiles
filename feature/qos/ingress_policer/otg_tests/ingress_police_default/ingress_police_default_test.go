@@ -57,7 +57,7 @@ var (
 
 type trafficData struct {
 	expectedThroughputPct float32
-	gbpsRate              uint32
+	mbpsRate              uint64
 	queue                 string
 	inputIntf             attrs.Attributes
 }
@@ -70,24 +70,30 @@ func TestMain(m *testing.M) {
 func configureIntertfaceIngressPolicerCLI(t *testing.T, dut *ondatra.DUTDevice) {
 	switch dut.Vendor() {
 	case ondatra.ARISTA:
+		t.Cleanup(func() {
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interface %s \n no policer profile dp24 input \n!\npolicing \n no profile dp24 \n", dut.Port(t, "port1").Name()))
+		})
 		var defaultPolicyCLI string
-		defaultPolicyCLI = fmt.Sprintf("policing \n profile %s rate %d mbps burst-size %d kbytes \n", "DP24", 1000, 1000)
+		defaultPolicyCLI = fmt.Sprintf("policing \n profile %s rate %d mbps burst-size %d kbytes \n", "dp24", 1000, 1000)
 		helpers.GnmiCLIConfig(t, dut, defaultPolicyCLI)
 		defaultPolicyCLI = fmt.Sprintf("interface %s \n policer profile dp24 input \n", dut.Port(t, "port1").Name())
 		helpers.GnmiCLIConfig(t, dut, defaultPolicyCLI)
 	case ondatra.CISCO:
+		t.Cleanup(func() {
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interface %s \n no service-policy input dp24 \n!\nno policy-map dp24 \n", dut.Port(t, "port1").Name()))
+		})
 		var defaultPolicyCLI string
 		helpers.GnmiCLIConfig(t, dut, "policy-map dp24 \n class class-default \n police 1 gbps \n")
 		defaultPolicyCLI = fmt.Sprintf("interface %s \n service-policy input dp24 \n", dut.Port(t, "port1").Name())
 		helpers.GnmiCLIConfig(t, dut, defaultPolicyCLI)
 	default:
-		t.Fatalf("Unsupported vendor %s for native command support for deviation 'GribiEncapHeaderUnsupported'", dut.Vendor())
+		t.Fatalf("Unsupported vendor %s for native command support for deviation 'QosSchedulerIngressPolicer'", dut.Vendor())
 	}
 }
 
 // Test cases:
 // 1. Validate that flow experiences 0 packet loss at 0.7Gbps.
-// 2. Validate that flow experiences ~50% packet loss (+/- 1%)
+// 2. Validate that flow experiences ~50% packet loss at 2Gbps.
 func TestInterfaceIngressPolicer(t *testing.T) {
 
 	dut := ondatra.DUT(t, "dut")
@@ -116,7 +122,7 @@ func TestInterfaceIngressPolicer(t *testing.T) {
 	// Validate that flow experiences 0 packet loss at 0.7Gbps.
 	TrafficFlows10 := map[string]*trafficData{
 		"intf1-be0": {
-			gbpsRate:              1,
+			mbpsRate:              700,
 			expectedThroughputPct: 100.0,
 			queue:                 "DEFAULT",
 			inputIntf:             intf1,
@@ -126,8 +132,8 @@ func TestInterfaceIngressPolicer(t *testing.T) {
 	// Validate that flow experiences ~50% packet loss.
 	oversubscribedTrafficFlows11 := map[string]*trafficData{
 		"intf1-be0": {
-			gbpsRate:              2,
-			expectedThroughputPct: 100.0,
+			mbpsRate:              2000,
+			expectedThroughputPct: 50.0,
 			queue:                 "DEFAULT",
 			inputIntf:             intf1,
 		},
@@ -167,7 +173,7 @@ func TestInterfaceIngressPolicer(t *testing.T) {
 				ipHeader := flow.Packet().Add().Ipv4()
 				ipHeader.Src().SetValue(data.inputIntf.IPv4)
 				ipHeader.Dst().SetValue(intf2.IPv4)
-				flow.Rate().SetGbps(data.gbpsRate)
+				flow.Rate().SetMbps(data.mbpsRate)
 			}
 
 			ate.OTG().PushConfig(t, top)
