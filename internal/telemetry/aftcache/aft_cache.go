@@ -1016,7 +1016,13 @@ func compactPrefixMap(m map[string]prefixRecord, peak *int) map[string]prefixRec
 	}
 	if *peak >= mapCompactMinPeak && len(m) <= *peak/8 {
 		*peak = len(m)
-		return maps.Clone(m)
+		// maps.Clone keeps the source capacity; copy into a right-sized map so
+		// the old buckets can be freed.
+		n := make(map[string]prefixRecord, len(m))
+		for k, v := range m {
+			n[k] = v
+		}
+		return n
 	}
 	return m
 }
