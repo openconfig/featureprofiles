@@ -19,7 +19,7 @@ nodes: {
 links: {
     a_node: "otg"
     a_int: "eth1"
-    z_node: "dut"
+    z_node: "dut1"
     z_int: "eth1"
 }
 links: {
