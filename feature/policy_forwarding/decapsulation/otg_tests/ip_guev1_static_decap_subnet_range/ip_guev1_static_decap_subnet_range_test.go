@@ -43,7 +43,7 @@ const (
 	ipv4PrefixLen   = 30
 	ipv6PrefixLen   = 126
 	packetPerSecond = 1000
-	timeout         = 30
+	timeout         = 30 * time.Second
 	sleepTime       = 10 * time.Second
 	captureWait     = 10
 	ate1Asn         = 65002
