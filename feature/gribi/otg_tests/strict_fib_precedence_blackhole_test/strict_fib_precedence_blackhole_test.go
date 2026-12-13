@@ -526,7 +526,8 @@ func requireNoLoss(t *testing.T, ate *ondatra.ATEDevice, fs flowSpec, sentPkts *
 	}
 }
 
-// aftPrefixes returns the normalized IPv4 or IPv6 prefixes currently in the DUT AFT.
+// aftPrefixes reads a point-in-time AFT snapshot using Subscribe ONCE.
+// Keep the default transport: wildcard Get can report an empty AFT on Cisco.
 func aftPrefixes(t *testing.T, dut *ondatra.DUTDevice, v6 bool) map[string]bool {
 	t.Helper()
 	ni := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut))
@@ -567,7 +568,7 @@ func aftEvent[T interface{ GetPrefix() string }](v *ygnmi.Value[T]) (string, boo
 	return "", false
 }
 
-// watchAFT starts a watch and returns a function that waits for all prefixes to reach the desired state.
+// watchAFT returns a waiter, starting a watch for presence or polling snapshots for absence.
 func watchAFT(t *testing.T, dut *ondatra.DUTDevice, prefixes []string, v6, present bool) func() {
 	t.Helper()
 	got := aftPrefixes(t, dut, v6)
@@ -579,6 +580,28 @@ func watchAFT(t *testing.T, dut *ondatra.DUTDevice, prefixes []string, v6, prese
 			}
 		}
 		return n
+	}
+	if !present {
+		// An initial STREAM sync omits already-absent entries, so it cannot
+		// reconcile deletions that happened after the initial snapshot.
+		return func() {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), aftTimeout)
+			defer cancel()
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				got = aftPrefixes(t, dut, v6)
+				if wrong() == 0 {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("AFT: %d/%d prefixes not removed within %v: %v", wrong(), len(prefixes), aftTimeout, ctx.Err())
+				case <-ticker.C:
+				}
+			}
+		}
 	}
 	if wrong() == 0 {
 		return func() {}
@@ -874,37 +897,44 @@ func awaitInPkts(t *testing.T, dut *ondatra.DUTDevice, port string, want uint64)
 	}
 }
 
-// awaitStableOutPkts waits for an output counter to remain unchanged across samples.
-func awaitStableOutPkts(t *testing.T, dut *ondatra.DUTDevice, ports ...string) {
+// awaitStableOutPkts waits for egress growth to stay within the background allowance
+// for two consecutive sample intervals.
+func awaitStableOutPkts(t *testing.T, dut *ondatra.DUTDevice, port string, allowance uint64) {
 	t.Helper()
-	for _, port := range ports {
-		previous := uint64(0)
-		havePrevious := false
-		stableReads := 0
-		_, ok := gnmi.Watch(t, dut.GNMIOpts().WithYGNMIOpts(
-			ygnmi.WithSubscriptionMode(gnmipb.SubscriptionMode_SAMPLE),
-			ygnmi.WithSampleInterval(counterSampleInterval)),
-			gnmi.OC().Interface(port).Counters().OutPkts().State(), counterTimeout,
-			func(v *ygnmi.Value[uint64]) bool {
-				current, present := v.Val()
-				if !present {
-					return false
-				}
-				if !havePrevious {
-					previous, havePrevious = current, true
-					return false
-				}
-				if current == previous {
-					stableReads++
-				} else {
-					stableReads = 0
-					previous = current
-				}
-				return stableReads >= 2
-			}).Await(t)
-		if !ok {
-			t.Fatalf("DUT %s out-pkts counter did not stabilize within %v", port, counterTimeout)
-		}
+	previous := uint64(0)
+	havePrevious := false
+	stableReads := 0
+	counterErr := error(nil)
+	_, ok := gnmi.Watch(t, dut.GNMIOpts().WithYGNMIOpts(
+		ygnmi.WithSubscriptionMode(gnmipb.SubscriptionMode_SAMPLE),
+		ygnmi.WithSampleInterval(counterSampleInterval)),
+		gnmi.OC().Interface(port).Counters().OutPkts().State(), counterTimeout,
+		func(v *ygnmi.Value[uint64]) bool {
+			current, present := v.Val()
+			if !present {
+				return false
+			}
+			if !havePrevious {
+				previous, havePrevious = current, true
+				return false
+			}
+			if current < previous {
+				counterErr = fmt.Errorf("DUT %s out-pkts counter decreased from %d to %d", port, previous, current)
+				return true
+			}
+			if current-previous <= allowance {
+				stableReads++
+			} else {
+				stableReads = 0
+			}
+			previous = current
+			return stableReads >= 2
+		}).Await(t)
+	if counterErr != nil {
+		t.Fatal(counterErr)
+	}
+	if !ok {
+		t.Fatalf("DUT %s out-pkts counter did not stabilize within %v", port, counterTimeout)
 	}
 }
 
@@ -1015,10 +1045,8 @@ func verifyBlackhole(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevic
 	}
 
 	awaitInPkts(t, dut, p3, in3Start+*sentPkts)
-	awaitStableOutPkts(t, dut, p2)
-	if value, ok := watchOutPktsAfter(t, dut, p1, time.Now()).Await(t); !ok || value == nil || !value.IsPresent() {
-		t.Fatalf("DUT %s out-pkts counter did not refresh before the background measurement within %v", p1, counterTimeout)
-	}
+	awaitStableOutPkts(t, dut, p1, ctrlPlaneAllowance)
+	awaitStableOutPkts(t, dut, p2, 0)
 	backgroundDelta, backgroundDuration := sampleBackgroundOutPkts(t, dut, p1)
 	measurementStart := time.Now()
 	before := counters()
