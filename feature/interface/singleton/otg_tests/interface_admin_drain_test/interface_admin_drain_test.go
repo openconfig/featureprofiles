@@ -370,11 +370,20 @@ func drainPort1(t *testing.T, dut *ondatra.DUTDevice, bs *cfgplugins.BGPSession)
 
 	gnmi.Update(t, dut, gnmi.OC().Interface(p1.Name()).Enabled().Config(), false)
 	verifyEnabledConfig(t, dut, p1.Name(), false)
-	if !deviations.MissingValueForDefaults(dut) {
-		enabled := gnmi.OC().Interface(p1.Name()).Enabled()
-		if got, ok := gnmi.Await(t, dut, enabled.State(), ifaceStatusTimeout, false).Val(); !ok || got {
-			t.Fatalf("Interface %s enabled state did not reach false within %v", p1.Name(), ifaceStatusTimeout)
+	enabled := gnmi.OC().Interface(p1.Name()).Enabled()
+	opts := dut.GNMIOpts().WithYGNMIOpts(
+		ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE),
+		ygnmi.WithSampleInterval(counterSampleInterval),
+	)
+	if _, ok := gnmi.Watch(t, opts, gnmi.OC().Interface(p1.Name()).OperStatus().State(), ifaceStatusTimeout, func(value *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+		if value == nil || !value.IsPresent() {
+			return false
 		}
+		got, present := gnmi.Lookup(t, dut, enabled.State()).Val()
+		return present && !got
+	}).Await(t); !ok {
+		got, present := gnmi.Lookup(t, dut, enabled.State()).Val()
+		t.Fatalf("Interface %s enabled state: got %v (present=%t), want false within %v", p1.Name(), got, present, ifaceStatusTimeout)
 	}
 	waitForAdminStatus(t, dut, p1.Name(), oc.Interface_AdminStatus_DOWN, ifaceStatusTimeout)
 	waitForOperStatus(t, dut, p1.Name(), oc.Interface_OperStatus_DOWN, ifaceStatusTimeout)
@@ -464,10 +473,17 @@ func verifyBGPNeighborSessionState(t *testing.T, dut *ondatra.DUTDevice, neighbo
 	}
 }
 
-// isisLevelHasAdjacency reports whether the IS-IS level contains an UP adjacency.
-func isisLevelHasAdjacency(level *oc.NetworkInstance_Protocol_Isis_Interface_Level) bool {
+// isisLevelHasAdjacency treats unknown adjacency states as potentially UP when conservative.
+func isisLevelHasAdjacency(level *oc.NetworkInstance_Protocol_Isis_Interface_Level, conservative bool) bool {
 	for _, adjacency := range level.Adjacency {
-		if adjacency != nil && adjacency.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UP {
+		if adjacency == nil {
+			if conservative {
+				return true
+			}
+			continue
+		}
+		if adjacency.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UP ||
+			(conservative && adjacency.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UNSET) {
 			return true
 		}
 	}
@@ -477,32 +493,30 @@ func isisLevelHasAdjacency(level *oc.NetworkInstance_Protocol_Isis_Interface_Lev
 // verifyISISAdjacencyState waits for the IS-IS L2 adjacency to reach the requested state.
 func verifyISISAdjacencyState(t *testing.T, dut *ondatra.DUTDevice, instanceName, ifaceName string, wantUp bool, timeout time.Duration) {
 	t.Helper()
-	ifaceName = cfgplugins.ISISInterfaceName(dut, ifaceName)
+	isisIfaceName := cfgplugins.ISISInterfaceName(dut, ifaceName)
 	dni := deviations.DefaultNetworkInstance(dut)
-	ifacePath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, instanceName).Isis().Interface(ifaceName)
-	if _, present := gnmi.Lookup(t, dut, ifacePath.Enabled().Config()).Val(); !present {
-		t.Fatalf("IS-IS interface %s configuration is absent", ifaceName)
-	}
-	watch := gnmi.Watch(t, dut, ifacePath.Level(2).State(), timeout, func(value *ygnmi.Value[*oc.NetworkInstance_Protocol_Isis_Interface_Level]) bool {
-		if !wantUp {
-			operStatus, operPresent := gnmi.Lookup(t, dut, gnmi.OC().Interface(ifaceName).OperStatus().State()).Val()
-			if !operPresent || operStatus != oc.Interface_OperStatus_DOWN {
-				return false
-			}
-			level, levelPresent := gnmi.Lookup(t, dut, ifacePath.Level(2).State()).Val()
-			return levelPresent && level != nil && !isisLevelHasAdjacency(level)
-		}
+	ifacePath := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, instanceName).Isis().Interface(isisIfaceName)
+	opts := dut.GNMIOpts().WithYGNMIOpts(
+		ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE),
+		ygnmi.WithSampleInterval(counterSampleInterval),
+	)
+	watch := gnmi.Watch(t, opts, gnmi.OC().Interface(ifaceName).OperStatus().State(), timeout, func(value *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
 		if value == nil {
 			return false
 		}
-		level, present := value.Val()
-		if !present || level == nil {
+		status, present := value.Val()
+		if !present || (!wantUp && status != oc.Interface_OperStatus_DOWN) {
 			return false
 		}
-		return isisLevelHasAdjacency(level)
+		iface, ifacePresent := gnmi.Lookup(t, dut, ifacePath.Config()).Val()
+		level, levelPresent := gnmi.Lookup(t, dut, ifacePath.Level(2).State()).Val()
+		if !ifacePresent || iface == nil || !levelPresent || level == nil {
+			return false
+		}
+		return isisLevelHasAdjacency(level, !wantUp) == wantUp
 	})
 	if _, ok := watch.Await(t); !ok {
-		t.Fatalf("IS-IS L2 adjacency on %s: wantUp=%v not reached within %v", ifaceName, wantUp, timeout)
+		t.Fatalf("IS-IS L2 adjacency on %s: wantUp=%v not reached within %v", isisIfaceName, wantUp, timeout)
 	}
 }
 
@@ -813,9 +827,6 @@ func TestPhysicalInterfaceDrain(t *testing.T) {
 		cfgplugins.RestoreInterfacesConfig(t, dut, batch, interfaceSnapshot)
 		setCleanupBatch(t, dut, batch, "restore DUT port configuration")
 	})
-	t.Cleanup(func() {
-		gnmi.Update(t, dut, gnmi.OC().Interface(bs.OndatraDUTPorts[0].Name()).Enabled().Config(), true)
-	})
 	for _, p := range bs.OndatraDUTPorts {
 		t.Cleanup(func() {
 			gnmi.Delete(t, dut, gnmi.OC().Interface(p.Name()).Subinterface(0).Config())
@@ -837,21 +848,24 @@ func TestPhysicalInterfaceDrain(t *testing.T) {
 	t.Cleanup(func() {
 		gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, deviations.DefaultBgpInstanceName(dut)).Config())
 	})
+	t.Cleanup(func() {
+		gnmi.Update(t, dut, gnmi.OC().Interface(bs.OndatraDUTPorts[0].Name()).Enabled().Config(), true)
+	})
 	if err := bs.PushDUT(t); err != nil {
 		t.Fatalf("Failed to push DUT config: %v", err)
 	}
 	isisBatch.Set(t, dut)
 	bs.ATE.OTG().PushConfig(t, bs.ATETop)
+	bs.ATE.OTG().StartProtocols(t)
 	t.Cleanup(func() {
 		bs.ATE.OTG().StopProtocols(t)
 	})
-	bs.ATE.OTG().StartProtocols(t)
 
 	verifyProtocolsUp(t, dut, bs)
+	startTraffic(t, bs)
 	t.Cleanup(func() {
 		bs.ATE.OTG().StopTraffic(t)
 	})
-	startTraffic(t, bs)
 	verifyBaseline(t, bs)
 	baselineRates := make(map[string]float32, len(allFlows))
 	for _, flow := range allFlows {
@@ -865,4 +879,34 @@ func TestPhysicalInterfaceDrain(t *testing.T) {
 	t.Run("RT-5.17.2_UnDrainTrafficRestoration", func(t *testing.T) {
 		testUnDrainRestore(t, dut, bs, baselineRates)
 	})
+}
+
+func TestFlowMismatchTolerance(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		startTx     uint64
+		startRx     uint64
+		endTx       uint64
+		endRx       uint64
+		wantWithin  bool
+		wantFailure bool
+	}{
+		{name: "arista sample", startTx: 167570893, startRx: 167570790, endTx: 491819072, endRx: 491818946, wantWithin: true},
+		{name: "at tolerance", endTx: 10000, endRx: 9999, wantWithin: true},
+		{name: "above tolerance", endTx: 10000, endRx: 9998},
+		{name: "excess receive", endTx: 10000, endRx: 10002},
+		{name: "counter reset", startTx: 10, endTx: 9, wantFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := &otg.Flow_Counters{OutPkts: ygot.Uint64(tc.startTx), InPkts: ygot.Uint64(tc.startRx)}
+			end := &otg.Flow_Counters{OutPkts: ygot.Uint64(tc.endTx), InPkts: ygot.Uint64(tc.endRx)}
+			mismatch, err := flowMismatch(start, end)
+			if (err != nil) != tc.wantFailure {
+				t.Fatalf("flowMismatch() error = %v, want failure %t", err, tc.wantFailure)
+			}
+			if err == nil && (mismatch <= lossTolerancePct) != tc.wantWithin {
+				t.Errorf("flowMismatch() = %.8f%%, want within %.2f%%: %t", mismatch, lossTolerancePct, tc.wantWithin)
+			}
+		})
+	}
 }
