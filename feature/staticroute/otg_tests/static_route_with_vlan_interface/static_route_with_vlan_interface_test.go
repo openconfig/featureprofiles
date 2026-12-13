@@ -241,6 +241,10 @@ func mustTestStaticRoute(t *testing.T, tc testCase, dut *ondatra.DUTDevice, top 
 		validateRoutedVlanNeighbors(t, dut)
 	}
 
+	// Wait for DUT counters to converge after StopTraffic before reading.
+	t.Log("Waiting for DUT counters after traffic")
+	waitForDUTCountersUpdate(t, dut, beforeCounters, tc.flowType)
+
 	// Capture DUT counters AFTER traffic
 	t.Log("Reading DUT counters after traffic")
 	afterCounters := fetchDUTCounters(t, dut)
@@ -604,13 +608,63 @@ func fetchDUTCounters(t *testing.T, dut *ondatra.DUTDevice) map[string]dutCounte
 
 		t.Logf("DUT %s counters: IN=%d OUT=%d", intf, inPkts, outPkts)
 
-		counters[intf] = dutCounters{
+		counters[p.Name] = dutCounters{
 			inPkts:  inPkts,
 			outPkts: outPkts,
 		}
 	}
 
 	return counters
+}
+
+func waitForDUTCountersUpdate(t *testing.T, dut *ondatra.DUTDevice, before map[string]dutCounters, flowType string) {
+	t.Helper()
+	const timeout = time.Minute
+	for _, p := range dutPorts {
+		intf := dut.Port(t, p.Name).Name()
+		base := before[p.Name]
+		var wantIn, wantOut uint64
+		switch flowType {
+		case flowTypeForwarding:
+			if p.Name == "port1" || p.Name == "port2" || p.Name == "port3" {
+				wantIn = base.inPkts + expectedPktsPerPort
+			} else if p.Name == "port4" {
+				wantOut = base.outPkts + expectedTotalPktsPerPort
+			}
+		case flowTypeStatic:
+			if p.Name == "port4" {
+				wantIn = base.inPkts + expectedTotalPktsPerPort
+			} else if p.Name == "port1" || p.Name == "port2" || p.Name == "port3" {
+				wantOut = base.outPkts + expectedPktsPerPort
+			}
+		}
+		if wantIn > 0 {
+			val, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(intf).Counters().InUnicastPkts().State(), timeout, func(v *ygnmi.Value[uint64]) bool {
+				pkts, present := v.Val()
+				return present && pkts >= wantIn
+			}).Await(t)
+			if !ok {
+				var last uint64
+				if val != nil && val.IsPresent() {
+					last, _ = val.Val()
+				}
+				t.Logf("Warning: %s (%s) InUnicastPkts did not reach %d within %v (last got %d)", p.Name, intf, wantIn, timeout, last)
+			}
+		}
+		if wantOut > 0 {
+			val, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(intf).Counters().OutUnicastPkts().State(), timeout, func(v *ygnmi.Value[uint64]) bool {
+				pkts, present := v.Val()
+				return present && pkts >= wantOut
+			}).Await(t)
+			if !ok {
+				var last uint64
+				if val != nil && val.IsPresent() {
+					last, _ = val.Val()
+				}
+				t.Logf("Warning: %s (%s) OutUnicastPkts did not reach %d within %v (last got %d)", p.Name, intf, wantOut, timeout, last)
+			}
+		}
+	}
 }
 
 // validateDUTCounters compares DUT counter deltas before and after traffic to verify forwarding behavior.
@@ -620,6 +674,9 @@ func validateDUTCounters(t *testing.T, before, after map[string]dutCounters, flo
 	for intf, beforeCtr := range before {
 
 		afterCtr := after[intf]
+		if afterCtr.inPkts < beforeCtr.inPkts || afterCtr.outPkts < beforeCtr.outPkts {
+			return fmt.Errorf("DUT %s counters decreased: in %d->%d, out %d->%d", intf, beforeCtr.inPkts, afterCtr.inPkts, beforeCtr.outPkts, afterCtr.outPkts)
+		}
 
 		inDelta := afterCtr.inPkts - beforeCtr.inPkts
 		outDelta := afterCtr.outPkts - beforeCtr.outPkts

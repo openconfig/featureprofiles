@@ -424,26 +424,62 @@ func fetchInAndOutPkts(t *testing.T, dut *ondatra.DUTDevice, i1, i2 *interfaces.
 
 func waitForCountersUpdate(t *testing.T, dut *ondatra.DUTDevice, i1, i2 *interfaces.InterfacePath,
 	inTarget, outTarget uint64) (map[string]uint64, map[string]uint64) {
-	inWatcher := gnmi.Watch(t, dut, i1.Counters().InUnicastPkts().State(), time.Second*60, func(v *ygnmi.Value[uint64]) bool {
+	const timeout = 60 * time.Second
+	if deviations.InterfaceCountersFromContainer(dut) {
+		inWatcher := gnmi.Watch(t, dut, i1.Counters().State(), timeout, func(v *ygnmi.Value[*oc.Interface_Counters]) bool {
+			c, present := v.Val()
+			return present && c != nil && c.InUnicastPkts != nil && *c.InUnicastPkts >= inTarget
+		})
+		outWatcher := gnmi.Watch(t, dut, i2.Counters().State(), timeout, func(v *ygnmi.Value[*oc.Interface_Counters]) bool {
+			c, present := v.Val()
+			return present && c != nil && c.OutUnicastPkts != nil && *c.OutUnicastPkts >= outTarget
+		})
+		inVal, inOK := inWatcher.Await(t)
+		outVal, outOK := outWatcher.Await(t)
+		var inGot, outGot uint64
+		if inVal != nil && inVal.IsPresent() {
+			if c, ok := inVal.Val(); ok && c != nil && c.InUnicastPkts != nil {
+				inGot = *c.InUnicastPkts
+			}
+		}
+		if !inOK {
+			t.Logf("Warning: InUnicastPkts counter did not reach %d within %v (last got %d)", inTarget, timeout, inGot)
+		}
+		if outVal != nil && outVal.IsPresent() {
+			if c, ok := outVal.Val(); ok && c != nil && c.OutUnicastPkts != nil {
+				outGot = *c.OutUnicastPkts
+			}
+		}
+		if !outOK {
+			t.Logf("Warning: OutUnicastPkts counter did not reach %d within %v (last got %d)", outTarget, timeout, outGot)
+		}
+		return map[string]uint64{"parent": inGot}, map[string]uint64{"parent": outGot}
+	}
+
+	inWatcher := gnmi.Watch(t, dut, i1.Counters().InUnicastPkts().State(), timeout, func(v *ygnmi.Value[uint64]) bool {
 		got, present := v.Val()
 		return present && got >= inTarget
 	})
-	outWatcher := gnmi.Watch(t, dut, i2.Counters().OutUnicastPkts().State(),
-		time.Second*60, func(v *ygnmi.Value[uint64]) bool {
-			got, present := v.Val()
-			return present && got >= outTarget
-		})
+	outWatcher := gnmi.Watch(t, dut, i2.Counters().OutUnicastPkts().State(), timeout, func(v *ygnmi.Value[uint64]) bool {
+		got, present := v.Val()
+		return present && got >= outTarget
+	})
 
-	inPktsV, ok := inWatcher.Await(t)
-	if !ok {
-		t.Fatalf("InPkts counter did not update in time")
+	inPktsV, inOK := inWatcher.Await(t)
+	outPktsV, outOK := outWatcher.Await(t)
+	var inPkts, outPkts uint64
+	if inPktsV != nil && inPktsV.IsPresent() {
+		inPkts, _ = inPktsV.Val()
 	}
-	outPktsV, ok := outWatcher.Await(t)
-	if !ok {
-		t.Fatalf("OutPkts counter did not update in time")
+	if !inOK {
+		t.Logf("Warning: InUnicastPkts counter did not reach %d within %v (last got %d)", inTarget, timeout, inPkts)
 	}
-	inPkts, _ := inPktsV.Val()
-	outPkts, _ := outPktsV.Val()
+	if outPktsV != nil && outPktsV.IsPresent() {
+		outPkts, _ = outPktsV.Val()
+	}
+	if !outOK {
+		t.Logf("Warning: OutUnicastPkts counter did not reach %d within %v (last got %d)", outTarget, timeout, outPkts)
+	}
 	return map[string]uint64{"parent": inPkts}, map[string]uint64{"parent": outPkts}
 }
 
@@ -586,21 +622,20 @@ func TestIntfCounterUpdate(t *testing.T) {
 		}
 	}
 
-	var dutInPktsAfterTraffic, dutOutPktsAfterTraffic map[string]uint64
-	if deviations.InterfaceCountersUpdateDelayed(dut) {
-		dutInPktsAfterTraffic, dutOutPktsAfterTraffic = waitForCountersUpdate(t, dut, i1, i2,
-			dutInPktsBeforeTraffic["parent"]+ateInPkts["parent"],
-			dutOutPktsBeforeTraffic["parent"]+ateOutPkts["parent"])
-	} else {
-		dutInPktsAfterTraffic, dutOutPktsAfterTraffic = fetchInAndOutPkts(t, dut, i1, i2)
-	}
+	dutInPktsAfterTraffic, dutOutPktsAfterTraffic := waitForCountersUpdate(t, dut, i1, i2,
+		dutInPktsBeforeTraffic["parent"]+ateOutPkts["parent"],
+		dutOutPktsBeforeTraffic["parent"]+ateInPkts["parent"])
 
 	t.Logf("inPkts: %v and outPkts: %v after traffic: ", dutInPktsAfterTraffic, dutOutPktsAfterTraffic)
 	for k := range dutInPktsAfterTraffic {
-		if got, want := dutInPktsAfterTraffic[k]-dutInPktsBeforeTraffic[k], ateInPkts[k]; got < want {
+		if dutInPktsAfterTraffic[k] < dutInPktsBeforeTraffic[k] {
+			t.Errorf("inPkts decreased: got %v, want >= %v", dutInPktsAfterTraffic[k], dutInPktsBeforeTraffic[k])
+		} else if got, want := dutInPktsAfterTraffic[k]-dutInPktsBeforeTraffic[k], ateOutPkts[k]; got < want {
 			t.Errorf("Get less inPkts from telemetry: got %v, want >= %v", got, want)
 		}
-		if got, want := dutOutPktsAfterTraffic[k]-dutOutPktsBeforeTraffic[k], ateOutPkts[k]; got < want {
+		if dutOutPktsAfterTraffic[k] < dutOutPktsBeforeTraffic[k] {
+			t.Errorf("outPkts decreased: got %v, want >= %v", dutOutPktsAfterTraffic[k], dutOutPktsBeforeTraffic[k])
+		} else if got, want := dutOutPktsAfterTraffic[k]-dutOutPktsBeforeTraffic[k], ateInPkts[k]; got < want {
 			t.Errorf("Get less outPkts from telemetry: got %v, want >= %v", got, want)
 		}
 	}

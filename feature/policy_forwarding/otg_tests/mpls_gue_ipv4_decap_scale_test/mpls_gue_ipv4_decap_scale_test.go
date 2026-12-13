@@ -1576,7 +1576,9 @@ func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.
 		// with zero loss in the pass above.
 		t.Log("Re-sending traffic with the decap group removed to measure per-rule classification; 0 Rx on the ATE is expected in this pass")
 		sendTraffic(t, ate, dut, custAggID, netConfig)
-		verifyIPv6ScaleRuleMatchedPktsCLI(t, dut, guePFParams)
+		if err := verifyIPv6ScaleRuleMatchedPktsCLI(t, dut, guePFParams); err != nil {
+			t.Errorf("verifyIPv6ScaleRuleMatchedPktsCLI() failed: %v", err)
+		}
 	})
 	t.Run("PF-1.20.v6: Verify MPLSoGUE headers are removed and inner payload preserved", func(t *testing.T) {
 		// The pass above proves zero loss; this pass proves at packet level that
