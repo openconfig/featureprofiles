@@ -50,6 +50,10 @@ message Metadata {
     TESTBED_DUT_8_LOOP_2_ATE = 18;
     TESTBED_ATE_DUT1_4LINKS_DUT2_ATE = 19;
     TESTBED_DUT_DUT_ATE_8LINKS = 20;
+    TESTBED_DUT_1_LOOP_100G = 21;
+    TESTBED_DUT_1_LOOP_400G = 22;
+    TESTBED_DUT_1_LOOP_800G = 23;
+    TESTBED_DUT_DUT_2LINKS = 24;
   }
   // Testbed on which the test is intended to run.
   Testbed testbed = 4;
@@ -961,6 +965,7 @@ message Metadata {
 
     // Devices that do not support match-as-path-set
     // Arista b/434583178
+    // Juniper b/532969574
     bool match_as_path_set_unsupported = 333;
 
     // Same apply-policy under peer-group and peer-group/afi-safi unsupported
@@ -1639,23 +1644,49 @@ message Metadata {
     // Cisco: https://issuetracker.google.com/issues/372605838
     bool controller_card_primary_power_disable_unsupported = 491;
 
-        // Device does not support the per-path gNMI pathz policy counters
+    // Expected minimum PacketGeneratorCapabilities.max_bps for packet link qualification.
+    uint64 plq_generator_capabilities_max_bps = 492;
+
+    // Device does not return NOT_FOUND for P4RT MasterArbitrationUpdate,
+    // SetForwardingPipelineConfig, Write and Read RPCs targeting a device_id
+    // whose integrated circuit/linecard is powered down (RPCs are served by the
+    // supervisor), and does not return NOT_FOUND for Write and Read RPCs
+    // targeting an unconfigured device_id.
+    // Arista: https://issuetracker.google.com/573499782
+    bool p4rt_device_down_rpc_not_found_unsupported = 493;
+
+    // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
+    // multicast packets at the subinterface state level.
+    // Nokia: b/513402739
+    bool subintf_counters_inmulticastpkts_unsupported = 494;
+
+    // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
+    // in-fcs-errors counters at the subinterface state level.
+    bool subinterface_counters_in_fcs_errors_unsupported = 495;
+
+    // Device maps BGP external/internal route-distance to its route preference
+    // and evaluates it as the first BGP best-path selection criterion, before
+    // local preference and AS-path length.
+    // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+    bool bgp_distance_preempts_bgp_best_path = 496;
+
+    // Device does not support the per-path gNMI pathz policy counters
     // (access-accepts/access-rejects).
     // Arista: https://partnerissuetracker.corp.google.com/issues/565204169
-    bool pathz_counters_unsupported = 492;
+    bool pathz_counters_unsupported = 497;
 
     // Device does not reject a pathz Rotate that changes policy content under an
     // already-committed version without force_overwrite (freshness not enforced).
     // Arista: https://partnerissuetracker.corp.google.com/issues/565204169
-    bool pathz_force_overwrite_unsupported = 493;
-
-    // Device does not support cli to remove pathz policy
-    // Arista: https://partnerissuetracker.corp.google.com/issues/565204169
-    bool pathz_policy_removal_via_cli_unsupported = 494;
+    bool pathz_force_overwrite_unsupported = 498;
 
     // Device does not support unauthorized access error
     // Arista: https://partnerissuetracker.corp.google.com/issues/565204169   
-    bool pathz_unauthorized_access_error_unsupported = 495;
+    bool pathz_unauthorized_access_error_unsupported = 499;
+    
+    // Device does not support cli to remove pathz policy
+    // Arista: https://partnerissuetracker.corp.google.com/issues/565204169
+    bool pathz_policy_removal_via_cli_unsupported = 500;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
