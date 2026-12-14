@@ -1625,8 +1625,24 @@ func snhSetDUTInterfacesEnabled(t *testing.T, dut *ondatra.DUTDevice, intfNames 
 
 func snhAwaitDUTInterfacesOperStatus(t *testing.T, dut *ondatra.DUTDevice, intfNames []string, want oc.E_Interface_OperStatus) {
 	t.Helper()
+	batch := gnmi.OCBatch()
 	for _, name := range intfNames {
-		gnmi.Await(t, dut, gnmi.OC().Interface(name).OperStatus().State(), snhGNMITimeout, want)
+		batch.AddPaths(gnmi.OC().Interface(name).OperStatus())
+	}
+	if _, ok := gnmi.Watch(t, dut, batch.State(), snhGNMITimeout, func(val *ygnmi.Value[*oc.Root]) bool {
+		root, present := val.Val()
+		if !present || root == nil {
+			return false
+		}
+		for _, name := range intfNames {
+			intf := root.GetInterface(name)
+			if intf == nil || intf.GetOperStatus() != want {
+				return false
+			}
+		}
+		return true
+	}).Await(t); !ok {
+		t.Fatalf("DUT interfaces %v did not reach oper-status %v within %v", intfNames, want, snhGNMITimeout)
 	}
 }
 
@@ -2262,10 +2278,18 @@ type snhPortCount struct {
 
 func snhSnapshotPortCounts(t *testing.T, ate *ondatra.ATEDevice) map[string]snhPortCount {
 	t.Helper()
-	res := make(map[string]snhPortCount, 4)
-	for _, p := range []string{"port1", "port2", "port3", "port4"} {
-		c := gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(ate.Port(t, p).ID()).Counters().State())
-		res[p] = snhPortCount{in: c.GetInFrames(), out: c.GetOutFrames()}
+	ports := []string{"port1", "port2", "port3", "port4"}
+	batch := gnmi.OTGBatch()
+	for _, p := range ports {
+		batch.AddPaths(gnmi.OTG().Port(ate.Port(t, p).ID()).Counters())
+	}
+	root := gnmi.Get(t, ate.OTG(), batch.State())
+	res := make(map[string]snhPortCount, len(ports))
+	for _, p := range ports {
+		if port := root.GetPort(ate.Port(t, p).ID()); port != nil && port.GetCounters() != nil {
+			c := port.GetCounters()
+			res[p] = snhPortCount{in: c.GetInFrames(), out: c.GetOutFrames()}
+		}
 	}
 	return res
 }
@@ -2279,10 +2303,18 @@ func (env *snhEnv) snapshotFlowCounts(t *testing.T, flowNames []string) map[stri
 	t.Helper()
 	otg := env.ate.OTG()
 	res := make(map[string]snhFlowCount, len(flowNames))
+	batch := gnmi.OTGBatch()
 	for _, flowName := range flowNames {
-		if val := gnmi.Lookup(t, otg, gnmi.OTG().Flow(flowName).Counters().State()); val.IsPresent() {
-			c, _ := val.Val()
-			res[flowName] = snhFlowCount{tx: c.GetOutPkts(), rx: c.GetInPkts()}
+		batch.AddPaths(gnmi.OTG().Flow(flowName).Counters())
+	}
+	if val := gnmi.Lookup(t, otg, batch.State()); val.IsPresent() {
+		if root, _ := val.Val(); root != nil {
+			for _, flowName := range flowNames {
+				if flow := root.GetFlow(flowName); flow != nil && flow.GetCounters() != nil {
+					c := flow.GetCounters()
+					res[flowName] = snhFlowCount{tx: c.GetOutPkts(), rx: c.GetInPkts()}
+				}
+			}
 		}
 	}
 	return res
@@ -2322,11 +2354,24 @@ func (env *snhEnv) runFlowsBurst(t *testing.T, flowNames []string) (map[string]u
 	stopCS.Traffic().FlowTransmit().SetFlowNames(flowNames).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
 	otg.SetControlState(t, stopCS)
 
+	stopBatch := gnmi.OTGBatch()
 	for _, flowName := range flowNames {
-		gnmi.Watch(t, otg, gnmi.OTG().Flow(flowName).Transmit().State(), counterSettleTimeout, func(val *ygnmi.Value[bool]) bool {
-			transmitting, present := val.Val()
-			return present && !transmitting
-		}).Await(t)
+		stopBatch.AddPaths(gnmi.OTG().Flow(flowName).Transmit())
+	}
+	if _, stopOK := gnmi.Watch(t, otg, stopBatch.State(), counterSettleTimeout, func(val *ygnmi.Value[*otgtelemetry.Root]) bool {
+		root, present := val.Val()
+		if !present || root == nil {
+			return false
+		}
+		for _, flowName := range flowNames {
+			flow := root.GetFlow(flowName)
+			if flow == nil || flow.Transmit == nil || flow.GetTransmit() {
+				return false
+			}
+		}
+		return true
+	}).Await(t); !stopOK {
+		t.Fatalf("Flows %v did not stop transmitting within %v", flowNames, counterSettleTimeout)
 	}
 	if !ok {
 		t.Fatalf("Lead flow %s did not reach %d transmitted packets within %v", leadFlow, snhMinTxPkts, snhTrafficTimeout)
