@@ -19,6 +19,8 @@ platform_exceptions:  {
     omit_l2_mtu: true
     interface_ref_config_unsupported: false
     interface_config_vrf_before_address: true
+    mpls_over_udp_nhg_1024_next_hops_unsupported: true
+    mpls_over_udp_4000_nhg_unsupported: true
   }
 }
 platform_exceptions:  {

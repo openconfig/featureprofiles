@@ -523,7 +523,7 @@ limited Destination IPs per VRF.
 
 #### TE-18.3.6 - Multi-VRF IPv6 Tunnel Scale Validation (Profile 7)
 
-*   Program all gRIBI entries across all specified VRFs according to **Profile 8** (32K NHs, 8 NHs/NHG, 1000 VRFs) using baseline rate/batch.
+*   Program all gRIBI entries across all specified VRFs according to **Profile 7** (32K NHs, 8 NHs/NHG, 1000 VRFs) using baseline rate/batch.
 *   Validate `FIB_PROGRAMMED` status for all entries.
 *   Verify AFT state on DUT for a sample of entries within different VRFs, confirming IPv6 outer header and 8-way ECMP configuration.
 *   Send traffic matching programmed prefixes, ensuring traffic is directed to the correct VRF.
@@ -536,7 +536,7 @@ limited Destination IPs per VRF.
 
 #### TE-18.3.7 - Multi-VRF IPv6 Tunnel Scale Validation (Profile 8)
 
-*   Program all gRIBI entries across all specified VRFs according to **Profile 7** (20,480 NHs, 1,024 NHs per NHG, 20 NHGs, 20 VRFs) using baseline rate/batch.
+*   Program all gRIBI entries across all specified VRFs according to **Profile 8** (20,480 NHs, 1,024 NHs per NHG, 20 NHGs, 20 VRFs) using baseline rate/batch.
 *   Validate `FIB_PROGRAMMED` status for all entries.
 *   Verify AFT state on DUT for a sample of entries within different VRFs, confirming IPv6 outer header and 1204-way ECMP configuration.
 *   Send traffic matching programmed prefixes, ensuring traffic is directed to the correct VRF.
