@@ -2639,3 +2639,11 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
+
+// BgpNonDefaultVrfInstalledPrefixesUnsupported returns true if the device does
+// not report the BGP installed prefix count of neighbors in a non-default
+// network instance.
+// Cisco: https://partnerissuetracker.corp.google.com/issues/577948222
+func BgpNonDefaultVrfInstalledPrefixesUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpNonDefaultVrfInstalledPrefixesUnsupported()
+}
