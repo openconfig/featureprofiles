@@ -119,16 +119,7 @@ func TestQosEcnConfig(t *testing.T) {
 		d2 := &oc.Root{}
 		q2 := d2.GetOrCreateQos()
 		qosIntfID := qoscfg.QosClassifierInterfaceID(dut, dp1.Name())
-		intf := q2.GetOrCreateInterface(qosIntfID)
-		intf.SetInterfaceId(qosIntfID)
-		intf.GetOrCreateInterfaceRef().SetInterface(dp1.Name())
-		if !deviations.QosSchedulerConfigRequired(dut) {
-			intf.GetOrCreateInterfaceRef().SetSubinterface(0)
-		}
-		if deviations.InterfaceRefConfigUnsupported(dut) {
-			intf.InterfaceRef = nil
-		}
-		intf.GetOrCreateInput().GetOrCreateClassifier(oc.Input_Classifier_Type_IPV4).SetName(className)
+		qoscfg.BuildInputClassifierAttachment(dut, q2, dp1.Name(), oc.Input_Classifier_Type_IPV4, className)
 		gnmi.Update(t, dut, gnmi.OC().Qos().Config(), q2)
 
 		// DP-1.3 Test environment setup: Validate the classifier is applied to the input of DUT port-1.
