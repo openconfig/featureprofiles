@@ -1026,7 +1026,7 @@ func awaitDUTControlPlaneConvergence(t *testing.T, dut *ondatra.DUTDevice, prevB
 }
 
 // configureOTG configures the 4-link topology of the ATE (IS-IS + iBGP on port4).
-func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
+func configureOTG(t *testing.T, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
 	t.Helper()
 	t.Logf("configureOTG")
 	config := gosnappi.NewConfig()
