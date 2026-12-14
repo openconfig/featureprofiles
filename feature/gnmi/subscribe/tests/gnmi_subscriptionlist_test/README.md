@@ -98,7 +98,10 @@ response, on RPC termination, or on one of the limits above.
 #### Setup steps
 
 1.  Send a `gNMI.Capabilities` request and select the encoding.
-2.  Use `gNMI.Get` to read the following baseline values:
+2.  Read the following baseline values. Single leaves are read with
+    `gNMI.Get`. Reads over all interfaces or components use a `ONCE`
+    subscription, because a target may answer a wildcard `gNMI.Get` with one
+    JSON value at the parent path.
     *   `/system/state/hostname`. The value must be a non-empty string. Record
         it as `HOSTNAME`.
     *   `/system/config/motd-banner`. Record the value as `ORIGINAL_MOTD`, or
