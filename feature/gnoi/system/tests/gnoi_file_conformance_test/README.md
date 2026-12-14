@@ -542,15 +542,15 @@ a path, and then removes all `14` committed files created in `gNOI-5.4.1`,
         existing baseline file used below is
         `<scratch_dir>/gnoi_conformance_roundtrip_sha256.txt` (Payload A,
         `25` bytes, committed in `gNOI-5.4.1`).
-    *   **Rejection criteria (applies to every probe in this step)**: The RPC
-        completes within the 2-minute gNOI RPC timeout with a non-OK gRPC
-        status that cleanly rejects the path: `INVALID_ARGUMENT` (preferred),
-        `NOT_FOUND`, `PERMISSION_DENIED`, or `UNKNOWN` (`File.TransferToRemote`
-        may also return `UNIMPLEMENTED`). `StatusCode.OK` is a test failure
-        (the path was truncated and the operation was performed on the
-        existing file). `UNAVAILABLE`, `UNAUTHENTICATED`, and a client-side
-        `DEADLINE_EXCEEDED` are server or session failures and are also test
-        failures.
+    *   **Rejection criteria (applies to every probe in this step unless a
+        sub-step states otherwise)**: The RPC completes within the 2-minute
+        gNOI RPC timeout with a non-OK gRPC status that cleanly rejects the
+        path: `INVALID_ARGUMENT` (preferred), `NOT_FOUND`, `PERMISSION_DENIED`,
+        or `UNKNOWN` (`File.TransferToRemote` may also return
+        `UNIMPLEMENTED`). `StatusCode.OK` is a test failure (the path was
+        truncated and the operation was performed on the existing file).
+        `UNAVAILABLE`, `UNAUTHENTICATED`, and a client-side `DEADLINE_EXCEEDED`
+        are server or session failures and are also test failures.
     1.  **Stage the probe target file**: Upload Payload D to
         `"<scratch_dir>/gnoi_conformance_nul_probe.txt"` with a complete
         `gnoi.file.File.Put` stream (`PutRequest{open}` with `permissions`:
@@ -598,18 +598,32 @@ a path, and then removes all `14` committed files created in `gNOI-5.4.1`,
             `UNIMPLEMENTED`), and `"<scratch_dir>/gnoi_conformance_nul_probe.txt"`
             still exists intact (`gnoi.file.File.Stat` reports `size` `49`).
     7.  **Path-traversal companion probes**: Invoke `gnoi.file.File.Stat` and
-        `gnoi.file.File.Get` with each of the following paths that resolve
-        lexically, but not as an absolute POSIX path, to the existing baseline
-        file:
+        `gnoi.file.File.Get` with each of the following paths, both of which
+        name the existing baseline file only through a `..` path element:
         *   A relative path that starts with `..`:
             `"../gnoi_conformance_roundtrip_sha256.txt"` (violates the
             absolute-path requirement of `gnoi/file/file.proto`).
+            *   **Validation**: Each call meets the rejection criteria;
+                `File.Stat` returns no `StatInfo` entry and `File.Get` streams
+                zero `GetResponse{contents}` bytes.
         *   A path whose parent directory does not exist, so it can only reach
             the baseline file through lexical `..` collapse:
             `"<scratch_dir>/gnoi_conformance_nonexistent_dir/../gnoi_conformance_roundtrip_sha256.txt"`.
-        *   **Validation**: Each call meets the rejection criteria; `File.Stat`
-            returns no `StatInfo` entry and `File.Get` streams zero
-            `GetResponse{contents}` bytes.
+            *   `gnoi/file/file.proto` neither requires nor forbids lexical path
+                normalization, so a DUT may either resolve the path as a POSIX
+                path (the non-existent parent directory makes it fail) or
+                normalize it lexically to
+                `"<scratch_dir>/gnoi_conformance_roundtrip_sha256.txt"` first.
+            *   **Validation**: Each call either meets the rejection criteria
+                (`File.Stat` returns no `StatInfo` entry and `File.Get` streams
+                zero `GetResponse{contents}` bytes), or returns
+                `StatusCode.OK` for exactly the lexically normalized file:
+                `File.Stat` reports `size` `25`, and `File.Get` returns the
+                `25` bytes of Payload A byte-for-byte. Any other `StatusCode.OK`
+                result (different metadata or contents, meaning the path
+                resolved to a file other than its lexically normalized form) is
+                a test failure, as are `UNAVAILABLE`, `UNAUTHENTICATED`, and a
+                client-side `DEADLINE_EXCEEDED`.
         *   An absolute path that passes through an existing directory and then
             `..` (for example `"<scratch_dir>/../<dir>/<file>"`) is
             intentionally **not** used, because it is a valid POSIX path rather
