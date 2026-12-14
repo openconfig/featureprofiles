@@ -335,7 +335,9 @@ func setGlobalFilterExpectCode(t *testing.T, dut *ondatra.DUTDevice, niName, v4P
 		ygnmi.BatchUpdate(batch, filter.Ipv6Policy().Config(), v6Policy)
 	}
 	t.Logf("Sending typed AFT global-filter negative-check Set batch: %s", batch)
-	_, setErr := batch.Set(context.Background(), client, ygnmi.WithEncoding(aftpf.ConfigEncoding(dut)))
+	ctx, cancel := context.WithTimeout(t.Context(), aftpf.GNMISetTimeout)
+	defer cancel()
+	_, setErr := batch.Set(ctx, client, ygnmi.WithEncoding(aftpf.ConfigEncoding(dut)))
 	if setErr == nil {
 		if wantCode == codes.OK {
 			return nil
@@ -358,7 +360,9 @@ func deletePolicyExpectCode(t *testing.T, dut *ondatra.DUTDevice, policyName str
 	}
 	req := &gpb.SetRequest{Delete: []*gpb.Path{policyDefinitionPath(policyName)}}
 	t.Logf("Sending policy-definition delete gNMI SetRequest: %v", req)
-	_, setErr := client.Set(context.Background(), req)
+	ctx, cancel := context.WithTimeout(t.Context(), aftpf.GNMISetTimeout)
+	defer cancel()
+	_, setErr := client.Set(ctx, req)
 	if setErr == nil {
 		if wantCode == codes.OK {
 			t.Logf("Deleted policy %s while it was referenced by the global filter", policyName)
@@ -449,7 +453,9 @@ func deleteGlobalFilterAndPolicyAtomic(t *testing.T, dut *ondatra.DUTDevice, niN
 	ygnmi.BatchDelete(batch, filter.Ipv4Policy().Config())
 	ygnmi.BatchDelete(batch, filter.Ipv6Policy().Config())
 	ygnmi.BatchDelete(batch, gnmi.OC().RoutingPolicy().PolicyDefinition(policyName).Config())
-	if _, err := batch.Set(context.Background(), client); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), aftpf.GNMISetTimeout)
+	defer cancel()
+	if _, err := batch.Set(ctx, client); err != nil {
 		return fmt.Errorf("atomic delete failed: %w", err)
 	}
 	return nil
@@ -472,7 +478,9 @@ func updatePolicyStatementPrefixSet(t *testing.T, dut *ondatra.DUTDevice, policy
 	}}
 	started := time.Now()
 	t.Logf("Sending prefix-set reference gNMI SetRequest UTC=%s: %v", started.UTC().Format(time.RFC3339Nano), req)
-	response, setErr := client.Set(context.Background(), req)
+	ctx, cancel := context.WithTimeout(t.Context(), aftpf.GNMISetTimeout)
+	defer cancel()
+	response, setErr := client.Set(ctx, req)
 	t.Logf("Prefix-set reference Set end UTC=%s elapsed=%v status=%s error=%v response=%v", time.Now().UTC().Format(time.RFC3339Nano), time.Since(started), status.Code(setErr), setErr, response)
 	if dut.Vendor() == ondatra.CISCO {
 		saveAFTDiagnostic(t, "prefix-set leaf Update "+policyName, "gNMI Set", fmt.Sprintf("UTC: %s\nRequest: %v\nResponse: %v\nError: %v\n", started.UTC().Format(time.RFC3339Nano), req, response, setErr))

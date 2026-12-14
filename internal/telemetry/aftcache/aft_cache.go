@@ -549,16 +549,16 @@ func aftSubscribe(ctx context.Context, t *testing.T, c gnmipb.GNMIClient, dut *o
 		for {
 			n, err := sub.Recv()
 			if err != nil {
-				counters.receiveFailure.Store(&aftSubscriptionResponse{err: err})
+				// Capture the client queue before the failure waits behind buffered
+				// notifications. The listener and Progress report these details.
+				failure := &aftSubscriptionResponse{err: fmt.Errorf(
+					"receive failed at %s (client buffer=%d/%d, received=%d, processed=%d): %w",
+					time.Now().UTC().Format(time.RFC3339Nano), len(buffer), cap(buffer),
+					counters.received.Load(), counters.processed.Load(), err)}
+				counters.receiveFailure.Store(failure)
 				if ctx.Err() == nil {
-					// Record the client queue at the actual receive failure,
-					// before its error waits behind any buffered notifications.
-					// This is not the DUT's MDT destination queue.
-					t.Logf("DUT %s NI=%s AFT stream receive failed UTC=%s: %v; CLIENT buffered notifications=%d/%d received=%d processed=%d (not the DUT queue)",
-						dut.Name(), networkInstance, time.Now().UTC().Format(time.RFC3339Nano), err,
-						len(buffer), cap(buffer), counters.received.Load(), counters.processed.Load())
 					select {
-					case buffer <- &aftSubscriptionResponse{err: err}:
+					case buffer <- failure:
 					case <-ctx.Done():
 					}
 				}
@@ -568,8 +568,6 @@ func aftSubscribe(ctx context.Context, t *testing.T, c gnmipb.GNMIClient, dut *o
 			counters.lastReceived.Store(time.Now().UnixNano())
 			if n.GetSyncResponse() {
 				counters.syncReceived.Add(1)
-				t.Logf("DUT %s gNMI AFT SyncResponse arrived; buffered notifications=%d/%d",
-					dut.Name(), len(buffer), cap(buffer))
 			}
 			resp := &aftSubscriptionResponse{notification: n}
 			select {

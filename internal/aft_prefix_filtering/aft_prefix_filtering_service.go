@@ -48,6 +48,9 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// GNMISetTimeout bounds the gNMI Set RPCs that update AFT filter policy configuration.
+const GNMISetTimeout = 2 * time.Minute
+
 const (
 	// Package-level constants shared by the AFT prefix-filtering tests.
 	AFTSubscriptionWait  = 3 * time.Minute
@@ -766,7 +769,9 @@ func AFTDeleteGlobalFilter(t *testing.T, dut *ondatra.DUTDevice, niName string) 
 	batch := &ygnmi.SetBatch{}
 	ygnmi.BatchDelete(batch, filter.Ipv4Policy().Config())
 	ygnmi.BatchDelete(batch, filter.Ipv6Policy().Config())
-	_, err = batch.Set(context.Background(), client)
+	ctx, cancel := context.WithTimeout(t.Context(), GNMISetTimeout)
+	defer cancel()
+	_, err = batch.Set(ctx, client)
 	if err != nil {
 		return fmt.Errorf("failed to delete AFT global-filter policies from network-instance %q: %w", niName, err)
 	}
@@ -952,7 +957,9 @@ func ConfigureGlobalFilterPolicies(t *testing.T, dut *ondatra.DUTDevice, cfg Con
 	t.Logf("Sending typed AFT global-filter Set batch: %s", batch)
 	started := time.Now()
 	t.Logf("AFT global-filter Set start: UTC=%s NI=%s client=%p createdUTC=%s", started.UTC().Format(time.RFC3339Nano), cfg.VRFName, client, createdAt.UTC().Format(time.RFC3339Nano))
-	response, err := batch.Set(context.Background(), typedClient, ygnmi.WithEncoding(ConfigEncoding(dut)))
+	ctx, cancel := context.WithTimeout(t.Context(), GNMISetTimeout)
+	defer cancel()
+	response, err := batch.Set(ctx, typedClient, ygnmi.WithEncoding(ConfigEncoding(dut)))
 	t.Logf("AFT global-filter Set end: UTC=%s NI=%s elapsed=%v status=%s error=%v response=%v",
 		time.Now().UTC().Format(time.RFC3339Nano), cfg.VRFName, time.Since(started), status.Code(err), err, response)
 	if err != nil {
