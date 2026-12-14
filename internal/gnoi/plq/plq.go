@@ -867,7 +867,7 @@ func deleteSpecsAndVerify(t *testing.T, specs []qualificationSpec) bool {
 // deleteIDs issues one Delete RPC for ids bounded by timeout. rpcErr is set if the RPC fails;
 // otherwise statusErrs holds the per-ID failures (codes.Canceled is accepted when allowCanceled is
 // set and reported in canceled).
-func deleteIDs(client plqpb.LinkQualificationClient, dutName string, ids []string, allowCanceled bool, timeout time.Duration) (canceled []string, rpcErr error, statusErrs []error) {
+func deleteIDs(client plqpb.LinkQualificationClient, dutName string, ids []string, allowCanceled bool, timeout time.Duration) (canceled []string, statusErrs []error, rpcErr error) {
 	if len(ids) == 0 {
 		return nil, nil, nil
 	}
@@ -875,10 +875,10 @@ func deleteIDs(client plqpb.LinkQualificationClient, dutName string, ids []strin
 	defer cancel()
 	delResp, err := client.Delete(ctx, &plqpb.DeleteRequest{Ids: ids})
 	if err != nil {
-		return nil, fmt.Errorf("DUT %s Delete(%v) failed within %v: %w", dutName, ids, timeout, err), nil
+		return nil, nil, fmt.Errorf("DUT %s Delete(%v) failed within %v: %w", dutName, ids, timeout, err)
 	}
 	canceled, statusErrs = validateDeleteResults(dutName, ids, delResp, allowCanceled)
-	return canceled, nil, statusErrs
+	return canceled, statusErrs, nil
 }
 
 // pollListState polls List every interval, each call bounded by rpcTimeout, until every ID in ids
@@ -969,7 +969,7 @@ func deleteQualificationIDs(t *testing.T, dut *ondatra.DUTDevice, ids []string, 
 	if len(ids) == 0 {
 		return true
 	}
-	canceled, rpcErr, errs := deleteIDs(dut.RawAPIs().GNOI(t).LinkQualification(), dut.Name(), ids, allowCanceled, rpcTimeout)
+	canceled, errs, rpcErr := deleteIDs(dut.RawAPIs().GNOI(t).LinkQualification(), dut.Name(), ids, allowCanceled, rpcTimeout)
 	if rpcErr != nil {
 		t.Fatal(rpcErr)
 	}

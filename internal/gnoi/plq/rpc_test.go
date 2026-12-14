@@ -288,7 +288,7 @@ func TestDeleteIDs(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
 			client := &fakeLinkQualClient{deleteFn: tc.deleteFn}
-			canceled, rpcErr, statusErrs := deleteIDs(client, "dut", ids, tc.allowCanceled, 50*time.Millisecond)
+			canceled, statusErrs, rpcErr := deleteIDs(client, "dut", ids, tc.allowCanceled, 50*time.Millisecond)
 
 			switch {
 			case tc.wantRPCErr != nil:
@@ -434,9 +434,9 @@ func TestPollListStateRemoval(t *testing.T) {
 
 func TestDeleteIDsWithoutIDsSkipsRPC(t *testing.T) {
 	client := &fakeLinkQualClient{}
-	canceled, rpcErr, statusErrs := deleteIDs(client, "dut", nil, true, time.Second)
-	if canceled != nil || rpcErr != nil || statusErrs != nil {
-		t.Errorf("deleteIDs(no IDs) = (%v, %v, %v), want all nil", canceled, rpcErr, statusErrs)
+	canceled, statusErrs, rpcErr := deleteIDs(client, "dut", nil, true, time.Second)
+	if canceled != nil || statusErrs != nil || rpcErr != nil {
+		t.Errorf("deleteIDs(no IDs) = (%v, %v, %v), want all nil", canceled, statusErrs, rpcErr)
 	}
 	if got := client.deleteCalls.Load(); got != 0 {
 		t.Errorf("Delete called %d times for no IDs, want 0", got)
