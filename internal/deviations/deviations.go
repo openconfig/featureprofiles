@@ -2639,3 +2639,9 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
+
+// GRIBIOpaqueRecursiveNHG returns true if the device reports recursive gRIBI IPv4 next-hop groups with opaque IDs and no next-hop members
+// Cisco: https://partnerissuetracker.corp.google.com/issues/577036552
+func GRIBIOpaqueRecursiveNHG(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGribiOpaqueRecursiveNhg()
+}
