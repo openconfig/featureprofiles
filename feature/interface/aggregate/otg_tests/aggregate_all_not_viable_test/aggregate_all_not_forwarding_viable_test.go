@@ -304,21 +304,37 @@ func TestAggregateAllNotForwardingViable(t *testing.T) {
 	})
 
 	// Reset Forwarding-Viable to True for all the ports of LAG_2
-	configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount], true)
+	configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount+1], true)
 
 	t.Run("RT-5.7.1.4: Setting Forwarding-Viable to False and Down some Port on Lag2", func(t *testing.T) {
 		// Ensure ISIS Adjacency is up on LAG_2
 		if ok := awaitAdjacency(t, dut, aggIDs[1], []oc.E_Isis_IsisInterfaceAdjState{oc.Isis_IsisInterfaceAdjState_UP}); !ok {
 			t.Fatal("ISIS Adjacency is Down on LAG_2")
 		}
+		portsRestored := false
+		t.Cleanup(func() {
+			if !portsRestored {
+				configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount+1], true)
+			}
+		})
 		configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount+1], false)
 		// Ensure ISIS Adjacency is Down on LAG_2
 
 		if len(dut.Ports()) > 4 {
 			t.Logf("Bring Down Port2 and Port3")
+			t.Cleanup(func() {
+				if !portsRestored {
+					setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2"), dut.Port(t, "port3")}, true)
+				}
+			})
 			setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2"), dut.Port(t, "port3")}, false)
 		} else {
 			t.Logf("Bring Down Port2")
+			t.Cleanup(func() {
+				if !portsRestored {
+					setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2")}, true)
+				}
+			})
 			setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2")}, false)
 		}
 
@@ -330,7 +346,7 @@ func TestAggregateAllNotForwardingViable(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
-			if err := confirmNonViableForwardingTraffic(t, dut, ate, atePortList[1:agg2.ateLagCount], dutPortList[2:agg2.ateLagCount]); err != nil {
+			if err := confirmNonViableForwardingTraffic(t, dut, ate, atePortList[1:agg2.ateLagCount+1], dutPortList[2:agg2.ateLagCount+1]); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -345,9 +361,14 @@ func TestAggregateAllNotForwardingViable(t *testing.T) {
 		if ok := verifyTrafficFlow(t, ate, flows[0:1], true); !ok {
 			t.Fatal("Packet Dropped, LossPct for flow ", flows[0].Name())
 		}
+		portsRestored = true
 	})
 	t.Logf("Bring Up the Port2 and Port3")
-	setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2"), dut.Port(t, "port3")}, true)
+	if len(dut.Ports()) > 4 {
+		setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2"), dut.Port(t, "port3")}, true)
+	} else {
+		setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2")}, true)
+	}
 
 	// Reset Forwarding-Viable to True for all the ports of LAG_2
 	configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount+1], true)
@@ -430,21 +451,30 @@ func TestAggregateAllNotForwardingViable(t *testing.T) {
 	})
 
 	// Reset Forwarding-Viable to True for all the ports of LAG_2
-	configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount], true)
+	configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount+1], true)
 
 	t.Run("RT-5.7.2.4: Setting Forwarding-Viable to False and Down some Port on Lag2", func(t *testing.T) {
 		// Ensure ISIS Adjacency is up on LAG_2
 		if ok := awaitAdjacency(t, dut, aggIDs[1], []oc.E_Isis_IsisInterfaceAdjState{oc.Isis_IsisInterfaceAdjState_UP}); !ok {
 			t.Fatal("ISIS Adjacency is Down on LAG_2")
 		}
+		t.Cleanup(func() {
+			configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount+1], true)
+		})
 		configForwardingViable(t, dut, dutPortList[1:agg2.ateLagCount+1], false)
 		// Ensure ISIS Adjacency is Down on LAG_2
 
 		if len(dut.Ports()) > 4 {
 			t.Logf("Bring Down Port2 and Port3")
+			t.Cleanup(func() {
+				setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2"), dut.Port(t, "port3")}, true)
+			})
 			setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2"), dut.Port(t, "port3")}, false)
 		} else {
 			t.Logf("Bring Down Port2")
+			t.Cleanup(func() {
+				setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2")}, true)
+			})
 			setDUTInterfaceWithState(t, dut, []*ondatra.Port{dut.Port(t, "port2")}, false)
 		}
 		// Ensure LAG2 is UP when all member are Forwarding unviable
@@ -455,7 +485,7 @@ func TestAggregateAllNotForwardingViable(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
-			if err := confirmNonViableForwardingTraffic(t, dut, ate, atePortList[1:agg2.ateLagCount], dutPortList[2:agg2.ateLagCount]); err != nil {
+			if err := confirmNonViableForwardingTraffic(t, dut, ate, atePortList[1:agg2.ateLagCount+1], dutPortList[2:agg2.ateLagCount+1]); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1354,7 +1384,7 @@ func confirmNonViableForwardingTraffic(t *testing.T, dut *ondatra.DUTDevice, ate
 	// Ensure that traffic is delivered to ATE-1 port1
 	for _, port := range dutPort {
 		rxPkts := gnmi.Get(t, dut, gnmi.OC().Interface(port.Name()).Counters().InPkts().State()) - rxPktsBeforeTraffic[port]
-		txPkts := gnmi.Get(t, dut, gnmi.OC().Interface(dutPortList[0].Name()).Counters().OutPkts().State()) - txPktsBeforeTraffic[port]
+		txPkts := gnmi.Get(t, dut, gnmi.OC().Interface(dutPortList[0].Name()).Counters().OutPkts().State()) - txPktsBeforeTraffic[dutPortList[0]]
 		if got := rxPkts / 100; got == 0 {
 			return fmt.Errorf("No Packet received on Interface %s: got %d, want packet", port.Name(), got)
 		}
