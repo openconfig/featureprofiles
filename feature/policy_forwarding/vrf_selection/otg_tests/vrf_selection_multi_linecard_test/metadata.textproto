@@ -36,6 +36,7 @@ platform_exceptions: {
     static_protocol_name: "STATIC"
     interface_config_vrf_before_address: true
     interface_enabled: true
+    interface_ref_config_unsupported: true
     default_network_instance: "default"
     gnoi_subcomponent_path: true
   }

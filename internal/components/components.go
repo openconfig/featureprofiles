@@ -484,11 +484,13 @@ func RebootSubcomponents(t *testing.T, dut *ondatra.DUTDevice, message string, n
 	// sending the non-idempotent Reboot RPC: a read-only System.Time probe triggers gRPC to
 	// detect a reset socket and reconnect cleanly.
 	for attempt := 1; attempt <= 3; attempt++ {
-		_, err := sys.Time(t.Context(), &spb.TimeRequest{})
-		if status.Code(err) != codes.Unavailable {
+		probeCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		_, err := sys.Time(probeCtx, &spb.TimeRequest{})
+		cancel()
+		if c := status.Code(err); c != codes.Unavailable && c != codes.DeadlineExceeded {
 			break
 		}
-		t.Logf("gNOI System.Time probe attempt %d returned Unavailable (%v); retrying to reconnect", attempt, err)
+		t.Logf("gNOI System.Time probe attempt %d failed (%v); retrying to reconnect", attempt, err)
 		if attempt < 3 {
 			time.Sleep(2 * time.Second)
 		}

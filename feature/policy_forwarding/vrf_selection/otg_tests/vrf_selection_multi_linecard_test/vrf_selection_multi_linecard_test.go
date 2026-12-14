@@ -231,7 +231,10 @@ func TestVRFSelectionMultiLinecard(t *testing.T) {
 		t.Logf("RT-3.6.3: rebooting linecard %s, which hosts %v", lc, lcPorts)
 
 		t.Log("RT-3.6.3: record last-reboot-time and issue gNOI System.Reboot COLD with subcomponents = [LC]")
-		lastReboot, _ := gnmi.Lookup(t, dut, gnmi.OC().Component(lc).LastRebootTime().State()).Val()
+		lastReboot, ok := gnmi.Lookup(t, dut, gnmi.OC().Component(lc).LastRebootTime().State()).Val()
+		if !ok {
+			t.Logf("RT-3.6.3: linecard %s did not report last-reboot-time before reboot; using 0 as baseline", lc)
+		}
 		components.RebootSubcomponents(t, dut, "RT-3.6.3 linecard reboot", lc)
 
 		t.Log("RT-3.6.3: wait for LC to leave ACTIVE, return to ACTIVE and report a newer last-reboot-time")
@@ -552,16 +555,22 @@ func cleanupDUT(t *testing.T, env *testEnv, snap *dutSnapshot) {
 			}
 			b.Set(t, dut)
 		})
-		cleanupStep(t, "removing the test network-instance assignments and VRF-1", func(t testing.TB) {
+		cleanupStep(t, "removing the test DEFAULT network-instance assignments", func(t testing.TB) {
 			b := &gnmi.SetBatch{}
 			vrfID := dut.Port(t, env.vrfEgress).Name() + ".0"
+			hasDeletes := false
 			for id, existed := range snap.defaultNIIntfs {
 				if !existed && id != vrfID {
 					gnmi.BatchDelete(b, gnmi.OC().NetworkInstance(defaultNI).Interface(id).Config())
+					hasDeletes = true
 				}
 			}
-			gnmi.BatchDelete(b, gnmi.OC().NetworkInstance(vrfName).Config())
-			b.Set(t, dut)
+			if hasDeletes {
+				b.Set(t, dut)
+			}
+		})
+		cleanupStep(t, "removing network instance VRF-1", func(t testing.TB) {
+			gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(vrfName).Config())
 		})
 	}
 	restore := cfgplugins.RestoreInterfacesConfig(t, dut, &gnmi.SetBatch{}, snap.interfaces)
@@ -939,59 +948,39 @@ func verifyTraffic(t *testing.T, env *testEnv, window string) {
 	before := baselineEgressInFrames(t, env, egressIDs)
 	t.Logf("%s: baseline ATE egress InFrames: %s=%d, %s=%d", window, env.defaultEgress, before[env.defaultEgress], env.vrfEgress, before[env.vrfEgress])
 
-	b := gnmi.OTGBatch()
-	for _, n := range names {
-		b.AddPaths(gnmi.OTG().Flow(n).Counters())
-	}
-	for _, id := range egressIDs {
-		b.AddPaths(gnmi.OTG().Port(id).Counters())
-	}
-	counters := b.State()
-	egressDelta := func(root *otg.Root, e string) uint64 {
-		got := root.GetPort(egressIDs[e]).GetCounters().GetInFrames()
-		return got - min(got, before[e])
-	}
-
 	cs := gosnappi.NewControlState()
 	cs.Traffic().FlowTransmit().SetFlowNames(names).SetState(gosnappi.StateTrafficFlowTransmitState.START)
 	ate.OTG().SetControlState(t, cs)
-	// Wait until every flow has sent all of its packets, then for in-flight packets to be counted.
-	_, txDone := gnmi.Watch(t, ate.OTG(), counters, trafficTimeout, func(v *ygnmi.Value[*otg.Root]) bool {
-		root, _ := v.Val()
-		for _, n := range names {
-			if root.GetFlow(n).GetCounters().GetOutPkts() < packetsPerFlow {
-				return false
-			}
+	defer func() {
+		stop := gosnappi.NewControlState()
+		stop.Traffic().FlowTransmit().SetFlowNames(names).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
+		ate.OTG().SetControlState(t, stop)
+	}()
+
+	// Wait for each flow to finish transmitting using single-path watches (avoiding multi-path
+	// OTGBatch watches that time out on some ATEs), then wait for egress port counters to settle.
+	txDeadline := time.Now().Add(trafficTimeout)
+	for _, n := range names {
+		rem := max(time.Until(txDeadline), time.Second)
+		_, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow(n).State(), rem, func(v *ygnmi.Value[*otg.Flow]) bool {
+			f, present := v.Val()
+			return present && f != nil && !f.GetTransmit() && f.GetCounters().GetOutPkts() >= packetsPerFlow
+		}).Await(t)
+		if !ok {
+			t.Logf("%s: flow %s did not finish transmitting %d packets within %v", window, n, packetsPerFlow, rem)
 		}
-		return true
-	}).Await(t)
-	if !txDone {
-		t.Logf("%s: timed out after %v waiting for all flows to transmit %d packets", window, trafficTimeout, packetsPerFlow)
-	}
-	rxVal, rxSettled := gnmi.Watch(t, ate.OTG(), counters, rxSettleTimeout, func(v *ygnmi.Value[*otg.Root]) bool {
-		root, _ := v.Val()
-		for _, n := range names {
-			if c := root.GetFlow(n).GetCounters(); c.GetOutPkts() < packetsPerFlow || c.GetInPkts() < c.GetOutPkts() {
-				return false
-			}
-		}
-		return egressDelta(root, env.defaultEgress) >= egressMin(wantRx[env.defaultEgress]) && egressDelta(root, env.vrfEgress) >= egressMin(wantRx[env.vrfEgress])
-	}).Await(t)
-	if !rxSettled {
-		t.Logf("%s: timed out after %v waiting for Rx and ATE egress counters to settle", window, rxSettleTimeout)
 	}
 
-	var after *otg.Root
-	if rxSettled {
-		after, _ = rxVal.Val()
-	}
-	// RT-3.6.1: for every flow Tx == 10,000 and Rx == Tx. A failure names the ingress port and its
-	// linecard. Reuse the settled Watch snapshot when available, or read each flow individually so
-	// a partial multi-path OTGBatch ONCE lookup cannot zero out counters.
+	settleDeadline := time.Now().Add(rxSettleTimeout)
 	for _, f := range flows {
+		rem := max(time.Until(settleDeadline), time.Second)
+		val, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow(f.name).Counters().State(), rem, func(v *ygnmi.Value[*otg.Flow_Counters]) bool {
+			c, present := v.Val()
+			return present && c != nil && c.GetOutPkts() >= packetsPerFlow && c.GetInPkts() >= c.GetOutPkts()
+		}).Await(t)
 		var c *otg.Flow_Counters
-		if after != nil {
-			c = after.GetFlow(f.name).GetCounters()
+		if ok {
+			c, _ = val.Val()
 		} else {
 			c, _ = gnmi.Lookup(t, ate.OTG(), gnmi.OTG().Flow(f.name).Counters().State()).Val()
 		}
@@ -1008,10 +997,22 @@ func verifyTraffic(t *testing.T, env *testEnv, window string) {
 	// for ARP/ND/LLDP and -0.1% for ATE port counter undercounting. Since each flow's only receiver
 	// is its expected egress port, the upper bound of these totals detects misdelivery.
 	for _, e := range []string{env.defaultEgress, env.vrfEgress} {
+		rem := max(time.Until(settleDeadline), time.Second)
+		q := gnmi.OTG().Port(egressIDs[e]).State()
+		val, ok := gnmi.Watch(t, ate.OTG(), q, rem, func(v *ygnmi.Value[*otg.Port]) bool {
+			p, present := v.Val()
+			if !present || p == nil {
+				return false
+			}
+			got := p.GetCounters().GetInFrames()
+			return got-min(got, before[e]) >= egressMin(wantRx[e])
+		}).Await(t)
 		var afterFrames uint64
-		if after != nil {
-			afterFrames = after.GetPort(egressIDs[e]).GetCounters().GetInFrames()
-		} else if p, ok := gnmi.Lookup(t, ate.OTG(), gnmi.OTG().Port(egressIDs[e]).State()).Val(); ok && p != nil {
+		if ok {
+			if p, _ := val.Val(); p != nil {
+				afterFrames = p.GetCounters().GetInFrames()
+			}
+		} else if p, present := gnmi.Lookup(t, ate.OTG(), q).Val(); present && p != nil {
 			afterFrames = p.GetCounters().GetInFrames()
 		}
 		env.lastEgressInFrames[e] = afterFrames

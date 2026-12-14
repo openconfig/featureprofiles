@@ -1133,28 +1133,21 @@ func NewVrfSelectionPolicy(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBat
 		}
 	}
 	if deviations.PfRequireMatchDefaultRule(dut) {
-		// Append default fallback rules per configured address family so unmatched
-		// packets are routed in cfg.NetworkInstance instead of dropped. Juniper
-		// PTX10008 rejects l2/ethertype, so Juniper uses an unconditional IPv4
-		// catch-all plus ipv6 source-address "::/0"; other vendors follow the
-		// documented L2 ethertype match contract for pf_require_match_default_rule.
+		// Append explicit IPv4 and IPv6 fallback rules per configured address
+		// family so unmatched packets are routed in cfg.NetworkInstance instead
+		// of dropped. Explicit 0.0.0.0/0 and ::/0 source-address matches avoid
+		// both l2/ethertype rejections and matchless rule shadowing.
 		nextSeq := maxSeq
 		if hasIPv4 {
 			nextSeq += seqIDBase
 			r4 := policy.GetOrCreateRule(nextSeq)
-			if dut.Vendor() != ondatra.JUNIPER {
-				r4.GetOrCreateL2().SetEthertype(ethertypeIPv4)
-			}
+			r4.GetOrCreateIpv4().SetSourceAddress("0.0.0.0/0")
 			r4.GetOrCreateAction().SetNetworkInstance(cfg.NetworkInstance)
 		}
 		if hasIPv6 {
 			nextSeq += seqIDBase
 			r6 := policy.GetOrCreateRule(nextSeq)
-			if dut.Vendor() == ondatra.JUNIPER {
-				r6.GetOrCreateIpv6().SetSourceAddress("::/0")
-			} else {
-				r6.GetOrCreateL2().SetEthertype(ethertypeIPv6)
-			}
+			r6.GetOrCreateIpv6().SetSourceAddress("::/0")
 			r6.GetOrCreateAction().SetNetworkInstance(cfg.NetworkInstance)
 		}
 	}

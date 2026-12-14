@@ -288,6 +288,7 @@ rpcs:
       on_change: true
   gnoi:
     system.System.Reboot:
+    system.System.Time:
 ```
 
 ## Required DUT platform
