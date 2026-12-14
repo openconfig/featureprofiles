@@ -17,6 +17,7 @@ package zrp_low_power_mode_test
 import (
 	"flag"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -41,10 +42,7 @@ const (
 	targetFrequencyToleranceMHz   = 100000
 )
 
-var (
-	operationalModeFlag = flag.Int("operational_mode", 0, "vendor-specific operational-mode for the channel")
-	operationalMode     uint16
-)
+var operationalModeFlag = flag.Int("operational_mode", 0, "vendor-specific operational mode for the channel (0 uses the vendor default)")
 
 func TestMain(m *testing.M) {
 	fptest.RunTests(m)
@@ -91,20 +89,15 @@ func validateOutputPower(t *testing.T, streams map[string]*samplestream.SampleSt
 }
 
 func TestLowPowerMode(t *testing.T) {
-	if operationalModeFlag != nil {
-		operationalMode = uint16(*operationalModeFlag)
-	} else {
-		t.Fatalf("Please specify the vendor-specific operational-mode flag")
+	mode := *operationalModeFlag
+	if mode < 0 || mode > math.MaxUint16 {
+		t.Fatalf("operational_mode %d is outside the range [0, %d]", mode, math.MaxUint16)
 	}
 	dut := ondatra.DUT(t, "dut")
-	dp1 := dut.Port(t, "port1")
-	dp2 := dut.Port(t, "port2")
-	t.Logf("dut1: %v", dut)
-	t.Logf("dut1 dp1 name: %v", dp1.Name())
-	och1 := components.OpticalChannelComponentFromPort(t, dut, dp1)
-	och2 := components.OpticalChannelComponentFromPort(t, dut, dp2)
-	cfgplugins.ConfigOpticalChannel(t, dut, och1, targetFrequencyMHz, targetOutputPowerdBm, operationalMode)
-	cfgplugins.ConfigOpticalChannel(t, dut, och2, targetFrequencyMHz, targetOutputPowerdBm, operationalMode)
+	cfgplugins.InterfaceInitialize(t, dut, uint16(mode))
+	outputPower := cfgplugins.WithTargetOutputPower(targetOutputPowerdBm)
+	cfgplugins.InterfaceConfig(t, dut, dut.Port(t, "port1"), outputPower)
+	cfgplugins.InterfaceConfig(t, dut, dut.Port(t, "port2"), outputPower)
 	for _, port := range []string{"port1", "port2"} {
 		t.Run(fmt.Sprintf("Port:%s", port), func(t *testing.T) {
 			dp := dut.Port(t, port)
