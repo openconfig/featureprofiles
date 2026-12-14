@@ -16,6 +16,7 @@ platform_exceptions: {
     gribi_mac_override_static_arp_static_route: true
     gribi_riback_only: true
     omit_l2_mtu: true
+    missing_value_for_defaults: true
   }
 }
 platform_exceptions: {

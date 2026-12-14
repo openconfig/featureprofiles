@@ -237,35 +237,38 @@ func configureFlows(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config, d
 	t.Helper()
 	srcPort := ate.Port(t, "port1")
 	src := portPairs[0].ate
+	p2 := ate.Port(t, "port2").ID()
+	p3 := ate.Port(t, "port3").ID()
+	p4 := ate.Port(t, "port4").ID()
 
-	newFlow := func(name string) gosnappi.Flow {
+	newFlow := func(name string, rxPorts ...string) gosnappi.Flow {
 		f := top.Flows().Add().SetName(name)
 		f.Metrics().SetEnable(true)
 		f.Duration().Continuous()
 		f.Rate().SetPps(trafficPPS)
-		f.TxRx().Port().SetTxName(srcPort.ID())
+		f.TxRx().Port().SetTxName(srcPort.ID()).SetRxNames(rxPorts)
 		eth := f.Packet().Add().Ethernet()
 		eth.Src().SetValue(src.MAC)
 		eth.Dst().SetValue(dstMac)
 		return f
 	}
 
-	v4 := newFlow(flowECMPv4Name)
+	v4 := newFlow(flowECMPv4Name, p2, p3, p4)
 	ip4 := v4.Packet().Add().Ipv4()
 	ip4.Src().SetValue(src.IPv4)
 	ip4.Dst().Increment().SetStart(ipv4BaseRoute).SetStep("0.0.0.1").SetCount(numV4Routes)
 
-	v6 := newFlow(flowECMPv6Name)
+	v6 := newFlow(flowECMPv6Name, p2, p3, p4)
 	ip6 := v6.Packet().Add().Ipv6()
 	ip6.Src().SetValue(src.IPv6)
 	ip6.Dst().Increment().SetStart(ipv6BaseRoute).SetStep("::1").SetCount(numV6Routes)
 
-	neg := newFlow(flowNegDownName)
+	neg := newFlow(flowNegDownName, p2)
 	ipNeg := neg.Packet().Add().Ipv4()
 	ipNeg.Src().SetValue(src.IPv4)
 	ipNeg.Dst().SetValue(ipv4NegRoute)
 
-	mtu := newFlow(flowMTUName)
+	mtu := newFlow(flowMTUName, p2)
 	mtu.Size().SetFixed(pktSizeLarge)
 	ipMTU := mtu.Packet().Add().Ipv4()
 	ipMTU.Src().SetValue(src.IPv4)
@@ -512,15 +515,33 @@ func awaitMTU(t *testing.T, dut *ondatra.DUTDevice, intfName string, want uint16
 	if deviations.OmitL2MTU(dut) {
 		path = gnmi.OC().Interface(intfName).Subinterface(0).Ipv4().Mtu().State()
 	}
+	// Arista omits the leaf when it equals the default (partnerissuetracker.corp.google.com/258286131).
+	absentOK := want == mtuDefault && deviations.MissingValueForDefaults(dut)
 	val, ok := gnmi.Watch(t, dut, path, timeout, func(v *ygnmi.Value[uint16]) bool {
 		got, present := v.Val()
-		return present && got == want
+		return (present && got == want) || (!present && absentOK)
 	}).Await(t)
-	if !ok {
-		got, _ := val.Val()
-		t.Logf("Interface %s MTU state leaf did not confirm %d within %v (got %d); trusting the earlier Set()", intfName, want, timeout, got)
-		time.Sleep(convergeSettle)
+	if ok {
+		return
 	}
+	switch {
+	case val == nil:
+		t.Errorf("Interface %s MTU: no state update received within %v, want %d", intfName, timeout, want)
+	case !val.IsPresent():
+		t.Errorf("Interface %s MTU: state leaf absent within %v, want %d", intfName, timeout, want)
+	default:
+		got, _ := val.Val()
+		t.Errorf("Interface %s MTU: state is %d after %v, want %d", intfName, got, timeout, want)
+	}
+}
+
+// logMTUState records the interface and subinterface MTU state leaves to diagnose MTU test failures.
+func logMTUState(t *testing.T, dut *ondatra.DUTDevice, intfName string) {
+	t.Helper()
+	l2, l2Present := gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Mtu().State()).Val()
+	v4, v4Present := gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Subinterface(0).Ipv4().Mtu().State()).Val()
+	v6, v6Present := gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Subinterface(0).Ipv6().Mtu().State()).Val()
+	t.Logf("MTU state on %s: interface present=%v value=%d, ipv4 present=%v value=%d, ipv6 present=%v value=%d", intfName, l2Present, l2, v4Present, v4, v6Present, v6)
 }
 
 func restorePort2State(t *testing.T, dut *ondatra.DUTDevice) {
@@ -837,6 +858,10 @@ func verifyNHViaAFT(t *testing.T, dut *ondatra.DUTDevice, ni string, nhIndex uin
 			return present
 		},
 	).Await(t)
+	if val == nil {
+		t.Logf("AFT next-hop %d: no telemetry received within %v (not installed or rejected)", nhIndex, convergeSettle)
+		return
+	}
 	nh, present := val.Val()
 	if !present {
 		t.Logf(
@@ -924,6 +949,7 @@ func testMTUSmallerThanPacket(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 	awaitMTU(t, dut, p2.Name(), mtuTooSmall, awaitTimeout)
 
 	dropped := verifyFlowLoss(t, ate, flowMTUName, monitorWindow, 100)
+	logMTUState(t, dut, p2.Name())
 
 	errAfter, counterNameAfter := errorFrameCounter(t, dut, p2.Name())
 	if counterNameAfter != counterName {
