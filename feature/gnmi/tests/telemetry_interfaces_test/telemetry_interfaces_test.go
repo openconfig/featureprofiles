@@ -220,12 +220,27 @@ func testTelemetryInterfacesAggregation(t *testing.T, dut *ondatra.DUTDevice, po
 			LagType: oc.IfAggregate_AggregationType_STATIC,
 		},
 	}
-	t.Cleanup(func() {
-		for _, port := range ports {
-			gnmi.Delete(t, dut, p.Interface(port).Ethernet().AggregateId().Config())
+	originalAggregateIDs := make(map[string]string, len(ports))
+	for _, port := range ports {
+		aggregateID := p.Interface(port).Ethernet().AggregateId().Config()
+		if id, present := gnmi.Lookup(t, dut, aggregateID).Val(); present {
+			originalAggregateIDs[port] = id
 		}
+	}
+	// Register the LAG cleanup first so it runs after member cleanup.
+	t.Cleanup(func() {
 		gnmi.Delete(t, dut, p.Interface(lagName).Config())
 	})
+	for _, port := range ports {
+		aggregateID := p.Interface(port).Ethernet().AggregateId().Config()
+		t.Cleanup(func() {
+			if id, present := originalAggregateIDs[port]; present {
+				gnmi.Update(t, dut, aggregateID, id)
+			} else {
+				gnmi.Delete(t, dut, aggregateID)
+			}
+		})
+	}
 
 	if !t.Run("test_interfaces_aggregation_config", func(t *testing.T) {
 		// lag-type is configured on the logical aggregate interface, not a physical member.
@@ -472,7 +487,8 @@ func testTelemetryInterfacesConfig(t *testing.T, dut *ondatra.DUTDevice, ports [
 		})
 
 		t.Run("test_telemetry_interfaces_config_mac_address", func(t *testing.T) {
-			macAddress := gnmi.Get(t, dut, p.Interface(port).Ethernet().MacAddress().State())
+			macState := p.Interface(port).Ethernet().MacAddress().State()
+			macAddress := gnmi.Get(t, dut, macState)
 			t.Logf("macAddress: %s", macAddress)
 			macConfig := p.Interface(port).Ethernet().MacAddress().Config()
 			originalMACConfig := gnmi.Lookup(t, dut, macConfig)
@@ -484,7 +500,12 @@ func testTelemetryInterfacesConfig(t *testing.T, dut *ondatra.DUTDevice, ports [
 				} else {
 					gnmi.Delete(t, dut, macConfig)
 				}
-				time.Sleep(2 * time.Minute)
+				if _, ok := gnmi.Watch(t, dut, macState, 2*time.Minute, func(value *ygnmi.Value[string]) bool {
+					got, present := value.Val()
+					return present && got == macAddress
+				}).Await(t); !ok {
+					t.Errorf("%s operational MAC address did not return to %q", port, macAddress)
+				}
 			})
 
 			i := &oc.Interface{Name: ygot.String(port)}
@@ -498,7 +519,7 @@ func testTelemetryInterfacesConfig(t *testing.T, dut *ondatra.DUTDevice, ports [
 			gnmi.Update(t, dut, p.Interface(port).Config(), i)
 			time.Sleep(2 * time.Minute)
 
-			macAddressValue := gnmi.Get(t, dut, p.Interface(port).Ethernet().MacAddress().State())
+			macAddressValue := gnmi.Get(t, dut, macState)
 			if macAddressValue == macAddressConfig {
 				t.Logf("\n\n [PASSED]: port: '%s' mac address value: '%v' is as expected \n\n", port, macAddressValue)
 			} else {

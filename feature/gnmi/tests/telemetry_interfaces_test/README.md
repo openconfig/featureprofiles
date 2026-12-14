@@ -77,7 +77,9 @@ Platforms with `aggregate_atomic_update`, including Nokia, receive the aggregate
 
 The member leaf-list is compared without relying on its returned order. XR can report the two configured members in reverse order; both names must be present, but that order is not a test requirement.
 
-TEST5 restores the original MAC address configuration, including whether an override was configured. When no override existed, cleanup deletes the temporary `ethernet/config/mac-address` leaf. Writing the original operational MAC back as configuration would leave an explicit override and cause XR to reject later bundle membership with `Conflicting: /ord_m/macaddr`.
+TEST5 restores the original MAC address configuration, including whether an override was configured, and waits for the original operational MAC address to return. When no override existed, cleanup deletes the temporary `ethernet/config/mac-address` leaf. Writing the original operational MAC back as configuration would leave an explicit override and cause XR to reject later bundle membership with `Conflicting: /ord_m/macaddr`.
+
+TEST6 restores each member port's original `ethernet/config/aggregate-id` or deletes the leaf if it was absent before setup. Cleanup then removes the test aggregate interface.
 
 #### Canonical OC
 
