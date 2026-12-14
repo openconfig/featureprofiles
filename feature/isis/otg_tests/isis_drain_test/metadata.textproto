@@ -14,6 +14,7 @@ platform_exceptions: {
     explicit_interface_in_default_vrf: true
     interface_enabled: true
     isis_mpls_unsupported: true
+    missing_value_for_defaults: true
   }
 }
 platform_exceptions: {
@@ -32,7 +33,6 @@ platform_exceptions: {
   deviations: {
     interface_enabled: true
     default_network_instance: "default"
-    aggregate_atomic_update: true
     isis_instance_enabled_required: true
     isis_interface_afi_unsupported: true
     missing_isis_interface_afi_safi_enable: true

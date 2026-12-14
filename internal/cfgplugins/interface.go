@@ -1948,6 +1948,10 @@ func ConfigureLoopback(t *testing.T, dut *ondatra.DUTDevice, cfg LoopbackConfig)
 
 // NextAggregates is like netutil.NextAggregateInterface but obtains multiple aggregate interfaces.
 func NextAggregates(t *testing.T, dut *ondatra.DUTDevice, n int) ([]string, error) {
+	t.Helper()
+	if n <= 0 {
+		return nil, fmt.Errorf("cannot find next aggregate interfaces: got n=%d, want n > 0", n)
+	}
 	firstAgg := netutil.NextAggregateInterface(t, dut)
 	loc := aggNumberRE.FindStringIndex(firstAgg)
 	if loc == nil {
@@ -1979,7 +1983,7 @@ func NextAggregates(t *testing.T, dut *ondatra.DUTDevice, n int) ([]string, erro
 // InterfaceRefID returns interface ref format for intfName, appending the
 // ".0" subinterface suffix when the DUT requires it.
 func InterfaceRefID(dut *ondatra.DUTDevice, intfName string) string {
-	if deviations.InterfaceRefInterfaceIDFormat(dut) {
+	if deviations.InterfaceRefInterfaceIDFormat(dut) && !strings.Contains(intfName, ".") {
 		return intfName + ".0"
 	}
 	return intfName

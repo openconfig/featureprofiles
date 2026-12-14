@@ -51,6 +51,9 @@ type ISISMetricParams struct {
 // explicit per-interface metric on each of params.Interfaces
 func NewISISWithMetric(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetBatch, params ISISMetricParams) *gnmi.SetBatch {
 	t.Helper()
+	if batch == nil {
+		batch = &gnmi.SetBatch{}
+	}
 	netInstance := (&oc.Root{}).GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut))
 	prot := netInstance.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, params.InstanceName)
 	prot.Enabled = ygot.Bool(true)
@@ -129,7 +132,19 @@ func NewISISWithMetric(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetBatc
 		}
 		lbIsisIntf.Enabled = ygot.Bool(true)
 		lbIsisIntf.Passive = ygot.Bool(true)
-		lbIsisIntf.GetOrCreateLevel(2).Enabled = ygot.Bool(true)
+		if !deviations.IsisMplsUnsupported(dut) {
+			lbIsisIntf.GetOrCreateMpls().GetOrCreateIgpLdpSync().Enabled = ygot.Bool(false)
+		}
+		if !deviations.ISISInterfaceAfiUnsupported(dut) {
+			lbIsisIntf.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV4, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = ygot.Bool(true)
+			lbIsisIntf.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV6, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = ygot.Bool(true)
+		}
+		lbIsisIntfLevel := lbIsisIntf.GetOrCreateLevel(2)
+		lbIsisIntfLevel.Enabled = ygot.Bool(true)
+		if !deviations.MissingIsisInterfaceAfiSafiEnable(dut) {
+			lbIsisIntfLevel.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV4, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = ygot.Bool(true)
+			lbIsisIntfLevel.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV6, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = ygot.Bool(true)
+		}
 	}
 
 	gnmi.BatchUpdate(batch, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, params.InstanceName).Config(), prot)
@@ -147,6 +162,9 @@ type ISISInterfaceMetricParams struct {
 // ChangeISISMetric batches an update to the Level 2 IPv4/IPv6 IS-IS metric of params.Interface
 func ChangeISISMetric(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetBatch, params ISISInterfaceMetricParams) *gnmi.SetBatch {
 	t.Helper()
+	if batch == nil {
+		batch = &gnmi.SetBatch{}
+	}
 	t.Logf("Changing metric to %v on interface %v", params.Metric, params.Interface)
 	intf := InterfaceRefID(dut, params.Interface)
 	isis := &oc.NetworkInstance_Protocol_Isis{}
