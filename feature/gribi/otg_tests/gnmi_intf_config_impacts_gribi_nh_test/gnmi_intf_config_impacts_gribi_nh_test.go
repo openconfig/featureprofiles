@@ -20,7 +20,6 @@ package gnmi_intf_config_impacts_gribi_nh_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"net"
@@ -37,7 +36,6 @@ import (
 	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/iputil"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
-	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	gribiclient "github.com/openconfig/gribigo/client"
 	"github.com/openconfig/gribigo/constants"
 	"github.com/openconfig/gribigo/fluent"
@@ -274,6 +272,8 @@ func configureFlows(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config, d
 	ipMTU := mtu.Packet().Add().Ipv4()
 	ipMTU.Src().SetValue(src.IPv4)
 	ipMTU.Dst().SetValue(ipv4MTURoute)
+	// Without DF the DUT fragments the oversize packets instead of dropping them.
+	ipMTU.DontFragment().SetValue(1)
 }
 
 func configStaticArp(p string, ipv4addr string, macAddr string) *oc.Interface {
@@ -945,7 +945,7 @@ func testMTUSmallerThanPacket(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 
 	verifyFlowHealthy(t, ate, flowMTUName, monitorWindow)
 
-	errBefore, counterName := errorFrameCounter(t, dut, p2.Name())
+	errBefore := readErrCounters(t, dut, p2.Name())
 
 	setMTU(t, dut, p2.Name(), mtuTooSmall)
 	t.Cleanup(func() {
@@ -957,56 +957,35 @@ func testMTUSmallerThanPacket(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 	dropped := verifyFlowLoss(t, ate, flowMTUName, monitorWindow, 100)
 	logMTUState(t, dut, p2.Name())
 
-	errAfter, counterNameAfter := errorFrameCounter(t, dut, p2.Name())
-	if counterNameAfter != counterName {
-		t.Fatalf("Interface %s error counter source changed between reads (%s -> %s), cannot compute increment", p2.Name(), counterName, counterNameAfter)
+	errAfter := readErrCounters(t, dut, p2.Name())
+	t.Logf("Interface %s counter increments: in-errors %d, out-errors %d, out-discards %d; ATE-measured dropped packets: %d",
+		p2.Name(), errAfter.inErrors-errBefore.inErrors, errAfter.outErrors-errBefore.outErrors, errAfter.outDiscards-errBefore.outDiscards, dropped)
+	// README Step 5: an error counter must reflect the drops; which one moves is vendor-specific.
+	if errAfter == errBefore {
+		t.Errorf("Interface %s: no error/discard counter incremented, want > 0 for %d dropped oversized packets", p2.Name(), dropped)
 	}
-	errDelta := errAfter - errBefore
-	if errDelta == 0 {
-		t.Errorf("Interface %s %s: got 0 increment, want ~%d (dropped oversized packets)", p2.Name(), counterName, dropped)
-	}
-	// Not asserted equal: drops occur at port2 egress, while README's counters are ingress-side and vendor-variable.
-	t.Logf("Interface %s %s increment: %d, ATE-measured dropped packets: %d", p2.Name(), counterName, errDelta, dropped)
 
 	setMTU(t, dut, p2.Name(), mtuDefault)
 	awaitMTU(t, dut, p2.Name(), mtuDefault, awaitTimeout)
 	verifyFlowLoss(t, ate, flowMTUName, monitorWindow, 0)
 }
 
-// in-oversize-frames isn't in the generated OC schema, so read it raw; fall back to in-errors.
-func errorFrameCounter(t *testing.T, dut *ondatra.DUTDevice, intfName string) (uint64, string) {
+// errCounters are the port-2 counters that may reflect oversize-packet drops.
+type errCounters struct{ inErrors, outErrors, outDiscards uint64 }
+
+// readErrCounters treats an unsupported leaf as 0 so one missing counter doesn't abort the test.
+func readErrCounters(t *testing.T, dut *ondatra.DUTDevice, intfName string) errCounters {
 	t.Helper()
-	req := &gpb.GetRequest{
-		Path: []*gpb.Path{{
-			Elem: []*gpb.PathElem{
-				{Name: "interfaces"},
-				{Name: "interface", Key: map[string]string{"name": intfName}},
-				{Name: "ethernet"},
-				{Name: "state"},
-				{Name: "counters"},
-				{Name: "in-oversize-frames"},
-			},
-		}},
-		Type:     gpb.GetRequest_STATE,
-		Encoding: gpb.Encoding_JSON_IETF,
+	c := gnmi.OC().Interface(intfName).Counters()
+	val := func(q ygnmi.SingletonQuery[uint64]) uint64 {
+		v, _ := gnmi.Lookup(t, dut, q).Val()
+		return v
 	}
-	if resp, err := dut.RawAPIs().GNMI(t).Get(context.Background(), req); err == nil {
-		for _, notif := range resp.GetNotification() {
-			for _, upd := range notif.GetUpdate() {
-				if jsonVal := upd.GetVal().GetJsonIetfVal(); len(jsonVal) > 0 {
-					var n uint64
-					if err := json.Unmarshal(jsonVal, &n); err == nil {
-						return n, "in-oversize-frames"
-					}
-				}
-				if v := upd.GetVal().GetUintVal(); v != 0 {
-					return v, "in-oversize-frames"
-				}
-			}
-		}
+	return errCounters{
+		inErrors:    val(c.InErrors().State()),
+		outErrors:   val(c.OutErrors().State()),
+		outDiscards: val(c.OutDiscards().State()),
 	}
-	t.Logf("in-oversize-frames leaf unsupported by DUT/schema on %s; falling back to in-errors per README", intfName)
-	return gnmi.Get(t, dut, gnmi.OC().Interface(intfName).Counters().InErrors().State()), "in-errors"
 }
 
 func magicIPForPort(t testing.TB, portName string) string {
