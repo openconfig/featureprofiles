@@ -116,7 +116,7 @@ func getTracerouteParameter(t *testing.T) PacketIO {
 			HopLimit: &HopLimit1,
 		},
 		IngressPort: fmt.Sprint(portID),
-		EgressPort:  fmt.Sprint(portID + 7),
+		EgressPort:  fmt.Sprint(portID),
 	}
 }
 

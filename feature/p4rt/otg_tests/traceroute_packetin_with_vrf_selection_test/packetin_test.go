@@ -104,8 +104,13 @@ func decodePacket6(t *testing.T, packetData []byte) uint8 {
 // testTraffic appends and sends the specified flows, then removes them without
 // reconfiguring the ATE topology. Re-pushing the complete topology resets the
 // BGP session that supplies the recursive routes needed by this test.
-func testTraffic(t *testing.T, dut *ondatra.DUTDevice, top gosnappi.Config, ate *ondatra.ATEDevice, flows []gosnappi.Flow, srcEndPoint gosnappi.Port, targetPkts uint64) int {
+func testTraffic(t *testing.T, args *testArgs, flows []gosnappi.Flow, srcEndPoint gosnappi.Port, targetPkts uint64) int {
 	t.Helper()
+	if len(flows) == 0 {
+		t.Fatal("testTraffic requires at least one flow")
+	}
+	top := args.top
+	ate := args.ate
 	initialOutPkts := make(map[string]uint64, len(flows))
 	flowNames := make([]string, 0, len(flows))
 	flowAppend := gosnappi.NewConfigAppend()
@@ -145,7 +150,7 @@ func testTraffic(t *testing.T, dut *ondatra.DUTDevice, top gosnappi.Config, ate 
 
 	// Keep the readiness check close to traffic. The BGP routes are recursive,
 	// so traffic must not start while the peer is recovering.
-	verifyBgpTelemetry(t, dut)
+	verifyBgpTelemetry(t, args.dut)
 
 	for _, flow := range flows {
 		initialOutPkts[flow.Name()] = gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flow.Name()).Counters().OutPkts().State())
@@ -258,12 +263,12 @@ func testPacketIn(ctx context.Context, t *testing.T, args *testArgs, isIPv4 bool
 		}
 		flow = append(flow, args.packetIO.GetTrafficFlow(args.ate, dstMac, isIPv4, 1, 300, frameRate, ipv4InnerDst, flowValue))
 	}
-	pktOut := testTraffic(t, args.dut, args.top, args.ate, flow, srcEndPoint, traceroutePacketsPerFlow)
+	pktOut := testTraffic(t, args, flow, srcEndPoint, traceroutePacketsPerFlow)
 	if pktOut <= 0 {
 		t.Fatalf("OTG transmitted %d packets; want a positive count before PacketIn and traffic distribution validation", pktOut)
 	}
 	t.Logf("OTG transmitted %d packets across %d flows", pktOut, len(flow))
-	var countPkts = map[string]int{"11": 0, "12": 0, "13": 0, "14": 0, "15": 0, "16": 0, "17": 0}
+	var countPkts = map[string]int{"10": 0, "11": 0, "12": 0, "13": 0}
 
 	packetInTests := []struct {
 		desc     string
@@ -344,9 +349,12 @@ func testPacketIn(ctx context.Context, t *testing.T, args *testArgs, isIPv4 bool
 			}
 		})
 	}
-	loadBalancePercent := []float64{float64(countPkts["11"]) / float64(pktOut), float64(countPkts["12"]) / float64(pktOut),
-		float64(countPkts["13"]) / float64(pktOut), float64(countPkts["14"]) / float64(pktOut), float64(countPkts["15"]) / float64(pktOut),
-		float64(countPkts["16"]) / float64(pktOut), float64(countPkts["17"]) / float64(pktOut)}
+	loadBalancePercent := []float64{
+		float64(countPkts["10"]) / float64(pktOut),
+		float64(countPkts["11"]) / float64(pktOut),
+		float64(countPkts["12"]) / float64(pktOut),
+		float64(countPkts["13"]) / float64(pktOut),
+	}
 
 	return loadBalancePercent
 }
