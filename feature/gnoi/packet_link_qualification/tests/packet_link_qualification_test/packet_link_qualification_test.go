@@ -20,11 +20,12 @@ import (
 
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gnoi/plq"
+	"github.com/openconfig/ondatra"
 )
 
 const (
-	// numLinkPairs is the number of link pairs qualified concurrently: port1 <-> port2 (400G)
-	// and port3 <-> port4 (100G).
+	// numLinkPairs is the number of 100G link pairs qualified concurrently: port1 <-> port2 and
+	// port3 <-> port4.
 	numLinkPairs = 2
 	// qualificationDuration is the active traffic duration of each qualification.
 	qualificationDuration = 180 * time.Second
@@ -35,12 +36,17 @@ func TestMain(m *testing.M) {
 }
 
 // TestPacketLinkQualification validates gNOI-2.4: Capabilities, error handling and List/Delete
-// (gNOI-2.4.1), then concurrent qualification of the 400G and 100G link pairs on singleton
-// interfaces (gNOI-2.4.2) and on static LAG member links (gNOI-2.4.3).
+// (gNOI-2.4.1), then concurrent qualification of both 100G link pairs on singleton interfaces
+// (gNOI-2.4.2) and on static LAG member links (gNOI-2.4.3). Each interface's qualification is
+// created with its own Create RPC, all issued concurrently, and qualification deletion is
+// asserted with Delete and List.
 func TestPacketLinkQualification(t *testing.T) {
 	plq.Run(t, plq.Config{
+		TargetSpeed:   ondatra.Speed100Gb,
 		NumLinkPairs:  numLinkPairs,
 		TestDuration:  qualificationDuration,
 		RunLAGSubtest: true,
+		PerPortCreate: true,
+		StrictDelete:  true,
 	})
 }

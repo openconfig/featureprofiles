@@ -1,13 +1,13 @@
-# gNOI-2.4: Packet-based Link Qualification on 100G and 400G links
+# gNOI-2.4: Concurrent Packet-based Link Qualification on two 100G links
 
 ## Summary
 
-Validate gNOI RPC can support packet-based link qualification test for the 400g
-and 100g links within 1 DUT.
+Validate that the gNOI `LinkQualification` service can run packet-based link
+qualification on two 100G links of 1 DUT concurrently.
 
 ## Testbed type
 
-*   [`featureprofiles/topologies/dut_400fr_100g_4links.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut_400fr_100g_4links.testbed)
+*   [`featureprofiles/topologies/dut_2_loop_100g.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut_2_loop_100g.testbed)
 
 ## Procedure
 
@@ -16,13 +16,13 @@ and 100g links within 1 DUT.
 ```text
 +------------------------------+                         +------------------------------+
 |      NEAR_END Generator      |                         |       FAR_END Reflector      |
-|                              |        400G Link        |                              |
+|                              |       100G Link 1       |                              |
 |  dut:port1 (lag1)            | <=====================> |  dut:port2 (lag2)            |
 |  192.0.2.1/30                |  (PBLQ TX / Loopback)   |  192.0.2.5/30                |
 |  2001:db8:1:1::1/126         |                         |  2001:db8:1:2::1/126         |
 |  203.0.113.5/30 (LAG)        |                         |  203.0.113.9/30 (LAG)        |
 |  2001:db8:1:80::1/126 (LAG)  |                         |  2001:db8:1:81::1/126 (LAG)  |
-|                              |        100G Link        |                              |
+|                              |       100G Link 2       |                              |
 |  dut:port3 (lag3)            | <=====================> |  dut:port4 (lag4)            |
 |  192.0.2.9/30                |  (PBLQ TX / Loopback)   |  192.0.2.13/30               |
 |  2001:db8:1:3::1/126         |                         |  2001:db8:1:4::1/126         |
@@ -31,8 +31,8 @@ and 100g links within 1 DUT.
 +------------------------------+                         +------------------------------+
 ```
 
-*   `dut:port1 <--> dut:port2` - 400G (`400GBASE-FR4`) ports (port 1 and 2 as
-    singleton and memberlink)
+*   `dut:port1 <--> dut:port2` - 100G (`100G-LR4` or `100G-FR`) ports (port 1
+    and 2 as singleton and memberlink)
 *   `dut:port3 <--> dut:port4` - 100G (`100G-LR4` or `100G-FR`) ports (port 3
     and 4 as singleton and memberlink)
 *   The test pairs the DUT ports in port order (`port1` with `port2`, `port3`
@@ -55,6 +55,24 @@ and 100g links within 1 DUT.
     test-specific configuration of `port1` through `port4` (and remove the LAGs)
     when the subtest ends (see [Cleanup](#cleanup)).
 
+### Test behavior summary
+
+Compared with the single-link packet link qualification tests (gNOI-2.1 to
+gNOI-2.3), gNOI-2.4.2 and gNOI-2.4.3 additionally:
+
+*   Qualify both 100G link pairs concurrently, sharing the DUT
+    generator `max_pps` and `max_bps` budget between them.
+*   Issue one `Create` RPC per interface (4 RPCs), all concurrently, instead of
+    one `Create` RPC per DUT, and log the latency of each `Create` RPC.
+*   Assert qualification deletion: a `Delete` RPC error (including
+    `DEADLINE_EXCEEDED`) fails the test immediately, every ID must report
+    `status.code == 0` (`OK`), and `LinkQualification.List` must no longer
+    return the deleted IDs. Deletions done by the pre-test cleanup and by the
+    [Cleanup](#cleanup) of a failed subtest remain best effort.
+
+The generator capability thresholds of gNOI-2.4.1 are the same as in the other
+packet link qualification tests.
+
 ### gNOI-2.4.1 - Capabilities, Error Handling, and List/Delete Validation
 
 1.  **Capabilities Validation (`Capabilities` RPC)**:
@@ -67,8 +85,8 @@ and 100g links within 1 DUT.
             *   `min_mtu > 0` and `min_mtu <= max_mtu`
             *   `max_mtu >= 8184`, or the platform's maximum supported generator
                 MTU when lower
-            *   `max_bps` >= the speed of the fastest link under test (`4e11`
-                for 400G), or the platform's maximum supported generator rate
+            *   `max_bps` >= the link speed under test (`1e11` for 100G), or the
+                platform's maximum supported generator rate
                 when lower
             *   `max_pps >= 1e8`, or the platform's maximum supported generator
                 packet rate when lower
@@ -87,7 +105,7 @@ and 100g links within 1 DUT.
         `DeleteResponse` is `5` (`NOT_FOUND`, HTTP Mapping: `404 Not Found`).
 
 3.  **List and Delete Validation (`Create`, `List`, and `Delete` RPCs)**:
-    *   Configure the first (400G) link pair (`port1` and `port2`) as singleton
+    *   Configure the first link pair (`port1` and `port2`) as singleton
         interfaces as in gNOI-2.4.2 step 1 and issue
         `gnoi.packet_link_qualification.LinkQualification.Create` for that pair
         only (`port1` generator with `packet_rate` `100000` PPS, `port2`
@@ -108,15 +126,14 @@ and 100g links within 1 DUT.
 ### gNOI-2.4.2 - Concurrent Multi-Link Qualification on Singleton Interfaces
 
 This subtest validates that the gNOI `LinkQualification` service can
-concurrently qualify both link pairs (the 400G and 100G links, 4 interfaces) as
-singleton Layer 3 interfaces without encountering `DEADLINE_EXCEEDED` gRPC
-errors during session creation (`Create`), state monitoring (`List`), or result
-retrieval (`Get`), followed by post-qualification cleanup (`Delete`).
+concurrently qualify both 100G link pairs (4 interfaces) as singleton Layer 3
+interfaces without encountering `DEADLINE_EXCEEDED` gRPC errors during session
+creation (`Create`), state monitoring (`List`), or result retrieval (`Get`),
+followed by verified qualification deletion (`Delete`).
 
 1.  **Interface Configuration and Pre-Test Baseline**:
-    *   Configure `dut:port1`, `dut:port2` (400G interfaces) and `dut:port3`,
-        `dut:port4` (100G interfaces) as singleton Ethernet interfaces using
-        `gNMI.Set`:
+    *   Configure `dut:port1`, `dut:port2`, `dut:port3`, and `dut:port4` (100G
+        interfaces) as singleton Ethernet interfaces using `gNMI.Set`:
         *   Set `/interfaces/interface/config/type` to `ethernetCsmacd`, set
             `/interfaces/interface/config/enabled` to `true` where the platform
             requires it to be set explicitly, and set
@@ -142,10 +159,9 @@ retrieval (`Get`), followed by post-qualification cleanup (`Delete`).
 
 2.  **Concurrent Multi-Link Qualification Start (`Create` RPC)**:
     *   Issue one `gnoi.packet_link_qualification.LinkQualification.Create` per
-        DUT, carrying the generator and reflector configurations of all
-        connected port pairs (`port1 <--> port2` on 400G and `port3 <--> port4`
-        on 100G), with a 60 second RPC deadline to initiate link qualification
-        simultaneously:
+        interface (4 RPCs: the generator and reflector configurations of
+        `port1 <--> port2` and `port3 <--> port4`), all concurrently, each with
+        a 60 second RPC deadline, to initiate link qualification simultaneously:
         *   **NEAR_END (Generator) Interfaces (`port1`, `port3`)**: Configure
             `PacketGeneratorConfiguration` with values computed per link from
             the link speed and the generator capabilities:
@@ -159,8 +175,7 @@ retrieval (`Get`), followed by post-qualification cleanup (`Delete`).
                 packet; never below 1 PPS.
             *   For example, a DUT that meets the default generator capability
                 thresholds of gNOI-2.4.1 (with `min_mtu <= 1500`) sends
-                1500-byte packets at `3333333` PPS on the 400G link and `833333`
-                PPS on the 100G link.
+                1500-byte packets at `833333` PPS on each 100G link.
         *   On Juniper DUTs, a generator port with a channelized name
             (containing `:`) uses `PacketInjectorConfiguration` instead when the
             DUT reports `generator.packet_injector` capabilities, because
@@ -202,10 +217,11 @@ retrieval (`Get`), followed by post-qualification cleanup (`Delete`).
                 the generator `pre_sync_duration`/`setup_duration` are
                 `20s`/`30s` and the reflector's are `0s`/`40s` (Cisco:
                 `40s`/`210s` and `30s`/`210s`).
-    *   **Pass/Fail Criteria (`Create`)**: The `Create` RPC must complete before
-        the context deadline expires without returning `DEADLINE_EXCEEDED`, and
-        `CreateResponse.status` must contain an entry for every requested
-        generator and reflector qualification ID with `status.code == 0` (`OK`).
+    *   **Pass/Fail Criteria (`Create`)**: Every `Create` RPC must complete
+        before its context deadline expires without returning
+        `DEADLINE_EXCEEDED`, and each `CreateResponse.status` must contain an
+        entry for its requested generator or reflector qualification ID with
+        `status.code == 0` (`OK`).
 
 3.  **Concurrent Active State and Telemetry Verification (`List` RPC)**:
     *   Every 10 seconds, query
@@ -234,9 +250,12 @@ retrieval (`Get`), followed by post-qualification cleanup (`Delete`).
     *   **Pass/Fail Criteria (`Get`)**:
         *   The `Get` RPC must complete within the context deadline without
             `DEADLINE_EXCEEDED`.
-        *   The generator result, and the reflector result when reflector
-            counters are validated, must report `status.code == 0`, `state ==
+        *   The generator result must report `status.code == 0`, `state ==
             QUALIFICATION_STATE_COMPLETED`, `packets_error == 0`, and
+            `packets_dropped == 0`.
+        *   The reflector result must always report `status.code == 0` and
+            `state == QUALIFICATION_STATE_COMPLETED`; when reflector counters
+            are validated it must also report `packets_error == 0` and
             `packets_dropped == 0`.
         *   On the `NEAR_END` generator result, `packets_sent > 0`,
             `packets_received > 0`, and the discrepancy between `packets_sent`
@@ -250,13 +269,20 @@ retrieval (`Get`), followed by post-qualification cleanup (`Delete`).
             reflector `packets_sent` and generator `packets_received` must not
             exceed `0.0001%`.
 
-5.  **Cleanup and Interface State Restoration (`Delete` RPC)**:
+5.  **Qualification Deletion and Interface State Restoration (`Delete` RPC)**:
     *   Issue one `gnoi.packet_link_qualification.LinkQualification.Delete` per
         DUT containing all of its qualification IDs with a 60 second RPC
-        deadline to clean up all completed sessions (best effort).
+        deadline.
     *   When `link_qual_wait_after_delete_required` is set, poll
         `LinkQualification.List` every 5 seconds (for up to 3 minutes) until the
         deleted IDs are no longer listed.
+    *   Issue `gnoi.packet_link_qualification.LinkQualification.List` and verify
+        that none of the deleted qualification IDs is listed.
+    *   **Pass/Fail Criteria (`Delete`)**: Every `Delete` RPC must complete
+        before its context deadline expires without returning
+        `DEADLINE_EXCEEDED`, `DeleteResponse.results` must contain an entry for
+        every qualification ID with `status.code == 0` (`OK`), and
+        `LinkQualification.List` must not return any of the deleted IDs.
     *   When the subtest ends, revert the singleton interface configuration (see
         [Cleanup](#cleanup)).
 
@@ -481,7 +507,7 @@ This subtest validates that physical interfaces configured as member links of
 static IEEE 802.3ad Link Aggregation Group (LAG) bundles with dual-stack IPv4
 and IPv6 subinterfaces can undergo concurrent Packet-Based Link Qualification
 across multiple links without gNOI RPC timeouts. Each link pair gets its own
-pair of single-member static LAGs, so that the 400G and 100G links are qualified
+pair of single-member static LAGs, so that both 100G links are qualified
 concurrently as LAG member links.
 
 1.  **Aggregate and Member-Link Configuration**:
@@ -489,8 +515,8 @@ concurrently as LAG member links.
         and any default network instance attachment) from `port1` through
         `port4` so that they can be bound as LAG member links.
     *   For each link pair, configure a separate pair of static aggregate
-        interfaces with one member each (`lag1`, `lag2` for the 400G ports and
-        `lag3`, `lag4` for the 100G ports) using `gNMI.Set`:
+        interfaces with one member each (`lag1`, `lag2` for the first link and
+        `lag3`, `lag4` for the second link) using `gNMI.Set`:
         *   Set `/interfaces/interface/config/type` to `ieee8023adLag` and
             `/interfaces/interface/aggregation/config/lag-type` to `STATIC`, set
             `/interfaces/interface/config/enabled` to `true` where the platform
@@ -521,9 +547,10 @@ concurrently as LAG member links.
     *   Issue `gnoi.packet_link_qualification.LinkQualification.Create`
         concurrently across all 4 physical LAG member interfaces (`port1` and
         `port3` as `NEAR_END` generator endpoints; `port2` and `port4` as
-        `FAR_END` `AsicLoopback` or `PmdLoopback` endpoints) in one request per
-        DUT with a 60 second RPC deadline, using the traffic parameters,
-        reflector mode, and `RPCSyncedTiming` computed as in gNOI-2.4.2 step 2.
+        `FAR_END` `AsicLoopback` or `PmdLoopback` endpoints), one request per
+        interface, each with a 60 second RPC deadline, using the traffic
+        parameters, reflector mode, and `RPCSyncedTiming` computed as in
+        gNOI-2.4.2 step 2.
     *   Verify that `Create` succeeds without `DEADLINE_EXCEEDED` and returns
         `status.code == 0` for all 4 member-link qualification IDs.
     *   Poll `gnoi.packet_link_qualification.LinkQualification.List` as in
@@ -545,13 +572,15 @@ concurrently as LAG member links.
             delivered, and the reflector counter checks when reflector counters
             are validated.
 
-3.  **Cleanup and LAG Removal (`Delete` RPC)**:
+3.  **Member-Link Qualification Deletion and LAG Removal (`Delete` RPC)**:
     *   Delete all 4 member-link qualification records via one
         `gnoi.packet_link_qualification.LinkQualification.Delete` per DUT with a
-        60 second RPC deadline (best effort) and, when
-        `link_qual_wait_after_delete_required` is set, poll
-        `LinkQualification.List` every 5 seconds (for up to 3 minutes) until the
-        IDs are no longer listed.
+        60 second RPC deadline, wait for their removal when
+        `link_qual_wait_after_delete_required` is set, and verify with
+        `LinkQualification.List` as in gNOI-2.4.2 step 5.
+    *   **Pass/Fail Criteria (`Delete`)**: The same as gNOI-2.4.2 step 5: no
+        `DEADLINE_EXCEEDED`, per-ID `status.code == 0` (`OK`), and none of the 4
+        IDs listed by `LinkQualification.List`.
     *   When the subtest ends, remove the LAG configuration (see
         [Cleanup](#cleanup)).
 
@@ -876,6 +905,8 @@ paths:
   /interfaces/interface/config/name:
   /interfaces/interface/config/type:
   /interfaces/interface/ethernet/config/aggregate-id:
+  /interfaces/interface/ethernet/state/negotiated-port-speed:
+  /interfaces/interface/ethernet/state/port-speed:
   /interfaces/interface/state/oper-status:
   /interfaces/interface/subinterfaces/subinterface/config/index:
   /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/ip:

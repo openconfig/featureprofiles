@@ -2374,7 +2374,7 @@ test: {
 }
 test: {
   id: "gNOI-2.4"
-  description: "Packet-based Link Qualification on 100G and 400G links"
+  description: "Concurrent Packet-based Link Qualification on two 100G links"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_test/packet_link_qualification_test.go"
 }
