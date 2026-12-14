@@ -965,6 +965,7 @@ message Metadata {
 
     // Devices that do not support match-as-path-set
     // Arista b/434583178
+    // Juniper b/532969574
     bool match_as_path_set_unsupported = 333;
 
     // Same apply-policy under peer-group and peer-group/afi-safi unsupported
@@ -1663,9 +1664,19 @@ message Metadata {
     // in-fcs-errors counters at the subinterface state level.
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
 
+    // Device maps BGP external/internal route-distance to its route preference
+    // and evaluates it as the first BGP best-path selection criterion, before
+    // local preference and AS-path length.
+    // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+    bool bgp_distance_preempts_bgp_best_path = 496;
+
+    // Device does not support IPv4 sFlow collector or source addresses.
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+    bool sflow_ipv4_collector_unsupported = 497;
+    
     // Devices that do not support RPD restart while LLGR is in progress.
     // Juniper :  b/567579406
-    bool bgp_rpd_restart_during_llgr_not_supported = 496;
+    bool bgp_rpd_restart_during_llgr_not_supported = 498;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
