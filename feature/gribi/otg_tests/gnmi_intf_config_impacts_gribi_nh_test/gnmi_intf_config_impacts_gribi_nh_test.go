@@ -201,10 +201,6 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	for _, pp := range portPairs {
 		p := dut.Port(t, pp.name)
 		gnmi.Replace(t, dut, d.Interface(p.Name()).Config(), pp.dut.NewOCInterface(p.Name(), dut))
-		// gnmi.Replace re-enables switchport on Arista.
-		if dut.Vendor() == ondatra.ARISTA {
-			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interface %s\n no switchport\n", p.Name()))
-		}
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			fptest.AssignToNetworkInstance(t, dut, p.Name(), deviations.DefaultNetworkInstance(dut), 0)
 		}
