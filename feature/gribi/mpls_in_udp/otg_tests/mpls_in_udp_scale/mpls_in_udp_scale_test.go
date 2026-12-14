@@ -29,8 +29,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/iputil"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
-	"github.com/openconfig/gribigo/client"
-	"github.com/openconfig/gribigo/constants"
+	spb "github.com/openconfig/gribi/v1/proto/service"
 	"github.com/openconfig/gribigo/fluent"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
@@ -95,10 +94,8 @@ const (
 	p67VRFCount          = 1000
 	p8VRFCount           = 20
 	uniqueSrcIPs         = 32
-	maxNHCountSupport    = 50   // Currently, the maximum supported number of next hops (NHs) per MPLS-over-UDP (MoUDP) Next-Hop Group (NHG) is 256 (but only working with count 50). Support for 1024 next hops per NHG will be available in a future release.
+	maxNHCountSupport    = 50   // NH/NHG limit for Profile 8 with MPLSOverUDPNHG1024NextHopsUnsupported.
 	maxP67NHGSupport     = 3328 // NHG limit for Profiles 6/7 with MPLSOverUDP4000NHGUnsupported.
-	maxP8NHForwarding    = 25   // NH/NHG limit for Profile 8 with MPLSOverUDPLargeNHGScaleUnsupported.
-	maxP8TotalNHs        = 300  // Total NH limit for Profile 8 with MPLSOverUDPLargeNHGScaleUnsupported.
 )
 
 // DUT and ATE port attributes
@@ -184,8 +181,6 @@ type packetResult struct {
 type testCase struct {
 	name                string
 	entries             []fluent.GRIBIEntry
-	wantAddResults      []*client.OpResult
-	wantDelResults      []*client.OpResult
 	flows               []gosnappi.Flow
 	capturePorts        []string
 	wantMPLSLabel       uint64
@@ -458,8 +453,9 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice) 
 // programBasicEntries programs baseline gRIBI entries including NextHops,
 // NextHopGroups, and tunnel-resolution IPv4/IPv6 routes in the default
 // network instance. It sets up ECMP forwarding across port3 and port4 for
-// MPLS-in-UDP testing.
-func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client, tunnelCount int) ([]string, []string) {
+// MPLS-in-UDP testing. It returns the IPv4/IPv6 tunnel destinations and the
+// number of gRIBI entries sent.
+func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client, tunnelCount int) ([]string, []string, int) {
 	t.Helper()
 	if tunnelCount <= 0 {
 		t.Fatalf("tunnelCount must be > 0, got %d", tunnelCount)
@@ -545,7 +541,7 @@ func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client, 
 		c.AddEntries(t, batch, nil)
 	}
 	t.Logf("Installed %d tunnel-resolution routes using NHG %d", tunnelCount*2, underlayNHGID)
-	return tV4DstLists, tV6DstLists
+	return tV4DstLists, tV6DstLists, len(allEntries)
 }
 
 // programMPLSinUDPEntries programs gRIBI NextHop and NextHopGroup entries for MPLS-in-UDP encapsulation using IPv6 outer headers. It creates a shared encapsulating NextHop and multiple NHGs that reference it.
@@ -576,69 +572,6 @@ func programMPLSinUDPEntries(t *testing.T, dut *ondatra.DUTDevice, nextHopID, ne
 	}
 
 	return entries, []uint64{labelValue}
-}
-
-// expectedMPLSinUDPOpResults builds the expected gRIBI OperationResults for MPLS-in-UDP Profile 5 validation. It generates the baseline Add and Delete results.
-func expectedMPLSinUDPOpResults(t *testing.T, nextHopID, nextHopGroupID uint64, totalNHGs, totalPrefixes int, baseIPv4, baseIPv6 string, vrfs []string) (adds, dels []*client.OpResult) {
-	t.Helper()
-
-	adds = make([]*client.OpResult, 0)
-	dels = make([]*client.OpResult, 0)
-
-	// Step 1: One NH (shared)
-	adds = append(adds, fluent.OperationResult().WithNextHopOperation(nextHopID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-	dels = append(dels, fluent.OperationResult().WithNextHopOperation(nextHopID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-
-	// Step 2: NHGs (unique per VRF+i)
-	for vrfIdx := range vrfs {
-		for i := 0; i < totalNHGs; i++ {
-			nextHopGroupID := nextHopGroupID + uint64(vrfIdx*totalNHGs+i)
-			adds = append(adds, fluent.OperationResult().WithNextHopGroupOperation(nextHopGroupID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-			dels = append(dels, fluent.OperationResult().WithNextHopGroupOperation(nextHopGroupID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-		}
-	}
-
-	// Step 3: IPv4 routes (num per VRF)
-	numV4 := totalPrefixes / 2
-	if numV4 > 0 {
-		totalV4 := numV4 * len(vrfs)
-		ipv4List, err := iputil.GenerateIPsWithStep(baseIPv4, totalV4, intStepV4)
-		if err != nil {
-			t.Fatalf("GenerateIPsWithStep(v4) failed: %v", err)
-		}
-		for vrfIdx := range vrfs {
-			for i := 0; i < numV4; i++ {
-				idx := vrfIdx*numV4 + i
-				prefix := ipv4List[idx] + routeV4PrfLen
-
-				adds = append(adds, fluent.OperationResult().WithIPv4Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-				dels = append(dels, fluent.OperationResult().WithIPv4Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-			}
-		}
-	}
-
-	// Step 4: IPv6 routes (num per VRF)
-	numV6 := totalPrefixes - numV4
-	if numV6 > 0 {
-		totalV6 := numV6 * len(vrfs)
-		ipv6List, err := iputil.GenerateIPv6sWithStep(baseIPv6, totalV6, intStepV6)
-		if err != nil {
-			t.Fatalf("GenerateIPv6sWithStep(v6) failed: %v", err)
-		}
-		for vrfIdx := range vrfs {
-			for i := 0; i < numV6; i++ {
-				idx := vrfIdx*numV6 + i
-				prefix := ipv6List[idx] + routeV6PrfLen
-				adds = append(adds, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-				dels = append(dels, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-			}
-		}
-	}
-
-	// Step 5: Reverse deletes (routes → NHGs → NH)
-	slices.Reverse(dels)
-
-	return adds, dels
 }
 
 // programProfile4MPLSinUDP programs gRIBI entries for MPLS-in-UDP encapsulation. It installs a NextHop that performs MPLS-in-UDP encapsulation with the provided outer IPv6 and UDP header attributes, associates multiple NextHopGroups (NHGs) with that NextHop, and finally installs IPv6 /128 routes pointing to each NHG.
@@ -684,78 +617,6 @@ func programProfile4MPLSinUDP(t *testing.T, dut *ondatra.DUTDevice, nextHopID, n
 		}
 	}
 	return entries, []uint64{labelValue}
-}
-
-// expectedProfile4MPLSinUDPOpResults builds the expected gRIBI OperationResults for MPLS-in-UDP Profile 4 validation.
-func expectedProfile4MPLSinUDPOpResults(t *testing.T, nextHopID, nextHopGroupID uint64, totalNHGs, totalPrefixes, nhsPerNHG int, baseIPv4, baseIPv6 string, vrfs []string) (adds, dels []*client.OpResult) {
-	t.Helper()
-	adds = make([]*client.OpResult, 0)
-	dels = make([]*client.OpResult, 0)
-	var nhVal uint64 = nextHopID
-	var nhgVal uint64 = nextHopGroupID
-
-	// -----------------------------
-	// NHs and NHGs
-	// -----------------------------
-	for range vrfs {
-		// ---- NHs: numNHGs * 8 per VRF ----
-		for i := 0; i < totalNHGs*nhsPerNHG; i++ {
-			adds = append(adds, fluent.OperationResult().WithNextHopOperation(nhVal).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-			dels = append(dels, fluent.OperationResult().WithNextHopOperation(nhVal).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-			nhVal++
-		}
-
-		// ---- NHGs: one add per NHG ----
-		for g := 0; g < totalNHGs; g++ {
-			adds = append(adds, fluent.OperationResult().WithNextHopGroupOperation(nhgVal).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-			dels = append(dels, fluent.OperationResult().WithNextHopGroupOperation(nhgVal).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-			nhgVal++
-		}
-	}
-
-	// -----------------------------
-	// IPv4 routes
-	// -----------------------------
-	numV4 := totalPrefixes / 2
-	if numV4 > 0 {
-		totalV4 := numV4 * len(vrfs)
-		ipv4List, err := iputil.GenerateIPsWithStep(baseIPv4, totalV4, intStepV4)
-		if err != nil {
-			t.Fatalf("GenerateIPsWithStep(v4) failed: %v", err)
-		}
-		for vrfIdx := range vrfs {
-			for i := 0; i < numV4; i++ {
-				idx := vrfIdx*numV4 + i
-				prefix := ipv4List[idx] + routeV4PrfLen
-				adds = append(adds, fluent.OperationResult().WithIPv4Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-				dels = append(dels, fluent.OperationResult().WithIPv4Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-			}
-		}
-	}
-
-	// -----------------------------
-	// IPv6 routes
-	// -----------------------------
-	numV6 := totalPrefixes - numV4
-	if numV6 > 0 {
-		totalV6 := numV6 * len(vrfs)
-		ipv6List, err := iputil.GenerateIPv6sWithStep(baseIPv6, totalV6, intStepV6)
-		if err != nil {
-			t.Fatalf("GenerateIPv6sWithStep(v6) failed: %v", err)
-		}
-
-		for vrfIdx := range vrfs {
-			for i := 0; i < numV6; i++ {
-				idx := vrfIdx*numV6 + i
-				prefix := ipv6List[idx] + routeV6PrfLen
-				adds = append(adds, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-				dels = append(dels, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-			}
-		}
-	}
-	slices.Reverse(dels)
-
-	return adds, dels
 }
 
 // buildProfile4IPv4Routes generates IPv4 route entries for Profile 4.
@@ -958,37 +819,6 @@ func programMPLSinUDPMultiEntries(t *testing.T, dut *ondatra.DUTDevice, vrfs []s
 	}
 
 	return entries, vrfMultiPfxMap, []uint64{labelValue}
-}
-
-// expectedMPLSinUDPMultiOpResults builds the expected Add and Delete OperationResults for MPLS-in-UDP multi-VRF programming.
-func expectedMPLSinUDPMultiOpResults(t *testing.T, vrfs []string, nextHopID, nextHopGroupID uint64, totalNHGs int) (adds, dels []*client.OpResult) {
-	t.Helper()
-	prefixIPv6s, err := iputil.GenerateIPv6sWithStep(baseIPv6, totalPrefixes, intStepV6)
-	if err != nil {
-		t.Fatalf("failed to generate IPv6s: %v", err)
-	}
-	adds = make([]*client.OpResult, 0)
-	dels = make([]*client.OpResult, 0)
-
-	adds = append(adds, fluent.OperationResult().WithNextHopOperation(nextHopID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-	dels = append(dels, fluent.OperationResult().WithNextHopOperation(nextHopID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-	vrfNhgsCount := totalNHGs / len(vrfs)
-	for vrfIdx := range vrfs {
-		for i := 0; i < vrfNhgsCount; i++ {
-			nextHopGroupID := nextHopGroupID + uint64(i+vrfIdx+totalNHGs)
-			adds = append(adds, fluent.OperationResult().WithNextHopGroupOperation(nextHopGroupID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-			dels = append(dels, fluent.OperationResult().WithNextHopGroupOperation(nextHopGroupID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-			// IPv6 Route
-			prefix := prefixIPv6s[i] + routeV6PrfLen
-
-			adds = append(adds, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-			dels = append(dels, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-
-		}
-	}
-	// Reverse deletes (routes → NHGs → NH)
-	slices.Reverse(dels)
-	return adds, dels
 }
 
 // programProfileMultiVRFECMP builds Profile ECMP gRIBI NextHop and NextHopGroup entries across the specified VRFs. It returns the generated gRIBI entries and the outer source IP addresses used for encapsulation.
@@ -1479,17 +1309,6 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		t.Logf("%s vendor deviation: Profile 8 requested %d NH/NHG; reducing to supported limit of %d NH/NHG", dut.Vendor(), nhsPerNHG, maxNHCountSupport)
 		nhsPerNHG = maxNHCountSupport
 	}
-	if profile == profileMultiNHGIPv6 && deviations.MPLSOverUDPNHG1024NextHopsUnsupported(dut) {
-		if nhsPerNHG > maxP8NHForwarding {
-			t.Logf("%s vendor deviation: Profile 8 requested %d NH/NHG; reducing to supported limit of %d NH/NHG", dut.Vendor(), nhsPerNHG, maxP8NHForwarding)
-			nhsPerNHG = maxP8NHForwarding
-		}
-		maxNHGsByTotalNH := max(maxP8TotalNHs/nhsPerNHG, 1)
-		if totalNHGs > maxNHGsByTotalNH {
-			t.Logf("%s vendor deviation: Profile 8 reducing NHGs from %d to %d (max total NHs=%d, NH/NHG=%d)", dut.Vendor(), totalNHGs, maxNHGsByTotalNH, maxP8TotalNHs, nhsPerNHG)
-			totalNHGs = maxNHGsByTotalNH
-		}
-	}
 	// DUT subinterface VLANs are shifted by one only when NoMixOfTaggedAndUntaggedSubinterfaces is set;
 	// flows must follow the same mapping.
 	fa4.noMixTaggedUntagged = deviations.NoMixOfTaggedAndUntaggedSubinterfaces(dut)
@@ -1500,11 +1319,10 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		const dstIPsPerNHG = 16
 		tunnelCount = totalNHGs * dstIPsPerNHG
 	}
-	tV4DstLists, tV6DstLists := programBasicEntries(t, dut, c, tunnelCount)
+	waitForGRIBIAFTDrain(t, dut)
+	tV4DstLists, tV6DstLists, basicEntryCount := programBasicEntries(t, dut, c, tunnelCount)
 	var (
 		entries    []fluent.GRIBIEntry
-		wantAdds   []*client.OpResult
-		wantDels   []*client.OpResult
 		flows      []gosnappi.Flow
 		vrfPfxMap  map[string][]string
 		srcLists   []string
@@ -1515,11 +1333,9 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 	switch profile {
 	case profileMultiVRF:
 		entries, vrfPfxMap, labelLists = programMPLSinUDPMultiEntries(t, dut, vrfs, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
-		wantAdds, wantDels = expectedMPLSinUDPMultiOpResults(t, vrfs, nextHopID, nextHopGroupID, totalNHGs)
 		flows = append(flows, fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfPfxMap, false, tV6DstLists)...)
 	case profileMultiVRFSkew:
 		entries, vrfPfxMap, labelLists = programMPLSinUDPSkewedEntries(t, dut, vrfs, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
-		wantAdds, wantDels = expectedMPLSinUDPSkewedResults(t, nextHopID, nextHopGroupID, totalNHGs)
 		flows = append(flows, fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfPfxMap, true, tV6DstLists)...)
 	case profileSingleVRFECMP:
 		entries, labelLists = programProfile4MPLSinUDP(t, dut, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, nhsPerNHG, vrfs, outerIPv6Src, outerIPv6Dst, outerDstUDPPort, outerTTL, outerDSCP)
@@ -1528,8 +1344,6 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		v6Entries, vrfV6PfxMap := buildProfile4IPv6Routes(t, dut, totalNHs/2, nhsPerNHG, baseIPv6, vrfs, nextHopGroupID)
 		entries = append(entries, v4Entries...)
 		entries = append(entries, v6Entries...)
-		// === Expected OpResults ===
-		wantAdds, wantDels = expectedProfile4MPLSinUDPOpResults(t, nextHopID, nextHopGroupID, totalNHGs, totalPrefixes, nhsPerNHG, baseIPv4, baseIPv6, vrfs)
 		flows = append(flows, append(fa4.createFlow(t, ateConfig, "ipv4", fmt.Sprintf("ip4mpls_p%d", profile), dstmac, fa4.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV4PfxMap, false, tV6DstLists), fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV6PfxMap, false, tV6DstLists)...)...)
 	case profileMultiVRFIPv4ECMP:
 		entries, srcLists, labelLists = programProfileMultiVRFECMP(t, dut, nextHopID, nextHopGroupID, mplsLabel, totalNHGs, nhsPerNHG, vrfs, tV4DstLists, outerIPv4Src, "ipv4", outerDstUDPPort, outerTTL, outerDSCP)
@@ -1564,15 +1378,11 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		v6Entries, vrfV6PfxMap := buildIPv6Routes(t, dut, totalPrefixes/2, baseIPv6, vrfs, nextHopGroupID)
 		entries = append(entries, v4Entries...)
 		entries = append(entries, v6Entries...)
-		// === Expected OpResults ===
-		wantAdds, wantDels = expectedMPLSinUDPOpResults(t, nextHopID, nextHopGroupID, totalNHGs, totalPrefixes, baseIPv4, baseIPv6, vrfs)
 		flows = append(flows, append(fa4.createFlow(t, ateConfig, "ipv4", fmt.Sprintf("ip4mpls_p%d", profile), dstmac, fa4.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV4PfxMap, false, tV6DstLists), fa6.createFlow(t, ateConfig, "ipv6", fmt.Sprintf("ip6mpls_p%d", profile), dstmac, fa6.srcPort[0], innerFlowDSCP, startVLANPort1, vrfV6PfxMap, false, tV6DstLists)...)...)
 	}
 	testCaseArgs := &testCase{
 		name:                fmt.Sprintf("Profile%d: MPLS-in-UDP Traffic Encap (Single VRF, %d NHGs × %d NHs, %d total prefixes split v4/v6)", profile, totalNHGs, nhsPerNHG, totalPrefixes),
 		entries:             entries,
-		wantAddResults:      wantAdds,
-		wantDelResults:      wantDels,
 		flows:               flows,
 		capturePorts:        []string{"port3", "port4"},
 		wantMPLSLabel:       uint64(mplsLabel),
@@ -1626,6 +1436,9 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 	// === Verify infra installed ===
 	if err := c.AwaitTimeout(ctx, t, 10*time.Minute); err != nil {
 		return fmt.Errorf("failed to install infra entries for profile %d: %v", profile, err)
+	}
+	if err := validateFIBProgrammed(t, c, basicEntryCount+len(testCaseArgs.entries)); err != nil {
+		return fmt.Errorf("profile %d: %v", profile, err)
 	}
 	// === Capture & Send Traffic ===
 	expectedPkt := &packetResult{
@@ -1707,6 +1520,73 @@ func configureVRFProfiles(ctx context.Context, t *testing.T, ateConfig gosnappi.
 		}
 	}
 	return fmt.Errorf("profile %d post-delete traffic validation did not fail within %v", profile, batchTimeout)
+}
+
+// waitForGRIBIAFTDrain waits until gRIBI-programmed next hops and next-hop
+// groups left over from a previous profile are removed from the DUT AFT, so
+// the next profile does not hit platform NACKs while the previous profile's
+// encap resources are still being released. It only logs on timeout.
+func waitForGRIBIAFTDrain(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	defaultNI := deviations.DefaultNetworkInstance(dut)
+	start := time.Now()
+	for {
+		var nhs, nhgs int
+		for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstance(defaultNI).Afts().NextHopAny().State()) {
+			if nh, ok := v.Val(); ok && nh.GetProgrammedIndex() != 0 {
+				nhs++
+			}
+		}
+		for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstance(defaultNI).Afts().NextHopGroupAny().State()) {
+			if nhg, ok := v.Val(); ok && nhg.GetProgrammedId() != 0 {
+				nhgs++
+			}
+		}
+		if nhs == 0 && nhgs == 0 {
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Logf("gRIBI AFT entries from previous profile drained after %v", elapsed)
+			}
+			return
+		}
+		if time.Since(start) >= batchTimeout {
+			t.Logf("gRIBI AFT entries still present after %v: %d NHs, %d NHGs; continuing", batchTimeout, nhs, nhgs)
+			return
+		}
+		t.Logf("Waiting for previous profile gRIBI AFT entries to drain: %d NHs, %d NHGs remaining", nhs, nhgs)
+		time.Sleep(10 * time.Second)
+	}
+}
+
+// validateFIBProgrammed does a single pass over all gRIBI operation results
+// received by the client. It fails on any error result and checks that the
+// number of operations acknowledged as FIB_PROGRAMMED equals wantEntries.
+func validateFIBProgrammed(t *testing.T, c *gribi.Client, wantEntries int) error {
+	t.Helper()
+	const maxLoggedFailures = 10
+	fibProgrammed := make(map[uint64]struct{}, wantEntries)
+	failed := 0
+	for _, r := range c.Fluent(t).Results(t) {
+		isFailure := r.ClientError != "" || r.ServerError != "" ||
+			r.ProgrammingResult == spb.AFTResult_FAILED || r.ProgrammingResult == spb.AFTResult_FIB_FAILED
+		if isFailure {
+			if failed < maxLoggedFailures {
+				t.Logf("gRIBI operation %d failed: result %s, entry %s, client error %q, server error %q", r.OperationID, r.ProgrammingResult, r.Details, r.ClientError, r.ServerError)
+			}
+			failed++
+			continue
+		}
+		if r.ProgrammingResult == spb.AFTResult_FIB_PROGRAMMED {
+			fibProgrammed[r.OperationID] = struct{}{}
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d gRIBI operations failed (first %d logged above)", failed, wantEntries, min(failed, maxLoggedFailures))
+	}
+	if got := len(fibProgrammed); got != wantEntries {
+		return fmt.Errorf("FIB_PROGRAMMED results: got %d, want %d", got, wantEntries)
+	}
+	t.Logf("Validated FIB_PROGRAMMED for all %d gRIBI entries", wantEntries)
+	return nil
 }
 
 // splitEntries split the entries into the batches.
@@ -1953,31 +1833,6 @@ func programMPLSinUDPSkewedEntries(t *testing.T, dut *ondatra.DUTDevice, vrfs []
 		vrfSkewPfxMap[vrfName] = append(vrfSkewPfxMap[vrfName], prefixIPv6s[idx])
 	}
 	return entries, vrfSkewPfxMap, []uint64{labelValue}
-}
-
-// expectedMPLSinUDPSkewedResults builds the expected Add/Delete OperationResults for Profile 3 skewed MPLS-in-UDP programming.
-func expectedMPLSinUDPSkewedResults(t *testing.T, nextHopID, nextHopGroupID uint64, totalNHGs int) (adds, dels []*client.OpResult) {
-	t.Helper()
-	adds = make([]*client.OpResult, 0)
-	dels = make([]*client.OpResult, 0)
-	prefixIPv6s, err := iputil.GenerateIPv6sWithStep(baseIPv6, totalNHGs, intStepV6)
-	if err != nil {
-		t.Fatalf("failed to generate IPv6s: %v", err)
-	}
-	adds = append(adds, fluent.OperationResult().WithNextHopOperation(nextHopID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-	dels = append(dels, fluent.OperationResult().WithNextHopOperation(nextHopID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-	for i := 0; i < totalNHGs; i++ {
-		nextHopGroupID := nextHopGroupID + uint64(i+totalNHGs)
-		adds = append(adds, fluent.OperationResult().WithNextHopGroupOperation(nextHopGroupID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-		dels = append(dels, fluent.OperationResult().WithNextHopGroupOperation(nextHopGroupID).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-		// IPv6 Route
-		prefix := prefixIPv6s[i] + routeV6PrfLen
-
-		adds = append(adds, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Add).AsResult())
-		dels = append(dels, fluent.OperationResult().WithIPv6Operation(prefix).WithProgrammingResult(fluent.InstalledInFIB).WithOperationType(constants.Delete).AsResult())
-	}
-	slices.Reverse(dels)
-	return adds, dels
 }
 
 type vrfEntry struct {
