@@ -87,6 +87,7 @@ const (
 	mtuDefault             = 1500
 	mtuJumbo               = 9000
 	mtuTooSmall            = 500
+	ipv6MinMTU             = 1280 // RFC 8200
 	pktSizeLarge           = 1500
 	mtuCiscoDefault uint16 = 1514
 
@@ -504,7 +505,12 @@ func setMTU(t *testing.T, dut *ondatra.DUTDevice, intfName string, mtu uint16) {
 		t.Logf("Translating requested default MTU %d to physical Ethernet MTU %d on %s", mtu, configMTU, intfName)
 	}
 	b := &gnmi.SetBatch{}
-	cfgplugins.AddInterfaceMTUOps(b, dut, intfName, configMTU, false)
+	if deviations.OmitL2MTU(dut) && configMTU < ipv6MinMTU {
+		// OpenConfig limits IPv6 MTU to >= 1280, so only IPv4 carries the small value.
+		gnmi.BatchReplace(b, gnmi.OC().Interface(intfName).Subinterface(0).Ipv4().Mtu().Config(), configMTU)
+	} else {
+		cfgplugins.AddInterfaceMTUOps(b, dut, intfName, configMTU, false)
+	}
 	b.Set(t, dut)
 }
 
