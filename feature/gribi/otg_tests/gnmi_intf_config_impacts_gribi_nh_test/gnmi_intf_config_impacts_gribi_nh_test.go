@@ -36,6 +36,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/iputil"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	gribiclient "github.com/openconfig/gribigo/client"
 	"github.com/openconfig/gribigo/constants"
 	"github.com/openconfig/gribigo/fluent"
@@ -188,7 +189,7 @@ func TestGNMIIntfConfigImpactsGRIBINH(t *testing.T) {
 	})
 
 	t.Run("TE-1.7.3: Negative Test: Program gRIBI Route on Admin DOWN Interface", func(t *testing.T) {
-		testNHOnDownInterface(t, dut, ate, client, ni, p2)
+		testNHOnDownInterface(t, dut, ate, ni, p2)
 	})
 
 	t.Run("TE-1.7.4: Negative Test: MTU Smaller Than Packet Size", func(t *testing.T) {
@@ -741,9 +742,11 @@ func testPortAdminStateBounce(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 		map[*ondatra.Port]bool{p2: true, p3: true, p4: true},
 		map[string]bool{ateP2: true, ateP3: true, ateP4: true}, true)
 
+	// Resolved while the port is up, since AFT keys are device-assigned.
+	nhKey, nhResolved := aftNextHopVia(t, dut, ni, ipv4BaseRoute+"/32", p2.Name(), 3)
 	setPortEnabled(t, dut, p2, false)
 	t.Cleanup(func() { setPortEnabled(t, dut, p2, true) })
-	verifyNHViaAFT(t, dut, ni, nh2ID)
+	verifyNHViaAFT(t, dut, ni, nhKey, nhResolved)
 	time.Sleep(convergeSettle)
 	verifyPortAndATETraffic(t, dut, ate, monitorWindow,
 		map[*ondatra.Port]bool{p2: false, p3: true, p4: true},
@@ -752,7 +755,7 @@ func testPortAdminStateBounce(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 	// Threshold exceeds link-up control frames so only recovered data-plane traffic satisfies it.
 	p2FramesDown := ateInFrames(t, ate, ateP2)
 	setPortEnabled(t, dut, p2, true)
-	verifyNHViaAFT(t, dut, ni, nh2ID)
+	verifyNHViaAFT(t, dut, ni, nhKey, nhResolved)
 	awaitCounterAbove(t, ate, gnmi.OTG().Port(ateP2).Counters().InFrames().State(), p2FramesDown+trafficPPS, reconvergeTimeout, "ATE port "+ateP2)
 	verifyPortAndATETraffic(t, dut, ate, monitorWindow,
 		map[*ondatra.Port]bool{p2: true, p3: true, p4: true},
@@ -888,17 +891,46 @@ func verifyPortAndATETraffic(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.
 	}
 }
 
+// aftNextHopVia returns the AFT key of the next hop that prefix uses to egress intf. AFT keys are
+// device-assigned, so the gRIBI index can't be used; members keeps a wider ECMP group from matching.
+func aftNextHopVia(t *testing.T, dut *ondatra.DUTDevice, ni, prefix, intf string, members int) (uint64, bool) {
+	t.Helper()
+	if deviations.GRIBIAFTUnsupported(dut) {
+		return 0, false
+	}
+	afts := gnmi.OC().NetworkInstance(ni).Afts()
+	entry, ok := gnmi.Lookup(t, dut, afts.Ipv4Entry(prefix).State()).Val()
+	if !ok {
+		return 0, false
+	}
+	nhg, ok := gnmi.Lookup(t, dut, afts.NextHopGroup(entry.GetNextHopGroup()).State()).Val()
+	if !ok || len(nhg.NextHop) != members {
+		return 0, false
+	}
+	for key := range nhg.NextHop {
+		if nh, ok := gnmi.Lookup(t, dut, afts.NextHop(key).State()).Val(); ok && nh.GetInterfaceRef().GetInterface() == intf {
+			return key, true
+		}
+	}
+	return 0, false
+}
+
 // verifyNHViaAFT asserts state/index only; OC AFT has no vendor-neutral viability leaf, and absence is a valid rejection.
-func verifyNHViaAFT(t *testing.T, dut *ondatra.DUTDevice, ni string, nhIndex uint64) {
+func verifyNHViaAFT(t *testing.T, dut *ondatra.DUTDevice, ni string, nhKey uint64, resolved bool) {
 	t.Helper()
 	if deviations.GRIBIAFTUnsupported(dut) {
 		t.Log("Skipping OpenConfig AFT next-hop verification: unsupported on this DUT")
 		return
 	}
+	if !resolved {
+		t.Log("Skipping AFT next-hop verification: no next hop resolved for the prefix and interface (not installed or interface-ref not reported)")
+		return
+	}
+	onChange := dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_ON_CHANGE))
 	val, ok := gnmi.Watch(
 		t,
-		dut,
-		gnmi.OC().NetworkInstance(ni).Afts().NextHop(nhIndex).State(),
+		onChange,
+		gnmi.OC().NetworkInstance(ni).Afts().NextHop(nhKey).State(),
 		convergeSettle,
 		func(v *ygnmi.Value[*oc.NetworkInstance_Afts_NextHop]) bool {
 			_, present := v.Val()
@@ -906,21 +938,21 @@ func verifyNHViaAFT(t *testing.T, dut *ondatra.DUTDevice, ni string, nhIndex uin
 		},
 	).Await(t)
 	if val == nil {
-		t.Logf("AFT next-hop %d: no telemetry received within %v (not installed or rejected)", nhIndex, convergeSettle)
+		t.Logf("AFT next-hop %d: no telemetry received within %v (not installed or rejected)", nhKey, convergeSettle)
 		return
 	}
 	nh, present := val.Val()
 	if !present {
 		t.Logf(
 			"AFT next-hop %d: not present within %v via ON_CHANGE (not installed or rejected)",
-			nhIndex, convergeSettle,
+			nhKey, convergeSettle,
 		)
 		return
 	}
-	if got := nh.GetIndex(); got != nhIndex {
-		t.Errorf("AFT next-hop %d state/index: got %d, want %d", nhIndex, got, nhIndex)
+	if got := nh.GetIndex(); got != nhKey {
+		t.Errorf("AFT next-hop %d state/index: got %d, want %d", nhKey, got, nhKey)
 	}
-	t.Logf("AFT next-hop %d telemetry via ON_CHANGE (stabilized=%v): %+v", nhIndex, ok, nh)
+	t.Logf("AFT next-hop %d telemetry via ON_CHANGE (stabilized=%v): %+v", nhKey, ok, nh)
 }
 
 // func testMTUChange(t *testing.T, dut *ondatra.DUTDevice, p2, p3, p4 *ondatra.Port) {
@@ -941,9 +973,17 @@ func testMTUChange(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice,
 	verifyPortTraffic(t, dut, ate, monitorWindow, map[*ondatra.Port]bool{p2: true, p3: true, p4: true}, true)
 }
 
-func testNHOnDownInterface(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, client *gribi.Client, ni string, p2 *ondatra.Port) {
+func testNHOnDownInterface(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, ni string, p2 *ondatra.Port) {
 	setPortEnabled(t, dut, p2, false)
 	t.Cleanup(func() { setPortEnabled(t, dut, p2, true) })
+
+	// A fresh client keeps a stream that timed out earlier from affecting this subtest.
+	client := &gribi.Client{DUT: dut, FIBACK: !deviations.GRIBIRIBAckOnly(dut), Persistence: true}
+	if err := client.Start(t); err != nil {
+		t.Fatalf("gRIBI client could not start: %v", err)
+	}
+	t.Cleanup(func() { client.Close(t) })
+	client.BecomeLeader(t)
 
 	nh, _ := gribi.NHEntry(nhDownID, "MACwithInterface", ni, fluent.InstalledInFIB, nhOpts(t, dut, 1))
 	nhg, _ := gribi.NHGEntry(nhgDownID, map[uint64]uint64{nhDownID: 1}, ni, fluent.InstalledInFIB)
@@ -953,13 +993,15 @@ func testNHOnDownInterface(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.AT
 	ctx, cancel := context.WithTimeout(context.Background(), awaitTimeout)
 	defer cancel()
 	if err := client.Fluent(t).Await(ctx, t); err != nil {
-		t.Logf("gRIBI programming on down port2 did not fully converge (vendor-variable, expected): %v", err)
+		t.Logf("gRIBI programming on down port2 was not acknowledged within %v (vendor-variable, expected): %v", awaitTimeout, err)
 	}
+	// Results of this client only cover the operations above.
 	for _, res := range client.Fluent(t).Results(t) {
 		t.Logf("gRIBI result for down-port2 NH/NHG/IPv4 programming: %+v", res)
 	}
 
-	verifyNHViaAFT(t, dut, ni, nhDownID)
+	nhKey, nhResolved := aftNextHopVia(t, dut, ni, ipv4NegRoute+"/32", p2.Name(), 1)
+	verifyNHViaAFT(t, dut, ni, nhKey, nhResolved)
 
 	// Unviability is proven by the 100% loss below, since OC AFT has no vendor-neutral viability leaf.
 	txBefore, _ := flowCounters(t, ate, flowNegDownName)
