@@ -130,9 +130,9 @@ var portPairs = []portPair{
 
 // One destination per port so a down port leaves only its own NH unresolvable.
 var magicIPByPort = map[string]string{
-	"port2": "192.168.1.2",
-	"port3": "192.168.1.3",
-	"port4": "192.168.1.4",
+	"port2": "198.18.0.2",
+	"port3": "198.18.0.3",
+	"port4": "198.18.0.4",
 }
 
 func TestMain(m *testing.M) {
@@ -739,7 +739,7 @@ func testPortAdminStateBounce(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 
 	verifyPortAndATETraffic(t, dut, ate, monitorWindow,
 		map[*ondatra.Port]bool{p2: true, p3: true, p4: true},
-		map[string]bool{ateP2: true, ateP3: true, ateP4: true}, false)
+		map[string]bool{ateP2: true, ateP3: true, ateP4: true}, true)
 
 	setPortEnabled(t, dut, p2, false)
 	t.Cleanup(func() { setPortEnabled(t, dut, p2, true) })
@@ -747,7 +747,7 @@ func testPortAdminStateBounce(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 	time.Sleep(convergeSettle)
 	verifyPortAndATETraffic(t, dut, ate, monitorWindow,
 		map[*ondatra.Port]bool{p2: false, p3: true, p4: true},
-		map[string]bool{ateP2: false, ateP3: true, ateP4: true}, false)
+		map[string]bool{ateP2: false, ateP3: true, ateP4: true}, true)
 
 	// Threshold exceeds link-up control frames so only recovered data-plane traffic satisfies it.
 	p2FramesDown := ateInFrames(t, ate, ateP2)
@@ -931,8 +931,10 @@ func testMTUChange(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice,
 		awaitMTU(t, dut, p2.Name(), mtuDefault, awaitTimeout)
 	})
 	awaitMTU(t, dut, p2.Name(), mtuJumbo, awaitTimeout)
-	// A brief flap on port-2 is acceptable during the MTU change, so loss is only checked after revert.
-	verifyPortTraffic(t, dut, ate, monitorWindow, map[*ondatra.Port]bool{p2: true, p3: true, p4: true}, false)
+	// A brief flap on port-2 is acceptable during the MTU change, so loss is checked once traffic is flowing again.
+	ateP2 := ate.Port(t, "port2").ID()
+	awaitCounterAbove(t, ate, gnmi.OTG().Port(ateP2).Counters().InFrames().State(), ateInFrames(t, ate, ateP2)+trafficPPS, reconvergeTimeout, "ATE port "+ateP2)
+	verifyPortTraffic(t, dut, ate, monitorWindow, map[*ondatra.Port]bool{p2: true, p3: true, p4: true}, true)
 
 	setMTU(t, dut, p2.Name(), mtuDefault)
 	awaitMTU(t, dut, p2.Name(), mtuDefault, awaitTimeout)
