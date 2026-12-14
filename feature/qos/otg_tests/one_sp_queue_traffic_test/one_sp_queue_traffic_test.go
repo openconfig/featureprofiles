@@ -691,13 +691,17 @@ func TestOneSPQueueTraffic(t *testing.T) {
 				if !ok {
 					t.Errorf("TransmitPkts count for queue %q on interface %q not available within %v", queue, dp3.Name(), timeout)
 				}
-				dutQosPktsBeforeTraffic[queue], _ = count.Val()
+				if count != nil && count.IsPresent() {
+					dutQosPktsBeforeTraffic[queue], _ = count.Val()
+				}
 
 				count, ok = gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(dp3.Name()).Output().Queue(queue).DroppedPkts().State(), timeout, isPresent).Await(t)
 				if !ok {
 					t.Errorf("DroppedPkts count for queue %q on interface %q not available within %v", queue, dp3.Name(), timeout)
 				}
-				dutQosDroppedPktsBeforeTraffic[queue], _ = count.Val()
+				if count != nil && count.IsPresent() {
+					dutQosDroppedPktsBeforeTraffic[queue], _ = count.Val()
+				}
 			}
 
 			t.Logf("Running traffic 1 on DUT interfaces: %s => %s ", dp1.Name(), dp3.Name())

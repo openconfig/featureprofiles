@@ -220,21 +220,24 @@ func mustTestStaticRoute(t *testing.T, tc testCase, dut *ondatra.DUTDevice, top 
 	t.Log("Starting traffic")
 	ate.OTG().StartTraffic(t)
 
-	// Wait for at least 100 packets to be transmitted on atleast one flow to ensure traffic is flowing before we check counters
-	t.Log("Waiting for traffic to be transmitted")
-	flows := top.Flows().Items()
-	flowName := flows[len(flows)-1].Name()
-	gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow(flowName).Counters().OutPkts().State(), trafficWaitTime, func(val *ygnmi.Value[uint64]) bool {
-		v, present := val.Val()
-		if !present {
-			return false
+	// Wait for all flows to transmit their configured packets before stopping traffic.
+	t.Log("Waiting for traffic to be transmitted on all flows")
+	for _, flow := range top.Flows().Items() {
+		flowName := flow.Name()
+		if _, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow(flowName).Counters().OutPkts().State(), trafficWaitTime, func(val *ygnmi.Value[uint64]) bool {
+			v, present := val.Val()
+			return present && v >= packetPerSecond
+		}).Await(t); !ok {
+			t.Logf("Warning: flow %s did not transmit %d packets within %v", flowName, packetPerSecond, trafficWaitTime)
 		}
-		return v >= packetPerSecond
-	}).Await(t)
+	}
 
 	// Stop traffic
 	t.Log("Stopping traffic")
 	ate.OTG().StopTraffic(t)
+
+	// Log OTG metrics
+	otgutils.LogFlowMetrics(t, ate.OTG(), top)
 
 	if tc.flowType == flowTypeStatic {
 		t.Logf("Validating routed-vlan %s IPv4 and IPv6 neighbor state on DUT", vlanIntfName)
@@ -253,9 +256,6 @@ func mustTestStaticRoute(t *testing.T, tc testCase, dut *ondatra.DUTDevice, top 
 	if err := validateDUTCounters(t, beforeCounters, afterCounters, tc.flowType); err != nil {
 		t.Fatalf("DUT counter validation failed: %v", err)
 	}
-
-	// Log OTG metrics
-	otgutils.LogFlowMetrics(t, ate.OTG(), top)
 
 	// Verify OTG flows
 	for _, flow := range top.Flows().Items() {

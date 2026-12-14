@@ -1512,7 +1512,9 @@ func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.
 				t.Error(err)
 			}
 		}
-		validateSystemHealth(t, collectSystemHealth(t, dut), "After scaled gNMI Set")
+		if err := validateSystemHealth(t, collectSystemHealth(t, dut), "After scaled gNMI Set"); err != nil {
+			t.Error(err)
+		}
 	})
 	t.Run("PF-1.20.v6: Decapsulate 1000 simultaneous IPv6 outer header flows", func(t *testing.T) {
 		// Per-rule counters must be active before traffic is sent, otherwise the
@@ -1529,7 +1531,9 @@ func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.
 		// Device health and the egress packet rates are monitored through gNMI
 		// Subscribe while the scaled traffic is running.
 		sendTrafficWithTelemetry(t, ate, dut, custAggID, netConfig, ipv6ScaleTrafficDuration, func(t *testing.T) {
-			validateSystemHealth(t, collectSystemHealth(t, dut), "During scaled traffic")
+			if err := validateSystemHealth(t, collectSystemHealth(t, dut), "During scaled traffic"); err != nil {
+				t.Error(err)
+			}
 			collectEgressPacketRates(t, dut)
 		})
 		// The scale flows must forward with zero loss, so every generated sub flow
@@ -1634,8 +1638,7 @@ func verifyIPv6ScaleRuleMatchedPkts(t *testing.T, dut *ondatra.DUTDevice, wantRu
 		return fmt.Errorf("%d of %d decap rules reported 0 matched-octets (first offenders: %v); want non-zero octets on every rule", len(zeroOctetRules), wantRules, truncateUint32s(zeroOctetRules, ipv6ScaleZeroRuleLogLimit))
 	}
 	t.Logf("All %d decap rules reported matched-octets (total matched octets: %d)", wantRules, totalOctets)
-	reportIPv6ScaleZeroRules(t, len(zeroRules), wantRules, total, fmt.Sprint(zeroRules))
-	return nil
+	return reportIPv6ScaleZeroRules(t, len(zeroRules), wantRules, total, fmt.Sprint(zeroRules))
 }
 
 // verifyIPv6ScaleRuleMatchedPktsCLI checks the native per-rule packet counters via
