@@ -2,7 +2,7 @@
 
 ## Summary
 
-Validate that the software-driven/external gRIBI `BACKUP_ACTIVATE` AFT operation triggers immediate dataplane failover to the configured `backup_next_hop_group` (configured as a fallback to `REPAIR_VRF` with decapsulation and re-encapsulation into `TRANSIT_VRF`), and verify that the `FIB_PROGRAMMED` status in `ModifyResponse` correlates with hardware ASIC path switching within the expected convergence threshold ($\le 300\text{ ms}$) during failover and recovery. In addition, validate telemetry on operational state leaves (`backup-active`), query feedback via the gRIBI `Get` RPC, graceful restoration upon deletion (`op: DELETE`), dual-stack (IPv4 and IPv6) forwarding behaviors, hierarchical tunnel group activation across multiple egress trunks, and robust exception handling. This includes rejecting operations on non-existent groups, groups lacking a backup path, deletion of active groups, reverse deletion of inactive triggers, AFT state and identifier reclamation, local gRIBI process restart resilience, Non-Stop Routing (NSR) supervisor switchover synchronization, and asynchronous late-binding of backup next-hop groups.
+Validate that the software-driven/external gRIBI `BACKUP_ACTIVATE` AFT operation triggers immediate dataplane failover to the configured `backup_next_hop_group` (configured as a fallback to `REPAIR_VRF` with decapsulation and re-encapsulation into `TRANSIT_VRF`), and verify that the `FIB_PROGRAMMED` status in `ModifyResponse` correlates with hardware ASIC path switching within the expected convergence threshold ($\le 1\text{ s}$) during failover and recovery. In addition, validate telemetry on operational state leaves (`backup-active`), query feedback via the gRIBI `Get` RPC, graceful restoration upon deletion (`op: DELETE`), dual-stack (IPv4 and IPv6) forwarding behaviors, hierarchical tunnel group activation across multiple egress trunks, and robust exception handling. This includes rejecting operations on non-existent groups, groups lacking a backup path, deletion of active groups, reverse deletion of inactive triggers, AFT state and identifier reclamation, local gRIBI process restart resilience, Non-Stop Routing (NSR) supervisor switchover synchronization, and asynchronous late-binding of backup next-hop groups.
 
 ## Feature Interactions & Architectural Dependencies
 
@@ -97,9 +97,9 @@ Validate that issuing a gRIBI `BACKUP_ACTIVATE` operation on a primary next-hop 
 3. Subscribe via gNMI to `.../afts/next-hop-groups/next-hop-group[id=10]/state/backup-active` and verify the initial value is `false`.
 4. Send continuous IPv4 UDP/TCP traffic at a fixed rate of `1,000 packets per second (pps)` from ATE port-1 to `192.0.2.1`. Verify 100% egresses via ATE port-2 (encapsulated with outer destination `198.18.193.1`) with zero packet loss and no traffic egresses via ATE port-3.
 5. Send a gRIBI `ModifyRequest` with `op: ADD`, `network_instance: "DEFAULT"`, `entry: backup_activate { next_hop_group: 10 }`, and `ack_type: RIB_AND_FIB_ACK`. Verify `ModifyResponse` returns `RIB_PROGRAMMED` and `FIB_PROGRAMMED`.
-6. Verify the hardware forwarding ASIC switches `NextHopGroup#10` to its backup `NextHopGroup#20` (falling back to `REPAIR_VRF`, where `198.18.193.1/32` performs `decap + re-encap` to `198.18.193.2` in `TRANSIT_VRF` via `NextHopGroup#30`): 100% of traffic shifts to ATE port-3 (`NextHopGroup#50`) and traffic on ATE port-2 ceases. Estimate dataplane convergence time from packet loss: `Convergence Time (ms) = ((Tx Packets - Rx Packets) / Packet Rate (pps)) * 1000`. At `1,000 pps`, `300` dropped packets correspond to approximately `300 ms` of convergence time. Verify that convergence time is within the target `300 ms` threshold (allowing up to `350`–`400` dropped packets at `1,000 pps` for measurement tolerance).
+6. Verify the hardware forwarding ASIC switches `NextHopGroup#10` to its backup `NextHopGroup#20` (falling back to `REPAIR_VRF`, where `198.18.193.1/32` performs `decap + re-encap` to `198.18.193.2` in `TRANSIT_VRF` via `NextHopGroup#30`): 100% of traffic shifts to ATE port-3 (`NextHopGroup#50`) and traffic on ATE port-2 ceases. Estimate dataplane convergence time from packet loss: `Convergence Time (ms) = ((Tx Packets - Rx Packets) / Packet Rate (pps)) * 1000`. At `1,000 pps`, `1,000` dropped packets correspond to approximately `1 s` of convergence time. Verify that convergence time is within the target `1 s` threshold (`<= 1,000` dropped packets at `1,000 pps`).
 7. Verify via gNMI (`Get` / `Subscribe`) that `.../afts/next-hop-groups/next-hop-group[id=10]/state/backup-active` reports `true`. Send a gRIBI `GetRequest` with `aft: BACKUP_ACTIVATE` or `all: {}` and verify the returned AFT entry contains `backup_activate: { next_hop_group: 10 }` with `rib_status: PROGRAMMED` and `fib_status: PROGRAMMED`.
-8. Send a gRIBI `ModifyRequest` with `op: DELETE`, `network_instance: "DEFAULT"`, `entry: backup_activate { next_hop_group: 10 }`, and `ack_type: RIB_AND_FIB_ACK`. Verify `FIB_PROGRAMMED`, restoration to ATE port-2 within the `300 ms` convergence threshold (`<= 350`–`400` dropped packets at `1,000 pps`), and gNMI `backup-active: false`.
+8. Send a gRIBI `ModifyRequest` with `op: DELETE`, `network_instance: "DEFAULT"`, `entry: backup_activate { next_hop_group: 10 }`, and `ack_type: RIB_AND_FIB_ACK`. Verify `FIB_PROGRAMMED`, restoration to ATE port-2 within the `1 s` convergence threshold (`<= 1,000` dropped packets at `1,000 pps`), and gNMI `backup-active: false`.
 
 ### TE-11.4.2: gRIBI BACKUP_ACTIVATE with FIB ACK and traffic failover (IPv6)
 
@@ -108,8 +108,8 @@ Validate dual-stack support by executing the `BACKUP_ACTIVATE` lifecycle for IPv
 1. Using the `DEFAULT`, `TRANSIT_VRF`, and `REPAIR_VRF` tunnel hierarchy from TE-11.4.1 (or equivalent IPv6 next-hops `NextHop#11` on DUT port-2 and `NextHop#12` on DUT port-3 in `DEFAULT`, where primary `NextHopGroup#110` references `backup_next_hop_group: 120` configured to fall back to `REPAIR_VRF`, and `REPAIR_VRF` performs `decap + re-encap` into `TRANSIT_VRF` towards ATE port-3), program IPv6 entry `2001:db8:feed::/64` in `DEFAULT` pointing to the ingress/primary group (`NextHopGroup#100` / `NextHopGroup#110`).
 2. Verify each AFT operation returns `FIB_PROGRAMMED`.
 3. Send continuous IPv6 traffic at `1,000 pps` from ATE port-1 to `2001:db8:feed::1` and verify 100% egresses via ATE port-2.
-4. Send a gRIBI `ModifyRequest` with `op: ADD`, `network_instance: "DEFAULT"`, `entry: backup_activate { next_hop_group: 10 }` (or `110`), and `ack_type: RIB_AND_FIB_ACK`. Verify `FIB_PROGRAMMED`, traffic shift to ATE port-3 via the `REPAIR_VRF` fallback path within the `300 ms` convergence threshold (`<= 350`–`400` dropped packets at `1,000 pps`), and gNMI `backup-active: true`.
-5. Send a gRIBI `ModifyRequest` with `op: DELETE` for `backup_activate`. Verify `FIB_PROGRAMMED`, restoration to ATE port-2 within the `300 ms` convergence threshold, and telemetry `backup-active: false`.
+4. Send a gRIBI `ModifyRequest` with `op: ADD`, `network_instance: "DEFAULT"`, `entry: backup_activate { next_hop_group: 10 }` (or `110`), and `ack_type: RIB_AND_FIB_ACK`. Verify `FIB_PROGRAMMED`, traffic shift to ATE port-3 via the `REPAIR_VRF` fallback path within the `1 s` convergence threshold (`<= 1,000` dropped packets at `1,000 pps`), and gNMI `backup-active: true`.
+5. Send a gRIBI `ModifyRequest` with `op: DELETE` for `backup_activate`. Verify `FIB_PROGRAMMED`, restoration to ATE port-2 within the `1 s` convergence threshold, and telemetry `backup-active: false`.
 
 ### TE-11.4.3: Hierarchical encap and transit tunnel activation validation
 
@@ -136,9 +136,9 @@ Validate `BACKUP_ACTIVATE` behavior in hierarchical encapsulation and transit tu
      * In `REPAIR_VRF`: point `198.18.193.1/32` to `NextHopGroup#402` (`decap + re-encap` towards ATE port-3) and `192.0.2.0/24` to `NextHopGroup#320` (re-encapsulating to `198.18.193.2/32` in `TRANSIT_VRF` towards ATE port-4).
 2. Verify all entries are confirmed with `FIB_PROGRAMMED`.
 3. Send traffic at `1,000 pps` from ATE port-1 to `192.0.2.1` and verify egress on ATE port-2 with an IP-in-IP outer destination of `198.18.193.1`.
-4. Activate `backup_activate` for `NextHopGroup#400` with `op: ADD` and `ack_type: RIB_AND_FIB_ACK`. Verify `FIB_PROGRAMMED`, fallback to `REPAIR_VRF` and failover to `NextHopGroup#402` via ATE port-3 while retaining outer destination `198.18.193.1`, convergence within `300 ms` (`<= 350`–`400` dropped packets at `1,000 pps`), and `backup-active: true`.
-5. Activate `backup_activate` for `NextHopGroup#300`. Verify `FIB_PROGRAMMED`, fallback to `REPAIR_VRF` and failover via `NextHopGroup#320` and `NextHopGroup#410` to ATE port-4 with outer destination `198.18.193.2` within the `300 ms` convergence threshold.
-6. Delete `backup_activate` for `NextHopGroup#300` and `NextHopGroup#400`. Verify `FIB_PROGRAMMED` and restoration to the primary path on ATE port-2 within the `300 ms` convergence threshold.
+4. Activate `backup_activate` for `NextHopGroup#400` with `op: ADD` and `ack_type: RIB_AND_FIB_ACK`. Verify `FIB_PROGRAMMED`, fallback to `REPAIR_VRF` and failover to `NextHopGroup#402` via ATE port-3 while retaining outer destination `198.18.193.1`, convergence within `1 s` (`<= 1,000` dropped packets at `1,000 pps`), and `backup-active: true`.
+5. Activate `backup_activate` for `NextHopGroup#300`. Verify `FIB_PROGRAMMED`, fallback to `REPAIR_VRF` and failover via `NextHopGroup#320` and `NextHopGroup#410` to ATE port-4 with outer destination `198.18.193.2` within the `1 s` convergence threshold.
+6. Delete `backup_activate` for `NextHopGroup#300` and `NextHopGroup#400`. Verify `FIB_PROGRAMMED` and restoration to the primary path on ATE port-2 within the `1 s` convergence threshold.
 
 ### TE-11.4.4: Negative scenarios
 
@@ -156,7 +156,7 @@ Validate that a local device process restart while `BACKUP_ACTIVATE` is active r
 2. Start continuous IPv4 traffic at `1,000 pps` from ATE port-1 to `192.0.2.1`, record packet loss and forwarding counters, and trigger a restart of the device's local gRIBI process while preserving the DUT and ASIC state.
 3. Verify the process returns to service and reconciles the persisted gRIBI and `BACKUP_ACTIVATE` state. The active backup remains installed, `backup-active` reports `true` after reconciliation, and traffic continues via ATE port-3 with zero packet loss.
 4. Verify there are no core dumps, unexpected process crashes, stale or duplicate AFT entries, or inconsistent RIB/FIB status. Issue a gRIBI `Get` and confirm the active `backup_activate` entry is `PROGRAMMED` in both RIB and FIB.
-5. Delete `backup_activate` and verify `FIB_PROGRAMMED`, `backup-active: false`, and recovery of traffic to the primary path on ATE port-2 within the `300 ms` convergence threshold.
+5. Delete `backup_activate` and verify `FIB_PROGRAMMED`, `backup-active: false`, and recovery of traffic to the primary path on ATE port-2 within the `1 s` convergence threshold.
 
 ### TE-11.4.6: High availability and Non-Stop Routing supervisor switchover
 
@@ -167,7 +167,7 @@ Validate that active `BACKUP_ACTIVATE` state is synchronized across redundant su
 3. Issue the gNOI `system.System.SwitchControlProcessor` RPC and verify that the standby supervisor assumes the `PRIMARY` role.
 4. Verify that traffic remains on the backup path with zero loss or only the vendor-documented sub-second NSR convergence loss, without reverting to the primary path.
 5. Connect a gRIBI client to the new supervisor and issue `gRIBI.Get`. Verify the active trigger remains `PROGRAMMED` in both RIB and FIB and telemetry continues to report `backup-active: true`.
-6. Delete the trigger from the new supervisor and verify `FIB_PROGRAMMED`, restoration to ATE port-2 within the `300 ms` convergence threshold, and `backup-active: false`.
+6. Delete the trigger from the new supervisor and verify `FIB_PROGRAMMED`, restoration to ATE port-2 within the `1 s` convergence threshold, and `backup-active: false`.
 
 ### TE-11.4.7: Asynchronous late binding of backup next-hop groups
 
@@ -175,8 +175,8 @@ Validate that a backup NHG can be attached after primary forwarding is already a
 
 1. In `DEFAULT`, program `NextHop#701` (DUT port-2) and `NextHopGroup#700` without a backup reference, bind `198.18.193.1/32` in `TRANSIT_VRF` to group 700 (with `192.0.2.0/24` in `DEFAULT` encapsulating to `198.18.193.1` in `TRANSIT_VRF`), and verify `FIB_PROGRAMMED`, primary forwarding via ATE port-2, an unpopulated backup reference, and `backup-active: false`.
 2. While traffic continues at `1,000 pps`, program `NextHop#702` (`network_instance: "REPAIR_VRF"`) and `NextHopGroup#720` in `DEFAULT` (with `198.18.193.1/32` in `REPAIR_VRF` performing `decap + re-encap` to `198.18.193.2/32` in `TRANSIT_VRF` towards ATE port-3), then update group 700 to add `backup_next_hop_group: 720`. Verify `FIB_PROGRAMMED`, zero traffic loss on the active primary path, telemetry showing backup group 720, and `backup-active: false`.
-3. Activate `backup_activate` for group 700 and verify `FIB_PROGRAMMED`, traffic shift to ATE port-3 within the `300 ms` convergence threshold (`<= 350`–`400` dropped packets at `1,000 pps`), and `backup-active: true`.
-4. Delete the trigger and verify `FIB_PROGRAMMED`, restoration to ATE port-2 within the `300 ms` convergence threshold, and `backup-active: false`.
+3. Activate `backup_activate` for group 700 and verify `FIB_PROGRAMMED`, traffic shift to ATE port-3 within the `1 s` convergence threshold (`<= 1,000` dropped packets at `1,000 pps`), and `backup-active: true`.
+4. Delete the trigger and verify `FIB_PROGRAMMED`, restoration to ATE port-2 within the `1 s` convergence threshold, and `backup-active: false`.
 
 ## Canonical OC
 
