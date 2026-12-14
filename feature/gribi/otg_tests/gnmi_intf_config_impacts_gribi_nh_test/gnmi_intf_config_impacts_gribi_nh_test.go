@@ -149,12 +149,14 @@ func TestGNMIIntfConfigImpactsGRIBINH(t *testing.T) {
 	ate.OTG().PushConfig(t, top)
 	ate.OTG().StartProtocols(t)
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
+	otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
 
 	dstMac := gnmi.Get(t, ate.OTG(), gnmi.OTG().Interface(portPairs[0].ate.Name+".Eth").Ipv4Neighbor(portPairs[0].dut.IPv4).LinkLayerAddress().State())
 	configureFlows(t, ate, top, dstMac)
 	ate.OTG().PushConfig(t, top)
 	ate.OTG().StartProtocols(t)
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
+	otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
 
 	client := &gribi.Client{DUT: dut, FIBACK: !deviations.GRIBIRIBAckOnly(dut), Persistence: true}
 	if err := client.Start(t); err != nil {
@@ -613,7 +615,7 @@ func verifyPortTraffic(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDev
 	}
 	deltas := make(map[*ondatra.Port]uint64, len(want))
 	for p, wantTraffic := range want {
-		delta := portOutPkts(t, dut, p) - before[p]
+		delta := counterDelta(before[p], portOutPkts(t, dut, p))
 		deltas[p] = delta
 		if wantTraffic && delta == 0 {
 			t.Errorf("Port %s: got 0 new egress packets over %v, want > 0 (traffic flowing)", p.Name(), window)
@@ -647,10 +649,30 @@ func verifyECMPDistribution(t *testing.T, deltas map[*ondatra.Port]uint64, want 
 	}
 }
 
+// counterDelta treats a backwards counter as a reset, so unsigned subtraction can't wrap.
+func counterDelta(before, after uint64) uint64 {
+	if after < before {
+		return after
+	}
+	return after - before
+}
+
+// lostPkts is 0 when rx exceeds tx, which separate tx/rx reads can produce.
+func lostPkts(tx, rx uint64) uint64 {
+	if rx >= tx {
+		return 0
+	}
+	return tx - rx
+}
+
+func lossPct(tx, rx uint64) float64 {
+	return float64(lostPkts(tx, rx)) / float64(tx) * 100
+}
+
 func flowCounters(t *testing.T, ate *ondatra.ATEDevice, flowName string) (tx, rx uint64) {
 	t.Helper()
-	fc := gnmi.OTG().Flow(flowName).Counters()
-	return gnmi.Get(t, ate.OTG(), fc.OutPkts().State()), gnmi.Get(t, ate.OTG(), fc.InPkts().State())
+	c := gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flowName).Counters().State())
+	return c.GetOutPkts(), c.GetInPkts()
 }
 
 func verifyFlowLoss(t *testing.T, ate *ondatra.ATEDevice, flowName string, window time.Duration, wantLossPct float64) uint64 {
@@ -658,16 +680,16 @@ func verifyFlowLoss(t *testing.T, ate *ondatra.ATEDevice, flowName string, windo
 	txBefore, rxBefore := flowCounters(t, ate, flowName)
 	time.Sleep(window)
 	txAfter, rxAfter := flowCounters(t, ate, flowName)
-	dtx := txAfter - txBefore
-	drx := rxAfter - rxBefore
+	dtx := counterDelta(txBefore, txAfter)
+	drx := counterDelta(rxBefore, rxAfter)
 	if dtx == 0 {
 		t.Fatalf("Flow %s: no packets transmitted during window, cannot compute loss", flowName)
 	}
-	gotLossPct := float64(dtx-drx) / float64(dtx) * 100
+	gotLossPct := lossPct(dtx, drx)
 	if diff := math.Abs(gotLossPct - wantLossPct); diff > lossTolerancePct {
 		t.Errorf("Flow %s: got %.2f%% loss over %v, want %.2f%% (+/- %.2f%%)", flowName, gotLossPct, window, wantLossPct, lossTolerancePct)
 	}
-	return dtx - drx
+	return lostPkts(dtx, drx)
 }
 
 func ecmpFlowTotals(t *testing.T, ate *ondatra.ATEDevice) (tx, rx uint64) {
@@ -683,18 +705,14 @@ func ecmpFlowTotals(t *testing.T, ate *ondatra.ATEDevice) (tx, rx uint64) {
 func verifyECMPFlowsLoss(t *testing.T, ate *ondatra.ATEDevice, txBefore, rxBefore uint64) {
 	t.Helper()
 	txAfter, rxAfter := ecmpFlowTotals(t, ate)
-	dtx := txAfter - txBefore
-	drx := rxAfter - rxBefore
+	dtx := counterDelta(txBefore, txAfter)
+	drx := counterDelta(rxBefore, rxAfter)
 	if dtx == 0 {
 		t.Errorf("ECMP flows: no packets transmitted during window, cannot compute loss")
 		return
 	}
-	lossPct := 0.0
-	if drx < dtx {
-		lossPct = float64(dtx-drx) / float64(dtx) * 100
-	}
-	if lossPct > lossTolerancePct {
-		t.Errorf("ECMP flows: got %.2f%% loss, want <= %.2f%%", lossPct, lossTolerancePct)
+	if got := lossPct(dtx, drx); got > lossTolerancePct {
+		t.Errorf("ECMP flows: got %.2f%% loss, want <= %.2f%%", got, lossTolerancePct)
 	}
 }
 
@@ -704,12 +722,12 @@ func verifyFlowHealthy(t *testing.T, ate *ondatra.ATEDevice, flowName string, wi
 	txBefore, rxBefore := flowCounters(t, ate, flowName)
 	time.Sleep(window)
 	txAfter, rxAfter := flowCounters(t, ate, flowName)
-	dtx := txAfter - txBefore
-	drx := rxAfter - rxBefore
+	dtx := counterDelta(txBefore, txAfter)
+	drx := counterDelta(rxBefore, rxAfter)
 	if dtx == 0 {
 		t.Fatalf("Flow %s: no packets transmitted during precondition window, cannot verify traffic is flowing", flowName)
 	}
-	if gotLossPct := float64(dtx-drx) / float64(dtx) * 100; gotLossPct > lossTolerancePct {
+	if gotLossPct := lossPct(dtx, drx); gotLossPct > lossTolerancePct {
 		t.Fatalf("Flow %s: got %.2f%% loss before this subtest's fault injection, want ~0%%; traffic was not flowing steadily (likely carried over from an earlier subtest failure)", flowName, gotLossPct)
 	}
 }
@@ -954,7 +972,7 @@ func testNHOnDownInterface(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.AT
 	ateP2 := ate.Port(t, "port2").ID()
 	ateP2Before := ateInFrames(t, ate, ateP2)
 	verifyFlowLoss(t, ate, flowNegDownName, monitorWindow, 0)
-	if got := ateInFrames(t, ate, ateP2) - ateP2Before; got == 0 {
+	if got := counterDelta(ateP2Before, ateInFrames(t, ate, ateP2)); got == 0 {
 		t.Errorf("ATE port %s: got 0 new ingress frames over %v after re-enabling port2, want > 0 (recovered traffic arriving on port-2)", ateP2, monitorWindow)
 	}
 }
@@ -982,9 +1000,9 @@ func testMTUSmallerThanPacket(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 
 	errAfter := readErrCounters(t, dut, p2.Name())
 	t.Logf("Interface %s counter increments: in-errors %d, out-errors %d, out-discards %d; ATE-measured dropped packets: %d",
-		p2.Name(), errAfter.inErrors-errBefore.inErrors, errAfter.outErrors-errBefore.outErrors, errAfter.outDiscards-errBefore.outDiscards, dropped)
+		p2.Name(), counterDelta(errBefore.inErrors, errAfter.inErrors), counterDelta(errBefore.outErrors, errAfter.outErrors), counterDelta(errBefore.outDiscards, errAfter.outDiscards), dropped)
 	// README Step 5: an error counter must reflect the drops; which one moves is vendor-specific.
-	if errAfter == errBefore {
+	if errAfter.inErrors <= errBefore.inErrors && errAfter.outErrors <= errBefore.outErrors && errAfter.outDiscards <= errBefore.outDiscards {
 		t.Errorf("Interface %s: no error/discard counter incremented, want > 0 for %d dropped oversized packets", p2.Name(), dropped)
 	}
 
@@ -996,19 +1014,11 @@ func testMTUSmallerThanPacket(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 // errCounters are the port-2 counters that may reflect oversize-packet drops.
 type errCounters struct{ inErrors, outErrors, outDiscards uint64 }
 
-// readErrCounters treats an unsupported leaf as 0 so one missing counter doesn't abort the test.
+// readErrCounters treats an unsupported counter container as all zeros.
 func readErrCounters(t *testing.T, dut *ondatra.DUTDevice, intfName string) errCounters {
 	t.Helper()
-	c := gnmi.OC().Interface(intfName).Counters()
-	val := func(q ygnmi.SingletonQuery[uint64]) uint64 {
-		v, _ := gnmi.Lookup(t, dut, q).Val()
-		return v
-	}
-	return errCounters{
-		inErrors:    val(c.InErrors().State()),
-		outErrors:   val(c.OutErrors().State()),
-		outDiscards: val(c.OutDiscards().State()),
-	}
+	c, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Counters().State()).Val()
+	return errCounters{inErrors: c.GetInErrors(), outErrors: c.GetOutErrors(), outDiscards: c.GetOutDiscards()}
 }
 
 func magicIPForPort(t testing.TB, portName string) string {
