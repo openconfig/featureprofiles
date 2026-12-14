@@ -203,6 +203,9 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 		gnmi.Replace(t, dut, d.Interface(p.Name()).Config(), pp.dut.NewOCInterface(p.Name(), dut))
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			fptest.AssignToNetworkInstance(t, dut, p.Name(), deviations.DefaultNetworkInstance(dut), 0)
+			t.Cleanup(func() {
+				gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Interface(p.Name()+".0").Config())
+			})
 		}
 		if deviations.ExplicitPortSpeed(dut) {
 			fptest.SetPortSpeed(t, p)
@@ -305,6 +308,20 @@ func configStaticRouteAndARPForMagicIP(t *testing.T, dut *ondatra.DUTDevice, ni 
 
 		helpers.GnmiCLIConfig(t, dut, cfg.String())
 		t.Log("Configured Cisco static ARP entries and per-next-hop /32 routes")
+		t.Cleanup(func() {
+			var rm strings.Builder
+			for _, pp := range portPairs[1:] {
+				fmt.Fprintf(&rm, "no arp %s %s ARPA\n", magicIPForPort(t, pp.name), magicMacXR)
+			}
+			rm.WriteString("router static\n")
+			rm.WriteString(" address-family ipv4 unicast\n")
+			for _, pp := range portPairs[1:] {
+				fmt.Fprintf(&rm, "  no %s/32 %s\n", magicIPForPort(t, pp.name), dut.Port(t, pp.name).Name())
+			}
+			rm.WriteString(" !\n")
+			rm.WriteString("!\n")
+			helpers.GnmiCLIConfig(t, dut, rm.String())
+		})
 
 		// IOS XR static ARP is configured globally. Do not wait for the
 		// unsupported per-interface OpenConfig neighbor state in this branch.
@@ -323,6 +340,11 @@ func configStaticRouteAndARPForMagicIP(t *testing.T, dut *ondatra.DUTDevice, ni 
 		)
 	}
 	arpBatch.Set(t, dut)
+	t.Cleanup(func() {
+		for _, pp := range portPairs[1:] {
+			gnmi.Delete(t, dut, gnmi.OC().Interface(dut.Port(t, pp.name).Name()).Subinterface(0).Ipv4().Neighbor(magicIPForPort(t, pp.name)).Config())
+		}
+	})
 
 	// Step 2: Configure one /32 static route per port.
 	sp := gnmi.OC().NetworkInstance(ni).Protocol(
@@ -345,6 +367,11 @@ func configStaticRouteAndARPForMagicIP(t *testing.T, dut *ondatra.DUTDevice, ni 
 		})
 	}
 	routeBatch.Set(t, dut)
+	t.Cleanup(func() {
+		for _, pp := range portPairs[1:] {
+			gnmi.Delete(t, dut, sp.Static(magicIPForPort(t, pp.name)+"/32").Config())
+		}
+	})
 
 	// Step 3: Verify ARP state after route configuration.
 	// Missing state telemetry is logged but does not abort the test here.
