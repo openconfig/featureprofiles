@@ -2,7 +2,7 @@
 
 ## Summary
 
-Validate that the software-driven/external gRIBI `BACKUP_ACTIVATE` AFT operation triggers immediate dataplane failover to the configured `backup_next_hop_group` (configured as a fallback to `REPAIR_VRF` with decapsulation and re-encapsulation into `TRANSIT_VRF`), and verify that the `FIB_PROGRAMMED` status in `ModifyResponse` correlates with hardware ASIC path switching within the expected convergence threshold ($\le 1\text{ s}$) during failover and recovery. In addition, validate telemetry on operational state leaves (`backup-active`), query feedback via the gRIBI `Get` RPC, graceful restoration upon deletion (`op: DELETE`), dual-stack (IPv4 and IPv6) forwarding behaviors, hierarchical tunnel group activation across multiple egress trunks, and robust exception handling. This includes rejecting operations on non-existent groups, groups lacking a backup path, deletion of active groups, reverse deletion of inactive triggers, AFT state and identifier reclamation, local gRIBI process restart resilience, Non-Stop Routing (NSR) supervisor switchover synchronization, and asynchronous late-binding of backup next-hop groups.
+Validate that the software-driven/external gRIBI `BACKUP_ACTIVATE` AFT operation triggers immediate dataplane failover to the configured `backup_next_hop_group` (configured as a fallback to `REPAIR_VRF` with decapsulation and re-encapsulation into `TRANSIT_VRF`), and verify that the `FIB_PROGRAMMED` status in `ModifyResponse` correlates with hardware ASIC path switching within the expected convergence threshold ($\le 1\text{ s}$) during failover and recovery. In addition, validate telemetry on operational state leaves (`backup-active`), query feedback via the gRIBI `Get` RPC, graceful restoration upon deletion (`op: DELETE`), dual-stack (IPv4 and IPv6) forwarding behaviors, hierarchical tunnel group activation across multiple egress trunks, and robust exception handling. This includes rejecting operations on non-existent groups, groups lacking a backup path, deletion of active groups, reverse deletion of inactive triggers, AFT state and identifier reclamation, local gRIBI process restart resilience, Non-Stop Routing (NSR) supervisor switchover synchronization, asynchronous late-binding of backup next-hop groups, and transit prefix-scale failover convergence validation.
 
 ## Feature Interactions & Architectural Dependencies
 
@@ -52,7 +52,7 @@ Configure the following IP addresses on interfaces:
 * Destination prefixes:
   * IPv4 data destination: `192.0.2.0/24` (target host: `192.0.2.1`)
   * IPv6 data destination: `2001:db8:feed::/64` (target host: `2001:db8:feed::1`)
-  * Transit tunnel destination IPs: `198.18.193.1/32`, `198.18.193.2/32`
+  * Transit tunnel destination IPs: `198.18.193.1/32`, `198.18.193.2/32`, and `198.19.0.0/16` (scaled transit `/32` pool for TE-11.4.8)
 * Network instances / VRFs:
   * `DEFAULT` (all gRIBI `NextHop` and `NextHopGroup` entries are programmed in `DEFAULT`)
   * `TRANSIT_VRF` (non-default L3 VRF for primary and backup transit tunnel route resolution)
@@ -177,6 +177,35 @@ Validate that a backup NHG can be attached after primary forwarding is already a
 2. While traffic continues at `1,000 pps`, program `NextHop#702` (`network_instance: "REPAIR_VRF"`) and `NextHopGroup#720` in `DEFAULT` (with `198.18.193.1/32` in `REPAIR_VRF` performing `decap + re-encap` to `198.18.193.2/32` in `TRANSIT_VRF` towards ATE port-3), then update group 700 to add `backup_next_hop_group: 720`. Verify `FIB_PROGRAMMED`, zero traffic loss on the active primary path, telemetry showing backup group 720, and `backup-active: false`.
 3. Activate `backup_activate` for group 700 and verify `FIB_PROGRAMMED`, traffic shift to ATE port-3 within the `1 s` convergence threshold (`<= 1,000` dropped packets at `1,000 pps`), and `backup-active: true`.
 4. Delete the trigger and verify `FIB_PROGRAMMED`, restoration to ATE port-2 within the `1 s` convergence threshold, and `backup-active: false`.
+
+### TE-11.4.8: Transit prefix-scale BACKUP_ACTIVATE failover convergence
+
+Validate `BACKUP_ACTIVATE` functional correctness and failover/restoration convergence under scaled transit prefix fan-out so that prefix-dependent reprogramming latency is exercised and bounded (unlike the single-prefix cases in TE-11.4.1–TE-11.4.7). Execute the generalized procedure below across two scale points — a smaller baseline scale point and a larger worst-case scale point — enforcing `< 5 s` worst-case failover and restoration convergence at both points:
+
+| Scale Point | Primary Transit NHGs Triggered (`N`) | `/32` Prefixes on `NextHopGroup#800` (`P0`) | `/32` Prefixes per Additional NHG `NextHopGroup#801`–`#(800+N-1)` (`Prest`) | Total Transit & Repair `/32` Prefixes | Convergence Bound (Failover & Restoration) |
+| --- | --- | --- | --- | --- | --- |
+| Point 1 (Baseline scale) | `1` (`NextHopGroup#800`) | `2,000` | `0` | `2,000` | `< 5 s` (`< 5,000` dropped packets/flow at `1,000 pps`) |
+| Point 2 (Worst-case scale) | `10` (`NextHopGroup#800`–`#809`) | `4,400` | `1,400` | `17,000` | `< 5 s` (`< 5,000` dropped packets/flow at `1,000 pps`) |
+
+For each scale point `(N, P0, Prest)`:
+
+1. **Setup scaled transit forwarding hierarchy:** Reusing the `DEFAULT`, `TRANSIT_VRF`, and `REPAIR_VRF` forwarding model from TE-11.4.1 (`NextHop#1` via DUT port-2, `NextHop#2` via DUT port-3, `NextHopGroup#20` falling back to `REPAIR_VRF`, `NextHopGroup#30` performing `decap + re-encap` to `198.18.193.2/32`, and `NextHopGroup#50` egressing via DUT port-3):
+   * In `DEFAULT`, program `N` primary transit NHGs (`NextHopGroup#800` through `NextHopGroup#(800 + N - 1)`), each containing `NextHop#1` (weight 1) and `backup_next_hop_group: 20`.
+   * In `TRANSIT_VRF` and `REPAIR_VRF`, program `/32` IPv4 prefixes from `198.19.0.0/16` (avoiding `198.18.193.0/24`) in gRIBI batches of up to `500` operations with `ack_type: RIB_AND_FIB_ACK`:
+     * For `NextHopGroup#800`: program `P0` sequential `/32` prefixes starting at `198.19.0.0/32` (`198.19.0.0/32`–`198.19.7.207/32` for Point 1; `198.19.0.0/32`–`198.19.17.47/32` for Point 2) in `TRANSIT_VRF` pointing to `NextHopGroup#800`, and the matching `P0` `/32` prefixes in `REPAIR_VRF` pointing to `NextHopGroup#30`.
+     * When `N > 1`, for each additional NHG `NextHopGroup#(800 + i)` (`i = 1..N-1`): program `Prest` sequential `/32` prefixes starting at `198.19.(20 * i).0/32` in `TRANSIT_VRF` pointing to `NextHopGroup#(800 + i)`, and the matching `Prest` `/32` prefixes in `REPAIR_VRF` pointing to `NextHopGroup#30`.
+   * In `DEFAULT`, program ingress encap NHs and NHGs (`NextHop#810`–`NextHop#812` for Point 1; `NextHop#810`–`NextHop#814` for Point 2, with matching `NextHopGroup#810`–`#814`) and dual-stack data prefix entries (`192.0.2.16/28` IPv4 and `2001:db8:feed:10::/64` IPv6 split into per-flow `/32` and `/128` entries) encapsulating into representative sampled transit `/32` destinations spanning the first, middle, and last installed prefixes of `NextHopGroup#800` (and, when `N > 1`, the first and last installed prefixes of `NextHopGroup#(800 + N - 1)`).
+   * Verify all AFT entries return `FIB_PROGRAMMED`, and subscribe via gNMI to `.../afts/next-hop-groups/next-hop-group[id=800..(800+N-1)]/state/backup-active`, confirming initial value `false`.
+2. **Establish baseline traffic:** Start continuous IPv4 and IPv6 traffic flows from ATE port-1 at `1,000 pps` per flow targeting all sampled prefixes for the active scale point. Verify 100% egresses via ATE port-2 with zero packet loss.
+3. **Trigger failover (`op: ADD`) and verify `< 5 s` convergence:** Send a single gRIBI `ModifyRequest` containing `N` `op: ADD` `backup_activate` operations for `NextHopGroup#800` through `NextHopGroup#(800 + N - 1)` (`network_instance: "DEFAULT"`, `ack_type: RIB_AND_FIB_ACK`). Record RPC latency to first and last `FIB_PROGRAMMED` responses. Verify all `N` operations return `FIB_PROGRAMMED`, gNMI `backup-active: true` for all `N` NHGs, and 100% traffic failover to ATE port-3 across all monitored flows (traffic on ATE port-2 ceases). Estimate and log dataplane failover convergence time per flow (`Convergence Time (ms) = ((Tx Packets - Rx Packets) / Packet Rate (pps)) * 1000`), and verify worst-case (maximum across all monitored prefixes) convergence time is `< 5 s` (`< 5,000` dropped packets per flow at `1,000 pps`).
+4. **Restore primary path (`op: DELETE`) and verify `< 5 s` convergence:** Send a single gRIBI `ModifyRequest` containing `N` `op: DELETE` `backup_activate` operations for `NextHopGroup#800` through `NextHopGroup#(800 + N - 1)` (`network_instance: "DEFAULT"`, `ack_type: RIB_AND_FIB_ACK`). Verify all `N` operations return `FIB_PROGRAMMED`, gNMI `backup-active: false` for all `N` NHGs, 100% traffic restoration to ATE port-2 across all monitored flows, and worst-case restoration convergence time `< 5 s` (`< 5,000` dropped packets per flow at `1,000 pps`).
+5. **Flush between scale points:** Stop traffic and flush `DEFAULT`, `TRANSIT_VRF`, and `REPAIR_VRF` before advancing to the next scale point. Verify no process crashes, core dumps, or stale AFT entries. Log per-flow and worst-case convergence times for both scale points so scaling behavior between Point 1 and Point 2 (and progress toward prefix-independent hardware switchover) is directly observable.
+
+### Cleanup
+
+1. Stop all OTG traffic flows.
+2. Delete any active `backup_activate` entries and send a gRIBI `Flush` RPC targeting `DEFAULT`, `TRANSIT_VRF`, and `REPAIR_VRF` to remove all programmed AFT entries.
+3. Revert interface IP configurations and remove non-default network instances (`TRANSIT_VRF`, `REPAIR_VRF`) so the DUT returns to its baseline operational state.
 
 ## Canonical OC
 
