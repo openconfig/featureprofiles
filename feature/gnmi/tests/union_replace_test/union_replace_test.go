@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -90,6 +91,21 @@ const (
 var (
 	sharedBaseline string
 	defaultNI      string
+
+	// testMTUs are the MTUs configured by this test. setCLINoMTU treats any other MTU as the
+	// platform or testbed default. Some of these share a value, so this is a slice rather
+	// than a map literal.
+	testMTUs = []uint16{
+		overlapMTUOC,
+		overlapMTUCLI,
+		nonOverlapMTU,
+		moveIPMTU,
+		badIntfMTU,
+		addMTUOC,
+		addMTUCLI,
+		changeMTUOC1,
+		changeMTUOC2,
+	}
 )
 
 type cliInterfaceConfigOpts struct {
@@ -196,58 +212,206 @@ func prettyPrintYgnmiResult(setResult *ygnmi.Result) string {
 	return string(b)
 }
 
+func juniperFilterInterfaceLines(config, intfName string, removeLine func(trimmed string) bool) string {
+	var out []string
+	var targetLines []string
+	inInterfaces := false
+	inTarget := false
+	interfacesDepth := 0
+	targetDepth := 0
+	keptInner := false
+	for _, line := range strings.Split(config, "\n") {
+		trimmed := strings.TrimSpace(line)
+		delta := strings.Count(line, "{") - strings.Count(line, "}")
+		if !inInterfaces {
+			// Only the top-level "interfaces" stanza is considered, not nested ones (e.g. under
+			// class-of-service or snmp).
+			if strings.TrimRight(line, " \r") == "interfaces {" {
+				inInterfaces = true
+				interfacesDepth = delta
+			}
+			out = append(out, line)
+			continue
+		}
+		if !inTarget {
+			if interfacesDepth == 1 && trimmed == intfName+" {" {
+				inTarget = true
+				targetDepth = delta
+				interfacesDepth += delta
+				targetLines = []string{line}
+				keptInner = false
+				continue
+			}
+			interfacesDepth += delta
+			if interfacesDepth <= 0 {
+				inInterfaces = false
+			}
+			out = append(out, line)
+			continue
+		}
+		targetDepth += delta
+		interfacesDepth += delta
+		if targetDepth <= 0 {
+			targetLines = append(targetLines, line)
+			if keptInner {
+				out = append(out, targetLines...)
+			}
+			inTarget = false
+			if interfacesDepth <= 0 {
+				inInterfaces = false
+			}
+			continue
+		}
+		if !removeLine(trimmed) {
+			targetLines = append(targetLines, line)
+			if trimmed != "" {
+				keptInner = true
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 func setCLINoMTU(t *testing.T, dut *ondatra.DUTDevice, portName string) {
 	t.Helper()
 	var cli string
 	switch dut.Vendor() {
 	case ondatra.ARISTA, ondatra.CISCO:
 		cli = fmt.Sprintf("interface %s\nno mtu\n", portName)
+	case ondatra.JUNIPER:
+		cleaned := juniperFilterInterfaceLines(cliConfig(t, dut), portName, func(trimmed string) bool {
+			return strings.HasPrefix(trimmed, "mtu ")
+		})
+		sb := &gnmi.SetBatch{}
+		gnmi.BatchUnionReplaceCLI(sb, cliOrigin, cleaned)
+		requireOCWithCLI(t, dut, sb)
+		sb.Set(t, dut)
 	case ondatra.NOKIA:
 		// SR Linux accepts "delete" statements in cli-origin updates alongside "set".
 		cli = fmt.Sprintf("delete / interface %s mtu\n", portName)
 	default:
 		t.Fatalf("unsupported vendor: %v", dut.Vendor())
 	}
-	helpers.GnmiCLIConfig(t, dut, cli)
-	// Wait for the MTU to be removed (i.e., not equal to 1500/1514/9232).
-	gnmi.Watch(t, dut, gnmi.OC().Interface(portName).Mtu().State(), awaitTimeOut, func(val *ygnmi.Value[uint16]) bool {
+	if cli != "" {
+		helpers.GnmiCLIConfig(t, dut, cli)
+	}
+	// Wait for the MTU to be removed, i.e. for the MTU to fall back to a platform or testbed
+	// default. Defaults vary (e.g. 1500, 1514, 9232, or an Arista "interface defaults mtu 9214"),
+	// so any value other than an MTU configured by this test is accepted.
+	mtuPath := gnmi.OC().Interface(portName).Mtu().State()
+	if deviations.OmitL2MTU(dut) {
+		mtuPath = gnmi.OC().Interface(portName).Subinterface(defaultSubif).Ipv4().Mtu().State()
+	}
+	lastMTU := "none observed"
+	_, ok := gnmi.Watch(t, dut, mtuPath, awaitTimeOut, func(val *ygnmi.Value[uint16]) bool {
 		m, present := val.Val()
 		if !present {
-			t.Logf("Got MTU not present, want 1500, 1514, or 9232.")
+			lastMTU = "not present"
 			return false
 		}
-		if m == 1500 || m == 1514 || m == 9232 {
-			return true
-		}
-		return false
+		lastMTU = fmt.Sprint(m)
+		return !slices.Contains(testMTUs, m)
 	}).Await(t)
+	if !ok {
+		t.Logf("MTU on %s did not return to a non-test default within %v after removing the CLI MTU, last MTU: %s", portName, awaitTimeOut, lastMTU)
+	}
+	if dut.Vendor() == ondatra.JUNIPER {
+		// For Juniper, this precondition is enforced: a leftover MTU would make the MTU checks
+		// of the calling subtest pass or fail for the wrong reason.
+		if _, ok := gnmi.Watch(t, dut, mtuPath, awaitStateTimeOut, func(val *ygnmi.Value[uint16]) bool {
+			m, present := val.Val()
+			return present && !slices.Contains(testMTUs, m)
+		}).Await(t); !ok {
+			got, present := gnmi.Lookup(t, dut, mtuPath).Val()
+			t.Fatalf("interface %s MTU state did not return to a non-test default value after its MTU configuration was removed: got %d (present=%v), test MTUs %v", portName, got, present, testMTUs)
+		}
+	}
 }
 
 // setCLIunionReplace adds any necessary modifications to the base CLI configuration
 // for union replace.
 func setCLIunionReplace(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
-	clicfg1 := ""
-
 	if dut.Vendor() == ondatra.ARISTA {
-		// Add  "operation set namespace" command from the CLI config as this is required for Arista
-		// when using union replace.
-		clicfg1 = "configure terminal\nmanagement api gnmi\n  provider eos-native\n  operation set persistence\n  operation set namespace\n"
-		helpers.GnmiCLIConfig(t, dut, clicfg1)
-		// Poll for config to be applied.
-		start := time.Now()
-		for {
-			if time.Since(start) > 1*time.Minute {
-				t.Fatal("setCLIunionReplace config not applied in time")
-			}
-			clicfg2 := cliConfig(t, dut)
-			if strings.Contains(clicfg2, "operation set namespace") && strings.Contains(clicfg2, "operation set persistence") {
-				break
-			}
-			time.Sleep(1 * time.Second)
+		// Add "operation set namespace" command to the CLI config as this is required for Arista
+		// when using union replace. helpers.GnmiCLIConfig is a synchronous gNMI Set, so check the
+		// running-config once afterwards instead of polling, to fail fast if the config was not
+		// applied by the time the Set returned.
+		clicfg := "configure terminal\nmanagement api gnmi\n  provider eos-native\n  operation set persistence\n  operation set namespace\n"
+		helpers.GnmiCLIConfig(t, dut, clicfg)
+		gnmiBlock := cliSection(cliConfig(t, dut), "management api gnmi")
+		if !strings.Contains(gnmiBlock, "operation set namespace") || !strings.Contains(gnmiBlock, "operation set persistence") {
+			t.Fatalf("union_replace support (operation set namespace and persistence) not in running-config \"management api gnmi\" block after gNMI Set, got block:\n%s", gnmiBlock)
 		}
 	}
+}
 
+// cliSection returns the top-level section of the CLI config cli whose header line is header,
+// together with all of its indented sub-lines. The section ends at the next top-level
+// (non-indented) line, so nested "!" separators inside the section are included. It returns
+// "" if no such section exists.
+func cliSection(cli, header string) string {
+	var sb strings.Builder
+	inside := false
+	for _, line := range strings.Split(cli, "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		if !inside {
+			if line == header {
+				inside = true
+				sb.WriteString(line)
+				sb.WriteByte('\n')
+			}
+			continue
+		}
+		if line != "" && line[0] != ' ' && line[0] != '\t' {
+			break
+		}
+		sb.WriteString(line)
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
+// juniperCommentRE matches the "## ..." comment lines (e.g. "## Last commit: ...") that Junos
+// prints at the top of "show configuration".
+var juniperCommentRE = regexp.MustCompile(`(?m)^\s*##.*$\n?`)
+
+// juniperStripDescription is the Juniper version of stripDescription for the hierarchical
+// output of "show configuration". It removes "##" comment lines and description statements,
+// then removes the stanzas that were left empty by removing their descriptions.
+func juniperStripDescription(config string) string {
+	config = juniperCommentRE.ReplaceAllString(config, "")
+	config = descriptionRE.ReplaceAllString(config, "")
+	lines := strings.Split(config, "\n")
+	for {
+		changed := false
+		var next []string
+		for i := 0; i < len(lines); i++ {
+			trimmed := strings.TrimSpace(lines[i])
+			if strings.HasSuffix(trimmed, "{") && !strings.Contains(trimmed, "}") {
+				j := i + 1
+				for j < len(lines) {
+					tj := strings.TrimSpace(lines[j])
+					if tj == "" || (strings.HasPrefix(tj, "/*") && strings.HasSuffix(tj, "*/")) {
+						j++
+						continue
+					}
+					break
+				}
+				if j < len(lines) && strings.TrimSpace(lines[j]) == "}" {
+					i = j
+					changed = true
+					continue
+				}
+			}
+			next = append(next, lines[i])
+		}
+		lines = next
+		if !changed {
+			break
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // Remove description lines from the base CLI config.
@@ -257,6 +421,8 @@ func setCLIunionReplace(t *testing.T, dut *ondatra.DUTDevice) {
 func stripDescription(t *testing.T, dut *ondatra.DUTDevice, config string) string {
 	t.Helper()
 	switch dut.Vendor() {
+	case ondatra.JUNIPER:
+		return juniperStripDescription(config)
 	case ondatra.NOKIA:
 		// Nokia SR Linux "info flat" format, e.g.
 		//   set / interface ethernet-1/1/6 description "[AVAILABLE]"
@@ -269,9 +435,15 @@ func stripDescription(t *testing.T, dut *ondatra.DUTDevice, config string) strin
 // withoutPortSpeed removes the port-speed line of intfName from a baseline CLI
 // config for subtests gNMI-3.10.1 (MissingHardwareOC) and gNMI-3.10.2
 // (MissingHardwareCLI) before breakout configuration is added.
+// For Juniper it is also used by gNMI-3.6.1 and gNMI-3.6.2, and it also removes
+// the number-of-sub-ports and disable statements of intfName.
 func withoutPortSpeed(t *testing.T, dut *ondatra.DUTDevice, config, intfName string) string {
 	t.Helper()
 	switch dut.Vendor() {
+	case ondatra.JUNIPER:
+		return juniperFilterInterfaceLines(config, intfName, func(trimmed string) bool {
+			return strings.HasPrefix(trimmed, "speed ") || strings.HasPrefix(trimmed, "number-of-sub-ports ") || trimmed == "disable;"
+		})
 	case ondatra.NOKIA:
 		re := regexp.MustCompile(`(?m)^\s*(set\s+)?/\s*interface\s+` + regexp.QuoteMeta(intfName) + `\s+ethernet\s+port-speed\s+\S+[ \t]*$\n?`)
 		return re.ReplaceAllString(config, "")
@@ -384,6 +556,11 @@ func firstInterfaceWithoutTransceiver(t *testing.T, dut *ondatra.DUTDevice) stri
 	allInterfaces := gnmi.GetAll(t, dut, gnmi.OC().InterfaceAny().State())
 	for _, intf := range allInterfaces {
 		name := intf.GetName()
+		if dut.Vendor() == ondatra.JUNIPER {
+			if reserved[name] || !strings.HasPrefix(name, "et-") || strings.Contains(name, ":") || strings.Contains(name, ".") {
+				continue
+			}
+		}
 		if dut.Vendor() == ondatra.NOKIA {
 			if reserved[name] || !strings.HasPrefix(name, "ethernet-") || strings.Count(name, "/") != 1 {
 				continue
@@ -433,7 +610,7 @@ func cliShowRunningConfigCommand(t *testing.T, dut *ondatra.DUTDevice) (string, 
 	case ondatra.CISCO:
 		return "show running-config", "#"
 	case ondatra.JUNIPER:
-		return "show | display set", ""
+		return "show configuration | display inheritance no-comments", ""
 	case ondatra.NOKIA:
 		return "info flat", ""
 	default:
@@ -465,7 +642,7 @@ func configureOCInterface(t *testing.T, root *oc.Root, dut *ondatra.DUTDevice, i
 		intf.Description = ygot.String(desc)
 	}
 	if mtu > 0 {
-		intf.Mtu = ygot.Uint16(mtu)
+		setOCMTU(dut, intf, mtu)
 	}
 	if ipv4 != "" {
 		subif := defaultSubif
@@ -501,8 +678,29 @@ func ocInterface(root *oc.Root, dut *ondatra.DUTDevice, intfName string) *oc.Int
 	return intf
 }
 
+// setOCMTU sets the MTU of intf. DUTs that do not support setting the L2 MTU (omit_l2_mtu) take
+// the MTU on the subinterface 0 IPv4 and IPv6 MTU leaves instead. In this test only Arista EOS
+// sets omit_l2_mtu. EOS has a single L3 "mtu" per interface for both IPv4 and IPv6, so the
+// IPv4 and IPv6 MTU leaves must be set to the same value. Because they are the same EOS
+// setting, the test verifies only the IPv4 MTU (see verifyInterfaceMTU). As in
+// attrs.NewOCInterface, IPv4 is enabled on the subinterface that carries the IPv4 MTU.
+func setOCMTU(dut *ondatra.DUTDevice, intf *oc.Interface, mtu uint16) {
+	if !deviations.OmitL2MTU(dut) {
+		intf.Mtu = ygot.Uint16(mtu)
+		return
+	}
+	subif := intf.GetOrCreateSubinterface(defaultSubif)
+	s4 := subif.GetOrCreateIpv4()
+	if deviations.InterfaceEnabled(dut) && !deviations.IPv4MissingEnabled(dut) {
+		s4.Enabled = ygot.Bool(true)
+	}
+	s4.Mtu = ygot.Uint16(mtu)
+	subif.GetOrCreateIpv6().Mtu = ygot.Uint32(uint32(mtu))
+}
+
 // batchUnionReplaceOCInterface adds an OC union_replace of the interface
-// intfName to sb, initialized via ocInterface and customized by set.
+// intfName to sb, initialized via ocInterface and customized by set. Callers that
+// set an MTU must use setOCMTU inside set so that omit_l2_mtu is honored.
 func batchUnionReplaceOCInterface(sb *gnmi.SetBatch, dut *ondatra.DUTDevice, intfName string, set func(*oc.Interface)) {
 	intf := ocInterface(&oc.Root{}, dut, intfName)
 	set(intf)
@@ -567,7 +765,15 @@ func verifyInterfaceNoIP(t *testing.T, dut *ondatra.DUTDevice, intfName, ipv4 st
 
 func verifyInterfaceMTU(t *testing.T, dut *ondatra.DUTDevice, intfName string, wantMTU uint16) error {
 	t.Helper()
-	if got, ok := awaitStateEq(t, dut, gnmi.OC().Interface(intfName).Mtu().State(), wantMTU, awaitTimeOut); ok {
+	if dut.Vendor() == ondatra.JUNIPER {
+		// Juniper is validated on the OC state path only, without a CLI fallback.
+		return verifyInterfaceMTUState(t, dut, intfName, wantMTU)
+	}
+	mtuPath := gnmi.OC().Interface(intfName).Mtu().State()
+	if deviations.OmitL2MTU(dut) {
+		mtuPath = gnmi.OC().Interface(intfName).Subinterface(defaultSubif).Ipv4().Mtu().State()
+	}
+	if got, ok := awaitStateEq(t, dut, mtuPath, wantMTU, awaitTimeOut); ok {
 		t.Logf("Interface %s MTU state verified: %v", intfName, got)
 		return nil
 	}
@@ -577,6 +783,21 @@ func verifyInterfaceMTU(t *testing.T, dut *ondatra.DUTDevice, intfName string, w
 	return fmt.Errorf("interface %s MTU validation failed, want %v", intfName, wantMTU)
 }
 
+// verifyInterfaceMTUState verifies the interface MTU on the OC state path only.
+func verifyInterfaceMTUState(t *testing.T, dut *ondatra.DUTDevice, intfName string, wantMTU uint16) error {
+	t.Helper()
+	path := gnmi.OC().Interface(intfName).Mtu().State()
+	if got, ok := awaitStateEq(t, dut, path, wantMTU, awaitStateTimeOut); ok {
+		t.Logf("Interface %s MTU state verified: %v", intfName, got)
+		return nil
+	}
+	got, present := gnmi.Lookup(t, dut, path).Val()
+	return fmt.Errorf("interface %s MTU state: got %d (present=%v), want %d", intfName, got, present, wantMTU)
+}
+
+// verifyCLIMTU reports whether the CLI running-config sets the MTU of intfName to wantMTU.
+// A DUT with separate CLI and OC configuration stores can hold a different MTU in CLI than in
+// OC, so the CLI MTU is verified separately from the OC MTU.
 func verifyCLIMTU(t *testing.T, dut *ondatra.DUTDevice, intfName string, wantMTU uint16) bool {
 	t.Helper()
 	interfaceConfig := cliInterface(dut, cliConfig(t, dut), intfName)
@@ -595,6 +816,10 @@ func verifyInterfaceConfigRemoved(t *testing.T, dut *ondatra.DUTDevice, intfName
 		return !v.IsPresent()
 	}).Await(t)
 	if !ok {
+		if dut.Vendor() == ondatra.JUNIPER {
+			got, present := gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Description().State()).Val()
+			return fmt.Errorf("interface %s configuration should not be present after deletion: description state is %q (present=%v)", intfName, got, present)
+		}
 		return fmt.Errorf("interface %s configuration should not be present after deletion", intfName)
 	}
 	return nil
@@ -667,6 +892,26 @@ func cliInterfaceConfig(t *testing.T, dut *ondatra.DUTDevice, opts cliInterfaceC
 			fmt.Fprintf(&sb, "  speed %s\n", opts.Speed)
 		}
 		return sb.String()
+	case ondatra.JUNIPER:
+		fmt.Fprintf(&sb, "interfaces {\n  %s {\n", opts.Name)
+		if opts.Description != "" {
+			fmt.Fprintf(&sb, "    description %q;\n", opts.Description)
+		}
+		if opts.MTU > 0 {
+			fmt.Fprintf(&sb, "    mtu %d;\n", opts.MTU)
+		}
+		if opts.IPv4 != "" && opts.IPv4PrefixLen > 0 {
+			fmt.Fprintf(&sb, "    unit %d {\n      family inet {\n        address %s/%d;\n      }\n    }\n", defaultSubif, opts.IPv4, opts.IPv4PrefixLen)
+		}
+		if opts.BreakoutPorts > 0 {
+			speed := strings.ToLower(strings.SplitN(opts.Speed, "-", 2)[0])
+			fmt.Fprintf(&sb, "    number-of-sub-ports %d;\n    speed %s;\n", opts.BreakoutPorts, speed)
+		} else if opts.Speed != "" {
+			speed := strings.ToLower(strings.SplitN(opts.Speed, "-", 2)[0])
+			fmt.Fprintf(&sb, "    speed %s;\n", speed)
+		}
+		fmt.Fprintf(&sb, "  }\n}\n")
+		return sb.String()
 	case ondatra.NOKIA:
 		// SR Linux flat CLI, one statement per line.
 		p := nokiaCLIPrefix + "interface " + opts.Name
@@ -709,15 +954,29 @@ func interfaceBase(t *testing.T, intfName string) string {
 	return intfName[:lastIndex]
 }
 
-func breakoutInterfaces(t *testing.T, dut *ondatra.DUTDevice, baseIntfName string, noOfIntfs uint8) []string {
+func breakoutInterfaces(t *testing.T, dut *ondatra.DUTDevice, baseIntfName string, breakout breakoutConfig) []string {
 	t.Helper()
 	var intfs []string
+	if dut.Vendor() == ondatra.JUNIPER {
+		for index := uint8(0); index < breakout.numBreakouts; index++ {
+			intfs = append(intfs, fmt.Sprintf("%s:%d", baseIntfName, index))
+		}
+		return intfs
+	}
 	baseName := baseIntfName
 	if dut.Vendor() != ondatra.NOKIA {
 		baseName = interfaceBase(t, baseIntfName)
 	}
-	for index := uint8(0); index < noOfIntfs; index++ {
-		intfs = append(intfs, fmt.Sprintf("%s/%d", baseName, index+1))
+	step := uint8(1)
+	// Arista EOS names breakout child interfaces after their first lane, e.g. /1 and /3 for a
+	// 2x50G breakout that uses 2 lanes per child. Using numChannels as the step assumes that
+	// num-physical-channels equals the number of lanes per child, which holds for the breakout
+	// modes breakoutParams selects for Arista (4x100G-2 and 2x50G-2).
+	if dut.Vendor() == ondatra.ARISTA && breakout.numChannels > 0 {
+		step = breakout.numChannels
+	}
+	for index := uint8(0); index < breakout.numBreakouts; index++ {
+		intfs = append(intfs, fmt.Sprintf("%s/%d", baseName, index*step+1))
 	}
 	return intfs
 }
@@ -752,6 +1011,12 @@ func breakoutParams(t *testing.T, dut *ondatra.DUTDevice, intfName string) break
 		return breakoutConfig{index: 1, numBreakouts: 4, speed: oc.IfEthernet_ETHERNET_SPEED_SPEED_25GB, numChannels: 1}
 	}
 	portSpeed, ok := gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Ethernet().PortSpeed().State()).Val()
+	if dut.Vendor() == ondatra.JUNIPER {
+		if ok && portSpeed == oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB {
+			return breakoutConfig{index: groupIndex, numBreakouts: 4, speed: oc.IfEthernet_ETHERNET_SPEED_SPEED_10GB, numChannels: 1}
+		}
+		return breakoutConfig{index: groupIndex, numBreakouts: 4, speed: oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB, numChannels: breakoutNumChannel}
+	}
 	if !ok {
 		t.Fatalf("interface %s port-speed state is not present; cannot select breakout mode", intfName)
 	}
@@ -785,7 +1050,7 @@ func cliBreakoutMode(t *testing.T, dut *ondatra.DUTDevice, intfName string, brea
 	switch dut.Vendor() {
 	case ondatra.CISCO:
 		return fmt.Sprintf("controller Optics %s breakout %dx%s", interfaceLocation(intfName), breakout.numBreakouts, speedValueG(breakout.speed))
-	case ondatra.NOKIA:
+	case ondatra.JUNIPER, ondatra.NOKIA:
 		return cliInterfaceConfig(t, dut, cliInterfaceConfigOpts{Name: intfName, Speed: breakoutSpeedCLI(breakout), BreakoutPorts: breakout.numBreakouts})
 	default:
 		return cliInterfaceConfig(t, dut, cliInterfaceConfigOpts{Name: intfName, Speed: breakoutSpeedCLI(breakout)})
@@ -850,7 +1115,8 @@ func verifyBreakoutModeConfig(t *testing.T, dut *ondatra.DUTDevice, hwPort, intf
 			errs = append(errs, fmt.Errorf("component %s breakout group num-physical-channels: got %v (present=%v), want %d", hwPort, got, ok, breakout.numChannels))
 		}
 	}
-	if len(errs) > 0 && verifyCLIBreakout(t, dut, intfName, breakout) {
+	// Juniper is validated on the OC paths only, without a CLI fallback.
+	if len(errs) > 0 && dut.Vendor() != ondatra.JUNIPER && verifyCLIBreakout(t, dut, intfName, breakout) {
 		return nil
 	}
 	return errors.Join(errs...)
@@ -939,7 +1205,7 @@ func configureUnionReplaceSupport(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	switch dut.Vendor() {
 	case ondatra.ARISTA:
-		helpers.GnmiCLIConfig(t, dut, "management api gnmi\n   operation set namespace\n")
+		setCLIunionReplace(t, dut)
 	case ondatra.NOKIA:
 		if deviations.VendorPreConfigRequired(dut) {
 			// Remove Caelum's bootz TCP rule at sequence-id 380 in the cpm ipv6 ACL filter and
@@ -960,6 +1226,58 @@ func requireOCWithCLI(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch) {
 	}
 }
 
+// juniperReplaceOCConfig adds to sb a union_replace of the whole OC tree that contains only the
+// hostname. Junos keeps OC configuration separate from CLI configuration and rejects CLI that
+// configures a leaf already set by OC (union_replace option 1). Replacing only the hostname,
+// as requireOCWithCLI does, would leave OC configuration from one subtest in place for the next.
+func juniperReplaceOCConfig(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch) {
+	t.Helper()
+	root := &oc.Root{}
+	if hostname, ok := gnmi.Lookup(t, dut, gnmi.OC().System().Hostname().State()).Val(); ok {
+		root.GetOrCreateSystem().Hostname = ygot.String(hostname)
+	}
+	gnmi.BatchUnionReplace(sb, gnmi.OC().Config(), root)
+}
+
+// ocConfigDiff returns an error listing the OC configuration paths that differ between before
+// and after, or nil if they are identical.
+func ocConfigDiff(before, after *oc.Root) error {
+	if before == nil || after == nil {
+		return fmt.Errorf("OC configuration snapshot missing: before present=%v, after present=%v", before != nil, after != nil)
+	}
+	n, err := ygot.Diff(before, after)
+	if err != nil {
+		return fmt.Errorf("cannot compare OC configuration snapshots: %w", err)
+	}
+	total := len(n.GetDelete()) + len(n.GetUpdate())
+	if total == 0 {
+		return nil
+	}
+	var diffs []string
+	for _, p := range n.GetDelete() {
+		diffs = append(diffs, "removed "+ocPathString(p))
+	}
+	for _, u := range n.GetUpdate() {
+		diffs = append(diffs, fmt.Sprintf("changed %s to %v", ocPathString(u.GetPath()), u.GetVal()))
+	}
+	const maxDiffs = 20
+	if len(diffs) > maxDiffs {
+		diffs = append(diffs[:maxDiffs], fmt.Sprintf("... and %d more", len(diffs)-maxDiffs))
+	}
+	return fmt.Errorf("OC configuration changed after the same configuration was pushed again (%d differences): %s", total, strings.Join(diffs, "; "))
+}
+
+// ocPathString returns p as a string, falling back to its proto text form.
+func ocPathString(p *gpb.Path) string {
+	if p == nil {
+		return "<nil path>"
+	}
+	if s, err := ygot.PathToString(p); err == nil {
+		return s
+	}
+	return p.String()
+}
+
 func TestUnionReplace(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	defaultNI = deviations.DefaultNetworkInstance(dut)
@@ -969,13 +1287,23 @@ func TestUnionReplace(t *testing.T) {
 	nonExistentIntf := nonExistentInterface(t, dut, intf1Name)
 
 	sharedBaseline = cliConfig(t, dut)
+	if dut.Vendor() == ondatra.JUNIPER {
+		// Every subtest pushes the baseline. If the DUT rejects the unmodified baseline, the subtests
+		// that expect a rejection (gNMI-3.7 and gNMI-3.8) would pass for the wrong reason.
+		sb := &gnmi.SetBatch{}
+		gnmi.BatchUnionReplaceCLI(sb, cliOrigin, sharedBaseline)
+		juniperReplaceOCConfig(t, dut, sb)
+		if err := unionReplaceErr(t, dut, sb); err != nil {
+			t.Fatalf("DUT rejected a union_replace of its own baseline configuration, so no subtest can produce a valid result: %v", err)
+		}
+	}
 	interfaceWithoutTransceiver := firstInterfaceWithoutTransceiver(t, dut)
 	noTransceiverOperStatus := operStatusNoTransceiver(t, dut)
 	t.Logf("First interface without transceiver: %s", interfaceWithoutTransceiver)
 	// Looked up before breakout since the parent interface may disappear once broken out.
 	noTransceiverHWPort, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(interfaceWithoutTransceiver).HardwarePort().State()).Val()
 	breakout := breakoutParams(t, dut, interfaceWithoutTransceiver)
-	breakoutIntfs := breakoutInterfaces(t, dut, interfaceWithoutTransceiver, breakout.numBreakouts)
+	breakoutIntfs := breakoutInterfaces(t, dut, interfaceWithoutTransceiver, breakout)
 	breakoutOperIntf := breakoutIntfs[0]
 
 	// resetConfig takes the subtest's t so that a failed reset fails only that
@@ -985,7 +1313,11 @@ func TestUnionReplace(t *testing.T) {
 		t.Log("Resetting baseline configuration")
 		sb := &gnmi.SetBatch{}
 		gnmi.BatchUnionReplaceCLI(sb, cliOrigin, sharedBaseline)
-		requireOCWithCLI(t, dut, sb)
+		if dut.Vendor() == ondatra.JUNIPER {
+			juniperReplaceOCConfig(t, dut, sb)
+		} else {
+			requireOCWithCLI(t, dut, sb)
+		}
 		sb.Set(t, dut)
 	}
 	testCases := []testCase{
@@ -1007,6 +1339,10 @@ func TestUnionReplace(t *testing.T) {
 				sb1.Set(t, dut)
 				time.Sleep(5 * time.Second)
 				clicfg2 := cliConfig(t, dut)
+				var ocCfg2 *oc.Root
+				if dut.Vendor() == ondatra.JUNIPER {
+					ocCfg2 = gnmi.Get[*oc.Root](t, dut, gnmi.OC().Config())
+				}
 
 				// second, set the same CLI config again.
 				sb2 := &gnmi.SetBatch{}
@@ -1015,6 +1351,13 @@ func TestUnionReplace(t *testing.T) {
 				sb2.Set(t, dut)
 				time.Sleep(5 * time.Second)
 
+				if dut.Vendor() == ondatra.JUNIPER {
+					// Junos keeps the OC configuration in a tree separate from the CLI configuration, so
+					// the OC configuration tree is verified in addition to the CLI configuration below.
+					if err := ocConfigDiff(ocCfg2, gnmi.Get[*oc.Root](t, dut, gnmi.OC().Config())); err != nil {
+						return err
+					}
+				}
 				// verify the CLI config has not changed.
 				clicfg3 := cliConfig(t, dut)
 				if clicfg2 != clicfg3 {
@@ -1043,7 +1386,7 @@ func TestUnionReplace(t *testing.T) {
 				mtu := addMTUOC
 				cliConfig2 := cliConfig(t, dut)
 				gnmi.BatchUnionReplaceCLI(sb1, cliOrigin, cliConfig2)
-				batchUnionReplaceOCInterface(sb1, dut, dp1.Name(), func(i *oc.Interface) { i.Mtu = ygot.Uint16(mtu) })
+				batchUnionReplaceOCInterface(sb1, dut, dp1.Name(), func(i *oc.Interface) { setOCMTU(dut, i, mtu) })
 				t.Logf("Generated BatchUnionReplace: %#v\n", sb1.String())
 
 				setResult := sb1.Set(t, dut)
@@ -1074,7 +1417,7 @@ func TestUnionReplace(t *testing.T) {
 				cliMTU := addMTUCLI
 				cliConfig1 := cliConfig(t, dut)
 				gnmi.BatchUnionReplaceCLI(sb1, cliOrigin, cliConfig1)
-				batchUnionReplaceOCInterface(sb1, dut, dp2.Name(), func(i *oc.Interface) { i.Mtu = ygot.Uint16(ocMTU) })
+				batchUnionReplaceOCInterface(sb1, dut, dp2.Name(), func(i *oc.Interface) { setOCMTU(dut, i, ocMTU) })
 				sb1.Set(t, dut)
 				if err := verifyInterfaceMTU(t, dut, dp2.Name(), ocMTU); err != nil {
 					return err
@@ -1085,6 +1428,8 @@ func TestUnionReplace(t *testing.T) {
 				switch dut.Vendor() {
 				case ondatra.ARISTA, ondatra.CISCO:
 					cliConfig2 += fmt.Sprintf("interface %s\nmtu %d\n", dp2.Name(), cliMTU)
+				case ondatra.JUNIPER:
+					cliConfig2 += fmt.Sprintf("interfaces {\n  %s {\n    mtu %d;\n  }\n}\n", dp2.Name(), cliMTU)
 				case ondatra.NOKIA:
 					cliConfig2 += fmt.Sprintf("%sinterface %s mtu %d\n", nokiaCLIPrefix, dp2.Name(), cliMTU)
 				default:
@@ -1092,8 +1437,18 @@ func TestUnionReplace(t *testing.T) {
 				}
 				gnmi.BatchUnionReplaceCLI(sb2, cliOrigin, cliConfig2)
 				requireOCWithCLI(t, dut, sb2)
-				setResult := sb2.Set(t, dut)
-				t.Logf("\nSetResult: %#v\n", prettyPrintYgnmiResult(setResult))
+				if dut.Vendor() == ondatra.JUNIPER {
+					// Juniper implements union_replace option 1: the request is rejected with
+					// INVALID_ARGUMENT because the CLI sets the MTU that is already set by OC.
+					err := unionReplaceErr(t, dut, sb2)
+					if s, ok := status.FromError(err); err == nil || !ok || s.Code() != codes.InvalidArgument {
+						return fmt.Errorf("union_replace with a CLI MTU overlapping the OC MTU: got error %v, want %v", err, codes.InvalidArgument)
+					}
+					t.Logf("Option 1 behavior: DUT rejected the overlapping CLI MTU: %v", err)
+				} else {
+					setResult := sb2.Set(t, dut)
+					t.Logf("\nSetResult: %#v\n", prettyPrintYgnmiResult(setResult))
+				}
 
 				// If union_replace option for CLI overriding OC is the DUT behavior, verify the MTU is updated
 				// to the new, CLI configured value. If union_replace option for CLI and OC config error is the
@@ -1135,7 +1490,7 @@ func TestUnionReplace(t *testing.T) {
 				mtu2 := changeMTUOC2
 				cliConfig1 := cliConfig(t, dut)
 				gnmi.BatchUnionReplaceCLI(sb, cliOrigin, cliConfig1)
-				batchUnionReplaceOCInterface(sb, dut, portName, func(i *oc.Interface) { i.Mtu = ygot.Uint16(mtu1) })
+				batchUnionReplaceOCInterface(sb, dut, portName, func(i *oc.Interface) { setOCMTU(dut, i, mtu1) })
 				sb.Set(t, dut)
 
 				if err := verifyInterfaceMTU(t, dut, portName, mtu1); err != nil {
@@ -1145,7 +1500,7 @@ func TestUnionReplace(t *testing.T) {
 				// Change the MTU using OC config.
 				// reuse the same CLI config without any MTU config.
 				sb2 := &gnmi.SetBatch{}
-				batchUnionReplaceOCInterface(sb2, dut, portName, func(i *oc.Interface) { i.Mtu = ygot.Uint16(mtu2) })
+				batchUnionReplaceOCInterface(sb2, dut, portName, func(i *oc.Interface) { setOCMTU(dut, i, mtu2) })
 				gnmi.BatchUnionReplaceCLI(sb2, cliOrigin, cliConfig1)
 				sb2.Set(t, dut)
 
@@ -1172,18 +1527,9 @@ func TestUnionReplace(t *testing.T) {
 				cliConfig1 := cliConfig(t, dut)
 				gnmi.BatchUnionReplaceCLI(sb1, cliOrigin, cliConfig1)
 				sb1.Set(t, dut)
-				gnmi.Watch(t, dut, gnmi.OC().Interface(port1Name).Description().State(), awaitTimeOut, func(val *ygnmi.Value[string]) bool {
-					desc, present := val.Val()
-					if !present {
-						t.Logf("Description not present. Want: %q, got: not present", port1DescriptionOC)
-						return false
-					}
-					if desc != port1DescriptionOC {
-						t.Logf("Description not set to OC configured value. Want: %q, got: %q", port1DescriptionOC, desc)
-						return false
-					}
-					return true
-				}).Await(t)
+				if err := verifyInterfaceDescription(t, dut, port1Name, port1DescriptionOC); err != nil {
+					return err
+				}
 
 				// Change the interface description using CLI config.
 				// the OC configuration does not include an interface description.
@@ -1192,29 +1538,25 @@ func TestUnionReplace(t *testing.T) {
 				switch dut.Vendor() {
 				case ondatra.ARISTA, ondatra.CISCO:
 					cliConfig2 += fmt.Sprintf("interface %s\ndescription %s\n", port1Name, port1DescriptionCLI)
+				case ondatra.JUNIPER:
+					cliConfig2 += fmt.Sprintf("interfaces {\n  %s {\n    description %q;\n  }\n}\n", port1Name, port1DescriptionCLI)
 				case ondatra.NOKIA:
 					cliConfig2 += fmt.Sprintf("%sinterface %s description %q\n", nokiaCLIPrefix, port1Name, port1DescriptionCLI)
 				default:
 					return fmt.Errorf("unsupported vendor: %v", dut.Vendor())
 				}
 				gnmi.BatchUnionReplaceCLI(sb2, cliOrigin, cliConfig2)
-				requireOCWithCLI(t, dut, sb2)
+				if dut.Vendor() == ondatra.JUNIPER {
+					// The OC part must not keep the OC description pushed by sb1, as stated above. Junos
+					// rejects CLI that sets a leaf already set by OC (union_replace option 1).
+					juniperReplaceOCConfig(t, dut, sb2)
+				} else {
+					requireOCWithCLI(t, dut, sb2)
+				}
 				sb2.Set(t, dut)
 
-				// Watch for the description to be updated to the CLI configured value.
-				gnmi.Watch(t, dut, gnmi.OC().Interface(port1Name).Description().State(), awaitTimeOut, func(val *ygnmi.Value[string]) bool {
-					desc, present := val.Val()
-					if !present {
-						t.Logf("Description not present. Want: %q, got: not present", port1DescriptionCLI)
-						return false
-					}
-					if desc != port1DescriptionCLI {
-						t.Logf("Description does not match the CLI configured value.  want: %q, got: %q", port1DescriptionCLI, desc)
-						return false
-					}
-					return true // Description is now port1DescriptionCLI
-				}).Await(t)
-				return nil
+				// Wait for the description to be updated to the CLI configured value.
+				return verifyInterfaceDescription(t, dut, port1Name, port1DescriptionCLI)
 			},
 		},
 		{
@@ -1407,6 +1749,11 @@ func TestUnionReplace(t *testing.T) {
 				}
 				// get the cli config from DUT and add it to the SetBatch.
 				clicfg1 := cliConfig(t, dut)
+				if dut.Vendor() == ondatra.JUNIPER {
+					// This subtest sets port1's speed itself, so port1's baseline speed is left out of
+					// the CLI part (Juniper rejects CLI and OC that set the same leaf).
+					clicfg1 = withoutPortSpeed(t, dut, clicfg1, dp1.Name())
+				}
 				gnmi.BatchUnionReplaceCLI(sb, cliOrigin, clicfg1)
 				/*
 				   These Arista EOS CLI commands would allow EOS to accept the port speed mismatch but are not
@@ -1429,7 +1776,7 @@ func TestUnionReplace(t *testing.T) {
 
 				// Verify the port speed CONFIG leaf is the targetSpeed.  It is expected that the port speed config
 				// leaf is updated to the target speed.
-				gnmi.Watch(t, dut, gnmi.OC().Interface(dp1.Name()).Ethernet().PortSpeed().Config(), awaitTimeOut, func(val *ygnmi.Value[oc.E_IfEthernet_ETHERNET_SPEED]) bool {
+				if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(dp1.Name()).Ethernet().PortSpeed().Config(), awaitTimeOut, func(val *ygnmi.Value[oc.E_IfEthernet_ETHERNET_SPEED]) bool {
 					speed, present := val.Val()
 					if !present {
 						t.Logf("PortSpeed config not present. Want: %v, got: not present", targetSpeed)
@@ -1441,7 +1788,9 @@ func TestUnionReplace(t *testing.T) {
 					}
 					t.Logf("PortSpeed config is set to target speed: %v", speed)
 					return true
-				}).Await(t)
+				}).Await(t); !ok {
+					return fmt.Errorf("DUT port %s PortSpeed config not set to target speed %v", dp1.Name(), targetSpeed)
+				}
 
 				// Verify the port speed state leaf is the beforeSpeed or UNKNOWN.   It is expected that the
 				// PortSpeed state leaf was not affected by the new configuration and reflects the actual
@@ -1452,7 +1801,7 @@ func TestUnionReplace(t *testing.T) {
 				}
 
 				want := oc.Interface_OperStatus_DOWN
-				gnmi.Watch(t, dut, gnmi.OC().Interface(dp1.Name()).OperStatus().State(), awaitTimeOut, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+				if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(dp1.Name()).OperStatus().State(), awaitTimeOut, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
 					status, present := val.Val()
 					if !present {
 						t.Logf("OperStatus not present yet")
@@ -1464,7 +1813,9 @@ func TestUnionReplace(t *testing.T) {
 					}
 					t.Logf("OperStatus is in expected state: %v", status)
 					return true
-				}).Await(t)
+				}).Await(t); !ok {
+					return fmt.Errorf("DUT port %s OperStatus state not in expected state %v", dp1.Name(), want)
+				}
 				return nil
 			},
 		},
@@ -1534,13 +1885,18 @@ func TestUnionReplace(t *testing.T) {
 				}
 				// get the cli config from DUT, modify it to introduce the port speed mismatch, and add it to the SetBatch.
 				clicfg1 := cliConfig(t, dut)
+				if dut.Vendor() == ondatra.JUNIPER {
+					// This subtest sets port1's speed itself, so port1's baseline speed is left out of
+					// the CLI part (Juniper rejects CLI and OC that set the same leaf).
+					clicfg1 = withoutPortSpeed(t, dut, clicfg1, dp1.Name())
+				}
 				switch dut.Vendor() {
 				case ondatra.ARISTA:
 					clicfg1 += fmt.Sprintf("interface %s\nspeed 10g\n", dp1.Name())
 				case ondatra.CISCO:
 					clicfg1 += fmt.Sprintf("interface %s\nspeed 10000\n", dp1.Name())
 				case ondatra.JUNIPER:
-					clicfg1 += fmt.Sprintf("set interfaces %s speed 10g\n", dp1.Name())
+					clicfg1 += fmt.Sprintf("interfaces {\n  %s {\n    speed 10g;\n  }\n}\n", dp1.Name())
 				case ondatra.NOKIA:
 					clicfg1 += fmt.Sprintf("%sinterface %s ethernet port-speed 10G\n", nokiaCLIPrefix, dp1.Name())
 				default:
@@ -1567,7 +1923,7 @@ func TestUnionReplace(t *testing.T) {
 
 				// Verify the port speed CONFIG leaf is the before speed.  It is expected that the port speed config
 				// leaf is updated to the target speed.
-				gnmi.Watch(t, dut, gnmi.OC().Interface(dp1.Name()).Ethernet().PortSpeed().Config(), awaitTimeOut, func(val *ygnmi.Value[oc.E_IfEthernet_ETHERNET_SPEED]) bool {
+				if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(dp1.Name()).Ethernet().PortSpeed().Config(), awaitTimeOut, func(val *ygnmi.Value[oc.E_IfEthernet_ETHERNET_SPEED]) bool {
 					speed, present := val.Val()
 					if !present {
 						t.Logf("PortSpeed config not present. Want: %v, got: not present", targetSpeed)
@@ -1579,7 +1935,9 @@ func TestUnionReplace(t *testing.T) {
 					}
 					t.Logf("PortSpeed config is set to target speed: %v", speed)
 					return true
-				}).Await(t)
+				}).Await(t); !ok {
+					return fmt.Errorf("DUT port %s PortSpeed config not set to target speed %v", dp1.Name(), targetSpeed)
+				}
 
 				// Verify the port speed state leaf is the beforeSpeed or UNKNOWN.   It is expected that the
 				// PortSpeed state leaf was not affected by the new configuration and reflects the actual
@@ -1590,7 +1948,7 @@ func TestUnionReplace(t *testing.T) {
 				}
 
 				want := oc.Interface_OperStatus_DOWN
-				gnmi.Watch(t, dut, gnmi.OC().Interface(dp1.Name()).OperStatus().State(), awaitTimeOut, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+				if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(dp1.Name()).OperStatus().State(), awaitTimeOut, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
 					status, present := val.Val()
 					if !present {
 						t.Logf("OperStatus not present yet")
@@ -1602,7 +1960,9 @@ func TestUnionReplace(t *testing.T) {
 					}
 					t.Logf("OperStatus is in expected state: %v", status)
 					return true
-				}).Await(t)
+				}).Await(t); !ok {
+					return fmt.Errorf("DUT port %s OperStatus state not in expected state %v", dp1.Name(), want)
+				}
 				return nil
 			},
 		},
@@ -1656,6 +2016,8 @@ func TestUnionReplace(t *testing.T) {
 						badCLI = fmt.Sprintf("interface %s\n  mtu %d\n", nonExistentIntf, badIntfMTU)
 					case ondatra.CISCO:
 						badCLI = fmt.Sprintf("interface %s\n mtu %d\n", nonExistentIntf, badIntfMTU)
+					case ondatra.JUNIPER:
+						badCLI = fmt.Sprintf("interfaces {\n  %s {\n    mtu %d;\n  }\n}\n", nonExistentIntf, badIntfMTU)
 					case ondatra.NOKIA:
 						badCLI = fmt.Sprintf("%sinterface %s mtu %d\n", nokiaCLIPrefix, nonExistentIntf, badIntfMTU)
 					default:
@@ -1702,12 +2064,16 @@ func TestUnionReplace(t *testing.T) {
 					t.Log("Get configuration from DUT")
 					configPath := gnmi.OC().Interface(intf1Name).Mtu().Config()
 					statePath := gnmi.OC().Interface(intf1Name).Mtu().State()
+					if deviations.OmitL2MTU(dut) {
+						configPath = gnmi.OC().Interface(intf1Name).Subinterface(defaultSubif).Ipv4().Mtu().Config()
+						statePath = gnmi.OC().Interface(intf1Name).Subinterface(defaultSubif).Ipv4().Mtu().State()
+					}
 					beforeConfig, beforeConfigPresent := gnmi.Lookup(t, dut, configPath).Val()
 					beforeState, beforeStatePresent := gnmi.Lookup(t, dut, statePath).Val()
 
 					t.Logf("Set MTU=%d in OC and MTU=%d in CLI (conflict)", overlapMTUOC, overlapMTUCLI)
 					ocDelta := &oc.Root{}
-					ocInterface(ocDelta, dut, intf1Name).Mtu = ygot.Uint16(overlapMTUOC)
+					setOCMTU(dut, ocInterface(ocDelta, dut, intf1Name), overlapMTUOC)
 					cli := cliInterfaceConfig(t, dut, cliInterfaceConfigOpts{Name: intf1Name, Description: descOverlapTest, MTU: overlapMTUCLI, IPv4: port1IPv4, IPv4PrefixLen: ipv4PrefixLen})
 
 					t.Log("Push via union_replace")
@@ -1733,19 +2099,21 @@ func TestUnionReplace(t *testing.T) {
 					} else {
 						t.Log("Option 2 behavior: DUT accepted overlapping config, CLI value should take effect in state")
 						// Option 2 of the gNMI union_replace specification does not specify what
-						// value the OC config path should report when CLI and OC overlap. Nokia
-						// uses a unified datastore that reflects the winning CLI value on the OC
-						// config path, whereas dual-datastore implementations retain the OC value.
+						// value the OC config path should report when CLI and OC overlap. Nokia and
+						// Arista report the winning CLI value on the OC config path, whereas
+						// dual-datastore implementations retain the OC value.
 						wantConfig := overlapMTUOC
 						switch dut.Vendor() {
-						case ondatra.NOKIA:
+						case ondatra.ARISTA, ondatra.NOKIA:
 							wantConfig = overlapMTUCLI
 						}
 						gotConfig := gnmi.Get(t, dut, configPath)
+						t.Logf("Interface %s OC MTU config after Option 2 accept: %d (OC value %d, CLI value %d)", intf1Name, gotConfig, overlapMTUOC, overlapMTUCLI)
 						if gotConfig != wantConfig {
 							errs = append(errs, fmt.Errorf("MTU config: got %d, want %d", gotConfig, wantConfig))
 						}
-						if !verifyCLIMTU(t, dut, intf1Name, overlapMTUCLI) {
+						// Juniper is validated on the OC state path only, without a CLI fallback.
+						if dut.Vendor() == ondatra.JUNIPER || !verifyCLIMTU(t, dut, intf1Name, overlapMTUCLI) {
 							gotState, ok := gnmi.Await(t, dut, statePath, awaitTimeOut, overlapMTUCLI).Val()
 							if !ok {
 								errs = append(errs, fmt.Errorf("MTU state: got %d, want %d (CLI value)", gotState, overlapMTUCLI))
@@ -1762,12 +2130,16 @@ func TestUnionReplace(t *testing.T) {
 					t.Log("Get configuration from DUT")
 					configPath := gnmi.OC().Interface(intf1Name).Mtu().Config()
 					statePath := gnmi.OC().Interface(intf1Name).Mtu().State()
+					if deviations.OmitL2MTU(dut) {
+						configPath = gnmi.OC().Interface(intf1Name).Subinterface(defaultSubif).Ipv4().Mtu().Config()
+						statePath = gnmi.OC().Interface(intf1Name).Subinterface(defaultSubif).Ipv4().Mtu().State()
+					}
 					beforeConfig, beforeConfigPresent := gnmi.Lookup(t, dut, configPath).Val()
 					beforeState, beforeStatePresent := gnmi.Lookup(t, dut, statePath).Val()
 
 					t.Logf("Set MTU=%d in both OC and CLI (same value overlap)", overlapMTUOC)
 					ocDelta := &oc.Root{}
-					ocInterface(ocDelta, dut, intf1Name).Mtu = ygot.Uint16(overlapMTUOC)
+					setOCMTU(dut, ocInterface(ocDelta, dut, intf1Name), overlapMTUOC)
 					cli := cliInterfaceConfig(t, dut, cliInterfaceConfigOpts{Name: intf1Name, Description: descOverlapSame, MTU: overlapMTUOC, IPv4: port1IPv4, IPv4PrefixLen: ipv4PrefixLen})
 
 					t.Log("Push via union_replace")
@@ -1824,6 +2196,8 @@ func TestUnionReplace(t *testing.T) {
 					switch dut.Vendor() {
 					case ondatra.ARISTA, ondatra.CISCO:
 						bgpCLI = fmt.Sprintf("router bgp %d\n", bgpASCLI)
+					case ondatra.JUNIPER:
+						bgpCLI = fmt.Sprintf("routing-options {\n  autonomous-system %d;\n}\n", bgpASCLI)
 					case ondatra.NOKIA:
 						global.RouterId = ygot.String(nokiaCLIBGPRouterID)
 						global.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Enabled = ygot.Bool(true)
@@ -1870,7 +2244,7 @@ func TestUnionReplace(t *testing.T) {
 						}
 						if gotState, ok := awaitStateEq(t, dut, statePath, bgpASCLI, awaitTimeOut); ok {
 							t.Logf("BGP AS state verified: %d", gotState)
-						} else if strings.Contains(cliConfig(t, dut), fmt.Sprintf("router bgp %d\n", bgpASCLI)) {
+						} else if dut.Vendor() != ondatra.JUNIPER && strings.Contains(cliConfig(t, dut), fmt.Sprintf("router bgp %d\n", bgpASCLI)) {
 							// Some DUTs (e.g. Cisco) do not publish OC BGP state when OC and CLI define different ASes.
 							t.Logf("BGP AS %d verified in CLI running-config", bgpASCLI)
 						} else {
@@ -1903,6 +2277,8 @@ func TestUnionReplace(t *testing.T) {
 						rpCLI = fmt.Sprintf("route-map %s permit 10\n", policyName)
 					case ondatra.CISCO:
 						rpCLI = fmt.Sprintf("route-policy %s\n pass\nend-policy\n", policyName)
+					case ondatra.JUNIPER:
+						rpCLI = fmt.Sprintf("policy-options {\n  policy-statement %s {\n    term 10 {\n      then accept;\n    }\n  }\n}\n", policyName)
 					case ondatra.NOKIA:
 						rpCLI = fmt.Sprintf("%srouting-policy policy %s statement 10 action policy-result accept\n", nokiaCLIPrefix, policyName)
 					default:
@@ -1948,7 +2324,7 @@ func TestUnionReplace(t *testing.T) {
 				ocDelta := &oc.Root{}
 				p1Intf := ocInterface(ocDelta, dut, intf1Name)
 				p1Intf.Description = ygot.String(descOCDescP1)
-				p1Intf.Mtu = ygot.Uint16(nonOverlapMTU)
+				setOCMTU(dut, p1Intf, nonOverlapMTU)
 
 				cli := cliInterfaceConfig(t, dut, cliInterfaceConfigOpts{Name: intf2Name, Description: descCLIDescP2})
 
