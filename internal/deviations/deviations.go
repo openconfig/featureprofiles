@@ -2639,3 +2639,9 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
+
+// MissingSflowGnpsiExport returns true if GNPSI SFlow export is not configured by default
+// Cisco: https://partnerissuetracker.corp.google.com/issues/517961843
+func MissingSflowGnpsiExport(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMissingSflowGnpsiExport()
+}

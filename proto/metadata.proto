@@ -1670,6 +1670,10 @@ message Metadata {
     // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
     bool bgp_distance_preempts_bgp_best_path = 496;
 
+    // Use the deviation if GNPSI SFlow export is not configured by default
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/517961843
+    bool missing_sflow_gnpsi_export = 497;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
