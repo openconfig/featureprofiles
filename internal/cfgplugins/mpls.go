@@ -16,6 +16,8 @@ package cfgplugins
 
 import (
 	"fmt"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/openconfig/featureprofiles/internal/deviations"
@@ -344,25 +346,79 @@ func mplsGlobalStaticLspAttributes(t *testing.T, ni *oc.NetworkInstance, params 
 	}
 }
 
+const aristaMPLSPipeModeCLI = "mpls tunnel termination php model ttl pipe dscp pipe"
+
+// aristaJ3ModelRe matches Arista Jericho3 (R4 series) hardware models, such as
+// DCS-7808R4, DCS-7816R4, DCS-7816LR4, and DCS-7280R4K-32PE. This model-based
+// check is temporary while StaticMplsUnsupported relies on native CLI.
+var aristaJ3ModelRe = regexp.MustCompile(`(?i)^DCS-\d+[A-Z-]*R4(?:$|[^0-9])`)
+
+// isAristaJ3Model reports whether the given Arista hardware model is a Jericho3
+// (R4 series) platform. On Jericho3, EOS rejects per-route `access-list bypass`
+// and deprecates `payload-type` on static MPLS pop routes in favor of global
+// PHP pipe mode (`mpls tunnel termination php model ttl pipe dscp pipe`).
+func isAristaJ3Model(model string) bool {
+	return aristaJ3ModelRe.MatchString(strings.TrimSpace(model))
+}
+
+func aristaStaticLSPConfigs(model string, params DecapMPLSParams) []string {
+	isJ3 := isAristaJ3Model(model)
+	if !params.ScaleStaticLSP {
+		if isJ3 {
+			return []string{staticLSPAristaJ3}
+		}
+		return []string{staticLSPArista}
+	}
+
+	var v4, v6 strings.Builder
+	if isJ3 {
+		for i, nexthop := range params.NextHops {
+			if i < len(params.MplsStaticLabels) {
+				fmt.Fprintf(&v4, "mpls static top-label %d %s pop\n", params.MplsStaticLabels[i], nexthop)
+			}
+		}
+		for i, nexthopIpv6 := range params.NextHopsV6 {
+			if i < len(params.MplsStaticLabelsForIPv6) {
+				fmt.Fprintf(&v6, "mpls static top-label %d %s pop\n", params.MplsStaticLabelsForIPv6[i], nexthopIpv6)
+			}
+		}
+	} else {
+		for i, nexthop := range params.NextHops {
+			if i < len(params.MplsStaticLabels) {
+				fmt.Fprintf(&v4, "mpls static top-label %d %s pop payload-type ipv4 access-list bypass\n", params.MplsStaticLabels[i], nexthop)
+			}
+		}
+		for i, nexthopIpv6 := range params.NextHopsV6 {
+			if i < len(params.MplsStaticLabelsForIPv6) {
+				fmt.Fprintf(&v6, "mpls static top-label %d %s pop payload-type ipv6 access-list bypass\n", params.MplsStaticLabelsForIPv6[i], nexthopIpv6)
+			}
+		}
+	}
+
+	var configs []string
+	if v4Str := v4.String(); v4Str != "" {
+		if isJ3 {
+			v4Str = aristaMPLSPipeModeCLI + "\n" + v4Str
+		}
+		configs = append(configs, v4Str)
+	}
+	if v6Str := v6.String(); v6Str != "" {
+		if isJ3 && len(configs) == 0 {
+			v6Str = aristaMPLSPipeModeCLI + "\n" + v6Str
+		}
+		configs = append(configs, v6Str)
+	}
+	return configs
+}
+
 // MPLSStaticLSPConfig configures the interface mpls static lsp.
 // TODO: Need to refactor this function by adding one more parameter ocMPLSStaticLSPParams
 func MPLSStaticLSPConfig(t *testing.T, dut *ondatra.DUTDevice, ni *oc.NetworkInstance, ocPFParams OcPolicyForwardingParams) {
 	if deviations.StaticMplsUnsupported(dut) {
 		switch dut.Vendor() {
 		case ondatra.ARISTA:
-			if ocPFParams.DecapPolicy.DecapMPLSParams.ScaleStaticLSP {
-				var mplsStaticLspConfig string
-				var mplsStaticLspConfigV6 string
-				for i, nexthop := range ocPFParams.DecapPolicy.DecapMPLSParams.NextHops {
-					mplsStaticLspConfig += fmt.Sprintf("mpls static top-label %d %s pop payload-type ipv4 access-list bypass\n", ocPFParams.DecapPolicy.DecapMPLSParams.MplsStaticLabels[i], nexthop)
-				}
-				helpers.GnmiCLIConfig(t, dut, mplsStaticLspConfig)
-				for i, nexthopIpv6 := range ocPFParams.DecapPolicy.DecapMPLSParams.NextHopsV6 {
-					mplsStaticLspConfigV6 += fmt.Sprintf("mpls static top-label %d %s pop payload-type ipv6 access-list bypass\n", ocPFParams.DecapPolicy.DecapMPLSParams.MplsStaticLabelsForIPv6[i], nexthopIpv6)
-				}
-				helpers.GnmiCLIConfig(t, dut, mplsStaticLspConfigV6)
-			} else {
-				helpers.GnmiCLIConfig(t, dut, staticLSPArista)
+			for _, cliCfg := range aristaStaticLSPConfigs(dut.Model(), ocPFParams.DecapPolicy.DecapMPLSParams) {
+				helpers.GnmiCLIConfig(t, dut, cliCfg)
 			}
 		default:
 			t.Logf("Unsupported vendor %s for native command support for deviation 'mpls static lsp'", dut.Vendor())
@@ -455,31 +511,36 @@ type MplsStaticPseudowire struct {
 	PatchPanel       string
 }
 
+// aristaMplsStaticPseudowireCLI returns the Arista CLI that configures a static
+// MPLS pseudowire and the patch panel connecting it to an attachment circuit.
+func aristaMplsStaticPseudowireCLI(params MplsStaticPseudowire) string {
+	if params.Subinterface != 0 {
+		params.IntfName = fmt.Sprintf("%s.%v", params.IntfName, params.Subinterface)
+	}
+	if params.PatchPanel == "" {
+		params.PatchPanel = "patch-1"
+	}
+	return fmt.Sprintf(`
+mpls pseudowires
+   static pseudowires
+      pseudowire %s
+         transport nexthop-group %s
+         local label %s
+         neighbor label %s
+         control-word
+patch panel
+   patch %s
+      connector interface %s
+      connector pseudowire mpls static %s
+`,
+		params.PseudowireName, params.NexthopGroupName, params.LocalLabel, params.RemoteLabel, params.PatchPanel, params.IntfName, params.PseudowireName)
+}
+
 func ConfigureMplsStaticPseudowire(t *testing.T, batch *gnmi.SetBatch, dut *ondatra.DUTDevice, params MplsStaticPseudowire) {
 	if deviations.MplsStaticPseudowireOcUnsupported(dut) {
-		cli := ""
 		switch dut.Vendor() {
 		case ondatra.ARISTA:
-			if params.Subinterface != 0 {
-				params.IntfName = fmt.Sprintf("%s.%v", params.IntfName, params.Subinterface)
-			}
-			if params.PatchPanel == "" {
-				params.PatchPanel = "patch-1"
-			}
-			cli = fmt.Sprintf(`
-			mpls pseudowires
-   				static pseudowires
-      			pseudowire %s
-         		transport nexthop-group %s
-         		local label %s
-         		neighbor label %s
-         		control-word
-			patch panel
-				patch %s
-				   connector interface %s
-				   connector pseudowire mpls static %s`,
-				params.PseudowireName, params.NexthopGroupName, params.LocalLabel, params.RemoteLabel, params.PatchPanel, params.IntfName, params.PseudowireName)
-			helpers.GnmiCLIConfig(t, dut, cli)
+			helpers.GnmiCLIConfig(t, dut, aristaMplsStaticPseudowireCLI(params))
 		default:
 			t.Errorf("Deviation MplsStaticPseudowireOcUnsupported is not handled for the dut: %v", dut.Vendor())
 		}
@@ -523,22 +584,25 @@ type VlanClientEncapsulationParams struct {
 	RemoveVlanConfig bool
 }
 
+// aristaVlanClientEncapsulationCLI returns the Arista CLI that adds or removes
+// the client dot1q VLAN encapsulation on a subinterface.
+func aristaVlanClientEncapsulationCLI(params VlanClientEncapsulationParams) string {
+	if params.RemoveVlanConfig {
+		return fmt.Sprintf(`
+interface %v.%v
+   no encapsulation vlan
+`, params.IntfName, params.Subinterfaces)
+	}
+	return fmt.Sprintf(`
+interface %v.%v
+   encapsulation vlan
+      client dot1q %v network client
+`, params.IntfName, params.Subinterfaces, params.Subinterfaces)
+}
+
 func VlanClientEncapsulation(t *testing.T, batch *gnmi.SetBatch, dut *ondatra.DUTDevice, params VlanClientEncapsulationParams) {
 	if deviations.VlanClientEncapsulationOcUnsupported(dut) {
-		cli := ""
-		if !params.RemoveVlanConfig {
-			cli = fmt.Sprintf(`
-					interface %v.%v
-						encapsulation vlan
-      						client dot1q %v network client
-						`, params.IntfName, params.Subinterfaces, params.Subinterfaces)
-		} else {
-			cli = fmt.Sprintf(`
-				interface %v.%v
-					no encapsulation vlan
-					`, params.IntfName, params.Subinterfaces)
-		}
-		helpers.GnmiCLIConfig(t, dut, cli)
+		helpers.GnmiCLIConfig(t, dut, aristaVlanClientEncapsulationCLI(params))
 	} else {
 		// OC is not available
 	}
