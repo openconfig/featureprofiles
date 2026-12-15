@@ -21,7 +21,7 @@ verify partial history filtering across permitted and denied mTLS gRPC RPCs auth
 * Capture the DUT's baseline `gnsi.Authz` policy via `gnsi.authz.v1.Authz.Get` and register cleanup
   before any mutation.
 
-### Test execution
+### ACCTZ-2.1.1 - Record Subscribe Partial
 
 * Execute at least one pre-boundary sentinel RPC (for example, `gNSI.Authz.Get` or
   `gNMI.Capabilities`) over mTLS so an accounting record exists strictly before the subscription
