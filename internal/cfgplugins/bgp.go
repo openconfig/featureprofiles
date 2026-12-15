@@ -70,8 +70,7 @@ const (
 	BGPPeerGroup4 = "BGP-PEER-GROUP4"
 
 	// PTBGP is shorthand for the long oc protocol type constant
-	PTBGP        = oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP
-	routeTimeout = 30 * time.Second
+	PTBGP = oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP
 )
 
 var (
@@ -1651,44 +1650,6 @@ func VerifyDUTVrfBGPState(t *testing.T, dut *ondatra.DUTDevice, cfg VrfBGPState)
 			if !present {
 				t.Errorf("Capability %v not reported for neighbor %s", cap, nbrIp)
 			}
-		}
-	}
-}
-
-type RouteInfo struct {
-	VRF         string
-	IPType      string
-	DefaultName string
-}
-
-// VerifyRoutes checks if advertised routes are installed in DUT AFT.
-func VerifyRoutes(t *testing.T, dut *ondatra.DUTDevice, routesToAdvertise map[string]RouteInfo) {
-	t.Helper()
-	for route, info := range routesToAdvertise {
-		vrfName := info.VRF
-		if vrfName == info.DefaultName {
-			vrfName = deviations.DefaultNetworkInstance(dut)
-		}
-		var ok bool
-		switch info.IPType {
-		case IPv4:
-			aft := gnmi.OC().NetworkInstance(vrfName).Afts().Ipv4Entry(route)
-			_, ok = gnmi.Watch(t, dut, aft.State(), routeTimeout, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
-				return val.IsPresent()
-			}).Await(t)
-
-		case IPv6:
-			normalizedRoute := strings.Replace(route, "::0/", "::/", 1)
-			aft := gnmi.OC().NetworkInstance(vrfName).Afts().Ipv6Entry(normalizedRoute)
-			_, ok = gnmi.Watch(t, dut, aft.State(), routeTimeout, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
-				return val.IsPresent()
-			}).Await(t)
-		}
-
-		if !ok {
-			t.Errorf("Route %s is NOT installed in AFT for VRF %q", route, info.VRF)
-		} else {
-			t.Logf("Route %s successfully installed in AFT for VRF %q", route, info.VRF)
 		}
 	}
 }
