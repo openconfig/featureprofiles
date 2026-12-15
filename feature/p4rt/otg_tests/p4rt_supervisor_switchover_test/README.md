@@ -130,7 +130,9 @@ mandatory cleanup performs one more switchover back to `SUP-A`.
   mode `PRESERVE`, `SINGLE_PRIMARY` client redundancy and `RIB_AND_FIB_ACK`
   acknowledgement mode, with an election ID higher than any election ID
   currently known to the DUT (for example `{high: 0, low: 1}` on a DUT with
-  no previous gRIBI client), and verify that it becomes leader.
+  no previous gRIBI client), and verify that it becomes leader: the
+  `election_id` returned in the `ModifyResponse` equals the requested
+  election ID. The same leadership check applies to every gRIBI client below.
 * In the default network instance, program using `gRIBI.Modify`:
     * Next hop index `1` (IP `192.0.2.10`, ATE port-4) in next-hop-group ID
       `1`, and next hop index `2` (IP `2001:db8::a`, ATE port-4) in
@@ -220,7 +222,12 @@ aborted, and no `PRESERVE` gRIBI state or P4RT state is left on the DUT:
 * Delete network instance `VRF-1`, delete `lag1` and its LACP
   configuration, and restore the original configuration of DUT port-1, DUT
   port-2, DUT port-3, DUT port-4 (including the P4RT interface IDs), the
-  integrated circuit node IDs and `/lldp/config/enabled`.
+  integrated circuit node IDs and `/lldp/config/enabled`. For a DUT port that
+  had no configuration before the test, remove only the configuration the
+  test added (P4RT interface ID, description, subinterface `0` on DUT port-1
+  and DUT port-4, and `enabled`) instead of deleting the interface. If the
+  test ends after disabling DUT port-3 in P4RT-1.4.2 Step 1, re-enable DUT
+  port-3.
 * Use gNMI Subscribe to wait, up to `switchover_timeout`, until the primary
   controller card reports `/components/component/state/switchover-ready` as
   `true` (the standby controller card is ready to take over).
@@ -279,10 +286,14 @@ All parameters are configurable through test flags:
     * Counting only PacketIn messages whose payload carries source MAC
       `02:00:aa:00:00:01`, the primary P4RT client receives one PacketIn
       message for every packet sent, for each packet type and each ATE port.
-      For traceroute packets sent from the ATE LAG, the total across the LAG
-      members equals the number of packets sent. A PacketIn count of `0`, or
-      any count lower than the number of packets sent, is a failure. No
-      manual recovery action on the DUT is allowed.
+      For traceroute packets sent from the ATE LAG member ports, this applies
+      per member: 8 IPv4 and 8 IPv6 PacketIn messages with `ingress_port` `2`
+      (sent from ATE port-2) and 8 IPv4 and 8 IPv6 PacketIn messages with
+      `ingress_port` `3` (sent from ATE port-3). A PacketIn count of `0`, or
+      any count lower than the number of packets sent, is a failure. A
+      matching PacketIn message for a packet type or DUT port that is not
+      under test is a failure. No manual recovery action on the DUT is
+      allowed.
     * Every PacketIn message carries the `ingress_port` metadata, and its
       value equals the interface ID of the DUT port the packet was received
       on (`1`, `2` or `3`).
@@ -297,7 +308,11 @@ All parameters are configurable through test flags:
   that port, with the `egress_port` metadata set to the interface ID of the
   port (`1` or `2`) and `submit_to_ingress` set to `0` (not set). The
   PacketOut frames use the source MAC `02:00:aa:00:00:02`. Verify that the
-  corresponding ATE port captures exactly 20 frames with this source MAC.
+  corresponding ATE port captures exactly 10 LLDP (EtherType `0x88cc`) and 10
+  GDP (EtherType `0x6007`) frames with this source MAC. Keep the capture
+  running for a few seconds after the ATE port has received the expected
+  number of frames, because other frames received on the port (for example
+  LACPDUs on DUT port-2) are also counted.
 
 #### gRIBI Get validation
 
@@ -339,7 +354,11 @@ All parameters are configurable through test flags:
   and ND (IPv6) resolution on ATE port-1 and ATE port-4.
 * Pass criteria: when the traffic is stopped, for each flow the number of
   packets received on ATE port-4 equals the number of packets transmitted
-  (0 packets lost).
+  (0 packets lost). If the ATE resets the flow counters when other flows are
+  started, the counts from before each reset are added, and up to 100 more
+  received than transmitted packets per counter reset (packets in flight at
+  the reset and counter sampling skew) are tolerated; fewer received than
+  transmitted packets is always a failure.
 
 ### P4RT-1.4.1 - Switchover 1 (`SUP-A` to `SUP-B`) with all ports and lag1 up
 
