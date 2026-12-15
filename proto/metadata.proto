@@ -1681,6 +1681,10 @@ message Metadata {
 
     //out-pkts counter
     bool interface_out_pkts_counter_includes_unsent = 500;
+    
+    // Device does not support IPv4 sFlow collector or source addresses.
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+    bool sflow_ipv4_collector_unsupported = 501;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
