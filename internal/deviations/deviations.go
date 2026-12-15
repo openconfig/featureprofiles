@@ -2639,3 +2639,19 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
+
+// SflowIPv4CollectorUnsupported returns true if the device does not support
+// IPv4 sFlow collector or source addresses.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
+}
+
+// GNOIRebootInvalidSubcomponentInternalError returns true if the device
+// rejects a gNOI System.Reboot request for a non-existent subcomponent with
+// gRPC status INTERNAL instead of INVALID_ARGUMENT or NOT_FOUND. The device
+// still reboots nothing; only the status code differs.
+// Cisco: https://issuetracker.google.com/issues/595888007
+func GNOIRebootInvalidSubcomponentInternalError(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGnoiRebootInvalidSubcomponentInternalError()
+}
