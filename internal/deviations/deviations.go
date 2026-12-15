@@ -2646,3 +2646,47 @@ func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
 }
+
+// BgpExtendedNexthopSupportedCapabilitiesUnsupported returns true if the device
+// omits EXTENDED_NEXTHOP_ENCODING from BGP neighbor supported-capabilities
+// telemetry even when RFC 8950 Extended Next-Hop Encoding is negotiated.
+// Juniper: https://issuetracker.google.com/issues/591033881
+// Cisco: https://issuetracker.google.com/issues/579933676
+func BgpExtendedNexthopSupportedCapabilitiesUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpExtendedNexthopSupportedCapabilitiesUnsupported()
+}
+
+// BgpExtendedNexthopInstalledPrefixesUnsupported returns true if the device
+// reports 0 for BGP IPV4_UNICAST prefixes/state/installed telemetry on IPv6
+// neighbors using RFC 8950 Extended Next-Hop Encoding even when routes are
+// installed in the AFT.
+// Cisco: https://issuetracker.google.com/issues/591033565
+func BgpExtendedNexthopInstalledPrefixesUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpExtendedNexthopInstalledPrefixesUnsupported()
+}
+
+// BgpNeighborExtendedNextHopEncodingUnsupported returns true if the device does
+// not support configuring or reporting neighbor-level OpenConfig
+// extended-next-hop-encoding under IPV4_UNICAST.
+// Cisco: https://issuetracker.google.com/issues/279031003
+func BgpNeighborExtendedNextHopEncodingUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpNeighborExtendedNextHopEncodingUnsupported()
+}
+
+// BgpExtendedNexthopDisableRequiresLocalIpv4Address returns true if the device
+// requires configuring a local IPv4 address via CLI before disabling
+// extended-next-hop-encoding on an IPv6 BGP neighbor while IPV4_UNICAST remains
+// enabled.
+// Juniper: https://issuetracker.google.com/issues/597267963
+func BgpExtendedNexthopDisableRequiresLocalIpv4Address(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpExtendedNexthopDisableRequiresLocalIpv4Address()
+}
+
+// BgpLinkBandwidthExtCommunityUnsupported returns true if the device does not
+// support configuring OpenConfig
+// use-multiple-paths/ebgp/link-bandwidth-ext-community/config/enabled and
+// implicitly applies BGP link-bandwidth weighted ECMP when multipath is enabled.
+// Juniper: https://issuetracker.google.com/issues/513061483
+func BgpLinkBandwidthExtCommunityUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpLinkBandwidthExtCommunityUnsupported()
+}

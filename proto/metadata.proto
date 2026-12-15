@@ -1674,6 +1674,36 @@ message Metadata {
     // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
     bool sflow_ipv4_collector_unsupported = 497;
 
+    // Device omits EXTENDED_NEXTHOP_ENCODING from
+    // /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/supported-capabilities
+    // even when RFC 8950 Extended Next-Hop Encoding is negotiated.
+    // Juniper: https://issuetracker.google.com/issues/591033881
+    // Cisco: https://issuetracker.google.com/issues/579933676
+    bool bgp_extended_nexthop_supported_capabilities_unsupported = 498;
+
+    // Device reports 0 for BGP IPV4_UNICAST prefixes/state/installed telemetry
+    // on IPv6 neighbors using RFC 8950 Extended Next-Hop Encoding even when the
+    // routes are installed in the AFT.
+    // Cisco: https://issuetracker.google.com/issues/591033565
+    bool bgp_extended_nexthop_installed_prefixes_unsupported = 499;
+
+    // Device does not support configuring or reporting OpenConfig
+    // /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/ipv4-unicast/{config,state}/extended-next-hop-encoding.
+    // Cisco: https://issuetracker.google.com/issues/279031003
+    bool bgp_neighbor_extended_next_hop_encoding_unsupported = 500;
+
+    // Device requires configuring a local IPv4 address via CLI before disabling
+    // /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/ipv4-unicast/config/extended-next-hop-encoding
+    // on an IPv6 BGP neighbor while IPV4_UNICAST remains enabled.
+    // Juniper: https://issuetracker.google.com/issues/597267963
+    bool bgp_extended_nexthop_disable_requires_local_ipv4_address = 501;
+
+    // Device does not support configuring OpenConfig
+    // use-multiple-paths/ebgp/link-bandwidth-ext-community/config/enabled
+    // and implicitly applies BGP link-bandwidth weighted ECMP when multipath is enabled.
+    // Juniper: https://issuetracker.google.com/issues/513061483
+    bool bgp_link_bandwidth_ext_community_unsupported = 502;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
