@@ -279,6 +279,14 @@ func TestMLCDataplane(t *testing.T) {
 		wantACK = fluent.InstalledInRIB
 	}
 	gc := &gribi.Client{DUT: f.dut, FIBACK: !deviations.GRIBIRIBAckOnly(f.dut), Persistence: true}
+	t.Cleanup(func() {
+		if gc != nil && gc.Fluent(t) != nil {
+			mlc.Try(t, func(t testing.TB) {
+				gc.FlushAll(t)
+				gc.Close(t)
+			})
+		}
+	})
 	gribiOK := t.Run("MLC-GRIBI-001_NHGSpanningLinecards", func(t *testing.T) {
 		if err := gc.Start(t); err != nil {
 			t.Fatalf("gRIBI Start: %v", err)
