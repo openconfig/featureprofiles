@@ -79,6 +79,10 @@ rpcs:
 }
 ```
 
+## Cleanup
+
+*   Close all active P4Runtime StreamChannel connections.
+
 ## Required DUT platform
 
 *   Modular chassis with at least two linecards and at least two forwarding
