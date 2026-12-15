@@ -85,11 +85,14 @@ const (
 
 	vrf1 = "VRF-1"
 
-	// P4RT interface IDs (README test environment setup).
-	port1ID = uint32(1)
-	port2ID = uint32(2)
-	port3ID = uint32(3)
-	port4ID = uint32(4)
+	// P4RT interface IDs (README test environment setup). The IDs are outside
+	// the range of aggregate interface numbers, so that an ID that a DUT
+	// assigns automatically to lag1 (for example the LAG number) cannot be one
+	// of them.
+	port1ID = uint32(1001)
+	port2ID = uint32(1002)
+	port3ID = uint32(1003)
+	port4ID = uint32(1004)
 
 	// gRIBI next hops and next-hop-groups.
 	nhIndexV4 = uint64(1)
@@ -390,7 +393,8 @@ func configureDUT(t *testing.T, s *testState) {
 	d := gnmi.OC()
 	p1, p2, p3, p4 := dut.Port(t, "port1"), dut.Port(t, "port2"), dut.Port(t, "port3"), dut.Port(t, "port4")
 
-	// DUT port-1 and DUT port-4: routed interfaces with P4RT interface IDs 1 and 4.
+	// DUT port-1 and DUT port-4: routed interfaces with P4RT interface IDs 1001
+	// and 1004.
 	gnmi.Replace(t, dut, d.Interface(p1.Name()).Config(), dutInterface(dut, p1.Name(), port1ID, &dutPort1, oc.IETFInterfaces_InterfaceType_ethernetCsmacd))
 	gnmi.Replace(t, dut, d.Interface(p4.Name()).Config(), dutInterface(dut, p4.Name(), port4ID, &dutPort4, oc.IETFInterfaces_InterfaceType_ethernetCsmacd))
 
@@ -411,7 +415,8 @@ func configureDUT(t *testing.T, s *testState) {
 		gnmi.Update(t, dut, d.Lacp().Interface(s.aggID).Config(), lacp)
 	}
 
-	// DUT port-2 and DUT port-3: members of lag1 with P4RT interface IDs 2 and 3.
+	// DUT port-2 and DUT port-3: members of lag1 with P4RT interface IDs 1002 and
+	// 1003.
 	for _, m := range []struct {
 		port *ondatra.Port
 		id   uint32
@@ -508,7 +513,8 @@ func configureNodeIDs(t *testing.T, s *testState) {
 }
 
 // verifyInterfaceIDs verifies /interfaces/interface/state/id for DUT port-1 to
-// DUT port-4 (no P4RT interface ID is configured on lag1).
+// DUT port-4. No P4RT interface ID is configured on lag1; if the DUT assigns
+// one, it must differ from the IDs of DUT port-1 to DUT port-4.
 func verifyInterfaceIDs(t *testing.T, s *testState) {
 	t.Helper()
 	want := map[string]uint32{}
@@ -517,6 +523,14 @@ func verifyInterfaceIDs(t *testing.T, s *testState) {
 	}
 	for name, id := range want {
 		gnmi.Await(t, s.dut, gnmi.OC().Interface(name).Id().State(), time.Minute, id)
+	}
+	if v, ok := gnmi.Lookup(t, s.dut, gnmi.OC().Interface(s.aggID).Id().State()).Val(); ok {
+		t.Logf("%s reports P4RT interface ID %d (assigned by the DUT)", s.aggID, v)
+		for pid, id := range portIDs {
+			if v == id {
+				t.Errorf("%s reports P4RT interface ID %d, which is the P4RT interface ID of DUT %s", s.aggID, v, pid)
+			}
+		}
 	}
 }
 
