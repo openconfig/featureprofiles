@@ -137,10 +137,15 @@ on individual members of a LAG.
    * Use `p4rtutils.P4RTNodesByPort` to find the `INTEGRATED_CIRCUIT`
      component that owns each of `port1`, `port2`, `port3`, and `port4`. The
      helper reads `/interfaces/interface/state/hardware-port` for each port,
-     then walks `/components/component/state/parent` up to the component
-     whose `/components/component/state/type` is `INTEGRATED_CIRCUIT`. On a
-     fixed form factor DUT this is usually a single component; on a modular
-     DUT the ports can belong to several components on different linecards.
+     reads the immediate `/components/component/state/parent` of that
+     hardware port, and keeps the parent only if its
+     `/components/component/state/type` is `INTEGRATED_CIRCUIT`. It does not
+     walk further up the component tree and silently omits a port whose
+     immediate parent is not an integrated circuit, so assert that all four
+     ports (`port1` to `port4`) are present in the returned map and fail the
+     setup otherwise. On a fixed form factor DUT this is usually a single
+     component; on a modular DUT the ports can belong to several components
+     on different linecards.
    * Assign each distinct component a unique node ID, starting at `1`, via
      `/components/component[name=<IC>]/integrated-circuit/config/node-id`.
      The P4RT port IDs (`10` to `13`) are unique across the whole DUT, so
@@ -165,6 +170,18 @@ on individual members of a LAG.
      deviation, and platforms that need the `<interface>.<subinterface>`
      format for IS-IS `interface-id` may use the
      `interface_ref_interface_id_format` deviation.
+   * Set the same IS-IS level 2 metric, `10`, for IPv4 and IPv6 unicast on
+     both `Port-Channel1` and `Port-Channel2`
+     (`.../isis/interfaces/interface/levels/level/afi-safi/af/config/metric`).
+     `Port-Channel1` has twice the bandwidth of `Port-Channel2`, so a DUT
+     that derives the IS-IS metric from interface bandwidth would otherwise
+     prefer `Port-Channel1` and remove the ECMP split that the test needs.
+     Platforms that do not support the interface `afi-safi` container
+     (`isis_interface_afi_unsupported`) keep their default interface metric,
+     which must still be equal on both LAGs; platforms that need the
+     interface address families to be enabled explicitly use
+     `missing_isis_interface_afi_safi_enable`. The AFT check below confirms
+     the resulting ECMP.
    * iBGP (local AS `64500`, router-id `192.0.2.1`) with neighbors
      `192.0.2.6` (`IPV4_UNICAST`) and `2001:db8:2::2` (`IPV6_UNICAST`), peer
      AS `64500`, and `default-import-policy = ACCEPT_ROUTE` on each
@@ -192,14 +209,20 @@ on individual members of a LAG.
      * Following `state/next-hop-group` from the AFT entry for
        `198.18.255.1/32` (and `2001:db8:18f::1/128`) to
        `.../afts/next-hop-groups/next-hop-group[id=<reported id>]` and its
-       next hops, the group contains exactly two next hops. Their
-       `.../afts/next-hops/next-hop/state/ip-address` values are `192.0.2.6`
-       and `192.0.2.10` (`2001:db8:2::2` and `2001:db8:3::2` for IPv6), and
-       their `.../afts/next-hops/next-hop/interface-ref/state/interface`
-       values are `Port-Channel1` and `Port-Channel2`. Platforms that do not
-       report the interface name in AFT skip the interface check via the
-       `skip_interface_name_check` deviation; the IP address check still
-       applies. Next-hop-group IDs are read from the AFT, never assumed.
+       next hops, the group contains exactly two next hops, checked through
+       `.../afts/next-hops/next-hop/state/ip-address`:
+       * IPv4: the two addresses are exactly `192.0.2.6` and `192.0.2.10`.
+       * IPv6: IS-IS uses link-local next hops for IPv6 (RFC 5308), not the
+         global addresses `2001:db8:2::2` and `2001:db8:3::2`. Expect two
+         distinct addresses in `fe80::/10`, which must equal the
+         `.../adjacencies/adjacency/state/neighbor-ipv6-address` values of
+         the IS-IS adjacencies on `Port-Channel1` and `Port-Channel2`.
+       * The `.../afts/next-hops/next-hop/interface-ref/state/interface`
+         values are `Port-Channel1` and `Port-Channel2`. Platforms that do
+         not report the interface name in AFT skip the interface check via
+         the `skip_interface_name_check` deviation; the IP address checks
+         still apply.
+       * Next-hop-group IDs are read from the AFT, never assumed.
 6. Configure the non-default transit network instance:
    * Create network instance `TE_VRF_111` (`type = L3VRF`) via
      `/network-instances/network-instance[name=TE_VRF_111]/config/name` and
@@ -265,11 +288,22 @@ The following rules apply to every subtest below.
 * **DUT ingress counters:** Before and after each `TTL = 1` / `HopLimit = 1`
   transmission, read `/interfaces/interface/state/counters/in-pkts` on the
   DUT ingress port(s) of the subtest. Counters are streamed with a
-  `TARGET_DEFINED` or `SAMPLE` subscription (not `ON_CHANGE`); use
-  `gNMI.Watch` on that subscription until the value stops changing. The
-  increase must be at least the number of probes transmitted. This proves
-  the probes reached the DUT, so any missing `PacketIn` is a DUT failure
-  rather than an ATE transmit problem.
+  `TARGET_DEFINED` or `SAMPLE` subscription (not `ON_CHANGE`). Do not wait
+  for the counter to stop changing: LACP `FAST` (1 packet per second) and
+  IS-IS and BGP packets keep it incrementing on the `Port-Channel1` members
+  used in `P4RT-5.4.5`. Instead, use `gNMI.Watch` on that subscription until
+  `in-pkts >= baseline + expectedProbes` (with a timeout, for example `60`
+  seconds; a timeout fails the check). This proves the probes reached the
+  DUT, so any missing `PacketIn` is a DUT failure rather than an ATE
+  transmit problem.
+* **Leak checks:** The "`0` probe packets leak" checks use the OTG per-flow
+  receive counters. Every `TTL = 1` / `HopLimit = 1` probe flow has flow
+  metrics enabled and lists as receive ports the ATE ports a leaked probe
+  would reach (`ATE port 2`, `ATE port 3`, and `ATE port 4` for
+  `P4RT-5.4.1` to `P4RT-5.4.4`; `ATE port 1` for `P4RT-5.4.5`). After
+  traffic stops, each probe flow must report receive `in-pkts == 0`
+  (`InPkts == 0`). When capture is available, the capture must also
+  contain `0` probe packets.
 * **Delivery tolerance:** Control-plane rate limiting can drop a small number
   of punted packets. A subtest meets the delivery requirement when at least
   `158` of the `160` transmitted `TTL = 1` / `HopLimit = 1` probes
@@ -284,9 +318,12 @@ The following rules apply to every subtest below.
   determine each flow's physical egress port from OTG packet capture on
   `ATE port 2`, `ATE port 3`, and `ATE port 4`. If the ATE cannot capture on
   LAG member ports, transmit the `TTL = 64` / `HopLimit = 64` flows one at a
-  time instead, and take `P_actual` as the DUT port (`port2`, `port3`, or
-  `port4`) whose `/interfaces/interface/state/counters/out-pkts` increased by
-  that flow's packet count.
+  time instead, with at least `100` packets per flow (for example, `100`
+  packets at `100 pps`) so the flow clears control-plane background traffic
+  (LACP, IS-IS, and BGP). Take `P_actual` as the DUT port (`port2`, `port3`,
+  or `port4`) whose `/interfaces/interface/state/counters/out-pkts` increased
+  by at least that flow's packet count, while each of the other two ports
+  increased by less than `10%` of it.
 
 ### P4RT-5.4.1 - Per-Flow Traceroute PacketIn Egress Port Validation for Normal Routed IPv4 ECMP over LAGs
 
@@ -446,7 +483,8 @@ for AFT entries).
      * Some implementations require the `interface-id` key to use the
        `<interface>.<subinterface>` format (for example, `port1.0`) together
        with `interface-ref`. Such platforms may use the
-       `interface_id_format_required_for_policy_forwarding` deviation; the
+       `interface_id_format_required_for_policy_forwarding` deviation, or the
+       more general `interface_ref_interface_id_format` deviation; the
        intent of the binding does not change.
      * Verify the applied policy via `gNMI.Get` on
        `.../policy-forwarding/interfaces/interface/state/apply-vrf-selection-policy`.
@@ -686,13 +724,23 @@ attributed to exactly one member.
     * Disable the other member with a leaf-level `gNMI.Set` `UPDATE` of
       `/interfaces/interface[name=<member>]/config/enabled = false` (`port3`
       during Phase A, `port2` during Phase B), and register a deferred
-      cleanup that re-enables it immediately after the update.
-    * Before sending any traffic, wait until the disabled member reports
-      `/interfaces/interface/state/oper-status = DOWN` and is no longer
-      `collecting` or `distributing` in `Port-Channel1`.
+      cleanup that re-enables it immediately after the update. Phase B's
+      member is disabled only after Phase A's traffic has stopped and Phase
+      A's member has been restored.
+    * Before sending any traffic, wait on both sides of the LAG:
+      * DUT: the disabled member reports
+        `/interfaces/interface/state/oper-status = DOWN` and is no longer
+        `collecting` or `distributing` in `Port-Channel1`.
+      * OTG: the LACP member state of the matching ATE port (`ATE port 3`
+        during Phase A, `ATE port 2` during Phase B) is no longer
+        `collecting` or `distributing`, and the sending ATE port is still
+        `collecting` and `distributing`. This keeps `ATE LAG-1` from
+        hashing probes onto the disabled member.
     * At the end of the phase, re-enable the member with a leaf-level
-      `UPDATE` and wait until it is `UP` and `collecting` and `distributing`
-      again before starting the next phase.
+      `UPDATE` and wait until the DUT member is `UP`, `collecting`, and
+      `distributing` and the OTG LACP member state of the matching ATE port
+      is `collecting` and `distributing` again before starting the next
+      phase.
     * The `in-pkts` check on the sending member still applies.
 * Step 2 - Define per-member probe flows (disjoint flow keys)
   * **Phase A, `ATE port 2`** (source MAC `00:01:00:02:00:12`, destination MAC
@@ -716,8 +764,11 @@ attributed to exactly one member.
     routes configured during setup.
 * Step 3 - Confirm forwarding with `TTL = 64` / `HopLimit = 64`
   * Enable OTG capture on `ATE port 1`.
-  * Run Phase A, then Phase B: transmit `10` packets per flow from its member
-    port (frame size `256` bytes, rate `100 pps`).
+  * Run Phase A: transmit `10` packets per Phase A flow from `ATE port 2`
+    (frame size `256` bytes, rate `100 pps`), then stop Phase A traffic and
+    wait until the OTG transmit state is stopped.
+  * Only then run Phase B the same way from `ATE port 3`, and stop Phase B
+    traffic.
   * Stop traffic and stop the `ATE port 1` capture before Step 4, so that
     `TTL = 64` packets cannot appear in the Step 4 capture.
   * Verify from the `ATE port 1` capture that all packets of every flow arrive
@@ -727,9 +778,10 @@ attributed to exactly one member.
   * Run Phase A: drain stale `PacketIn` messages, record the `in-pkts` counter
     of `port2`, transmit `5` packets per Phase A flow (frame size `256` bytes,
     rate `50 pps`) with identical headers except `IPv4 TTL = 1` /
-    `IPv6 HopLimit = 1`, and collect all `PacketIn` messages.
-  * Run Phase B the same way on `ATE port 3`, recording the `in-pkts` counter
-    of `port3`.
+    `IPv6 HopLimit = 1`, stop Phase A traffic and wait until the OTG transmit
+    state is stopped, and collect all `PacketIn` messages.
+  * Only after Phase A traffic has stopped, run Phase B the same way on
+    `ATE port 3`, recording the `in-pkts` counter of `port3`.
   * Stop traffic and stop the `ATE port 1` capture.
 * Step 5 - Validation with pass/fail criteria (see
   [PacketIn validation rules](#packetin-validation-rules); flow key:
@@ -741,7 +793,8 @@ attributed to exactly one member.
       the `160` probes, and at least `3` of `5` probes per flow), and every
       probe `PacketIn` carries `IPv4 TTL == 1` or `IPv6 HopLimit == 1` in
       its payload.
-    * The `ATE port 1` capture contains `0` probe packets.
+    * `0` probe packets reach `ATE port 1` (OTG per-flow receive counters, and
+      the `ATE port 1` capture; see the leak-check rule).
     * Every `PacketIn` of a Phase A flow carries source MAC
       `00:01:00:02:00:12` and reports `ingress_port == "11"`, and every
       `PacketIn` of a Phase B flow carries source MAC `00:01:00:02:00:13` and
@@ -1333,6 +1386,28 @@ On a DUT with several integrated circuits, one `component` entry with a unique
                       "levels": {
                         "level": [
                           {
+                            "afi-safi": {
+                              "af": [
+                                {
+                                  "afi-name": "IPV4",
+                                  "safi-name": "UNICAST",
+                                  "config": {
+                                    "afi-name": "IPV4",
+                                    "safi-name": "UNICAST",
+                                    "metric": 10
+                                  }
+                                },
+                                {
+                                  "afi-name": "IPV6",
+                                  "safi-name": "UNICAST",
+                                  "config": {
+                                    "afi-name": "IPV6",
+                                    "safi-name": "UNICAST",
+                                    "metric": 10
+                                  }
+                                }
+                              ]
+                            },
                             "config": {
                               "enabled": true,
                               "level-number": 2
@@ -1380,6 +1455,28 @@ On a DUT with several integrated circuits, one `component` entry with a unique
                       "levels": {
                         "level": [
                           {
+                            "afi-safi": {
+                              "af": [
+                                {
+                                  "afi-name": "IPV4",
+                                  "safi-name": "UNICAST",
+                                  "config": {
+                                    "afi-name": "IPV4",
+                                    "safi-name": "UNICAST",
+                                    "metric": 10
+                                  }
+                                },
+                                {
+                                  "afi-name": "IPV6",
+                                  "safi-name": "UNICAST",
+                                  "config": {
+                                    "afi-name": "IPV6",
+                                    "safi-name": "UNICAST",
+                                    "metric": 10
+                                  }
+                                }
+                              ]
+                            },
                             "config": {
                               "enabled": true,
                               "level-number": 2
@@ -1565,6 +1662,10 @@ paths:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/interface-ref/config/interface:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/interface-ref/config/subinterface:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/adjacencies/adjacency/state/adjacency-state:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/adjacencies/adjacency/state/neighbor-ipv6-address:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/afi-safi/af/config/afi-name:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/afi-safi/af/config/metric:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/afi-safi/af/config/safi-name:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/config/enabled:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/config/level-number:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/config/enabled:
@@ -1580,6 +1681,7 @@ rpcs:
     gNMI.Set:
     gNMI.Subscribe:
       on_change: true
+      sample: true
   gribi:
     gRIBI.Flush:
     gRIBI.Get:
