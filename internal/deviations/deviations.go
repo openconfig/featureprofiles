@@ -2640,6 +2640,13 @@ func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
 
+// SflowIPv4CollectorUnsupported returns true if the device does not support
+// IPv4 sFlow collector or source addresses.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
+}
+
 // AFTOriginProtocolStaleOnSharedNHPrefChange returns true if the device leaves
 // AFT origin-protocol as BGP instead of updating it to STATIC when a floating
 // static route sharing the exact same next-hops as an eBGP route becomes
