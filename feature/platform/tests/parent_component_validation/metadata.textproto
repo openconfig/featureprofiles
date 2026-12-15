@@ -5,3 +5,27 @@ uuid:  "c90d0ef3-72ef-477a-8381-591930f1ecbe"
 plan_id:  "PLT-1.2"
 description:  "Parent component validation test"
 testbed: TESTBED_DUT_2LINKS
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    gnoi_subcomponent_path: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    transceiver_config_enable_unsupported: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    gnoi_reboot_invalid_subcomponent_internal_error: true
+  }
+}
