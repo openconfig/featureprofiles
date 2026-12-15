@@ -2639,3 +2639,20 @@ func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
+
+// AFTOriginProtocolStaleOnSharedNHPrefChange returns true if the device leaves
+// AFT origin-protocol as BGP instead of updating it to STATIC when a floating
+// static route sharing the exact same next-hops as an eBGP route becomes
+// preferred via a static preference update or deletion.
+// Juniper: https://issuetracker.google.com/issues/596908291
+func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
+}
+
+// BgpGlobalAfiSafiMultipathEnabledUnsupported returns true if the device does
+// not support configuring
+// /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/config/enabled.
+// Arista: https://github.com/openconfig/featureprofiles/issues/4233
+func BgpGlobalAfiSafiMultipathEnabledUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpGlobalAfiSafiMultipathEnabledUnsupported()
+}

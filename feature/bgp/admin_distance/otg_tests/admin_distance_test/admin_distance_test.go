@@ -127,11 +127,11 @@ func TestAdminDistance(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), snhGNMITimeout)
 		defer cancel()
 		ni := deviations.DefaultNetworkInstance(ts.DUT)
-		sb := &ygnmi.SetBatch{}
-		ygnmi.BatchDelete(sb, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(ts.DUT)).Config())
-		ygnmi.BatchDelete(sb, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isissession.ISISName).Config())
-		if _, err := sb.Set(ctx, dutClient); err != nil {
-			t.Logf("TestAdminDistance cleanup: deleting BGP/ISIS protocols returned: %v", err)
+		if _, err := ygnmi.Delete(ctx, dutClient, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(ts.DUT)).Config()); err != nil {
+			t.Logf("TestAdminDistance cleanup: deleting BGP protocol returned: %v", err)
+		}
+		if _, err := ygnmi.Delete(ctx, dutClient, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isissession.ISISName).Config()); err != nil {
+			t.Logf("TestAdminDistance cleanup: deleting ISIS protocol returned: %v", err)
 		}
 	})
 	configurePort3(t, ts)
@@ -1344,7 +1344,6 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 		t.Log("Step 2: Configuring floating static routes (preference 13) sharing exact eBGP next-hops on ports 2 & 4")
 		snhConfigureStaticRoutesWithPreference(t, dut, snhAllStaticV4(), snhAllStaticV6(), v4SharedNHs, v6SharedNHs, 13)
 		snhAwaitStaticRoutesState(t, dut, snhAllStaticV4(), snhAllStaticV6(), v4SharedNHs, v6SharedNHs, 13)
-		env.setupComplete = true
 
 		t.Log("Step 3: Validating steady-state AFT ownership (Shared=BGP, eBGP-Only=BGP, Static-Only=STATIC) and 2-way ECMP")
 		snhAwaitBGPSessionState(t, dutClient, dut, allPeers, true)
@@ -1353,8 +1352,20 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 		snhAwaitAFTOriginAndNextHops(t, dut, snhStaticOnlyV4Prefixes, snhStaticOnlyV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
 		env.runAndVerifyECMP(t, snhAllFlowNames(), "port2", "port4", "port1")
 
+		port4Down := false
+		port2Down := false
+		defer func() {
+			if port2Down {
+				env.setPort2BGPState(t, true)
+			}
+			if port4Down {
+				env.setPort4BGPState(t, true)
+			}
+		}()
+
 		t.Log("Step 4: Single-peer eBGP shutdown (port 4 down, port 2 up) — verifying Shared & eBGP-Only stay BGP on port 2 only")
 		env.setPort4BGPState(t, false)
+		port4Down = true
 		snhAwaitBGPSessionState(t, dutClient, dut, []string{snhAtePort4.IPv4, snhAtePort4.IPv6}, false)
 		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, []string{snhAtePort2.IPv4}, []string{snhAtePort2.IPv6})
 		snhAwaitAFTOriginAndNextHops(t, dut, snhEBGPOnlyV4Prefixes, snhEBGPOnlyV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, []string{snhAtePort2.IPv4}, []string{snhAtePort2.IPv6})
@@ -1363,6 +1374,7 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 
 		t.Log("Step 5: Full eBGP shutdown (both port 2 & port 4 down) — verifying Shared failover to STATIC and eBGP-Only withdrawal")
 		env.setPort2BGPState(t, false)
+		port2Down = true
 		snhAwaitBGPSessionState(t, dutClient, dut, []string{snhAtePort2.IPv4, snhAtePort2.IPv6}, false)
 		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
 		snhAwaitAFTPrefixesAbsent(t, dutClient, dut, snhEBGPOnlyV4Prefixes, snhEBGPOnlyV6Prefixes)
@@ -1371,7 +1383,9 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 
 		t.Log("Step 6: Full eBGP recovery — verifying Shared prefixes revert to BGP and static is not preferred over eBGP")
 		env.setPort2BGPState(t, true)
+		port2Down = false
 		env.setPort4BGPState(t, true)
+		port4Down = false
 		otgutils.WaitForARP(t, ate.OTG(), env.ateTop, "IPv4")
 		otgutils.WaitForARP(t, ate.OTG(), env.ateTop, "IPv6")
 		snhAwaitBGPSessionState(t, dutClient, dut, allPeers, true)
@@ -1379,6 +1393,7 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 		snhAwaitAFTOriginAndNextHops(t, dut, snhEBGPOnlyV4Prefixes, snhEBGPOnlyV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, v4SharedNHs, v6SharedNHs)
 		snhAwaitAFTOriginAndNextHops(t, dut, snhStaticOnlyV4Prefixes, snhStaticOnlyV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
 		env.runAndVerifyECMP(t, snhAllFlowNames(), "port2", "port4", "port1")
+		env.setupComplete = true
 	})
 
 	// RT-1.34.8: Default static preference vs. eBGP RD 9 (Negative).
@@ -1395,7 +1410,11 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 
 		t.Log("Deleting explicit static preference leaf on Shared prefixes in a single SetBatch to revert to default static preference")
 		snhDeleteStaticPreferencesBatch(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, []string{"0", "1"})
-		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
+		if deviations.AFTOriginProtocolStaleOnSharedNHPrefChange(dut) {
+			t.Log("Skipping AFT origin-protocol == STATIC verification after deleting static preference due to AFTOriginProtocolStaleOnSharedNHPrefChange deviation")
+		} else {
+			snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
+		}
 
 		t.Log("Re-applying static preference = 13 without bouncing BGP and verifying immediate reversion to BGP")
 		snhConfigureStaticRoutesWithPreference(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 13)
@@ -1420,7 +1439,11 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 		t.Log("Updating Shared static preference from 13 to 5 and verifying AFT flips BGP -> STATIC")
 		snhConfigureStaticRoutesWithPreference(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 5)
 		snhAwaitStaticRoutesState(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 5)
-		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
+		if deviations.AFTOriginProtocolStaleOnSharedNHPrefChange(dut) {
+			t.Log("Skipping AFT origin-protocol == STATIC verification for static preference 5 due to AFTOriginProtocolStaleOnSharedNHPrefChange deviation")
+		} else {
+			snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
+		}
 		env.runAndVerifyECMP(t, snhAllFlowNames(), "port2", "port4", "port1")
 
 		t.Log("Restoring Shared static preference from 5 to 13 and verifying AFT flips STATIC -> BGP")
@@ -1569,34 +1592,40 @@ func (env *snhEnv) configureBaselineInterfacesAndFlows(t *testing.T) {
 
 func (env *snhEnv) cleanupAll(t *testing.T) {
 	t.Helper()
-	t.Log("Cleanup: restoring port states, stopping OTG protocols, and reverting DUT protocol/policy/CLI config in a single SetBatch")
+	t.Log("Cleanup: stopping OTG traffic/protocols and reverting DUT interface, static, BGP, policy, and CLI config")
 
 	// Always run OC DUT restoration even if OTG teardown or CLI cleanup aborts early.
+	// Delete items independently so a missing path or policy-reference error cannot
+	// roll back the rest of cleanup.
 	defer func() {
 		ni := deviations.DefaultNetworkInstance(env.dut)
-		// t.Context() is already canceled during t.Cleanup(); use a fresh bounded context with a single SetBatch commit.
+		// t.Context() is already canceled during t.Cleanup(); use a fresh bounded context.
 		ctx, cancel := context.WithTimeout(context.Background(), snhGNMITimeout)
 		defer cancel()
 
-		sb := &ygnmi.SetBatch{}
 		for _, p := range []string{"port2", "port4"} {
-			ygnmi.BatchUpdate(sb, gnmi.OC().Interface(env.dut.Port(t, p).Name()).Enabled().Config(), true)
+			if _, err := ygnmi.Update(ctx, env.dutClient, gnmi.OC().Interface(env.dut.Port(t, p).Name()).Enabled().Config(), true); err != nil {
+				t.Logf("Cleanup: restoring interface %s enabled state returned: %v", p, err)
+			}
 		}
 		sp := gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(env.dut))
 		for _, p := range append(snhAllStaticV4(), snhAllStaticV6()...) {
-			ygnmi.BatchDelete(sb, sp.Static(p.cidr()).Config())
+			if _, err := ygnmi.Delete(ctx, env.dutClient, sp.Static(p.cidr()).Config()); err != nil {
+				t.Logf("Cleanup: deleting static route %s returned: %v", p.cidr(), err)
+			}
 		}
 		if env.bgpConfigured {
-			ygnmi.BatchDelete(sb, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(env.dut)).Config())
+			if _, err := ygnmi.Delete(ctx, env.dutClient, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(env.dut)).Config()); err != nil {
+				t.Logf("Cleanup: deleting BGP protocol returned: %v", err)
+			}
 		}
-		ygnmi.BatchDelete(sb, gnmi.OC().RoutingPolicy().PolicyDefinition(snhAllowPolicyName).Config())
-		if _, err := sb.Set(ctx, env.dutClient); err != nil {
-			t.Logf("Cleanup: batched DUT state reversion returned: %v", err)
+		if _, err := ygnmi.Delete(ctx, env.dutClient, gnmi.OC().RoutingPolicy().PolicyDefinition(snhAllowPolicyName).Config()); err != nil {
+			t.Logf("Cleanup: deleting routing policy %s returned: %v", snhAllowPolicyName, err)
 		}
 	}()
 
 	if env.otgPushed {
-		snhSetOTGPortLinks(t, env.ate, []string{env.ate.Port(t, "port2").ID(), env.ate.Port(t, "port4").ID()}, gosnappi.StatePortLinkState.UP)
+		env.ate.OTG().StopTraffic(t)
 		env.ate.OTG().StopProtocols(t)
 	}
 
@@ -1715,6 +1744,10 @@ func (env *snhEnv) configureDualEBGPSharedNH(t *testing.T) {
 		bgp.GetOrCreatePeerGroup(snhPeerGrpV4).GetOrCreateUseMultiplePaths().SetEnabled(true)
 		bgp.GetOrCreatePeerGroup(snhPeerGrpV6).GetOrCreateUseMultiplePaths().SetEnabled(true)
 	} else {
+		if !deviations.BgpGlobalAfiSafiMultipathEnabledUnsupported(env.dut) {
+			af4.GetOrCreateUseMultiplePaths().SetEnabled(true)
+			af6.GetOrCreateUseMultiplePaths().SetEnabled(true)
+		}
 		af4.GetOrCreateUseMultiplePaths().GetOrCreateEbgp().SetMaximumPaths(2)
 		af6.GetOrCreateUseMultiplePaths().GetOrCreateEbgp().SetMaximumPaths(2)
 		if !deviations.BgpMultipathPathsUnderPeerGroupUnsupported(env.dut) {
@@ -1790,13 +1823,6 @@ func snhSetOTGRoutesState(t *testing.T, ate *ondatra.ATEDevice, routeNames []str
 		cs.Protocol().Route().SetNames([]string{name}).SetState(state)
 		ate.OTG().SetControlState(t, cs)
 	}
-}
-
-func snhSetOTGPortLinks(t *testing.T, ate *ondatra.ATEDevice, portNames []string, state gosnappi.StatePortLinkStateEnum) {
-	t.Helper()
-	cs := gosnappi.NewControlState()
-	cs.Port().Link().SetPortNames(portNames).SetState(state)
-	ate.OTG().SetControlState(t, cs)
 }
 
 func snhConfigureOTGEBGPPeer(dev gosnappi.Device, routerID, dutV4, dutV6 string, peerAS uint32, v4Ranges, v6Ranges []snhRouteRangeSpec) {
@@ -1890,7 +1916,11 @@ func snhDeleteStaticPreferencesBatch(t *testing.T, dut *ondatra.DUTDevice, v4Pfx
 	b := &gnmi.SetBatch{}
 	for _, p := range append(append([]snhPrefix{}, v4Pfxs...), v6Pfxs...) {
 		for _, idx := range indexes {
-			gnmi.BatchDelete(b, sp.Static(p.cidr()).NextHop(idx).Preference().Config())
+			if deviations.SetMetricAsPreference(dut) {
+				gnmi.BatchDelete(b, sp.Static(p.cidr()).NextHop(idx).Metric().Config())
+			} else {
+				gnmi.BatchDelete(b, sp.Static(p.cidr()).NextHop(idx).Preference().Config())
+			}
 		}
 	}
 	b.Set(t, dut)
@@ -2041,6 +2071,26 @@ func snhAwaitBGPSessionState(t *testing.T, client *ygnmi.Client, dut *ondatra.DU
 	}
 }
 
+// snhMACToLinkLocal computes the RFC 4291 EUI-64 IPv6 link-local address for macStr.
+func snhMACToLinkLocal(macStr string) string {
+	hw, err := net.ParseMAC(macStr)
+	if err != nil || len(hw) != 6 {
+		return ""
+	}
+	ip := net.IP{
+		0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+		hw[0] ^ 0x02, hw[1], hw[2], 0xff, 0xfe, hw[3], hw[4], hw[5],
+	}
+	return ip.String()
+}
+
+func snhNormalizeIP(addr string) string {
+	if ip := net.ParseIP(addr); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(addr)
+}
+
 func snhAwaitAFTOriginAndNextHops(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, v6Pfxs []snhPrefix, wantProto oc.E_PolicyTypes_INSTALL_PROTOCOL_TYPE, wantV4NHs, wantV6NHs []string) {
 	t.Helper()
 	ni := deviations.DefaultNetworkInstance(dut)
@@ -2057,6 +2107,11 @@ func snhAwaitAFTOriginAndNextHops(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, 
 		batch.AddPaths(afts.NextHopGroupAny(), afts.NextHopAny())
 	}
 
+	v6GlobalToLinkLocal := map[string]string{
+		snhNormalizeIP(snhAtePort2.IPv6): snhMACToLinkLocal(snhAtePort2.MAC),
+		snhNormalizeIP(snhAtePort4.IPv6): snhMACToLinkLocal(snhAtePort4.MAC),
+	}
+
 	resolveNHs := func(aft *oc.NetworkInstance_Afts, nhgID uint64) map[string]bool {
 		gotIPs := make(map[string]bool)
 		nhg := aft.GetNextHopGroup(nhgID)
@@ -2065,7 +2120,7 @@ func snhAwaitAFTOriginAndNextHops(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, 
 		}
 		for idx := range nhg.NextHop {
 			if nh := aft.GetNextHop(idx); nh != nil && nh.GetIpAddress() != "" {
-				gotIPs[nh.GetIpAddress()] = true
+				gotIPs[snhNormalizeIP(nh.GetIpAddress())] = true
 			}
 		}
 		return gotIPs
@@ -2078,24 +2133,19 @@ func snhAwaitAFTOriginAndNextHops(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, 
 		if len(gotIPs) != len(wantNHs) {
 			return false
 		}
-		exact := true
 		for _, w := range wantNHs {
-			if !gotIPs[w] {
-				exact = false
-				break
+			nw := snhNormalizeIP(w)
+			if gotIPs[nw] {
+				continue
 			}
-		}
-		if exact {
-			return true
-		}
-		if !allowLinkLocal {
+			// Directly connected IPv6 BGP peers (RFC 2545) may resolve via the
+			// neighbor's exact EUI-64 link-local next-hop.
+			if allowLinkLocal {
+				if ll := v6GlobalToLinkLocal[nw]; ll != "" && gotIPs[ll] {
+					continue
+				}
+			}
 			return false
-		}
-		// Directly connected IPv6 BGP peers (RFC 2545) may resolve via the neighbor's link-local next-hop.
-		for ip := range gotIPs {
-			if !strings.HasPrefix(strings.ToLower(ip), "fe80:") {
-				return false
-			}
 		}
 		return true
 	}
@@ -2118,6 +2168,9 @@ func snhAwaitAFTOriginAndNextHops(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, 
 			if entry == nil || entry.GetOriginProtocol() != wantProto {
 				return false
 			}
+			if len(wantV4NHs) > 0 && entry.NextHopGroup == nil {
+				return false
+			}
 			if !nhMatches(resolveNHs(aft, entry.GetNextHopGroup()), wantV4NHs, false) {
 				return false
 			}
@@ -2125,6 +2178,9 @@ func snhAwaitAFTOriginAndNextHops(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, 
 		for _, p := range v6Pfxs {
 			entry := aft.GetIpv6Entry(p.cidr())
 			if entry == nil || entry.GetOriginProtocol() != wantProto {
+				return false
+			}
+			if len(wantV6NHs) > 0 && entry.NextHopGroup == nil {
 				return false
 			}
 			if !nhMatches(resolveNHs(aft, entry.GetNextHopGroup()), wantV6NHs, allowV6LinkLocal) {
@@ -2148,6 +2204,10 @@ func snhAwaitAFTOriginAndNextHops(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, 
 			continue
 		}
 		entry := aft.GetIpv4Entry(p.cidr())
+		if len(wantV4NHs) > 0 && entry.NextHopGroup == nil {
+			t.Errorf("IPv4 AFT entry %s missing next-hop-group; got origin-protocol=%v, want origin-protocol=%v next-hops=%v", p.cidr(), entry.GetOriginProtocol(), wantProto, wantV4NHs)
+			continue
+		}
 		gotNHs := resolveNHs(aft, entry.GetNextHopGroup())
 		if entry.GetOriginProtocol() != wantProto || !nhMatches(gotNHs, wantV4NHs, false) {
 			t.Errorf("IPv4 AFT entry %s mismatch: got origin-protocol=%v next-hops=%v, want origin-protocol=%v next-hops=%v", p.cidr(), entry.GetOriginProtocol(), gotNHs, wantProto, wantV4NHs)
@@ -2159,6 +2219,10 @@ func snhAwaitAFTOriginAndNextHops(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, 
 			continue
 		}
 		entry := aft.GetIpv6Entry(p.cidr())
+		if len(wantV6NHs) > 0 && entry.NextHopGroup == nil {
+			t.Errorf("IPv6 AFT entry %s missing next-hop-group; got origin-protocol=%v, want origin-protocol=%v next-hops=%v", p.cidr(), entry.GetOriginProtocol(), wantProto, wantV6NHs)
+			continue
+		}
 		gotNHs := resolveNHs(aft, entry.GetNextHopGroup())
 		if entry.GetOriginProtocol() != wantProto || !nhMatches(gotNHs, wantV6NHs, allowV6LinkLocal) {
 			t.Errorf("IPv6 AFT entry %s mismatch: got origin-protocol=%v next-hops=%v, want origin-protocol=%v next-hops=%v", p.cidr(), entry.GetOriginProtocol(), gotNHs, wantProto, wantV6NHs)
@@ -2222,8 +2286,9 @@ func snhAwaitAFTPrefixesAbsent(t *testing.T, client *ygnmi.Client, dut *ondatra.
 
 func (env *snhEnv) configureAllTrafficFlows() {
 	env.ateTop.Flows().Clear()
-	rxV4 := []string{env.ateIntf1.Name() + ".IPv4", env.ateIntf2.Name() + ".IPv4", env.ateIntf4.Name() + ".IPv4"}
-	rxV6 := []string{env.ateIntf1.Name() + ".IPv6", env.ateIntf2.Name() + ".IPv6", env.ateIntf4.Name() + ".IPv6"}
+	// Exclude port1 from flow RX targets so any traffic leaking onto unused port1 counts as flow loss.
+	rxV4 := []string{env.ateIntf2.Name() + ".IPv4", env.ateIntf4.Name() + ".IPv4"}
+	rxV6 := []string{env.ateIntf2.Name() + ".IPv6", env.ateIntf4.Name() + ".IPv6"}
 	rxPort2V4 := []string{env.ateIntf2.Name() + ".IPv4"}
 	rxPort2V6 := []string{env.ateIntf2.Name() + ".IPv6"}
 	env.addTrackedFlow(snhFlowSharedV4, false, snhSharedV4Prefixes, rxV4)
@@ -2279,17 +2344,16 @@ type snhPortCount struct {
 func snhSnapshotPortCounts(t *testing.T, ate *ondatra.ATEDevice) map[string]snhPortCount {
 	t.Helper()
 	ports := []string{"port1", "port2", "port3", "port4"}
-	batch := gnmi.OTGBatch()
-	for _, p := range ports {
-		batch.AddPaths(gnmi.OTG().Port(ate.Port(t, p).ID()).Counters())
-	}
-	root := gnmi.Get(t, ate.OTG(), batch.State())
+	// Query each OTG port individually to avoid multi-path OTGBatch timeouts on some ATEs (e.g. ixia-c).
 	res := make(map[string]snhPortCount, len(ports))
 	for _, p := range ports {
-		if port := root.GetPort(ate.Port(t, p).ID()); port != nil && port.GetCounters() != nil {
-			c := port.GetCounters()
-			res[p] = snhPortCount{in: c.GetInFrames(), out: c.GetOutFrames()}
+		portID := ate.Port(t, p).ID()
+		val := gnmi.Lookup(t, ate.OTG(), gnmi.OTG().Port(portID).Counters().State())
+		c, present := val.Val()
+		if !present || c == nil {
+			t.Fatalf("OTG port %s (%s) counters missing", p, portID)
 		}
+		res[p] = snhPortCount{in: c.GetInFrames(), out: c.GetOutFrames()}
 	}
 	return res
 }
@@ -2302,18 +2366,12 @@ type snhFlowCount struct {
 func (env *snhEnv) snapshotFlowCounts(t *testing.T, flowNames []string) map[string]snhFlowCount {
 	t.Helper()
 	otg := env.ate.OTG()
+	// Query each OTG flow individually to avoid multi-path OTGBatch timeouts on some ATEs (e.g. ixia-c).
 	res := make(map[string]snhFlowCount, len(flowNames))
-	batch := gnmi.OTGBatch()
 	for _, flowName := range flowNames {
-		batch.AddPaths(gnmi.OTG().Flow(flowName).Counters())
-	}
-	if val := gnmi.Lookup(t, otg, batch.State()); val.IsPresent() {
-		if root, _ := val.Val(); root != nil {
-			for _, flowName := range flowNames {
-				if flow := root.GetFlow(flowName); flow != nil && flow.GetCounters() != nil {
-					c := flow.GetCounters()
-					res[flowName] = snhFlowCount{tx: c.GetOutPkts(), rx: c.GetInPkts()}
-				}
+		if val := gnmi.Lookup(t, otg, gnmi.OTG().Flow(flowName).Counters().State()); val.IsPresent() {
+			if c, _ := val.Val(); c != nil {
+				res[flowName] = snhFlowCount{tx: c.GetOutPkts(), rx: c.GetInPkts()}
 			}
 		}
 	}
@@ -2333,18 +2391,27 @@ func (env *snhEnv) runFlowsBurst(t *testing.T, flowNames []string) (map[string]u
 	startCS.Traffic().FlowTransmit().SetFlowNames(flowNames).SetState(gosnappi.StateTrafficFlowTransmitState.START)
 	otg.SetControlState(t, startCS)
 
+	stopped := false
+	defer func() {
+		if !stopped {
+			stopCS := gosnappi.NewControlState()
+			stopCS.Traffic().FlowTransmit().SetFlowNames(flowNames).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
+			otg.SetControlState(t, stopCS)
+		}
+	}()
+
 	leadFlow := flowNames[0]
 	beforeLeadTx := beforeFlow[leadFlow].tx
-	seenReset := false
+	seenLeadReset := false
 	_, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow(leadFlow).Counters().OutPkts().State(), snhTrafficTimeout, func(val *ygnmi.Value[uint64]) bool {
 		cur, present := val.Val()
 		if !present {
 			return false
 		}
 		if cur < beforeLeadTx {
-			seenReset = true
+			seenLeadReset = true
 		}
-		if seenReset {
+		if seenLeadReset {
 			return cur >= snhMinTxPkts
 		}
 		return cur >= beforeLeadTx+snhMinTxPkts
@@ -2353,38 +2420,53 @@ func (env *snhEnv) runFlowsBurst(t *testing.T, flowNames []string) (map[string]u
 	stopCS := gosnappi.NewControlState()
 	stopCS.Traffic().FlowTransmit().SetFlowNames(flowNames).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
 	otg.SetControlState(t, stopCS)
+	stopped = true
 
-	stopBatch := gnmi.OTGBatch()
+	// Watch each OTG flow individually to avoid multi-path OTGBatch timeouts on some ATEs (e.g. ixia-c).
 	for _, flowName := range flowNames {
-		stopBatch.AddPaths(gnmi.OTG().Flow(flowName).Transmit())
-	}
-	if _, stopOK := gnmi.Watch(t, otg, stopBatch.State(), counterSettleTimeout, func(val *ygnmi.Value[*otgtelemetry.Root]) bool {
-		root, present := val.Val()
-		if !present || root == nil {
-			return false
+		if _, stopOK := gnmi.Watch(t, otg, gnmi.OTG().Flow(flowName).Transmit().State(), counterSettleTimeout, func(val *ygnmi.Value[bool]) bool {
+			transmitting, present := val.Val()
+			return present && !transmitting
+		}).Await(t); !stopOK {
+			t.Fatalf("Flow %s did not stop transmitting within %v", flowName, counterSettleTimeout)
 		}
-		for _, flowName := range flowNames {
-			flow := root.GetFlow(flowName)
-			if flow == nil || flow.Transmit == nil || flow.GetTransmit() {
-				return false
-			}
-		}
-		return true
-	}).Await(t); !stopOK {
-		t.Fatalf("Flows %v did not stop transmitting within %v", flowNames, counterSettleTimeout)
 	}
 	if !ok {
 		t.Fatalf("Lead flow %s did not reach %d transmitted packets within %v", leadFlow, snhMinTxPkts, snhTrafficTimeout)
+	}
+
+	// Wait for each flow's TX/RX counters to settle after stopping so in-flight frames are accounted for.
+	for _, flowName := range flowNames {
+		var lastTx, lastRx uint64
+		var samples int
+		if _, settled := gnmi.Watch(t, otg, gnmi.OTG().Flow(flowName).Counters().State(), counterSettleTimeout, func(val *ygnmi.Value[*otgtelemetry.Flow_Counters]) bool {
+			c, present := val.Val()
+			if !present || c == nil {
+				return false
+			}
+			tx, rx := c.GetOutPkts(), c.GetInPkts()
+			if tx == 0 {
+				return false
+			}
+			if samples > 0 && tx == lastTx && rx == lastRx {
+				return true
+			}
+			lastTx, lastRx = tx, rx
+			samples++
+			return false
+		}).Await(t); !settled {
+			t.Logf("Flow %s counters did not settle within %v; using last reported values", flowName, counterSettleTimeout)
+		}
 	}
 
 	otgutils.LogFlowMetrics(t, otg, env.ateTop)
 	otgutils.LogPortMetrics(t, otg, env.ateTop)
 
 	afterPort := snhSnapshotPortCounts(t, env.ate)
-	// On the first FlowTransmit(START) after PushConfig, OTG clears port counters
-	// (including pre-traffic ARP/ND/BGP frames). Detect any counter reset across
-	// all ports so pre-reset control-plane frames are not subtracted from post-reset RX.
-	portReset := seenReset
+	// On the first FlowTransmit(START) after PushConfig, OTG may clear port counters
+	// (including pre-traffic ARP/ND/BGP frames). Detect any counter reset directly from
+	// port counters so pre-reset control-plane frames are not subtracted from post-reset RX.
+	portReset := false
 	for p, after := range afterPort {
 		if after.in < beforePort[p].in || after.out < beforePort[p].out {
 			portReset = true
@@ -2406,14 +2488,10 @@ func (env *snhEnv) runFlowsBurst(t *testing.T, flowNames []string) (map[string]u
 	for _, flowName := range flowNames {
 		af := afterFlow[flowName]
 		bf := beforeFlow[flowName]
-		if seenReset || af.tx < bf.tx {
+		if af.tx < bf.tx || af.rx < bf.rx {
 			flowDelta[flowName] = af
 		} else {
-			rxDelta := af.rx
-			if af.rx >= bf.rx {
-				rxDelta = af.rx - bf.rx
-			}
-			flowDelta[flowName] = snhFlowCount{tx: af.tx - bf.tx, rx: rxDelta}
+			flowDelta[flowName] = snhFlowCount{tx: af.tx - bf.tx, rx: af.rx - bf.rx}
 		}
 	}
 	return portDelta, flowDelta

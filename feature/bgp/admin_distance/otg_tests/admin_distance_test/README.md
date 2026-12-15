@@ -179,7 +179,7 @@ subtrees) rather than replacing the entire `DEFAULT` network instance.
         `FramesRx`, loss percentage `<= 1%`) and verify unselected ports receive
         no data traffic.
 
-### RT-1.34.7 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+### RT-1.34.7
 #### Validate eBGP Route Preference over Static Route with Shared Next-Hop (IPv4 and IPv6, 2-Peer ECMP)
 
 This subtest verifies that when a DUT learns IPv4 and IPv6 prefixes over eBGP
@@ -329,7 +329,7 @@ across mixed route ownership (shared, eBGP-only, and static-only prefixes),
 *   Send dual-stack traffic from ATE port 3 → verify per-flow loss `<= 1%`
     across all three prefix sets with ECMP across ATE ports 2 and 4.
 
-### RT-1.34.8 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+### RT-1.34.8
 #### Default Static Route Preference vs. eBGP Route-Distance 9 (Negative)
 
 *(Builds directly on `RT-1.34.7` with eBGP AD `9` and shared-nexthop static
@@ -355,7 +355,7 @@ routes active. Requires the platform's default static route preference to be
     `origin-protocol = BGP` while per-flow traffic from ATE port 3 continues
     with `<= 1%` loss.
 
-### RT-1.34.9 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+### RT-1.34.9
 #### Dynamic Shared Next-Hop Static Preference Inversion (13 to 5 to 13)
 
 *(Builds directly on `RT-1.34.8`.)*
@@ -379,7 +379,7 @@ routes active. Requires the platform's default static route preference to be
     *   AFT `origin-protocol` reverts from `STATIC` to `BGP` for all `5` IPv4
         and `5` IPv6 **Shared Prefixes** with `<= 1%` traffic loss.
 
-### RT-1.34.10 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+### RT-1.34.10
 #### Selective eBGP Prefix Withdrawal on Shared Next-Hop (Session Up)
 
 *(Builds directly on `RT-1.34.9`.)*
@@ -402,7 +402,7 @@ routes active. Requires the platform's default static route preference to be
     to `BGP` for all `5` IPv4 and `5` IPv6 shared prefixes with `<= 1%` traffic
     loss.
 
-### RT-1.34.11 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+### RT-1.34.11
 #### Physical Link Flap on Shared Next-Hop Interface (Negative)
 
 *(Builds directly on `RT-1.34.10`.)*
@@ -434,7 +434,7 @@ routes active. Requires the platform's default static route preference to be
     across all `10` IPv4 and `10` IPv6 prefixes with ECMP across ATE ports 2 and
     4.
 
-### RT-1.34.12 [TODO:https://github.com/openconfig/featureprofiles/issues/4233]
+### RT-1.34.12
 #### Invalid Route-Distance Configuration Rejection (Negative)
 
 *(Builds directly on `RT-1.34.11`.)*
@@ -788,10 +788,42 @@ paths:
   /network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/config/external-route-distance:
   /network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/config/internal-route-distance:
 
+  ### BGP Multipath
+  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/ebgp/config/maximum-paths:
+
+  ### Static Routes
+  /network-instances/network-instance/protocols/protocol/static-routes/static/config/prefix:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/index:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/next-hop:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/preference:
+
+  ### Interfaces
+  /interfaces/interface/config/enabled:
+
   ## State paths
   ### Route-Distance
   /network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/state/internal-route-distance:
   /network-instances/network-instance/protocols/protocol/bgp/global/default-route-distance/state/external-route-distance:
+
+  ### BGP
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
+
+  ### Static Routes
+  /network-instances/network-instance/protocols/protocol/static-routes/static/state/prefix:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/state/next-hop:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/state/preference:
+
+  ### AFT
+  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/origin-protocol:
+  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/next-hop-group:
+  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/origin-protocol:
+  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/next-hop-group:
+  /network-instances/network-instance/afts/next-hop-groups/next-hop-group/next-hops/next-hop/state/index:
+  /network-instances/network-instance/afts/next-hops/next-hop/state/ip-address:
+
+  ### Interfaces
+  /interfaces/interface/state/oper-status:
 
 rpcs:
   gnmi:

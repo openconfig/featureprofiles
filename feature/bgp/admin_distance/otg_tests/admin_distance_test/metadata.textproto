@@ -19,6 +19,7 @@ platform_exceptions:  {
     telemetry_not_supported_for_low_priority_nh:  true
     isis_interface_afi_unsupported:  true
     skip_setting_statement_for_policy:  true
+    bgp_global_afi_safi_multipath_enabled_unsupported:  true
   }
 }
 platform_exceptions:  {
@@ -30,6 +31,7 @@ platform_exceptions:  {
     interface_ref_interface_id_format: true
     multipath_unsupported_neighbor_or_afisafi: true
     bgp_distance_preempts_bgp_best_path: true
+    aft_origin_protocol_stale_on_shared_nh_pref_change: true
   }
 }
 platform_exceptions:  {
