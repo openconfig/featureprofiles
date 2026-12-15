@@ -450,23 +450,6 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/benchmark/otg_tests/dev_thruput/dev_thruput_test.go"
 }
 test: {
-  id: "IPSEC-1.1"
-  description: "IPSec with MACSec over aggregated links."
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/ipsec/otg_tests/ipsec_base/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/ipsec/otg_tests/ipsec_base/ipsec_base_test.go"
-}
-test: {
-  id: "IPSEC-1.2"
-  description: "IPSec Scaling with MACSec over aggregated links."
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/ipsec/otg_tests/ipsec_scale/README.md"
-  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/ipsec/otg_tests/ipsec_scale/ipsec_scale_test.go"
-}
-test: {
-  id: "IPSEC-1.3"
-  description: "IPSec Packet-Order with MACSec over aggregated links."
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/ipsec/otg_tests/ipsec_packetorder/README.md"
-}
-test: {
   id: "LB-1.1"
   description: "wECMP Hashing Polarization Detection"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/polarization_ipv4/README.md"
