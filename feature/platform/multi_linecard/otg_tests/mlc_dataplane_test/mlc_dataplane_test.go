@@ -40,6 +40,7 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ondatra/netutil"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -222,16 +223,31 @@ func TestMLCDataplane(t *testing.T) {
 		before := counters(t, f.dut, f.ports)
 		f.runFlows(t, nil)
 		f.checkNoLoss(t, flows)
-		after := counters(t, f.dut, f.ports)
 
 		t.Run("MLC-INV-007_CountersOnAllLinecards", func(t *testing.T) {
 			for _, p := range f.ports {
-				b, a := before[p.Name()], after[p.Name()]
-				if a[0] <= b[0] {
-					t.Errorf("%s (slot %d): in-pkts did not increase (%d -> %d)", p.Name(), f.slot[p.Name()], b[0], a[0])
+				b := before[p.Name()]
+				var gotIn uint64
+				wIn := gnmi.Watch(t, f.dut, gnmi.OC().Interface(p.Name()).Counters().InPkts().State(), 10*time.Second, func(v *ygnmi.Value[uint64]) bool {
+					val, present := v.Val()
+					if present {
+						gotIn = val
+					}
+					return present && val > b[0]
+				})
+				if _, ok := wIn.Await(t); !ok {
+					t.Errorf("%s (slot %d): in-pkts did not increase (%d -> %d)", p.Name(), f.slot[p.Name()], b[0], gotIn)
 				}
-				if a[1] <= b[1] {
-					t.Errorf("%s (slot %d): out-pkts did not increase (%d -> %d)", p.Name(), f.slot[p.Name()], b[1], a[1])
+				var gotOut uint64
+				wOut := gnmi.Watch(t, f.dut, gnmi.OC().Interface(p.Name()).Counters().OutPkts().State(), 10*time.Second, func(v *ygnmi.Value[uint64]) bool {
+					val, present := v.Val()
+					if present {
+						gotOut = val
+					}
+					return present && val > b[1]
+				})
+				if _, ok := wOut.Await(t); !ok {
+					t.Errorf("%s (slot %d): out-pkts did not increase (%d -> %d)", p.Name(), f.slot[p.Name()], b[1], gotOut)
 				}
 			}
 		})
