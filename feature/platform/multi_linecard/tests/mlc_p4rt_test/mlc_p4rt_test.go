@@ -121,11 +121,11 @@ func (f *fixture) icNames() []string {
 
 func TestMLCP4RT(t *testing.T) {
 	f := newFixture(t)
-	defer func() {
+	t.Cleanup(func() {
 		for _, s := range f.streams {
 			s.Close()
 		}
-	}()
+	})
 
 	t.Run("MLC-P4RT-001_IndependentStreamPerIC", func(t *testing.T) {
 		if len(f.nodeIDs) == 0 {
