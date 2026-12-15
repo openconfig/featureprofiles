@@ -2640,6 +2640,13 @@ func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
 
+// SflowIPv4CollectorUnsupported returns true if the device does not support
+// IPv4 sFlow collector or source addresses.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
+}
+
 // MixedAFPolicyForwardingUnsupported returns true if the device does not support IPv4 and IPv6
 // match conditions (rules) within a single policy-forwarding policy, e.g. a single
 // VRF_SELECTION_POLICY bound via apply-vrf-selection-policy.
