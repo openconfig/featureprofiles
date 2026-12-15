@@ -625,6 +625,18 @@ This subtest differs from RT-2.13.1 and RT-2.13.2 in three ways:
 *   The `lag-speed`, the state of the drained member, and the AFT next-hop
     weights are verified together with the traffic split.
 
+This subtest covers the case of two equal LAG bundles of two members each, in
+which placing one member in NIS changes the active bandwidth ratio of the
+bundles to 2:1. That case needs five DUT ports (one ingress port and four LAG
+members), which this 4-link testbed does not have, so it is covered in two
+phases:
+
+*   The drain phase verifies that placing a member in NIS lowers the weight of
+    the LAG bundle that holds it, so the 2:1 ratio becomes 1:1.
+*   The restore phase verifies the accuracy of a 2:1 split in which the larger
+    LAG bundle hashes across two active members and the smaller LAG bundle has
+    one active member, which is the forwarding state of the case above.
+
 The deviation of each LAG bundle is computed as follows, using floating-point
 values (do not truncate shares to integer percentages):
 
