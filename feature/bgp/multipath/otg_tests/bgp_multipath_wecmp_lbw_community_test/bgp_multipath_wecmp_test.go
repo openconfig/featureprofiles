@@ -96,7 +96,6 @@ func attachLBWithInternalNetwork(t *testing.T, ate *ondatra.ATEDevice, top gosna
 
 	ate.OTG().PushConfig(t, top)
 	ate.OTG().StartProtocols(t)
-	otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
 }
 
 func configureFlow(bs *cfgplugins.BGPSession) {
