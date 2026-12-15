@@ -52,6 +52,7 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
 	"github.com/openconfig/ondatra/netutil"
 	"github.com/openconfig/testt"
 	"github.com/openconfig/ygnmi/ygnmi"
@@ -154,6 +155,18 @@ const (
 	dataPktSize = 512
 
 	captureName = "packetout-capture"
+	// packetOutDrainMargin keeps the PacketOut capture running after the ATE
+	// in-frames counters reach the expected count, so that the last PacketOut
+	// frames are captured even if other frames (LACPDUs) reached the count
+	// first.
+	packetOutDrainMargin = 5 * time.Second
+	// freshCounterTimeout bounds the wait for a data plane flow counter read
+	// that differs from the previous read.
+	freshCounterTimeout = 30 * time.Second
+	// resetSkewTolerance is the excess of received over transmitted data plane
+	// packets tolerated per detected OTG counter reset (packets in flight at
+	// the reset and tx/rx counter sampling skew): 0.1 s of traffic per flow.
+	resetSkewTolerance = uint64(dataPPS / 10)
 
 	// Control packet flows are sent only once each: some OTG implementations do
 	// not retransmit a completed fixed-count flow when it is started again. The
@@ -256,7 +269,7 @@ type testState struct {
 	nodes       []p4rtNode
 	nodeOfPort  map[string]p4rtNode // ondatra port ID -> node
 	p4          *p4rtSession
-	gribiLeader *gribi.Client
+	gribiLeader *gribiSession
 	gribiAEID   gribi.Uint128
 	gribiMaxEID gribi.Uint128
 	origNodeID  map[string]*ygnmi.Value[uint64] // integrated circuit -> original node-id config
@@ -269,6 +282,7 @@ type testState struct {
 	validations   int                     // number of control flow sets used by the PacketIn validation procedure
 	dataSeg       map[string]flowCounters // data plane counters at the start of the current counter segment
 	dataAcc       map[string]flowCounters // data plane counters accumulated before counter resets
+	dataSlack     map[string]uint64       // tolerated excess received packets caused by OTG counter resets
 	expected      *gribiState
 	supA          string
 	supB          string
@@ -381,8 +395,7 @@ func configureDUT(t *testing.T, s *testState) {
 	gnmi.Replace(t, dut, d.Interface(p1.Name()).Config(), dutInterface(dut, p1.Name(), port1ID, &dutPort1, oc.IETFInterfaces_InterfaceType_ethernetCsmacd))
 	gnmi.Replace(t, dut, d.Interface(p4.Name()).Config(), dutInterface(dut, p4.Name(), port4ID, &dutPort4, oc.IETFInterfaces_InterfaceType_ethernetCsmacd))
 
-	// lag1: LACP ACTIVE / FAST, IPv4/IPv6 addresses and P4RT interface ID 10
-	// (no P4RT interface ID with deviation p4rt_interface_id_on_aggregate_unsupported).
+	// lag1: LACP ACTIVE / FAST, IPv4/IPv6 addresses and P4RT interface ID 10.
 	lacp := &oc.Lacp_Interface{Name: ygot.String(s.aggID), LacpMode: oc.Lacp_LacpActivityType_ACTIVE, Interval: oc.Lacp_LacpPeriodType_FAST}
 	if deviations.AggregateAtomicUpdate(dut) {
 		// The DUT requires the aggregate interface to exist before the LACP
@@ -391,7 +404,7 @@ func configureDUT(t *testing.T, s *testState) {
 		setupAggregateAtomically(t, s, lacp)
 	}
 	gnmi.Replace(t, dut, d.Lacp().Interface(s.aggID).Config(), lacp)
-	agg := dutInterface(dut, s.aggID, lagP4RTID(dut), &dutLAG, oc.IETFInterfaces_InterfaceType_ieee8023adLag)
+	agg := dutInterface(dut, s.aggID, lag1ID, &dutLAG, oc.IETFInterfaces_InterfaceType_ieee8023adLag)
 	agg.GetOrCreateAggregation().LagType = oc.IfAggregate_AggregationType_LACP
 	gnmi.Replace(t, dut, d.Interface(s.aggID).Config(), agg)
 	if deviations.LacpConfigAfterAggregateReplace(dut) {
@@ -494,23 +507,11 @@ func configureNodeIDs(t *testing.T, s *testState) {
 	t.Logf("Bound DUT ports are hosted on %d integrated circuit(s): %v (multi-IC coverage is best effort and depends on testbed cabling)", len(s.nodes), names)
 }
 
-// lagP4RTID returns the P4RT interface ID configured on lag1, or 0 (no P4RT
-// interface ID) with deviation p4rt_interface_id_on_aggregate_unsupported.
-func lagP4RTID(dut *ondatra.DUTDevice) uint32 {
-	if deviations.P4RTInterfaceIDOnAggregateUnsupported(dut) {
-		return 0
-	}
-	return lag1ID
-}
-
 // verifyInterfaceIDs verifies /interfaces/interface/state/id for all interfaces
 // that have a P4RT interface ID.
 func verifyInterfaceIDs(t *testing.T, s *testState) {
 	t.Helper()
-	want := map[string]uint32{}
-	if id := lagP4RTID(s.dut); id != 0 {
-		want[s.aggID] = id
-	}
+	want := map[string]uint32{s.aggID: lag1ID}
 	for pid, id := range portIDs {
 		want[s.dut.Port(t, pid).Name()] = id
 	}
@@ -863,7 +864,9 @@ func sendFixedFlows(t *testing.T, s *testState, flows map[string]uint64) map[str
 	burstStart := time.Now()
 	setFlowState(t, s, names, gosnappi.StateTrafficFlowTransmitState.START)
 	if s.dataRunning {
-		dataStarted = dataPlaneCounters(t, s)
+		// Counters received after START that differ from dataBefore, so that a
+		// stale sample from before START is not used for the reset detection.
+		dataStarted = freshDataPlaneCounters(t, s, dataBefore, time.Now())
 	}
 	// The flows send at 1 pps; wait until each flow reaches its configured count.
 	for _, name := range names {
@@ -876,6 +879,7 @@ func sendFixedFlows(t *testing.T, s *testState, flows map[string]uint64) map[str
 		}
 	}
 	setFlowState(t, s, names, gosnappi.StateTrafficFlowTransmitState.STOP)
+	stoppedAt := time.Now()
 	sent := flowsSent(t, s, before)
 	for _, name := range names {
 		if sent[name] != flows[name] {
@@ -883,18 +887,46 @@ func sendFixedFlows(t *testing.T, s *testState, flows map[string]uint64) map[str
 		}
 	}
 	if s.dataRunning {
-		reconcileDataPlaneCounters(t, s, dataBefore, dataStarted, dataPlaneCounters(t, s), time.Since(burstStart))
+		reconcileDataPlaneCounters(t, s, dataBefore, dataStarted, freshDataPlaneCounters(t, s, dataStarted, stoppedAt), time.Since(burstStart))
 	}
 	return sent
 }
 
+// freshDataPlaneCounters returns the data plane flow counters from a
+// notification received after since whose out-pkts differs from prev (the data
+// plane flows are running, so a value equal to prev is stale telemetry or a
+// stalled flow). This reduces, but cannot fully exclude, the use of a sample
+// taken before since. If no such notification arrives within
+// freshCounterTimeout, the last value read is returned and the condition is
+// logged.
+func freshDataPlaneCounters(t *testing.T, s *testState, prev map[string]flowCounters, since time.Time) map[string]flowCounters {
+	t.Helper()
+	got := map[string]flowCounters{}
+	for _, f := range []string{flowIPv4, flowIPv6} {
+		v, ok := gnmi.Watch(t, s.ate.OTG(), gnmi.OTG().Flow(f).Counters().State(), freshCounterTimeout, func(v *ygnmi.Value[*otgtelemetry.Flow_Counters]) bool {
+			c, present := v.Val()
+			return present && v.RecvTimestamp.After(since) && c.GetOutPkts() != prev[f].tx
+		}).Await(t)
+		c, _ := v.Val()
+		if !ok {
+			t.Logf("Data plane flow %s out-pkts did not change from %d after %v within %v (stale telemetry or stalled flow)", f, prev[f].tx, since.Format(time.RFC3339), freshCounterTimeout)
+		}
+		got[f] = flowCounters{tx: c.GetOutPkts(), rx: c.GetInPkts()}
+	}
+	return got
+}
+
 // reconcileDataPlaneCounters preserves the data plane counters accumulated
 // before a control flow burst if the OTG reset them when the burst started. A
-// reset is detected only from a counter decrease: a counter read right after
-// START or after STOP below the value read before START. A counter that did
-// not decrease but grew less than expected is reported as a slow or stalled
+// reset is detected only from a counter decrease: a (fresh) counter read right
+// after START or after STOP below the value read before START. A counter that
+// did not decrease but grew less than expected is reported as a slow or stalled
 // data plane and the counters are left unchanged; the loss check at the end of
-// the step evaluates it.
+// the step evaluates it. Each detected reset adds resetSkewTolerance to the
+// tolerated excess of received over transmitted packets (s.dataSlack): the
+// packets in flight at the reset instant are counted as transmitted before the
+// reset but as received after it, and the tx and rx counters of one sample are
+// not read at exactly the same instant.
 func reconcileDataPlaneCounters(t *testing.T, s *testState, before, started, after map[string]flowCounters, burst time.Duration) {
 	t.Helper()
 	minGrowth := uint64(burst.Seconds() * dataPPS / 2)
@@ -913,6 +945,7 @@ func reconcileDataPlaneCounters(t *testing.T, s *testState, before, started, aft
 		t.Logf("Data plane flow %s counters were reset when the control flows started; preserving %d tx / %d rx packets", f, before[f].tx-seg.tx, before[f].rx-seg.rx)
 		s.dataAcc[f] = flowCounters{tx: s.dataAcc[f].tx + before[f].tx - seg.tx, rx: s.dataAcc[f].rx + before[f].rx - seg.rx}
 		s.dataSeg[f] = flowCounters{}
+		s.dataSlack[f] += resetSkewTolerance
 	}
 }
 
@@ -941,6 +974,7 @@ func startDataPlane(t *testing.T, s *testState) {
 	t.Helper()
 	s.dataSeg = dataPlaneCounters(t, s)
 	s.dataAcc = map[string]flowCounters{}
+	s.dataSlack = map[string]uint64{}
 	setFlowState(t, s, []string{flowIPv4, flowIPv6}, gosnappi.StateTrafficFlowTransmitState.START)
 	s.dataRunning = true
 }
@@ -974,8 +1008,13 @@ func stopAndVerifyDataPlane(t *testing.T, s *testState) {
 			t.Errorf("Flow %s transmitted no packets", f)
 			continue
 		}
-		if rx != tx {
-			t.Errorf("Flow %s lost %d of %d packets across the switchover; want 0 packets lost", f, int64(tx)-int64(rx), tx)
+		switch {
+		case rx < tx:
+			t.Errorf("Flow %s lost %d of %d packets across the switchover; want 0 packets lost", f, tx-rx, tx)
+		case rx > tx && rx-tx <= s.dataSlack[f]:
+			t.Logf("Flow %s received %d more packets than counted as transmitted, within the tolerance of %d packets for OTG counter resets (in-flight packets and counter sampling skew)", f, rx-tx, s.dataSlack[f])
+		case rx > tx:
+			t.Errorf("Flow %s received %d packets but %d were counted as transmitted (%d more than tolerated for OTG counter resets); the counters are inconsistent", f, rx, tx, rx-tx-s.dataSlack[f])
 		}
 	}
 }
@@ -993,39 +1032,126 @@ func newGRIBIState(nis ...string) *gribiState {
 	return g
 }
 
+// gribiSession is a gRIBI client session of the test: a PRESERVE /
+// SINGLE_PRIMARY / FIB_ACK fluent client and the election ID it holds.
+type gribiSession struct {
+	fc  *fluent.GRIBIClient
+	eid gribi.Uint128
+}
+
+// Fluent returns the fluent client of the session.
+func (g *gribiSession) Fluent(testing.TB) *fluent.GRIBIClient { return g.fc }
+
+// ElectionID returns the election ID held by the session.
+func (g *gribiSession) ElectionID() gribi.Uint128 { return g.eid }
+
+// Close stops the fluent client of the session.
+func (g *gribiSession) Close(t testing.TB) {
+	t.Helper()
+	if g.fc != nil {
+		g.fc.Stop(t)
+		g.fc = nil
+	}
+}
+
+// Flush flushes the gRIBI entries of a network instance with the given
+// election ID.
+func (g *gribiSession) Flush(t testing.TB, eid gribi.Uint128, ni string) {
+	t.Helper()
+	if _, err := gribi.Flush(g.fc, eid, ni); err != nil {
+		t.Fatalf("gRIBI Flush of network instance %s failed: %v", ni, err)
+	}
+}
+
+// AwaitTimeout waits until the pending operations of the session complete or
+// timeout expires.
+func (g *gribiSession) AwaitTimeout(ctx context.Context, t testing.TB, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return g.fc.Await(ctx, t)
+}
+
+// gribiAwait waits until the pending operations of a fluent client complete,
+// bounded by awaitAttemptTimeout so that a gRIBI session that went stale during
+// a switchover is re-established by the next attempt.
+func gribiAwait(t testing.TB, fc *fluent.GRIBIClient, desc string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), awaitAttemptTimeout)
+	defer cancel()
+	if err := fc.Await(ctx, t); err != nil {
+		t.Fatalf("gRIBI %s did not complete within %v: %v", desc, awaitAttemptTimeout, err)
+	}
+}
+
+// serverElectionID returns the election ID reported by the server in the last
+// ModifyResponse, among the results starting at index from, that carries one.
+func serverElectionID(t testing.TB, fc *fluent.GRIBIClient, from int) (gribi.Uint128, bool) {
+	t.Helper()
+	results := fc.Results(t)
+	for i := len(results) - 1; i >= from && i >= 0; i-- {
+		if e := results[i].CurrentServerElectionID; e != nil {
+			return gribi.Uint128{High: e.GetHigh(), Low: e.GetLow()}, true
+		}
+	}
+	return gribi.Uint128{}, false
+}
+
 // startGRIBIClient connects a PRESERVE / SINGLE_PRIMARY / FIB_ACK gRIBI client,
 // retrying until the gRIBI server accepts the connection, and makes it leader.
-func startGRIBIClient(t *testing.T, s *testState, timeout time.Duration) *gribi.Client {
+// Each attempt uses a new client, which is stopped if the attempt fails, and
+// every wait within an attempt is bounded by awaitAttemptTimeout, so that a
+// gRIBI disconnect while the new primary controller card converges is retried
+// within timeout. Leadership is verified from the election ID returned in the
+// ModifyResponse.
+func startGRIBIClient(t *testing.T, s *testState, timeout time.Duration) *gribiSession {
 	t.Helper()
-	var c *gribi.Client
-	var eid gribi.Uint128
-	// Each attempt uses a new client, which is closed if the attempt fails, and
-	// becoming leader is part of the attempt, so that a gRIBI disconnect while
-	// the new primary controller card converges is retried within timeout.
+	var g *gribiSession
 	retryUntil(t, timeout, "gRIBI client connection", func(tb testing.TB) {
-		attempt := &gribi.Client{DUT: s.dut, FIBACK: true, Persistence: true}
+		fc := fluent.NewClient()
 		ok := false
 		defer func() {
 			if !ok {
-				attempt.Close(tb)
+				fc.Stop(tb)
 			}
 		}()
-		if err := attempt.Start(tb); err != nil {
-			tb.Fatalf("gRIBI Start failed: %v", err)
+		fc.Connection().WithStub(s.dut.RawAPIs().GRIBI(tb)).
+			WithRedundancyMode(fluent.ElectedPrimaryClient).
+			WithInitialElectionID(1, 0).
+			WithPersistence().
+			WithFIBACK()
+		ctx := context.Background()
+		fc.Start(ctx, tb)
+		fc.StartSending(ctx, tb)
+		gribiAwait(tb, fc, "session start")
+
+		// Learn the server election ID with a ModifyRequest carrying election ID 1.
+		from := len(fc.Results(tb))
+		fc.Modify().UpdateElectionID(tb, 1, 0)
+		gribiAwait(tb, fc, "election ID learning")
+		cur, found := serverElectionID(tb, fc, from)
+		if !found {
+			tb.Fatalf("gRIBI ModifyResponse carries no election ID; cannot learn the server election ID")
 		}
-		e := attempt.BecomeLeader(tb)
-		// If the new primary controller card lost the gRIBI election state, the
-		// learned election ID may not exceed the previous leader's. Use a
-		// strictly higher election ID so that an older client is always stale.
-		if !eidGreater(e, s.gribiMaxEID) {
-			e = s.gribiMaxEID.Increment()
-			attempt.UpdateElectionID(tb, e)
+
+		// Use an election ID strictly higher than the server's and than any
+		// earlier leader's, so that an older client is always stale even if the
+		// new primary controller card lost the gRIBI election state.
+		eid := cur.Increment()
+		if !eidGreater(eid, s.gribiMaxEID) {
+			eid = s.gribiMaxEID.Increment()
 		}
-		c, eid, ok = attempt, e, true
+		from = len(fc.Results(tb))
+		fc.Modify().UpdateElectionID(tb, eid.Low, eid.High)
+		gribiAwait(tb, fc, "election ID update")
+		got, found := serverElectionID(tb, fc, from)
+		if !found || got != eid {
+			tb.Fatalf("gRIBI ModifyResponse election_id = %+v (present: %v), want %+v; the client is not the leader", got, found, eid)
+		}
+		g, ok = &gribiSession{fc: fc, eid: eid}, true
 	})
-	s.gribiMaxEID = eid
-	t.Logf("gRIBI client is leader with election ID {high: %d, low: %d}", eid.High, eid.Low)
-	return c
+	s.gribiMaxEID = g.eid
+	t.Logf("gRIBI client is leader with election ID {high: %d, low: %d}, confirmed by the ModifyResponse", g.eid.High, g.eid.Low)
+	return g
 }
 
 // eidGreater reports whether election ID a is greater than b.
@@ -1040,7 +1166,7 @@ func opKey(op constants.OpType, kind string, key string) string {
 
 // programGRIBI sends entries in batches and verifies that every operation
 // listed in wantOps is acknowledged with FIB_PROGRAMMED.
-func programGRIBI(t *testing.T, c *gribi.Client, add, del []fluent.GRIBIEntry, wantOps []string) {
+func programGRIBI(t *testing.T, c *gribiSession, add, del []fluent.GRIBIEntry, wantOps []string) {
 	t.Helper()
 	before := len(c.Fluent(t).Results(t))
 	for _, batch := range []struct {
@@ -1699,45 +1825,38 @@ func classify(pkt *p4pb.PacketIn) (packetIn, bool) {
 }
 
 // collectPacketIns collects marker PacketIns from a client's streams until want
-// messages are received or timeout expires. Each stream read waits for at most
-// pollWindow (split across nodes) and never beyond the deadline. Once the
-// deadline is reached (or for a timeout of 0), the PacketIns already buffered
-// on the streams are drained without waiting (minimum sequence number 0), which
-// avoids blocking on a stream that receives no PacketIn. Streams that report an
-// error (for example a terminated stream) are not polled again, and the first
-// such error is returned so that callers do not treat a terminated stream as a
-// stream that received no PacketIn.
+// messages are received or timeout expires (for a timeout of 0, only the
+// PacketIns already buffered are drained). The streams are polled without
+// blocking (minimum sequence number 0), which avoids waiting on a stream that
+// receives no PacketIn; pollInterval only paces the polls. A stream that
+// reports an error or a stream termination (StreamTermErr) is not polled
+// again, and the first such error is returned so that callers do not treat a
+// terminated stream as a stream that received no PacketIn.
 func collectPacketIns(c *p4rt_client.P4RTClient, role string, nodes []p4rtNode, want int, timeout time.Duration) ([]packetIn, error) {
-	const (
-		pollWindow = 2 * time.Second
-		minWait    = 50 * time.Millisecond
-	)
+	const pollInterval = 200 * time.Millisecond
 	var got []packetIn
 	var streamErr error
 	dead := map[uint64]bool{}
+	markDead := func(n p4rtNode, err error) {
+		dead[n.deviceID] = true
+		if streamErr == nil {
+			streamErr = fmt.Errorf("P4RT stream %s on node %s: %w", streamName(role, n.deviceID), n.name, err)
+		}
+	}
 	deadline := time.Now().Add(timeout)
 	for {
-		remaining := time.Until(deadline)
 		for _, n := range nodes {
 			if dead[n.deviceID] {
 				continue
 			}
 			name := streamName(role, n.deviceID)
-			var pkts []*p4rt_client.P4RTPacketInfo
-			var err error
-			if remaining <= 0 {
-				_, pkts, err = c.StreamChannelGetPackets(&name, 0, 0)
-			} else {
-				wait := max(min(pollWindow/time.Duration(len(nodes)), remaining), minWait)
-				_, pkts, err = c.StreamChannelGetPackets(&name, 1<<62, wait)
-			}
-			// A read that times out returns os.ErrDeadlineExceeded; any other
-			// error means that the stream is no longer usable.
+			// With minimum sequence number 0 the read returns the buffered
+			// PacketIns immediately; os.ErrDeadlineExceeded only reports that the
+			// zero timeout elapsed, any other error means that the stream is no
+			// longer usable.
+			_, pkts, err := c.StreamChannelGetPackets(&name, 0, 0)
 			if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) && len(pkts) == 0 {
-				dead[n.deviceID] = true
-				if streamErr == nil {
-					streamErr = fmt.Errorf("P4RT stream %s on node %s: %w", name, n.name, err)
-				}
+				markDead(n, err)
 			}
 			for _, pkt := range pkts {
 				if pkt == nil {
@@ -1748,9 +1867,23 @@ func collectPacketIns(c *p4rt_client.P4RTClient, role string, nodes []p4rtNode, 
 				}
 			}
 		}
-		if (want > 0 && len(got) >= want) || remaining <= 0 || len(dead) == len(nodes) {
+		// Streams that terminated since the last poll.
+		for term := true; term && c.StreamTermErr != nil; {
+			select {
+			case e := <-c.StreamTermErr:
+				for _, n := range nodes {
+					if e != nil && e.StreamParams != nil && e.StreamParams.Name == streamName(role, n.deviceID) && !dead[n.deviceID] {
+						markDead(n, fmt.Errorf("stream terminated: %v", e.StreamErr))
+					}
+				}
+			default:
+				term = false
+			}
+		}
+		if (want > 0 && len(got) >= want) || len(dead) == len(nodes) || !time.Now().Before(deadline) {
 			return got, streamErr
 		}
+		time.Sleep(min(pollInterval, time.Until(deadline)))
 	}
 }
 
@@ -1795,9 +1928,11 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 	s.validations++
 
 	// LLDP and GDP from each ATE port under test, traceroute from ATE port-1 and
-	// (when the LAG members are under test) from the ATE LAG members. Each flow
-	// maps to its PacketIn key (kind/ingress_port, or kind/lag for
-	// traceroute from the ATE LAG) and to the DUT port it is sent to.
+	// (when the LAG members are under test) from each ATE LAG member. Each flow
+	// maps to its PacketIn key (kind/ingress_port) and to the DUT port it is
+	// sent to. A traceroute flow sent from an ATE LAG member port is received on
+	// the connected DUT LAG member, so its PacketIns carry that member's
+	// interface ID as ingress_port.
 	type flowInfo struct {
 		key, dutPort string
 	}
@@ -1822,8 +1957,9 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 	if lagUnderTest {
 		for _, pid := range []string{"port2", "port3"} {
 			atePID := s.ate.Port(t, pid).ID()
-			add(lagTracerouteFlowName(atePID, false, set), lagTracerouteCnt/2, string(kindTR4)+"/lag", pid)
-			add(lagTracerouteFlowName(atePID, true, set), lagTracerouteCnt/2, string(kindTR6)+"/lag", pid)
+			id := fmt.Sprint(portIDs[pid])
+			add(lagTracerouteFlowName(atePID, false, set), lagTracerouteCnt/2, string(kindTR4)+"/"+id, pid)
+			add(lagTracerouteFlowName(atePID, true, set), lagTracerouteCnt/2, string(kindTR6)+"/"+id, pid)
 		}
 	}
 	sendFixedFlows(t, s, flows)
@@ -1833,19 +1969,11 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 	// out-pkts counter is only logged, because some OTG implementations report
 	// inflated counters for raw flows sent from LAG member ports.
 	want := map[string]int{} // kind/ingress -> count
-	lagTR := map[pktKind]int{}
 	sentToPort := map[string]uint64{}
 	total := 0
 	for name, n := range flows {
 		fi := info[name]
-		switch fi.key {
-		case string(kindTR4) + "/lag":
-			lagTR[kindTR4] += int(n)
-		case string(kindTR6) + "/lag":
-			lagTR[kindTR6] += int(n)
-		default:
-			want[fi.key] += int(n)
-		}
+		want[fi.key] += int(n)
 		sentToPort[fi.dutPort] += n
 		total += int(n)
 	}
@@ -1861,16 +1989,13 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 	}
 	got = append(got, extra...)
 
-	// PacketIn counts and metadata.
+	// PacketIn counts and metadata. LAG traceroute PacketIns are counted per LAG
+	// member; any PacketIn whose kind/ingress_port was not sent in this
+	// validation (for example a LAG PacketIn when the LAG is not under test) is
+	// reported as unexpected.
 	gotCount := map[string]int{}
-	gotLAG := map[pktKind]int{}
-	lagIDs := map[string]bool{fmt.Sprint(port2ID): true, fmt.Sprint(port3ID): true}
 	for _, pi := range got {
-		if (pi.kind == kindTR4 || pi.kind == kindTR6) && lagIDs[pi.ingress] {
-			gotLAG[pi.kind]++
-		} else {
-			gotCount[string(pi.kind)+"/"+pi.ingress]++
-		}
+		gotCount[string(pi.kind)+"/"+pi.ingress]++
 		if (pi.kind == kindTR4 || pi.kind == kindTR6) && pi.egress != fmt.Sprint(port4ID) {
 			t.Errorf("Traceroute PacketIn target_egress_port = %q, want %q", pi.egress, fmt.Sprint(port4ID))
 		}
@@ -1886,11 +2011,6 @@ func packetInOutValidation(t *testing.T, s *testState, ports []string, extraNoPa
 	for k, n := range gotCount {
 		if _, ok := want[k]; !ok {
 			t.Errorf("Unexpected PacketIn %s (kind/ingress_port): %d message(s)", k, n)
-		}
-	}
-	for k, n := range lagTR {
-		if gotLAG[k] != n {
-			t.Errorf("PacketIn count for %s received on lag1 members: got %d, want %d", k, gotLAG[k], n)
 		}
 	}
 
@@ -1980,8 +2100,12 @@ func packetOutValidation(t *testing.T, s *testState, ports []string) {
 			}
 		}
 	}
-	// Wait until each ATE port has received at least the PacketOut frames before
-	// the capture is stopped.
+	// Wait until each ATE port has received at least the PacketOut frames, then
+	// keep the capture running for packetOutDrainMargin before it is stopped:
+	// the in-frames counter also counts other frames (for example 1 pps LACPDUs
+	// on the LAG member DUT port-2), so it can reach the threshold before the
+	// last PacketOut frame arrives. The margin only delays StopCapture; the
+	// capture content is validated below.
 	for _, pid := range ports {
 		want := before[pid] + 2*controlPktCount
 		if _, ok := gnmi.Watch(t, otg, gnmi.OTG().Port(s.ate.Port(t, pid).ID()).Counters().InFrames().State(), 30*time.Second, func(v *ygnmi.Value[uint64]) bool {
@@ -1991,11 +2115,13 @@ func packetOutValidation(t *testing.T, s *testState, ports []string) {
 			t.Logf("ATE %s in-frames did not increase by %d within 30s; validating the capture", pid, 2*controlPktCount)
 		}
 	}
+	time.Sleep(packetOutDrainMargin)
 	otgutils.StopCapture(t, otg, cs)
 	captureStopped = true
 	for _, pid := range ports {
-		if got := countCapturedPacketOuts(t, s, s.ate.Port(t, pid).ID()); got != 2*controlPktCount {
-			t.Errorf("ATE %s received %d PacketOut frames, want %d", pid, got, 2*controlPktCount)
+		lldp, gdp := countCapturedPacketOuts(t, s, s.ate.Port(t, pid).ID())
+		if lldp != controlPktCount || gdp != controlPktCount {
+			t.Errorf("ATE %s received %d LLDP and %d GDP PacketOut frames, want %d of each", pid, lldp, gdp, controlPktCount)
 		}
 	}
 }
@@ -2014,21 +2140,30 @@ func l2Frame(t *testing.T, src, dst string, et layers.EthernetType) []byte {
 	return buf.Bytes()
 }
 
-// countCapturedPacketOuts counts captured frames carrying the PacketOut source MAC.
-func countCapturedPacketOuts(t *testing.T, s *testState, portID string) int {
+// countCapturedPacketOuts counts the captured LLDP and GDP frames carrying the
+// PacketOut source MAC.
+func countCapturedPacketOuts(t *testing.T, s *testState, portID string) (lldp, gdp int) {
 	t.Helper()
 	data := s.ate.OTG().GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(portID))
 	r, err := pcapgo.NewReader(bytes.NewReader(data))
 	if err != nil {
 		t.Fatalf("Could not read the capture of ATE %s: %v", portID, err)
 	}
-	n := 0
 	for pkt := range gopacket.NewPacketSource(r, r.LinkType()).Packets() {
-		if eth, ok := pkt.Layer(layers.LayerTypeEthernet).(*layers.Ethernet); ok && strings.EqualFold(eth.SrcMAC.String(), packetOutMAC) {
-			n++
+		eth, ok := pkt.Layer(layers.LayerTypeEthernet).(*layers.Ethernet)
+		if !ok || !strings.EqualFold(eth.SrcMAC.String(), packetOutMAC) {
+			continue
+		}
+		switch eth.EthernetType {
+		case layers.EthernetType(lldpEtherType):
+			lldp++
+		case layers.EthernetType(gdpEtherType):
+			gdp++
+		default:
+			t.Errorf("ATE %s captured a PacketOut frame with unexpected EtherType %v", portID, eth.EthernetType)
 		}
 	}
-	return n
+	return lldp, gdp
 }
 
 // checkPipelineBeforeRepush issues GetForwardingPipelineConfig and Read on every
@@ -2040,6 +2175,10 @@ func checkPipelineBeforeRepush(t *testing.T, s *testState) {
 	t.Helper()
 	port1Node := s.nodeOfPort["port1"].deviceID
 	port1Ready := false
+	wantKeys := map[string]int{}
+	for _, u := range p4rtutils.ACLWbbIngressTableEntryGet(puntEntries(p4pb.Update_INSERT)) {
+		wantKeys[tableEntryKey(u.GetEntity().GetTableEntry())]++
+	}
 	for _, n := range s.nodes {
 		resp, err := s.p4.primary.GetForwardingPipelineConfig(&p4pb.GetForwardingPipelineConfigRequest{
 			DeviceId:     n.deviceID,
@@ -2063,14 +2202,27 @@ func checkPipelineBeforeRepush(t *testing.T, s *testState) {
 			continue
 		}
 		t.Logf("Node %s: pipeline is set and P4RT Read returned %d punt entries before re-push", n.name, len(entities))
-		switch len(entities) {
-		case 0:
-		case len(puntEntries(p4pb.Update_INSERT)):
-			if n.deviceID == port1Node {
-				port1Ready = true
+		if len(entities) == 0 {
+			continue
+		}
+		// A node that reports entries must report exactly the 4 punt entries
+		// written by the test (same table, priority, match fields and action).
+		gotKeys := map[string]int{}
+		for _, e := range entities {
+			gotKeys[tableEntryKey(e.GetTableEntry())]++
+		}
+		match := len(gotKeys) == len(wantKeys)
+		for k, c := range wantKeys {
+			if gotKeys[k] != c {
+				match = false
 			}
-		default:
-			t.Errorf("Node %s: pipeline is set with %d punt entries, want 0 or %d (partial state)", n.name, len(entities), len(puntEntries(p4pb.Update_INSERT)))
+		}
+		if !match {
+			t.Errorf("Node %s: pipeline is set with entries %v, want no entry or exactly the %d punt entries %v (partial or unexpected state)", n.name, gotKeys, len(puntEntries(p4pb.Update_INSERT)), wantKeys)
+			continue
+		}
+		if n.deviceID == port1Node {
+			port1Ready = true
 		}
 	}
 	if port1Ready {
@@ -2430,7 +2582,22 @@ func registerCleanup(t *testing.T, s *testState) {
 		if errMsg := testt.CaptureFatal(t, func(tb testing.TB) { gnmi.Delete(tb, dut, lacpPath) }); errMsg != nil {
 			t.Logf("Cleanup: deleting the LACP configuration of %s before %s was rejected (%s); deleting %s first", s.aggID, s.aggID, *errMsg, s.aggID)
 			step("deleting "+s.aggID, func(tb testing.TB) { gnmi.Delete(tb, dut, d.Interface(s.aggID).Config()) })
-			step("deleting the LACP configuration of "+s.aggID, func(tb testing.TB) { gnmi.Delete(tb, dut, lacpPath) })
+			// Some DUTs remove the LACP configuration together with the
+			// aggregate interface; a NotFound error on the retry is accepted if the
+			// LACP configuration is verified to be absent.
+			step("deleting the LACP configuration of "+s.aggID, func(tb testing.TB) {
+				errMsg := testt.CaptureFatal(tb, func(tb testing.TB) { gnmi.Delete(tb, dut, lacpPath) })
+				if errMsg == nil {
+					return
+				}
+				if !strings.Contains(*errMsg, "NotFound") {
+					tb.Fatalf("%s", *errMsg)
+				}
+				if gnmi.Lookup(tb, dut, lacpPath).IsPresent() {
+					tb.Fatalf("LACP configuration of %s is still present after a NotFound delete: %s", s.aggID, *errMsg)
+				}
+				t.Logf("Cleanup: the LACP configuration of %s was removed together with %s", s.aggID, s.aggID)
+			})
 		} else {
 			step("deleting "+s.aggID, func(tb testing.TB) { gnmi.Delete(tb, dut, d.Interface(s.aggID).Config()) })
 		}
@@ -2438,9 +2605,24 @@ func registerCleanup(t *testing.T, s *testState) {
 			step("restoring "+name, func(tb testing.TB) {
 				if v, ok := orig.Val(); ok {
 					gnmi.Replace(tb, dut, d.Interface(name).Config(), restorableInterface(v))
-				} else {
-					gnmi.Delete(tb, dut, d.Interface(name).Config())
+					return
 				}
+				// The port had no configuration before the test: remove only the
+				// leaves the test configured instead of deleting the whole physical
+				// interface. Subinterface 0 is configured only on DUT port-1 and DUT
+				// port-4 (the LAG members carry no subinterface), and enabled is
+				// configured with deviation interface_enabled and always on DUT
+				// port-3 (P4RT-1.4.2 disables and re-enables it).
+				b := &gnmi.SetBatch{}
+				gnmi.BatchDelete(b, d.Interface(name).Id().Config())
+				gnmi.BatchDelete(b, d.Interface(name).Description().Config())
+				if name == dut.Port(t, "port1").Name() || name == dut.Port(t, "port4").Name() {
+					gnmi.BatchDelete(b, d.Interface(name).Subinterface(0).Config())
+				}
+				if deviations.InterfaceEnabled(dut) || name == dut.Port(t, "port3").Name() {
+					gnmi.BatchDelete(b, d.Interface(name).Enabled().Config())
+				}
+				b.Set(tb, dut)
 			})
 		}
 		for _, n := range s.nodes {
@@ -2684,6 +2866,15 @@ func TestP4RTSupervisorSwitchover(t *testing.T) {
 		// Step 1 - Prepare and trigger the reverse switchover.
 		t.Log("P4RT-1.4.2 Step 1: disabling DUT port-3 and triggering the reverse switchover")
 		gnmi.Replace(t, dut, gnmi.OC().Interface(port3).Enabled().Config(), false)
+		// Re-enable DUT port-3 if this subtest ends before Step 2 re-enables it,
+		// retrying while gNMI may be unavailable during a switchover.
+		t.Cleanup(func() {
+			retryUntil(t, s.reconnectTimeout(*gnmiReconnectTimeout), "Cleanup: DUT port-3 enabled check", func(tb testing.TB) {
+				if v, ok := gnmi.Lookup(tb, dut, gnmi.OC().Interface(port3).Enabled().Config()).Val(); ok && !v {
+					gnmi.Replace(tb, dut, gnmi.OC().Interface(port3).Enabled().Config(), true)
+				}
+			})
+		})
 		gnmi.Await(t, dut, gnmi.OC().Interface(port3).OperStatus().State(), 5*time.Minute, oc.Interface_OperStatus_DOWN)
 		gnmi.Await(t, dut, gnmi.OC().Interface(s.aggID).OperStatus().State(), 5*time.Minute, oc.Interface_OperStatus_UP)
 		awaitLAGMember(t, s, dut.Port(t, "port2").Name(), 5*time.Minute)
