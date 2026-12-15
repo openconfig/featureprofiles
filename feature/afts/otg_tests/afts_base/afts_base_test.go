@@ -16,6 +16,8 @@ package afts_base_test
 import (
 	"flag"
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -75,7 +77,6 @@ const (
 	startingISISRouteIPv6        = "2001:db8::203:0:113:1/128"
 	aftConvergenceTime           = 30 * time.Minute
 	bgpTimeout                   = 10 * time.Minute
-	linkLocalAddress             = "fe80::200:2ff:fe02:202"
 	bgpRouteCountIPv4LowScale    = 1500000
 	bgpRouteCountIPv6LowScale64  = 460800
 	bgpRouteCountIPv6LowScale128 = 51200
@@ -112,6 +113,7 @@ var (
 	wantIPv4NHs          = map[string]bool{ateP1.IPv4: true, ateP2.IPv4: true}
 	wantIPv6NHs          = map[string]bool{ateP1.IPv6: true, ateP2.IPv6: true}
 	wantIPv4NHsPostChurn = map[string]bool{ateP1.IPv4: true}
+	linkLocalAddress     = mustLinkLocalFromMAC(port1MAC)
 	port1Name            = "port1"
 	port2Name            = "port2"
 	prevNHGIDIPv4        = uint64(0)
@@ -150,6 +152,27 @@ func getRouteCount(dut *ondatra.DUTDevice, afi IPFamily, prefixLen ...uint32) ui
 		return bgpRouteCountIPv6Default128
 	}
 	return bgpRouteCountIPv6Default64 + bgpRouteCountIPv6Default128
+}
+
+// mustLinkLocalFromMAC derives the IPv6 link-local address from a 48-bit MAC
+// address using the modified EUI-64 interface identifier format (RFC 4291
+// Appendix A).
+func mustLinkLocalFromMAC(macStr string) string {
+	mac, err := net.ParseMAC(macStr)
+	if err != nil || len(mac) != 6 {
+		panic(fmt.Sprintf("invalid 48-bit MAC %q: %v", macStr, err))
+	}
+	var b [16]byte
+	b[0], b[1] = 0xfe, 0x80
+	b[8] = mac[0] ^ 0x02
+	b[9] = mac[1]
+	b[10] = mac[2]
+	b[11] = 0xff
+	b[12] = 0xfe
+	b[13] = mac[3]
+	b[14] = mac[4]
+	b[15] = mac[5]
+	return netip.AddrFrom16(b).String()
 }
 
 // getPostChurnIPv6NH returns the expected IPv6 next hops after a churn event.
@@ -772,7 +795,8 @@ func TestBGP(t *testing.T) {
 	for pfix := range netutil.GenCIDRs(t, startingISISRouteIPv6, isisRouteCount) {
 		wantISISPrefixes[pfix] = true
 	}
-	isisStoppingCondition := aftcache.InitialSyncStoppingCondition(t, dut, wantISISPrefixes, map[string]bool{ateP1.IPv4: true}, map[string]bool{ateP1.IPv6: true})
+	// Per RFC 5308 Section 5, IS-IS IPv6 routes resolve to the peer's IPv6 link-local next hop.
+	isisStoppingCondition := aftcache.InitialSyncStoppingCondition(t, dut, wantISISPrefixes, map[string]bool{ateP1.IPv4: true}, map[string]bool{linkLocalAddress: true})
 	if _, err := tc.fetchAFT(t, aftSession1, aftSession2, isisStoppingCondition, wantISISPrefixes); err != nil {
 		t.Fatalf("Failed to verify ISIS prefixes in AFT: %v", err)
 	}
@@ -780,6 +804,13 @@ func TestBGP(t *testing.T) {
 
 	// Step 2: Stop Port2 interface to create Churn (BGP: 1 NH)
 	t.Log("SubTest 2: Stopping Port2 interface to create Churn")
+	portsRestored := false
+	t.Cleanup(func() {
+		if !portsRestored {
+			tc.otgInterfaceState(t, port1Name, gosnappi.StatePortLinkState.UP)
+			tc.otgInterfaceState(t, port2Name, gosnappi.StatePortLinkState.UP)
+		}
+	})
 	tc.otgInterfaceState(t, port2Name, gosnappi.StatePortLinkState.DOWN)
 	t.Log("Waiting for Port2 BGP sessions to go down...")
 	if err := tc.waitForBGPSessionsDown(t, []string{ateP2.IPv4}, []string{ateP2.IPv6}); err != nil {
@@ -815,6 +846,7 @@ func TestBGP(t *testing.T) {
 	// Step 5: Start Port2 interface to remove Churn (BGP: 2 NHs - full recovery)
 	t.Log("SubTest 5: Starting Port2 interface and recheck Churn")
 	tc.otgInterfaceState(t, port2Name, gosnappi.StatePortLinkState.UP)
+	portsRestored = true
 	t.Log("Waiting for BGP neighbor to establish...")
 	if err := tc.waitForBGPSessions(t, []string{ateP1.IPv4, ateP2.IPv4}, []string{ateP1.IPv6, ateP2.IPv6}); err != nil {
 		t.Fatalf("Unable to establish BGP session: %v", err)
