@@ -224,10 +224,12 @@ aborted, and no `PRESERVE` gRIBI state or P4RT state is left on the DUT:
   instance) and then for the default network instance. Poll AFT telemetry
   with gNMI Subscribe `ONCE` until none of the gRIBI-programmed test prefixes
   remain in either network instance, and close all gRIBI client sessions.
-* Delete network instance `VRF-1`, delete `lag1` and its LACP
-  configuration, and restore the original configuration of DUT port-1, DUT
-  port-2, DUT port-3, DUT port-4 (including the P4RT interface IDs), the
-  integrated circuit node IDs and `/lldp/config/enabled`. For a DUT port that
+* Delete network instance `VRF-1`, remove DUT port-2 and DUT port-3 from
+  `lag1` (`/interfaces/interface/ethernet/config/aggregate-id`), delete `lag1`
+  and its LACP configuration, and restore the original configuration of DUT
+  port-1, DUT port-2, DUT port-3, DUT port-4 (including the P4RT interface
+  IDs), the integrated circuit node IDs and `/lldp/config/enabled`. For a DUT
+  port that
   had no configuration before the test, remove only the configuration the
   test added (P4RT interface ID, description, subinterface `0` on DUT port-1
   and DUT port-4, and `enabled`) instead of deleting the interface. If the
