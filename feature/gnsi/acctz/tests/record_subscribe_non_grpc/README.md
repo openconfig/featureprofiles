@@ -81,7 +81,7 @@ authorization (with zero TACACS+ and zero SSH password login).
           "user": [
             {
               "config": {
-                "role": "SYSTEM_ROLE_ADMIN",
+                "role": "openconfig-aaa-types:SYSTEM_ROLE_ADMIN",
                 "username": "acctztestuser"
               },
               "username": "acctztestuser"
