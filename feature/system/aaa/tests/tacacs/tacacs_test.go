@@ -245,10 +245,17 @@ func TestTacacs(t *testing.T) {
 // address in SYS-3.1.2. Addresses already configured on the loopback (for
 // example lab management addresses) are reused, because some platforms allow
 // only one primary IPv4 address per interface; only missing address families
-// are added (IPv4 /32, IPv6 /64), and only what this test adds is removed on
-// cleanup.
+// are added (IPv4 /32, IPv6 /64), and only the addresses (and default network
+// instance assignment) this test adds are removed on cleanup. The loopback
+// interface itself is never deleted. With the
+// aaa_tacacs_server_name_source_address_unsupported deviation the source
+// address is not used, so the loopback is not touched.
 func setupEnvironment(t *testing.T, dut *ondatra.DUTDevice) string {
 	t.Helper()
+	if deviations.AAATacacsServerNameSourceAddressUnsupported(dut) {
+		t.Log("Test environment setup: aaa_tacacs_server_name_source_address_unsupported: no TACACS+ source address is configured, so the loopback is not changed")
+		return ""
+	}
 	lbName := netutil.LoopbackInterface(t, dut, 0)
 	lbPath := gnmi.OC().Interface(lbName)
 	orig, lbExisted := gnmi.LookupConfig(t, dut, lbPath.Config()).Val()
@@ -290,10 +297,12 @@ func setupEnvironment(t *testing.T, dut *ondatra.DUTDevice) string {
 		v6.GetOrCreateAddress(loopbackIPv6).PrefixLength = ygot.Uint8(loopbackIPv6Len)
 	}
 
+	assignToDefaultNI := !lbExisted && deviations.ExplicitInterfaceInDefaultVRF(dut)
 	t.Cleanup(func() {
-		if !lbExisted {
-			gnmi.Delete(t, dut, lbPath.Config())
-			return
+		// Remove only what this test added; never delete the loopback
+		// interface container.
+		if assignToDefaultNI {
+			gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Interface(lbName+".0").Config())
 		}
 		if existingV4 == "" {
 			gnmi.Delete(t, dut, lbPath.Subinterface(0).Ipv4().Address(loopbackIPv4).Config())
@@ -303,6 +312,9 @@ func setupEnvironment(t *testing.T, dut *ondatra.DUTDevice) string {
 		}
 	})
 	gnmi.Update(t, dut, lbPath.Config(), lb)
+	if assignToDefaultNI {
+		fptest.AssignToNetworkInstance(t, dut, lbName, deviations.DefaultNetworkInstance(dut), 0)
+	}
 
 	// Wait for added addresses to be reported in state before use.
 	if existingV4 == "" {
@@ -791,7 +803,8 @@ func recordEOFBaseline(t *testing.T, dut *ondatra.DUTDevice, address, statusURL 
 			b.sshCountersSupported = true
 			b.accessAccepts, b.accessRejects = c.GetAccessAccepts(), c.GetAccessRejects()
 		} else {
-			t.Log("SYS-3.1.6 Step 2: ssh-server counters not reported; the SSH counter check will be skipped")
+			t.Errorf("SYS-3.1.6 Step 2: /system/ssh-server/state/counters access-accepts and access-rejects are not reported; " +
+				"set the ssh_server_counters_unsupported deviation if the platform does not support them")
 		}
 	}
 	srv := gnmi.OC().System().Aaa().ServerGroup(eofGroupName).Server(address)
@@ -1023,15 +1036,20 @@ func tacacsServerGroup(name string, servers ...tacacsServer) *oc.System_Aaa_Serv
 	return sg
 }
 
-// eofServerGroup builds tacacs_eof_group with a single EOF server.
+// eofServerGroup builds tacacs_eof_group with a single EOF server. As in
+// SYS-3.1.2, the server name is not configured when the
+// aaa_tacacs_server_name_source_address_unsupported deviation is set.
 func eofServerGroup(dut *ondatra.DUTDevice, address string, port uint16) *oc.System_Aaa_ServerGroup {
-	return tacacsServerGroup(eofGroupName, tacacsServer{
-		name:      eofServerName,
+	s := tacacsServer{
 		address:   address,
 		port:      port,
 		secretKey: tacacsSecretKey(dut),
 		timeout:   eofTimeout,
-	})
+	}
+	if !deviations.AAATacacsServerNameSourceAddressUnsupported(dut) {
+		s.name = eofServerName
+	}
+	return tacacsServerGroup(eofGroupName, s)
 }
 
 // tacacsSecretKey returns the TACACS+ key to configure on the DUT: tacacsKey,
