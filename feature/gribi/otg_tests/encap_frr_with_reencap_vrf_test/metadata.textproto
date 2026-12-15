@@ -4,14 +4,14 @@
 uuid: "f8eee005-f5dc-4c58-a7f2-444571bcd49f"
 plan_id: "TE-16.3"
 description: "encapsulation FRR scenarios"
-testbed: TESTBED_DUT_ATE_8LINKS
+testbed: TESTBED_DUT_ATE_4LINKS
 
-platform_exceptions:  {
-  platform:  {
-    vendor:  CISCO
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
   }
-  deviations:  {
-    ipv4_missing_enabled:  true
+  deviations: {
+    ipv4_missing_enabled: true
     gribi_mac_override_with_static_arp: true
     interface_id_format_required_for_policy_forwarding: true
     pf_require_match_default_rule: true
@@ -19,38 +19,38 @@ platform_exceptions:  {
     use_interface_name_for_ibgp_neighbor_transport_ipv4_local_address: true
   }
 }
-platform_exceptions:  {
-  platform:  {
-    vendor:  JUNIPER
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
   }
-  deviations:  {
-    isis_level_enabled:  true
+  deviations: {
+    isis_level_enabled: true
     interface_ref_interface_id_format: true
     aft_next_hop_encapsulate_header_unsupported: true
   }
 }
-platform_exceptions:  {
-  platform:  {
-    vendor:  NOKIA
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
   }
-  deviations:  {
+  deviations: {
     reduced_ecmp_set_on_mixed_encap_decap_nh: true
     missing_isis_interface_afi_safi_enable: true
-    explicit_interface_in_default_vrf:  true
-    interface_enabled:  true
+    explicit_interface_in_default_vrf: true
+    interface_enabled: true
     aft_next_hop_origin_protocol_unsupported: true
     aft_next_hop_encapsulate_header_unsupported: true
   }
 }
-platform_exceptions:  {
-  platform:  {
-    vendor:  ARISTA
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
   }
-  deviations:  {
+  deviations: {
     vendor_pre_config_required: true
-    interface_enabled:  true
-    default_network_instance:  "default"
-    isis_instance_enabled_required:  true
+    interface_enabled: true
+    default_network_instance: "default"
+    isis_instance_enabled_required: true
     static_protocol_name: "STATIC"
     gribi_mac_override_static_arp_static_route: true
     omit_l2_mtu: true
