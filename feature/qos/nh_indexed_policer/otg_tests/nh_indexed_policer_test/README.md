@@ -43,7 +43,7 @@ DUT port4 <---- (egress link to cluster-b / cluster-c)         -> ATE port4
 
 #### Canonical OC
 
-> Note: Pending upstream schema additions (`policer-profiles`/`policers`/`policy-counters` conforming & exceeding counters in PR #1612, and `apply-nh-policer-policy` coexistence) — as well as `next-hop/policy-tag` where `oc` ygot bindings lag `openconfig/public` — are documented in the `TODO` section below and omitted from this baseline JSON block until all bindings land.
+> Note: Pending upstream schema additions (`policer-profiles`/`policers`/`policy-counters` conforming & exceeding counters in PR #1629, and `apply-nh-policer-policy` coexistence in PR #1630) — as well as `next-hop/policy-tag` where `oc` ygot bindings lag `openconfig/public` — are documented in the `TODO` section below and omitted from this baseline JSON block until all bindings land.
 
 ```json
 {
@@ -156,9 +156,9 @@ DUT port4 <---- (egress link to cluster-b / cluster-c)         -> ATE port4
 }
 ```
 
-#### TODO: https://github.com/openconfig/public/pull/1612 - Proposed QoS policer profiles, policer instances, and policy counters
+#### TODO: https://github.com/openconfig/public/pull/1629 - Proposed QoS policer profiles, policer instances, and policy counters
 
-Target configuration incorporating [PR #1590](https://github.com/openconfig/public/pull/1590), [PR #1592](https://github.com/openconfig/public/pull/1592), [PR #1612](https://github.com/openconfig/public/pull/1612) (with `one-rate-two-color`, using `bc = 1000000` bytes so burst credit does not skew steady-state ±1% checks), and per-interface `apply-nh-policer-policy` coexistence:
+Target configuration incorporating [PR #1590](https://github.com/openconfig/public/pull/1590), [PR #1592](https://github.com/openconfig/public/pull/1592), [PR #1629](https://github.com/openconfig/public/pull/1629) (with `one-rate-two-color`, using `bc = 1000000` bytes so burst credit does not skew steady-state ±1% checks), and per-interface `apply-nh-policer-policy` coexistence ([PR #1630](https://github.com/openconfig/public/pull/1630)):
 
 ```json
 {
@@ -418,7 +418,7 @@ paths:
   # TODO: https://github.com/openconfig/public/pull/1592 - uncomment once the rule match on next-hop policy-tag is in the OpenConfig models used to validate this README
   # /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/next-hop/config/policy-tag:
 
-  # TODO: Finalize PR #1612 (https://github.com/openconfig/public/pull/1612) to add policer-profiles (with one-rate-two-color), policers, action/policer, and color counters
+  # TODO: Finalize PR #1629 (https://github.com/openconfig/public/pull/1629) to add policer-profiles (with one-rate-two-color), policers, action/policer, and color counters
   # /qos/policer-profiles/policer-profile/config/name:
   # /qos/policer-profiles/policer-profile/one-rate-two-color/config/cir:
   # /qos/policer-profiles/policer-profile/one-rate-two-color/config/bc:
@@ -431,7 +431,7 @@ paths:
   # /network-instances/network-instance/policy-forwarding/policies/policy/policy-counters/policy-counter/state/counters/exceeding-pkts:
   # /network-instances/network-instance/policy-forwarding/policies/policy/policy-counters/policy-counter/state/counters/exceeding-bytes:
 
-  # TODO: https://github.com/openconfig/public/pull/TBD - Allow concurrent apply-nh-policer-policy alongside apply-forwarding-policy on an interface (placeholder PR)
+  # TODO: https://github.com/openconfig/public/pull/1630 - Allow concurrent apply-nh-policer-policy alongside apply-forwarding-policy on an interface
   # /network-instances/network-instance/policy-forwarding/interfaces/interface/config/apply-nh-policer-policy:
 
 rpcs:

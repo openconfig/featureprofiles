@@ -37,7 +37,7 @@ DUT port4 <---- (Egress uplink 2: ECMP uplink)       ----> ATE port4
 
 #### Canonical OC
 
-> Note: Pending upstream schema additions (`policer-profiles`/`policers`/`policy-counters` conforming & exceeding counters in PR #1612, and `apply-nh-policer-policy` coexistence) — as well as `next-hop/policy-tag` where `oc` ygot bindings lag `openconfig/public` — are documented in the `TODO` section below and omitted from this baseline JSON block until all bindings land.
+> Note: Pending upstream schema additions (`policer-profiles`/`policers`/`policy-counters` conforming & exceeding counters in PR #1629, and `apply-nh-policer-policy` coexistence in PR #1630) — as well as `next-hop/policy-tag` where `oc` ygot bindings lag `openconfig/public` — are documented in the `TODO` section below and omitted from this baseline JSON block until all bindings land.
 
 ```json
 {
@@ -173,9 +173,9 @@ DUT port4 <---- (Egress uplink 2: ECMP uplink)       ----> ATE port4
 }
 ```
 
-#### TODO: https://github.com/openconfig/public/pull/1612 - Scale policer profiles, policer instances, and multi-core LAG semantics
+#### TODO: https://github.com/openconfig/public/pull/1629 - Scale policer profiles, policer instances, and multi-core LAG semantics
 
-> Note: This test's target behavior for a LAG spanning multiple packet-processing cores is proportional policing, whose aggregate throughput equals `cir`. Platforms that allocate independent per-core token buckets (which the [PR #1612](https://github.com/openconfig/public/pull/1612) policer description permits) require a tracked deviation (`N × cir`).
+> Note: This test's target behavior for a LAG spanning multiple packet-processing cores is proportional policing, whose aggregate throughput equals `cir`. Platforms that allocate independent per-core token buckets (which the [PR #1629](https://github.com/openconfig/public/pull/1629) policer description permits) require a tracked deviation (`N × cir`).
 
 ```json
 {
@@ -320,7 +320,7 @@ paths:
   /components/component/integrated-circuit/utilization/resources/resource/state/high-watermark:
     platform_type: ["INTEGRATED_CIRCUIT"]
 
-  # TODO: Finalize PR #1612 (https://github.com/openconfig/public/pull/1612) to add policer-profiles (with one-rate-two-color), policers, action/policer, per-core bucket scope, and color counters
+  # TODO: Finalize PR #1629 (https://github.com/openconfig/public/pull/1629) to add policer-profiles (with one-rate-two-color), policers, action/policer, per-core bucket scope, and color counters
   # /qos/policer-profiles/policer-profile/config/name:
   # /qos/policer-profiles/policer-profile/one-rate-two-color/config/cir:
   # /qos/policer-profiles/policer-profile/one-rate-two-color/config/bc:
@@ -333,7 +333,7 @@ paths:
   # /network-instances/network-instance/policy-forwarding/policies/policy/policy-counters/policy-counter/state/counters/exceeding-pkts:
   # /network-instances/network-instance/policy-forwarding/policies/policy/policy-counters/policy-counter/state/counters/exceeding-bytes:
 
-  # TODO: https://github.com/openconfig/public/pull/TBD - Allow concurrent apply-nh-policer-policy alongside apply-forwarding-policy on an interface (placeholder PR)
+  # TODO: https://github.com/openconfig/public/pull/1630 - Allow concurrent apply-nh-policer-policy alongside apply-forwarding-policy on an interface
   # /network-instances/network-instance/policy-forwarding/interfaces/interface/config/apply-nh-policer-policy:
 
 rpcs:
