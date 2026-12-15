@@ -15,6 +15,7 @@
 package supervisor_failure_test
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"testing"
@@ -27,16 +28,18 @@ import (
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gribi"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
+	"github.com/openconfig/gnoigo"
 	"github.com/openconfig/gnoigo/system"
 	"github.com/openconfig/gribigo/fluent"
 	"github.com/openconfig/ondatra"
-	"github.com/openconfig/testt"
-	"github.com/openconfig/ygot/ygot"
-
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
-	"github.com/openconfig/ondatra/gnoi"
+	"github.com/openconfig/testt"
 	"github.com/openconfig/ygnmi/ygnmi"
+	"github.com/openconfig/ygot/ygot"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestMain(m *testing.M) {
@@ -66,6 +69,7 @@ const (
 	// trafficPps defines the traffic transmission speed in Packets Per Second (PPS).
 	trafficPps              = 1000
 	switchoverLossTolerance = 5.0
+	switchoverTimeout       = 15 * time.Minute
 )
 
 var (
@@ -426,38 +430,17 @@ func awaitSwitchoverReady(t *testing.T, dut *ondatra.DUTDevice, controller strin
 	gnmi.Await(t, dut, gnmi.OC().Component(controller).SwitchoverReady().State(), timeout, true)
 }
 
-// validateSwitchover waits for the specified controller to become PRIMARY using gnmi.Watch with polling.
+// validateSwitchover waits for controller to become PRIMARY using
+// components.AwaitRedundantRole, which tolerates switchover gNMI disconnects.
 func validateSwitchover(t *testing.T, dut *ondatra.DUTDevice, controller string, timeout time.Duration) {
 	t.Helper()
 	start := time.Now()
 	t.Logf("Waiting for new Primary controller %s to become PRIMARY (timeout: %v)...", controller, timeout)
-	rolePath := gnmi.OC().Component(controller).RedundantRole().State()
-
-	for time.Since(start) < timeout {
-		attemptTimeout := 20 * time.Second
-		if remaining := time.Until(start.Add(timeout)); remaining < attemptTimeout {
-			attemptTimeout = remaining
-		}
-
-		var (
-			val   *ygnmi.Value[oc.E_Platform_ComponentRedundantRole]
-			found bool
-		)
-		testt.CaptureFatal(t, func(t testing.TB) {
-			val, found = gnmi.Watch(t, dut, rolePath, attemptTimeout, func(v *ygnmi.Value[oc.E_Platform_ComponentRedundantRole]) bool {
-				role, present := v.Val()
-				return present && role == primaryController
-			}).Await(t)
-		})
-
-		if found && val != nil {
-			role, _ := val.Val()
-			t.Logf("Controller switchover has completed successfully, %s is now %v in %.2f seconds.", controller, role, time.Since(start).Seconds())
-			return
-		}
-		t.Logf("Controller %s not yet PRIMARY (elapsed: %.2fs), retrying...", controller, time.Since(start).Seconds())
+	role, ok := cmp.AwaitRedundantRole(t, dut, controller, primaryController, timeout)
+	if !ok {
+		t.Fatalf("Controller %s did not become PRIMARY within %v (last role: %v)", controller, timeout, role)
 	}
-	t.Fatalf("Controller %s did not become PRIMARY within %v", controller, timeout)
+	t.Logf("Controller switchover has completed successfully, %s is now %v in %.2f seconds.", controller, role, time.Since(start).Seconds())
 }
 
 // startGRIBIClientWithRetry starts the gRIBI client, retrying until the gRIBI
@@ -466,9 +449,16 @@ func startGRIBIClientWithRetry(t *testing.T, c *gribi.Client, timeout time.Durat
 	t.Helper()
 	start := time.Now()
 	for {
-		err := c.Start(t)
-		if err == nil {
+		var err error
+		fatalMsg := testt.CaptureFatal(t, func(ft testing.TB) {
+			err = c.Start(ft)
+		})
+		if fatalMsg == nil && err == nil {
 			return
+		}
+		c.Close(t)
+		if fatalMsg != nil {
+			err = fmt.Errorf("%s", *fatalMsg)
 		}
 		if time.Since(start) > timeout {
 			t.Fatalf("gRIBI connection could not be established within %v: %v", timeout, err)
@@ -509,9 +499,23 @@ func cleanBothSupervisors(t *testing.T, dut *ondatra.DUTDevice, controllers []st
 
 	awaitSwitchoverReady(t, dut, primary, 5*time.Minute+extraWait)
 	t.Logf("Pre-test cleanup: switching over to %s to flush its gRIBI entries...", secondary)
-	resp := gnoi.Execute(t, dut, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(secondary, deviations.GNOISubcomponentPath(dut))))
-	t.Logf("Pre-test cleanup: SwitchControlProcessor() response: %v", resp)
-	validateSwitchover(t, dut, secondary, 5*time.Minute+extraWait)
+	gnoiCtx, gnoiCancel := context.WithTimeout(t.Context(), 30*time.Second)
+	gnoiClient, err := dut.RawAPIs().BindingDUT().DialGNOI(gnoiCtx, grpc.WithDisableRetry())
+	if err != nil {
+		gnoiCancel()
+		t.Fatalf("Pre-test DialGNOI() failed: %v", err)
+	}
+	resp, err := gnoigo.Execute(gnoiCtx, gnoiClient, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(secondary, deviations.GNOISubcomponentPath(dut))))
+	gnoiCancel()
+	if err != nil {
+		if status.Code(err) != codes.Unavailable && status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("Pre-test SwitchControlProcessor(%q) failed: %v", secondary, err)
+		}
+		t.Logf("Pre-test cleanup: SwitchControlProcessor(%q) returned %v; verifying switchover", secondary, err)
+	} else {
+		t.Logf("Pre-test cleanup: SwitchControlProcessor() response: %v", resp)
+	}
+	validateSwitchover(t, dut, secondary, cmp.SwitchoverTimeout(dut, switchoverTimeout))
 
 	t.Logf("Pre-test cleanup: flushing gRIBI entries on active supervisor %s...", secondary)
 	flushActiveSupervisor(t, dut, gribiTimeout)
@@ -599,10 +603,24 @@ func TestSupFailure(t *testing.T) {
 	})
 
 	t.Logf("TE-8.2.1: Validate: Supervisor switchover is triggered using gNOI SwitchControlProcessor...")
-	switchoverResponse := gnoi.Execute(t, dut, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(secondaryBeforeSwitch, deviations.GNOISubcomponentPath(dut))))
-	t.Logf("gnoiClient.System().SwitchControlProcessor() response: %v", switchoverResponse)
+	gnoiCtx, gnoiCancel := context.WithTimeout(t.Context(), 30*time.Second)
+	gnoiClient, err := dut.RawAPIs().BindingDUT().DialGNOI(gnoiCtx, grpc.WithDisableRetry())
+	if err != nil {
+		gnoiCancel()
+		t.Fatalf("TE-8.2.1 DialGNOI() failed: %v", err)
+	}
+	switchoverResponse, err := gnoigo.Execute(gnoiCtx, gnoiClient, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(secondaryBeforeSwitch, deviations.GNOISubcomponentPath(dut))))
+	gnoiCancel()
+	if err != nil {
+		if status.Code(err) != codes.Unavailable && status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("TE-8.2.1 SwitchControlProcessor(%q) failed: %v", secondaryBeforeSwitch, err)
+		}
+		t.Logf("TE-8.2.1: SwitchControlProcessor(%q) returned %v; verifying switchover", secondaryBeforeSwitch, err)
+	} else {
+		t.Logf("gnoiClient.System().SwitchControlProcessor() response: %v", switchoverResponse)
+	}
 
-	validateSwitchover(t, dut, secondaryBeforeSwitch, 5*time.Minute+extraWait)
+	validateSwitchover(t, dut, secondaryBeforeSwitch, cmp.SwitchoverTimeout(dut, switchoverTimeout))
 
 	// Old secondary controller becomes primary after switchover.
 	primaryAfterSwitch := secondaryBeforeSwitch
