@@ -133,9 +133,11 @@ func KillProcess(t *testing.T, dut *ondatra.DUTDevice, daemon Daemon, signal spb
 	}
 
 	if waitForRestart {
-		// Retry gNMI WatchAll on transient stream/connection errors while
-		// OCAGENT is restarting and rebinding its gRPC port (mirrors
-		// AwaitSwitchoverReady).
+		// Retry gNMI WatchAll on transient stream/connection errors while the
+		// daemon is restarting and rebinding its gRPC port (mirrors
+		// AwaitSwitchoverReady). Besides OCAGENT, some vendors serve gNMI from
+		// the same process as other daemons, so the stream can drop for any
+		// daemon.
 		const retryBackoff = 5 * time.Second
 		deadline := time.Now().Add(2 * time.Minute)
 		for {
@@ -168,7 +170,7 @@ func KillProcess(t *testing.T, dut *ondatra.DUTDevice, daemon Daemon, signal spb
 				}
 				t.Fatalf("Timed out waiting for process %s to restart with a new PID", daemonName)
 			}
-			if daemon != OCAGENT || time.Until(deadline) <= retryBackoff {
+			if time.Until(deadline) <= retryBackoff {
 				t.Fatalf("Error waiting for process %s to restart with a new PID: %s", daemonName, *errMsg)
 			}
 			t.Logf("Waiting for process %s to restart interrupted, retrying: %s", daemonName, *errMsg)

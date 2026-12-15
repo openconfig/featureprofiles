@@ -2630,3 +2630,19 @@ func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
 func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
 }
+
+// BgpDistancePreemptsBgpBestPath returns true if the device maps BGP
+// external/internal route-distance to its route preference and evaluates it as
+// the first BGP best-path selection criterion, before local preference and
+// AS-path length.
+// Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
+}
+
+// SflowIPv4CollectorUnsupported returns true if the device does not support
+// IPv4 sFlow collector or source addresses.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
+}
