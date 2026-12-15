@@ -3,6 +3,7 @@ package weighted_ecmp_test
 import (
 	"fmt"
 	"math/rand"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -33,8 +34,8 @@ const (
 	acceptRoutePolicy = "PERMIT-ALL"
 	trafficPPS        = 50000 // Should be 5000000 // Should be 1000 for kne env(SW)
 	trafficv6PPS      = 50000 // Should be 5000000 // Should be 1000 for kne env(SW)
-	srcTrafficV4      = "198.18.0.0/32"
-	srcTrafficV6      = "2001:db8:99::/128"
+	srcTrafficV4      = "198.18.0.0/23"
+	srcTrafficV6      = "2001:db8:99::/119"
 	dstTrafficV4      = "100.0.1.1"
 	dstTrafficV6      = "2010:db8:64:64::1"
 	v4Count           = 254
@@ -45,14 +46,15 @@ const (
 )
 
 type aggPortData struct {
+	dutAttr      attrs.Attributes
 	dutIPv4      string
 	ateIPv4      string
 	dutIPv6      string
 	ateIPv6      string
 	ateAggName   string
 	ateAggMAC    string
-	atePort1MAC  string
-	atePort2MAC  string
+	ports        []string
+	atePortMACs  []string
 	ateISISSysID string
 	v4Route      string
 	v4RouteCount int
@@ -92,13 +94,6 @@ var (
 		IPv4Len: ipv4PLen,
 		IPv6Len: ipv6PLen,
 	}
-	dutagg3 = attrs.Attributes{
-		Desc:    "DUT to ATE LAG2",
-		IPv4:    "192.0.2.13",
-		IPv6:    "2003:db8::1",
-		IPv4Len: ipv4PLen,
-		IPv6Len: ipv6PLen,
-	}
 	ateSrc = portData{
 		name:         "srcPort",
 		dutIPv4:      "192.0.2.1",
@@ -110,14 +105,15 @@ var (
 	}
 
 	agg1 = &aggPortData{
+		dutAttr:      dutagg1,
 		dutIPv4:      "192.0.2.5",
 		ateIPv4:      "192.0.2.6",
 		dutIPv6:      "2001:db8::1",
 		ateIPv6:      "2001:db8::2",
 		ateAggName:   "lag1",
 		ateAggMAC:    "02:00:01:01:01:04",
-		atePort1MAC:  "02:00:01:01:01:05",
-		atePort2MAC:  "02:00:01:01:01:06",
+		ports:        []string{"port2", "port3"},
+		atePortMACs:  []string{"02:00:01:01:01:05", "02:00:01:01:01:06"},
 		ateISISSysID: "640000000003",
 		v4Route:      "100.0.1.1",
 		v4RouteCount: 254,
@@ -125,38 +121,26 @@ var (
 		v6RouteCount: 1000,
 	}
 	agg2 = &aggPortData{
+		dutAttr:      dutagg2,
 		dutIPv4:      "192.0.2.9",
 		ateIPv4:      "192.0.2.10",
 		dutIPv6:      "2002:db8::1",
 		ateIPv6:      "2002:db8::2",
 		ateAggName:   "lag2",
 		ateAggMAC:    "02:00:01:01:01:07",
-		atePort1MAC:  "02:00:01:01:01:08",
-		atePort2MAC:  "02:00:01:01:01:09",
+		ports:        []string{"port4"},
+		atePortMACs:  []string{"02:00:01:01:01:08"},
 		ateISISSysID: "640000000004",
 		v4Route:      "100.0.1.1",
 		v4RouteCount: 254,
 		v6Route:      "2010:db8:64:64::1",
 		v6RouteCount: 1000,
 	}
-	agg3 = &aggPortData{
-		dutIPv4:      "192.0.2.13",
-		ateIPv4:      "192.0.2.14",
-		dutIPv6:      "2003:db8::1",
-		ateIPv6:      "2003:db8::2",
-		ateAggName:   "lag3",
-		ateAggMAC:    "02:00:01:01:01:10",
-		atePort1MAC:  "02:00:01:01:01:11",
-		atePort2MAC:  "02:00:01:01:01:12",
-		ateISISSysID: "640000000005",
-		v4Route:      "100.0.1.1",
-		v4RouteCount: 254,
-		v6Route:      "2010:db8:64:64::1",
-		v6RouteCount: 1000,
-	}
 
-	equalDistributionWeights   = []uint64{33, 33, 33}
-	unequalDistributionWeights = []uint64{20, 40, 40}
+	aggs = []*aggPortData{agg1, agg2}
+
+	equalDistributionWeights   = []uint64{50, 50}
+	unequalDistributionWeights = []uint64{66, 33}
 
 	ecmpTolerance = uint64(1) // Should be 3 for kne env
 	vendor        ondatra.Vendor
@@ -189,7 +173,7 @@ func TestWeightedECMPForISIS(t *testing.T) {
 		var weight string
 		switch dut.Vendor() {
 		case ondatra.CISCO:
-			weight = fmt.Sprintf(" router isis DEFAULT \n interface %s \n address-family ipv4 unicast \n weight 100 \n address-family ipv6 unicast \n weight 100 \n ! \n interface %s \n address-family ipv4 unicast \n weight 100 \n address-family ipv6 unicast \n weight 100 \n ! \n interface %s \n address-family ipv4 unicast \n weight 100 \n address-family ipv6 unicast \n weight 100 \n", aggIDs[0], aggIDs[1], aggIDs[2])
+			weight = fmt.Sprintf(" router isis DEFAULT \n interface %s \n address-family ipv4 unicast \n weight 100 \n address-family ipv6 unicast \n weight 100 \n ! \n interface %s \n address-family ipv4 unicast \n weight 100 \n address-family ipv6 unicast \n weight 100 \n", aggIDs[0], aggIDs[1])
 		default:
 			t.Fatalf("Unsupported vendor %s for deviation 'WecmpAutoUnsupported'", dut.Vendor())
 		}
@@ -200,6 +184,7 @@ func TestWeightedECMPForISIS(t *testing.T) {
 	ate.OTG().PushConfig(t, top)
 
 	ate.OTG().StartProtocols(t)
+	defer ate.OTG().StopProtocols(t)
 	t.Log("Waiting for DUT LAG interfaces to be OperStatus UP")
 	for _, aggID := range aggIDs {
 		gnmi.Await(t, dut, gnmi.OC().Interface(aggID).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
@@ -207,17 +192,8 @@ func TestWeightedECMPForISIS(t *testing.T) {
 		t.Logf("LAG %s: MemberPorts=%v", aggID, state.GetMember())
 	}
 
-	for _, lag := range top.Lags().Items() {
-		if _, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Lag(lag.Name()).State(), 2*time.Minute, func(v *ygnmi.Value[*otgtelemetry.Lag]) bool {
-			lagValue, present := v.Val()
-			if present {
-				return lagValue.GetCounters() != nil && lagValue.GetCounters().GetMemberPortsUp() == 2 && lagValue.GetOperStatus() == otgtelemetry.Lag_OperStatus_UP
-			} else {
-				return false
-			}
-		}).Await(t); !ok {
-			t.Fatalf("LAG %s or member interfaces of LAG not UP on ATE", lag.Name())
-		}
+	for _, a := range aggs {
+		awaitOTGLagUp(t, ate, a.ateAggName, uint64(len(a.ports)))
 	}
 
 	v4Prefix := "100.0.1.0/24"
@@ -237,66 +213,101 @@ func TestWeightedECMPForISIS(t *testing.T) {
 
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
-	VerifyISISTelemetry(t, dut, aggIDs, []*aggPortData{agg1, agg2})
 
-	startTraffic(t, ate, top)
-	time.Sleep(time.Minute)
-	t.Run("Equal_Distribution_Of_Traffic", func(t *testing.T) {
-		for _, flow := range flows {
-			otgutils.ExpectedTrafficLoss(t, ate.OTG(), flow.Name(), 0, lossTolerance)
-		}
-		time.Sleep(time.Minute)
-		weights := trafficRXWeights(t, ate, []string{agg1.ateAggName, agg2.ateAggName, agg3.ateAggName})
-		for idx, weight := range equalDistributionWeights {
-			if got, want := weights[idx], weight; got < want-ecmpTolerance || got > want+ecmpTolerance {
-				t.Errorf("ECMP Percentage for Aggregate Index: %d: got %d, want %d", idx+1, got, want)
-			}
-		}
-	})
-
-	// Disable ATE2:Port1
-	atep3 := ate.Port(t, "port3") // ATE:port3 is ATE2:port1
-	psa := gosnappi.NewControlState()
-	psa.Port().Link().SetPortNames([]string{atep3.ID()}).SetState(gosnappi.StatePortLinkState.DOWN)
-	ate.OTG().SetControlState(t, psa)
-	time.Sleep(10 * time.Second)
+	// Disable one member of LAG1 (ATE:port3) so both LAG1 and LAG2 have 1 active link.
+	atep3 := ate.Port(t, "port3")
+	p3 := dut.Port(t, "port3")
+	setATEPortLinkState(t, ate, atep3, gosnappi.StatePortLinkState.DOWN)
 	defer func() {
-		psa := gosnappi.NewControlState()
-		psa.Port().Link().SetPortNames([]string{atep3.ID()}).SetState(gosnappi.StatePortLinkState.UP)
-		ate.OTG().SetControlState(t, psa)
+		setATEPortLinkState(t, ate, atep3, gosnappi.StatePortLinkState.UP)
 	}()
 
-	p3 := dut.Port(t, "port3")
-	gnmi.Await(t, dut, gnmi.OC().Interface(p3.Name()).OperStatus().State(), time.Minute*2, oc.Interface_OperStatus_DOWN)
+	gnmi.Await(t, dut, gnmi.OC().Interface(p3.Name()).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_DOWN)
+	awaitDUTLagActive(t, dut, aggIDs[0], []string{"port2"})
+	VerifyISISTelemetry(t, dut, aggIDs, aggs)
+
+	startTraffic(t, ate, top)
+	t.Run("Equal_Distribution_Of_Traffic", func(t *testing.T) {
+		verifyDistribution(t, ate, flows, equalDistributionWeights)
+	})
+
+	// Re-enable ATE:port3 so LAG1 has 2 active links and LAG2 has 1 active link.
+	setATEPortLinkState(t, ate, atep3, gosnappi.StatePortLinkState.UP)
+	gnmi.Await(t, dut, gnmi.OC().Interface(p3.Name()).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
+	awaitDUTLagActive(t, dut, aggIDs[0], agg1.ports)
+	awaitOTGLagUp(t, ate, agg1.ateAggName, 2)
 
 	if deviations.WecmpAutoUnsupported(dut) {
 		var weight string
 		switch dut.Vendor() {
 		case ondatra.CISCO:
-			weight = fmt.Sprintf(" router isis DEFAULT \n interface %s \n address-family ipv4 unicast \n weight 200 \n address-family ipv6 unicast \n weight 200 \n ! \n interface %s \n address-family ipv4 unicast \n weight 400 \n address-family ipv6 unicast \n weight 400 \n ! \n interface %s \n address-family ipv4 unicast \n weight 400 \n address-family ipv6 unicast \n weight 400 \n", aggIDs[0], aggIDs[1], aggIDs[2])
+			weight = fmt.Sprintf(" router isis DEFAULT \n interface %s \n address-family ipv4 unicast \n weight 400 \n address-family ipv6 unicast \n weight 400 \n ! \n interface %s \n address-family ipv4 unicast \n weight 200 \n address-family ipv6 unicast \n weight 200 \n", aggIDs[0], aggIDs[1])
 		default:
 			t.Fatalf("Unsupported vendor %s for deviation 'WecmpAutoUnsupported'", dut.Vendor())
 		}
 		helpers.GnmiCLIConfig(t, dut, weight)
 	}
 
-	VerifyISISTelemetry(t, dut, aggIDs, []*aggPortData{agg1, agg2})
+	VerifyISISTelemetry(t, dut, aggIDs, aggs)
 
 	startTraffic(t, ate, top)
-	time.Sleep(time.Minute)
-
 	t.Run("Unequal_Distribution_Of_Traffic", func(t *testing.T) {
-		for _, flow := range flows {
-			otgutils.ExpectedTrafficLoss(t, ate.OTG(), flow.Name(), 0, lossTolerance)
-		}
-		time.Sleep(time.Minute)
-		weights := trafficRXWeights(t, ate, []string{agg1.ateAggName, agg2.ateAggName, agg3.ateAggName})
-		for idx, weight := range unequalDistributionWeights {
-			if got, want := weights[idx], weight; got < want-ecmpTolerance || got > want+ecmpTolerance {
-				t.Errorf("ECMP Percentage for Aggregate Index: %d: got %d, want %d", idx+1, got, want)
-			}
-		}
+		verifyDistribution(t, ate, flows, unequalDistributionWeights)
 	})
+}
+
+func setATEPortLinkState(t *testing.T, ate *ondatra.ATEDevice, port *ondatra.Port, state gosnappi.StatePortLinkStateEnum) {
+	t.Helper()
+	psa := gosnappi.NewControlState()
+	psa.Port().Link().SetPortNames([]string{port.ID()}).SetState(state)
+	ate.OTG().SetControlState(t, psa)
+}
+
+func awaitDUTLagActive(t *testing.T, dut *ondatra.DUTDevice, aggID string, activePorts []string) {
+	t.Helper()
+	gnmi.Await(t, dut, gnmi.OC().Interface(aggID).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
+	var wantLagSpeed uint32
+	for _, portName := range activePorts {
+		wantLagSpeed += uint32(dut.Port(t, portName).Speed()) * 1000
+	}
+	if wantLagSpeed == 0 {
+		return
+	}
+	if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(aggID).Aggregation().LagSpeed().State(), 2*time.Minute, func(v *ygnmi.Value[uint32]) bool {
+		speed, present := v.Val()
+		return present && speed == wantLagSpeed
+	}).Await(t); !ok {
+		got, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(aggID).Aggregation().LagSpeed().State()).Val()
+		t.Fatalf("DUT LAG %s did not reach lag-speed %d: got %d", aggID, wantLagSpeed, got)
+	}
+}
+
+func awaitOTGLagUp(t *testing.T, ate *ondatra.ATEDevice, lagName string, wantMembersUp uint64) {
+	t.Helper()
+	if _, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Lag(lagName).State(), 2*time.Minute, func(v *ygnmi.Value[*otgtelemetry.Lag]) bool {
+		lagValue, present := v.Val()
+		if !present {
+			return false
+		}
+		return lagValue.GetCounters() != nil && lagValue.GetCounters().GetMemberPortsUp() == wantMembersUp && lagValue.GetOperStatus() == otgtelemetry.Lag_OperStatus_UP
+	}).Await(t); !ok {
+		got := gnmi.Get(t, ate.OTG(), gnmi.OTG().Lag(lagName).State())
+		t.Fatalf("LAG %s did not reach OperStatus UP with %d member ports UP on ATE: got oper-status=%v, member-ports-up=%d",
+			lagName, wantMembersUp, got.GetOperStatus(), got.GetCounters().GetMemberPortsUp())
+	}
+}
+
+func verifyDistribution(t *testing.T, ate *ondatra.ATEDevice, flows []gosnappi.Flow, wantWeights []uint64) {
+	t.Helper()
+	for _, flow := range flows {
+		otgutils.ExpectedTrafficLoss(t, ate.OTG(), flow.Name(), 0, lossTolerance)
+	}
+	weights := trafficRXWeights(t, ate, []string{agg1.ateAggName, agg2.ateAggName})
+	for idx, want := range wantWeights {
+		if got := weights[idx]; got < want-ecmpTolerance || got > want+ecmpTolerance {
+			t.Errorf("ECMP Percentage for Aggregate Index %d: got %d, want %d (+/- %d)", idx+1, got, want, ecmpTolerance)
+		}
+	}
 }
 
 func trafficRXWeights(t *testing.T, ate *ondatra.ATEDevice, aggNames []string) []uint64 {
@@ -310,7 +321,12 @@ func trafficRXWeights(t *testing.T, ate *ondatra.ATEDevice, aggNames []string) [
 	for _, rx := range rxs {
 		total += rx
 	}
+	if total == 0 {
+		t.Fatalf("Total RX frames across LAGs %v is 0", aggNames)
+	}
 	for idx, rx := range rxs {
+		pct := float64(rx) * 100.0 / float64(total)
+		t.Logf("LAG %s: inFrames=%d (%.2f%%)", aggNames[idx], rx, pct)
 		rxs[idx] = (rx * 100) / total
 	}
 	return rxs
@@ -342,8 +358,19 @@ func randRange(t *testing.T, start, end uint32, count int) []uint32 {
 
 func generateRandomIPList(t *testing.T, cidr string, count int) []string {
 	t.Helper()
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		t.Fatalf("netip.ParsePrefix(%q) failed: %v", cidr, err)
+	}
+	// netutil.GenCIDRs increments by the prefix length, so convert the block to
+	// a host mask (/32 or /128) to enumerate individual host IPs.
+	hostPrefixBits := 128
+	if p.Addr().Is4() {
+		hostPrefixBits = 32
+	}
+	hostCIDR := netip.PrefixFrom(p.Masked().Addr(), hostPrefixBits).String()
 	var ips []string
-	for net := range netutil.GenCIDRs(t, cidr, count) {
+	for net := range netutil.GenCIDRs(t, hostCIDR, count) {
 		ips = append(ips, strings.TrimSuffix(strings.TrimSuffix(net, "/32"), "/128"))
 	}
 	rand.Shuffle(len(ips), func(i, j int) {
@@ -363,7 +390,7 @@ func configureFlows(t *testing.T, top gosnappi.Config) []gosnappi.Flow {
 	fV4.Metrics().SetEnable(true)
 	fV4.TxRx().Device().
 		SetTxNames([]string{ateSrc.name + ".IPv4"}).
-		SetRxNames([]string{agg1.ateAggName + ".ISISV4", agg2.ateAggName + ".ISISV4", agg3.ateAggName + ".ISISV4"})
+		SetRxNames([]string{agg1.ateAggName + ".ISISV4", agg2.ateAggName + ".ISISV4"})
 	fV4.Size().SetFixed(1500)
 	fV4.Rate().SetPps(trafficPPS)
 	eV4 := fV4.Packet().Add().Ethernet()
@@ -382,7 +409,7 @@ func configureFlows(t *testing.T, top gosnappi.Config) []gosnappi.Flow {
 	fV6.Metrics().SetEnable(true)
 	fV6.TxRx().Device().
 		SetTxNames([]string{ateSrc.name + ".IPv6"}).
-		SetRxNames([]string{agg1.ateAggName + ".ISISV6", agg2.ateAggName + ".ISISV6", agg3.ateAggName + ".ISISV6"})
+		SetRxNames([]string{agg1.ateAggName + ".ISISV6", agg2.ateAggName + ".ISISV6"})
 	fV6.Size().SetFixed(1500)
 	fV6.Rate().SetPps(trafficv6PPS)
 	eV6 := fV6.Packet().Add().Ethernet()
@@ -411,18 +438,7 @@ func configureATE(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 	srcEth.Ipv4Addresses().Add().SetName(ateSrc.name + ".IPv4").SetAddress(ateSrc.ateIPv4).SetGateway(ateSrc.dutIPv4).SetPrefix(uint32(ipv4PLen))
 	srcEth.Ipv6Addresses().Add().SetName(ateSrc.name + ".IPv6").SetAddress(ateSrc.ateIPv6).SetGateway(ateSrc.dutIPv6).SetPrefix(uint32(ipv6PLen))
 
-	for aggIdx, a := range []*aggPortData{agg1, agg2, agg3} {
-		p1 := ate.Port(t, fmt.Sprintf("port%d", (aggIdx*2)+2))
-		p2 := ate.Port(t, fmt.Sprintf("port%d", (aggIdx*2)+3))
-		top.Ports().Add().SetName(p1.ID())
-		top.Ports().Add().SetName(p2.ID())
-		if p1.PMD() == ondatra.PMD100GBASEFR {
-			pmd100GFRPorts = append(pmd100GFRPorts, p1.ID())
-		}
-		if p2.PMD() == ondatra.PMD100GBASEFR {
-			pmd100GFRPorts = append(pmd100GFRPorts, p2.ID())
-		}
-
+	for aggIdx, a := range aggs {
 		agg := top.Lags().Add().SetName(a.ateAggName)
 		agg.Protocol().Static().SetLagId(uint32(aggIdx + 1))
 
@@ -432,8 +448,14 @@ func configureATE(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 		lagEth.Ipv4Addresses().Add().SetName(agg.Name() + ".IPv4").SetAddress(a.ateIPv4).SetGateway(a.dutIPv4).SetPrefix(ipv4PLen)
 		lagEth.Ipv6Addresses().Add().SetName(agg.Name() + ".IPv6").SetAddress(a.ateIPv6).SetGateway(a.dutIPv6).SetPrefix(ipv6PLen)
 
-		agg.Ports().Add().SetPortName(p1.ID()).Ethernet().SetMac(a.atePort1MAC).SetName(a.ateAggName + ".1")
-		agg.Ports().Add().SetPortName(p2.ID()).Ethernet().SetMac(a.atePort2MAC).SetName(a.ateAggName + ".2")
+		for portIdx, portName := range a.ports {
+			p := ate.Port(t, portName)
+			top.Ports().Add().SetName(p.ID())
+			if p.PMD() == ondatra.PMD100GBASEFR {
+				pmd100GFRPorts = append(pmd100GFRPorts, p.ID())
+			}
+			agg.Ports().Add().SetPortName(p.ID()).Ethernet().SetMac(a.atePortMACs[portIdx]).SetName(fmt.Sprintf("%s.%d", a.ateAggName, portIdx+1))
+		}
 
 		configureOTGISIS(t, lagDev, a)
 	}
@@ -486,20 +508,18 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) []string {
 	}
 
 	var aggIDs []string
-	for aggIdx, a := range []attrs.Attributes{dutagg1, dutagg2, dutagg3} {
+	for _, a := range aggs {
 		aggID := netutil.NextAggregateInterface(t, dut)
 		aggIDs = append(aggIDs, aggID)
 
-		agg := a.NewOCInterface(aggID, dut)
+		agg := a.dutAttr.NewOCInterface(aggID, dut)
 		agg.Type = oc.IETFInterfaces_InterfaceType_ieee8023adLag
 		agg.GetOrCreateAggregation().LagType = oc.IfAggregate_AggregationType_STATIC
 
-		p1 := dut.Port(t, fmt.Sprintf("port%d", (aggIdx*2)+2))
-		p2 := dut.Port(t, fmt.Sprintf("port%d", (aggIdx*2)+3))
-
 		b := &gnmi.SetBatch{}
 		gnmi.BatchReplace(b, gnmi.OC().Interface(aggID).Config(), agg)
-		for _, port := range []*ondatra.Port{p1, p2} {
+		for _, portName := range a.ports {
+			port := dut.Port(t, portName)
 			i := &oc.Interface{Name: ygot.String(port.Name())}
 			i.Description = ygot.String(fmt.Sprintf("LAG - Member - %s", port.Name()))
 			i.Type = oc.IETFInterfaces_InterfaceType_ethernetCsmacd
@@ -564,7 +584,7 @@ func configureDUTISIS(t *testing.T, dut *ondatra.DUTDevice, aggIDs []string) {
 	globalISIS.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV4, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = ygot.Bool(true)
 	globalISIS.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV6, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = ygot.Bool(true)
 
-	var maxPaths uint8 = 3
+	var maxPaths uint8 = 2
 	if deviations.PredefinedMaxEcmpPaths(dut) {
 		maxPaths = 16
 	}
