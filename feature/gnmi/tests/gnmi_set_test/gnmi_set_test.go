@@ -707,10 +707,6 @@ const (
 
 var numRE = regexp.MustCompile(`(\d+)`)
 
-// juniperBaselineGroup is the Junos configuration group used by the lab baseline to set
-// interface descriptions (for example "set groups global interfaces <port> description ...").
-const juniperBaselineGroup = "global"
-
 // runJuniperConfigCLI applies Junos configuration-mode commands over SSH and commits them.
 //
 // Configuration pushed with gNMI (including origin "cli") is stored in the Junos dynamic
@@ -748,7 +744,7 @@ func removeJuniperInterfaceDescriptions(t *testing.T, dut *ondatra.DUTDevice, in
 			continue
 		}
 		t.Logf("Removing baseline description %q of %s", desc, intf)
-		delCmds = append(delCmds, fmt.Sprintf("delete groups %s interfaces %s description", juniperBaselineGroup, intf))
+		delCmds = append(delCmds, fmt.Sprintf("delete interfaces %s description", intf))
 	}
 	if len(delCmds) == 0 {
 		t.Logf("No baseline description found on %v", intfs)
