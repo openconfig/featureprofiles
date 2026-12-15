@@ -2649,30 +2649,30 @@ func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
 }
 
-// SubinterfaceCountersInDiscardsUnsupported returns true if the DUT does not support
-// in-discards counters at the subinterface state level.
+// InterfaceCountersInDiscardsErrorsUnsupported returns true if the device does not support
+// interface counters InDiscards.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-func SubinterfaceCountersInDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
-	return lookupDUTDeviations(dut).GetSubinterfaceCountersInDiscardsUnsupported()
+func InterfaceCountersInDiscardsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetInterfaceCountersInDiscardsErrorsUnsupported()
 }
 
-// SubinterfaceCountersInErrorsUnsupported returns true if the DUT does not support
-// in-errors counters at the subinterface state level.
+// InterfaceCountersInErrorsUnsupported returns true if the device does not support
+// interface counters InErrors.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-func SubinterfaceCountersInErrorsUnsupported(dut *ondatra.DUTDevice) bool {
-	return lookupDUTDeviations(dut).GetSubinterfaceCountersInErrorsUnsupported()
+func InterfaceCountersInErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetInterfaceCountersInErrorsUnsupported()
 }
 
-// SubinterfaceCountersOutDiscardsUnsupported returns true if the DUT does not support
-// out-discards counters at the subinterface state level.
+// InterfaceCountersOutDiscardsErrorsUnsupported returns true if the device does not support
+// interface counters OutDiscards.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
-	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutDiscardsUnsupported()
+func InterfaceCountersOutDiscardsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetInterfaceCountersOutDiscardsErrorsUnsupported()
 }
 
-// SubinterfaceCountersOutErrorsUnsupported returns true if the DUT does not support
-// out-errors counters at the subinterface state level.
+// InterfaceCountersOutErrorsUnsupported returns true if the device does not support
+// interface counters OutErrors.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
-	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
+func InterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetInterfaceCountersOutErrorsUnsupported()
 }

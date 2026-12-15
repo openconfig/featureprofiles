@@ -18,10 +18,10 @@ platform_exceptions: {
     interface_counters_in_unknown_protos_unsupported: true
     subinterface_counters_in_fcs_errors_unsupported: true
     subintf_counters_inmulticastpkts_unsupported: true
-    subinterface_counters_in_discards_unsupported: true
-    subinterface_counters_in_errors_unsupported: true
-    subinterface_counters_out_discards_unsupported: true
-    subinterface_counters_out_errors_unsupported: true
+    interface_counters_in_discards_errors_unsupported: true
+    interface_counters_in_errors_unsupported: true
+    interface_counters_out_discards_errors_unsupported: true
+    interface_counters_out_errors_unsupported: true
   }
 }
 platform_exceptions: {
