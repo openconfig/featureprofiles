@@ -73,10 +73,10 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
     the load-balancing-weight to use LAG bandwidth.
 
     *   /network-instances/network-instance/protocols/protocol/isis/global/config/weighted-ecmp
-        set to Enabled
+        set to `true`
 
     *   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/weighted-ecmp/config/load-balancing-weight
-        set to Auto
+        set to `auto`
 
 #### Canonical OC
 
