@@ -707,6 +707,56 @@ const (
 
 var numRE = regexp.MustCompile(`(\d+)`)
 
+// juniperBaselineGroup is the Junos configuration group used by the lab baseline to set
+// interface descriptions (for example "set groups global interfaces <port> description ...").
+const juniperBaselineGroup = "global"
+
+// runJuniperConfigCLI applies Junos configuration-mode commands over SSH and commits them.
+//
+// Configuration pushed with gNMI (including origin "cli") is stored in the Junos dynamic
+// config-namespace, which cannot remove statements of the committed (static) configuration.
+// The commands are therefore run through the CLI.  Commands run by root over SSH start in the
+// shell, so they are wrapped with "cli -c".
+func runJuniperConfigCLI(t *testing.T, dut *ondatra.DUTDevice, cmds ...string) {
+	t.Helper()
+	cmd := fmt.Sprintf("cli -c '%s'", strings.Join(append(append([]string{"configure private"}, cmds...), "commit and-quit"), "; "))
+	t.Logf("Running CLI command: %s", cmd)
+	res, err := dut.RawAPIs().CLI(t).RunCommand(context.Background(), cmd)
+	if err != nil {
+		t.Fatalf("CLI command %q failed: %v", cmd, err)
+	}
+	out := res.Output()
+	t.Logf("CLI output:\n%s", out)
+	if res.Error() != "" || !strings.Contains(out, "commit complete") || strings.Contains(out, "error:") {
+		t.Fatalf("CLI command %q did not commit, error: %q, output:\n%s", cmd, res.Error(), out)
+	}
+}
+
+// removeJuniperInterfaceDescriptions deletes the baseline description of the given interfaces
+// on Junos before the test pushes any configuration.
+//
+// On Junos, the committed CLI configuration (including configuration inherited from groups)
+// takes precedence over OpenConfig configuration pushed through gNMI.  A baseline description
+// would therefore mask the description set by the test and would remain in state after the
+// test deletes the interface config.
+func removeJuniperInterfaceDescriptions(t *testing.T, dut *ondatra.DUTDevice, intfs ...string) {
+	t.Helper()
+	var delCmds []string
+	for _, intf := range intfs {
+		desc, ok := gnmi.Lookup(t, dut, gnmi.OC().Interface(intf).Description().State()).Val()
+		if !ok || desc == "" {
+			continue
+		}
+		t.Logf("Removing baseline description %q of %s", desc, intf)
+		delCmds = append(delCmds, fmt.Sprintf("delete groups %s interfaces %s description", juniperBaselineGroup, intf))
+	}
+	if len(delCmds) == 0 {
+		t.Logf("No baseline description found on %v", intfs)
+		return
+	}
+	runJuniperConfigCLI(t, dut, delCmds...)
+}
+
 // nextAggregates is like netutil.NextAggregateInterface but obtains multiple
 // aggregate interfaces.
 func nextAggregates(t *testing.T, dut *ondatra.DUTDevice, n int) []string {
@@ -847,6 +897,13 @@ func forEachPushOp(
 	f func(t *testing.T, op pushOp, config *oc.Root),
 ) {
 	baselineConfigOnce.Do(func() {
+		if dut.Vendor() == ondatra.JUNIPER {
+			var intfs []string
+			for _, p := range dut.Ports() {
+				intfs = append(intfs, p.Name())
+			}
+			removeJuniperInterfaceDescriptions(t, dut, intfs...)
+		}
 		baselineConfig = fptest.GetDeviceConfig(t, dut)
 		for _, ni := range baselineConfig.NetworkInstance {
 			for _, p := range ni.Protocol {
