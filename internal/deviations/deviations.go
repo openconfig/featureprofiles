@@ -2640,6 +2640,13 @@ func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
 }
 
+// SflowIPv4CollectorUnsupported returns true if the device does not support
+// IPv4 sFlow collector or source addresses.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
+}
+
 // P4RTInterfaceIDOnAggregateUnsupported returns true if the device does not
 // support a P4RT interface ID on an aggregate (LAG) interface and only accepts
 // P4RT interface IDs on physical interfaces.
