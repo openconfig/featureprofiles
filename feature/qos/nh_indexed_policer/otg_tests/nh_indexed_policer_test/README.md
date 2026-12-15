@@ -335,7 +335,7 @@ Target configuration incorporating [PR #1590](https://github.com/openconfig/publ
 3. Reverse the rates (`prefix-traffic-policy-100` set to `0.5 Gbps`, `nhp-100` `cluster-a` set to `2.0 Gbps`) and send `1.5 Gbps` — above the `0.5 Gbps` prefix policy and below the `2.0 Gbps` NH policer.
 4. Change `prefix-traffic-policy-100`'s rule to count only (remove its policer and keep `count: "tp-100-prefix-counter"`), and send `3.0 Gbps` toward `cluster-a`.
 5. **Validation criteria:**
-   * **Pass:** In steps 2 and 3, the stricter (lower) policy governs ATE `port3` Rx throughput (`1.0 Gbps` ±1% in step 2; `0.5 Gbps` ±1% in step 3), and **both** `tp-100-prefix-counter` and `nhp-100-cluster-a` record final post-drop color (`conforming-*` + `exceeding-*` matches offered traffic; specifically, in step 3 `nhp-100-cluster-a` reports `exceeding-*` for the `1.0 Gbps` excess dropped by `prefix-traffic-policy-100`). In step 4, `nhp-100-cluster-a` still holds `port3` Rx at `2.0 Gbps` (±1%), and `tp-100-prefix-counter` `packets` / `bytes` still increment for the matched traffic.
+   * **Pass:** In steps 2 and 3, the stricter (lower) policy governs ATE `port3` Rx throughput (`1.0 Gbps` ±1% in step 2; `0.5 Gbps` ±1% in step 3), and **both** `tp-100-prefix-counter` and `nhp-100-cluster-a` record final post-drop color (`conforming-*` + `exceeding-*` matches offered traffic). Both counters record each packet's final color: a packet dropped by either policer counts as exceeding on both. In step 3, both counters show about `0.5 Gbps` conforming and `1.0 Gbps` exceeding. In step 4, `nhp-100-cluster-a` still holds `port3` Rx at `2.0 Gbps` (±1%), and `tp-100-prefix-counter` `packets` / `bytes` still increment for the matched traffic.
    * **Fail:** One policy overwrites or bypasses the other, order sensitivity causes the looser rate to prevail, exceeding counters fail to reflect drops enforced by the stricter policer, or the count-only rule stops counting while the next-hop policer is active.
    * **TODO:** add a check with traffic above both policers' rates once the expected output for that case is agreed (exactly the lower rate, or possibly less).
 
@@ -413,9 +413,10 @@ paths:
   /network-instances/network-instance/policy-forwarding/interfaces/interface/config/interface-id:
   /network-instances/network-instance/policy-forwarding/interfaces/interface/config/apply-forwarding-policy:
 
-  # AFT next-hop policy-tag & rule match (merged in openconfig/public via PR #1590 & PR #1592)
+  # AFT next-hop policy-tag (merged in openconfig/public via PR #1590)
   /network-instances/network-instance/afts/next-hops/next-hop/state/policy-tag:
-  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/next-hop/config/policy-tag:
+  # TODO: https://github.com/openconfig/public/pull/1592 - uncomment once the rule match on next-hop policy-tag is in the OpenConfig models used to validate this README
+  # /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/next-hop/config/policy-tag:
 
   # TODO: Finalize PR #1612 (https://github.com/openconfig/public/pull/1612) to add policer-profiles (with one-rate-two-color), policers, action/policer, and color counters
   # /qos/policer-profiles/policer-profile/config/name:

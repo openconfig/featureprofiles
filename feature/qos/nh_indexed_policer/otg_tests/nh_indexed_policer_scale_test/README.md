@@ -32,7 +32,7 @@ DUT port4 <---- (Egress uplink 2: ECMP uplink)       ----> ATE port4
   * For **DP-2.9.2 (Multi-core LAG):** Remove the scaled subinterfaces and bundle DUT `port1` and `port2` (chosen across distinct forwarding cores/pipelines where supported by DUT hardware) into an LACP aggregate interface (`Port-Channel1`) with VLAN subinterface `Port-Channel1.500` in `VRF_1` (`L3VRF`), using `100.64.10.0/30` and `2001:db8:3::/126`, and bundle ATE `port1` + `port2` into the peer LAG.
   * Configure DUT `port3` (`192.0.2.12/30`, `2001:db8:1::c/126`) and `port4` (`192.0.2.16/30`, `2001:db8:1::10/126`) as egress uplinks in `DEFAULT` connected to ATE `port3` (`192.0.2.14`, `2001:db8:1::e`) and ATE `port4` (`192.0.2.18`, `2001:db8:1::12`).
 * **gRIBI Next-Hop Labels:**
-  * Install `64` MPLS-in-UDP encapsulation gRIBI next-hops (`cluster-01` .. `cluster-64`) in `DEFAULT` resolving over ATE `port3` and `port4`, plus `64` matching IPv4 `/24` (`198.18.0.0/16`) and IPv6 `/48` (`2001:db8:1000::/36`) routes in `VRF_1`–`VRF_8` resolving to those `DEFAULT` next-hops via `gRIBI.Modify`. For the maximum-tag phase of DP-2.9.1, install `8,192` tagged next-hops (`cluster-0001` .. `cluster-8192`) the same way, with IPv4 `/24` (`198.19.0.0/16`) and IPv6 `/48` (`2001:db8:2000::/36`) routes in `VRF_1` for the sampled tags. Start ATE protocols and wait for ARP/ND resolution before sending traffic.
+  * Install `64` MPLS-in-UDP encapsulation gRIBI next-hops (`cluster-01` .. `cluster-64`) in `DEFAULT` resolving over ATE `port3` and `port4` (DUT `port3` and `port4` are in `DEFAULT`), plus `64` matching IPv4 `/24` routes carved from `198.18.0.0/16` and IPv6 `/48` routes carved from `2001:db8:1000::/36` in `VRF_1`–`VRF_8`, resolving to those `DEFAULT` next-hops via `gRIBI.Modify`. For the maximum-tag phase of DP-2.9.1, install `8,192` tagged next-hops (`cluster-0001` .. `cluster-8192`) the same way, with IPv4 `/24` routes carved from `198.19.0.0/16` and IPv6 `/48` routes carved from `2001:db8:2000::/36` in `VRF_1` for the sampled tags. Start ATE protocols and wait for ARP/ND resolution before sending traffic.
 * **Rate measurement:** Compute every `Gbps` throughput check from ATE Rx frames per second × the `1500`-byte ingress frame size × 8. Egress packets carry an extra MPLS-in-UDP header (outer IPv6 + UDP + MPLS label), so raw egress bit rates read about 3% high and are not used for the ±1% and ±2% checks.
 
 #### Canonical OC
@@ -303,9 +303,10 @@ paths:
   /network-instances/network-instance/policy-forwarding/policies/policy/policy-counters/policy-counter/config/name:
   /network-instances/network-instance/policy-forwarding/interfaces/interface/config/interface-id:
 
-  # AFT next-hop policy-tag & rule match (merged in openconfig/public via PR #1590 & PR #1592)
+  # AFT next-hop policy-tag (merged in openconfig/public via PR #1590)
   /network-instances/network-instance/afts/next-hops/next-hop/state/policy-tag:
-  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/next-hop/config/policy-tag:
+  # TODO: https://github.com/openconfig/public/pull/1592 - uncomment once the rule match on next-hop policy-tag is in the OpenConfig models used to validate this README
+  # /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/next-hop/config/policy-tag:
 
   # Hardware resource utilization
   /components/component/integrated-circuit/utilization/resources/resource/state/name:
