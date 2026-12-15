@@ -159,15 +159,6 @@ func GRIBIAFTUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetGribiAftUnsupported()
 }
 
-// GRIBIStaticARPUniqueNextHopIPRequired reports whether each
-// gRIBI next hop requires a unique static-ARP destination IP.
-func GRIBIStaticARPUniqueNextHopIPRequired(
-	dut *ondatra.DUTDevice,
-) bool {
-	return lookupDUTDeviations(dut).
-		GetGribiStaticArpUniqueNextHopIpRequired()
-}
-
 // InterfaceMTU1500MapsTo1514 reports whether the DUT requires
 // physical Ethernet MTU 1514 to represent the default 1500-byte IP MTU.
 func InterfaceMTU1500MapsTo1514(dut *ondatra.DUTDevice) bool {

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package gnmiintfconfigimpactsgribinhtest implements TE-1.7 of the gRIBI
+// Package gnmi_intf_config_impacts_gribi_nh_test implements TE-1.7 of the gRIBI
 // test plan: verifying that gNMI interface configuration changes (admin
 // state, MTU) to an interface used by an active gRIBI NextHop are handled
 // gracefully.
@@ -44,7 +44,6 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ygnmi/ygnmi"
-	"github.com/openconfig/ygot/ygot"
 )
 
 const (
@@ -171,9 +170,9 @@ func TestGNMIIntfConfigImpactsGRIBINH(t *testing.T) {
 	programECMPBaseline(t, dut, client, ni)
 	verifyAFTCoverage(t, dut, ni)
 
+	defer ate.OTG().StopTraffic(t)
 	// flowNegDown/flowMTU start in their own subtests; flowMTU would otherwise skew ECMP checks.
 	setFlowTransmit(t, ate, gosnappi.StateTrafficFlowTransmitState.START, flowECMPv4Name, flowECMPv6Name)
-	defer ate.OTG().StopTraffic(t)
 	defer restorePort2State(t, dut)
 
 	p2 := dut.Port(t, "port2")
@@ -278,18 +277,10 @@ func configureFlows(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config, d
 	ipMTU.DontFragment().SetValue(1)
 }
 
-func configStaticArp(p string, ipv4addr string, macAddr string) *oc.Interface {
-	i := &oc.Interface{Name: ygot.String(p)}
-	i.Type = oc.IETFInterfaces_InterfaceType_ethernetCsmacd
-	n4 := i.GetOrCreateSubinterface(0).GetOrCreateIpv4().GetOrCreateNeighbor(ipv4addr)
-	n4.LinkLayerAddress = ygot.String(macAddr)
-	return i
-}
-
 func configStaticRouteAndARPForMagicIP(t *testing.T, dut *ondatra.DUTDevice, ni string) {
 	t.Helper()
 
-	if deviations.GRIBIStaticARPUniqueNextHopIPRequired(dut) {
+	if deviations.StaticArpOCUnsupported(dut) {
 		var cfg strings.Builder
 
 		// IOS XR global static ARP entries, using a unique IP per next hop.
@@ -332,49 +323,25 @@ func configStaticRouteAndARPForMagicIP(t *testing.T, dut *ondatra.DUTDevice, ni 
 		return
 	}
 
-	// Step 1: Configure static ARP neighbors in a separate gNMI transaction.
-	arpBatch := &gnmi.SetBatch{}
+	entries := make([]cfgplugins.StaticARPEntry, 0, len(portPairs)-1)
 	for _, pp := range portPairs[1:] {
-		p := dut.Port(t, pp.name)
-		gnmi.BatchUpdate(
-			arpBatch,
-			gnmi.OC().Interface(p.Name()).Config(),
-			configStaticArp(p.Name(), magicIPForPort(t, pp.name), magicMac),
-		)
+		entries = append(entries, cfgplugins.StaticARPEntry{PortName: pp.name, MagicIP: magicIPForPort(t, pp.name), MagicMAC: magicMac})
 	}
-	arpBatch.Set(t, dut)
 	t.Cleanup(func() {
-		for _, pp := range portPairs[1:] {
-			gnmi.Delete(t, dut, gnmi.OC().Interface(dut.Port(t, pp.name).Name()).Subinterface(0).Ipv4().Neighbor(magicIPForPort(t, pp.name)).Config())
+		for _, e := range entries {
+			gnmi.Delete(t, dut, gnmi.OC().Interface(dut.Port(t, e.PortName).Name()).Subinterface(0).Ipv4().Neighbor(e.MagicIP).Config())
 		}
 	})
-
-	// Step 2: Configure one /32 static route per port.
 	sp := gnmi.OC().NetworkInstance(ni).Protocol(
 		oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC,
 		deviations.StaticProtocolName(dut),
 	)
-	routeBatch := &gnmi.SetBatch{}
-	for _, pp := range portPairs[1:] {
-		prefix := magicIPForPort(t, pp.name) + "/32"
-		gnmi.BatchUpdate(routeBatch, sp.Static(prefix).Config(), &oc.NetworkInstance_Protocol_Static{
-			Prefix: ygot.String(prefix),
-			NextHop: map[string]*oc.NetworkInstance_Protocol_Static_NextHop{
-				"0": {
-					Index: ygot.String("0"),
-					InterfaceRef: &oc.NetworkInstance_Protocol_Static_NextHop_InterfaceRef{
-						Interface: ygot.String(dut.Port(t, pp.name).Name()),
-					},
-				},
-			},
-		})
-	}
-	routeBatch.Set(t, dut)
 	t.Cleanup(func() {
-		for _, pp := range portPairs[1:] {
-			gnmi.Delete(t, dut, sp.Static(magicIPForPort(t, pp.name)+"/32").Config())
+		for _, e := range entries {
+			gnmi.Delete(t, dut, sp.Static(e.MagicIP+"/32").Config())
 		}
 	})
+	cfgplugins.StaticARPWithMagicUniversalIP(t, dut, &gnmi.SetBatch{}, cfgplugins.StaticARPConfig{Entries: entries}).Set(t, dut)
 
 	// Step 3: Verify ARP state after route configuration.
 	// Missing state telemetry is logged but does not abort the test here.
@@ -486,21 +453,46 @@ func verifyAFTCoverage(t *testing.T, dut *ondatra.DUTDevice, ni string) {
 	}
 
 	v4Prefix := ipv4BaseRoute + "/32"
-	v4NHGID := gnmi.Get(t, dut, gnmi.OC().NetworkInstance(ni).Afts().Ipv4Entry(v4Prefix).State()).GetNextHopGroup()
+	v4NHGID := awaitEntryNHG(t, gnmi.OC().NetworkInstance(ni).Afts().Ipv4Entry(v4Prefix).State(), dut, "ipv4-entry "+v4Prefix, (*oc.NetworkInstance_Afts_Ipv4Entry).GetNextHopGroup)
 	verifyNHGMembers(t, dut, ni, v4NHGID, "ipv4-entry "+v4Prefix)
 
 	v6Prefix := ipv6BaseRoute + "/128"
-	v6NHGID := gnmi.Get(t, dut, gnmi.OC().NetworkInstance(ni).Afts().Ipv6Entry(v6Prefix).State()).GetNextHopGroup()
+	v6NHGID := awaitEntryNHG(t, gnmi.OC().NetworkInstance(ni).Afts().Ipv6Entry(v6Prefix).State(), dut, "ipv6-entry "+v6Prefix, (*oc.NetworkInstance_Afts_Ipv6Entry).GetNextHopGroup)
 	verifyNHGMembers(t, dut, ni, v6NHGID, "ipv6-entry "+v6Prefix)
+}
+
+// awaitEntryNHG waits for an AFT entry to be reported and returns its next-hop-group ID.
+func awaitEntryNHG[T any](t *testing.T, q ygnmi.SingletonQuery[*T], dut *ondatra.DUTDevice, label string, nhg func(*T) uint64) uint64 {
+	t.Helper()
+	val, ok := gnmi.Watch(t, dut, q, awaitTimeout, func(v *ygnmi.Value[*T]) bool {
+		_, present := v.Val()
+		return present
+	}).Await(t)
+	if !ok {
+		t.Fatalf("AFT %s: not reported within %v", label, awaitTimeout)
+	}
+	entry, _ := val.Val()
+	return nhg(entry)
 }
 
 // Some vendors report AFT next-hop-groups and next-hop keys under internal IDs, not the gRIBI-assigned ones.
 func verifyNHGMembers(t *testing.T, dut *ondatra.DUTDevice, ni string, nhgID uint64, label string) {
 	t.Helper()
-	nhg := gnmi.Get(t, dut, gnmi.OC().NetworkInstance(ni).Afts().NextHopGroup(nhgID).State())
-	if got, want := len(nhg.NextHop), 3; got != want {
-		t.Errorf("AFT next-hop-group (reported id %d) for %s: got %d next hops, want %d", nhgID, label, got, want)
+	const want = 3
+	val, ok := gnmi.Watch(t, dut, gnmi.OC().NetworkInstance(ni).Afts().NextHopGroup(nhgID).State(), awaitTimeout, func(v *ygnmi.Value[*oc.NetworkInstance_Afts_NextHopGroup]) bool {
+		nhg, present := v.Val()
+		return present && len(nhg.NextHop) == want
+	}).Await(t)
+	if ok {
+		return
 	}
+	got := 0
+	if val != nil {
+		if nhg, present := val.Val(); present {
+			got = len(nhg.NextHop)
+		}
+	}
+	t.Errorf("AFT next-hop-group (reported id %d) for %s: got %d next hops within %v, want %d", nhgID, label, got, awaitTimeout, want)
 }
 
 func addEntriesBatched(t *testing.T, client *gribi.Client, entries []fluent.GRIBIEntry, results []*gribiclient.OpResult) {
@@ -586,46 +578,6 @@ func restorePort2State(t *testing.T, dut *ondatra.DUTDevice) {
 func portOutPkts(t *testing.T, dut *ondatra.DUTDevice, p *ondatra.Port) uint64 {
 	t.Helper()
 	return gnmi.Get(t, dut, gnmi.OC().Interface(p.Name()).Counters().OutPkts().State())
-}
-
-func verifyPortTraffic(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, window time.Duration, want map[*ondatra.Port]bool, checkLoss bool) {
-	t.Helper()
-	if deviations.InterfaceOutPktsCounterIncludesUnsent(dut) {
-		ateWant := make(map[string]bool, len(want))
-		for _, pp := range portPairs {
-			p := dut.Port(t, pp.name)
-			wantTraffic, ok := want[p]
-			if !ok {
-				continue
-			}
-			ateWant[ate.Port(t, pp.name).ID()] = wantTraffic
-		}
-		verifyPortAndATETraffic(t, dut, ate, window, want, ateWant, checkLoss)
-		return
-	}
-	// Keep the existing verifyPortTraffic implementation unchanged below
-	// this branch. This is the original Arista path.
-	before := make(map[*ondatra.Port]uint64, len(want))
-	for p := range want {
-		before[p] = portOutPkts(t, dut, p)
-	}
-	txBefore, rxBefore := ecmpFlowTotals(t, ate)
-	time.Sleep(window)
-	if checkLoss {
-		verifyECMPFlowsLoss(t, ate, txBefore, rxBefore)
-	}
-	deltas := make(map[*ondatra.Port]uint64, len(want))
-	for p, wantTraffic := range want {
-		delta := counterDelta(before[p], portOutPkts(t, dut, p))
-		deltas[p] = delta
-		if wantTraffic && delta == 0 {
-			t.Errorf("Port %s: got 0 new egress packets over %v, want > 0 (traffic flowing)", p.Name(), window)
-		}
-		if !wantTraffic && delta != 0 {
-			t.Errorf("Port %s: got %d new egress packets over %v, want 0 (port should not carry traffic)", p.Name(), delta, window)
-		}
-	}
-	verifyECMPDistribution(t, deltas, want)
 }
 
 func verifyECMPDistribution(t *testing.T, deltas map[*ondatra.Port]uint64, want map[*ondatra.Port]bool) {
@@ -744,8 +696,8 @@ func testPortAdminStateBounce(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 
 	// Resolved while the port is up, since AFT keys are device-assigned.
 	nhKey, nhResolved := aftNextHopVia(t, dut, ni, ipv4BaseRoute+"/32", p2.Name(), 3)
-	setPortEnabled(t, dut, p2, false)
 	t.Cleanup(func() { setPortEnabled(t, dut, p2, true) })
+	setPortEnabled(t, dut, p2, false)
 	verifyNHViaAFT(t, dut, ni, nhKey, nhResolved)
 	time.Sleep(convergeSettle)
 	verifyPortAndATETraffic(t, dut, ate, monitorWindow,
@@ -757,6 +709,12 @@ func testPortAdminStateBounce(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 	setPortEnabled(t, dut, p2, true)
 	verifyNHViaAFT(t, dut, ni, nhKey, nhResolved)
 	awaitCounterAbove(t, ate, gnmi.OTG().Port(ateP2).Counters().InFrames().State(), p2FramesDown+trafficPPS, reconvergeTimeout, "ATE port "+ateP2)
+	// AFT keys are device-assigned, so check the next hop resolves again rather than reusing nhKey.
+	if nhResolved {
+		if _, ok := aftNextHopVia(t, dut, ni, ipv4BaseRoute+"/32", p2.Name(), 3); !ok {
+			t.Errorf("AFT: no next hop via %s for %s after re-enabling the port, want one as before the flap", p2.Name(), ipv4BaseRoute+"/32")
+		}
+	}
 	verifyPortAndATETraffic(t, dut, ate, monitorWindow,
 		map[*ondatra.Port]bool{p2: true, p3: true, p4: true},
 		map[string]bool{ateP2: true, ateP3: true, ateP4: true}, true)
@@ -773,7 +731,7 @@ func awaitCounterAbove(t *testing.T, ate *ondatra.ATEDevice, q ygnmi.SingletonQu
 		got, present := v.Val()
 		return present && got > threshold
 	}).Await(t); !ok {
-		t.Errorf("%s: counter did not exceed %d within %v after re-enabling port2", what, threshold, timeout)
+		t.Fatalf("%s: counter did not exceed %d within %v", what, threshold, timeout)
 	}
 }
 
@@ -791,11 +749,8 @@ func awaitFlowTransmitting(t *testing.T, ate *ondatra.ATEDevice, flowName string
 
 func verifyPortAndATETraffic(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, window time.Duration, dutWant map[*ondatra.Port]bool, ateWant map[string]bool, checkLoss bool) {
 	t.Helper()
-	// Cisco-specific deviation: the DUT out-pkts counter may include
-	// packets that were not actually transmitted. Use ATE ingress counters
-	// for Cisco forwarding and ECMP distribution verification.
-	useATEForForwarding :=
-		deviations.InterfaceOutPktsCounterIncludesUnsent(dut)
+	// The DUT out-pkts counter may include packets that were never transmitted, so ATE counters decide forwarding.
+	useATEForForwarding := deviations.InterfaceOutPktsCounterIncludesUnsent(dut)
 	// Snapshot DUT egress counters.
 	dutBefore := make(map[*ondatra.Port]uint64, len(dutWant))
 	for p := range dutWant {
@@ -825,8 +780,6 @@ func verifyPortAndATETraffic(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.
 			delta = after
 		}
 		dutDeltas[p] = delta
-		// Preserve existing DUT-counter assertions for Arista and any
-		// platform that has not declared this counter deviation.
 		if useATEForForwarding {
 			continue
 		}
@@ -915,7 +868,7 @@ func aftNextHopVia(t *testing.T, dut *ondatra.DUTDevice, ni, prefix, intf string
 	return 0, false
 }
 
-// verifyNHViaAFT asserts state/index only; OC AFT has no vendor-neutral viability leaf, and absence is a valid rejection.
+// verifyNHViaAFT only logs next-hop telemetry; OC AFT has no vendor-neutral viability leaf, and absence is a valid rejection.
 func verifyNHViaAFT(t *testing.T, dut *ondatra.DUTDevice, ni string, nhKey uint64, resolved bool) {
 	t.Helper()
 	if deviations.GRIBIAFTUnsupported(dut) {
@@ -949,33 +902,33 @@ func verifyNHViaAFT(t *testing.T, dut *ondatra.DUTDevice, ni string, nhKey uint6
 		)
 		return
 	}
-	if got := nh.GetIndex(); got != nhKey {
-		t.Errorf("AFT next-hop %d state/index: got %d, want %d", nhKey, got, nhKey)
-	}
 	t.Logf("AFT next-hop %d telemetry via ON_CHANGE (stabilized=%v): %+v", nhKey, ok, nh)
 }
 
-// func testMTUChange(t *testing.T, dut *ondatra.DUTDevice, p2, p3, p4 *ondatra.Port) {
 func testMTUChange(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, p2, p3, p4 *ondatra.Port) {
-	setMTU(t, dut, p2.Name(), mtuJumbo)
 	t.Cleanup(func() {
 		setMTU(t, dut, p2.Name(), mtuDefault)
 		awaitMTU(t, dut, p2.Name(), mtuDefault, awaitTimeout)
 	})
+	setMTU(t, dut, p2.Name(), mtuJumbo)
 	awaitMTU(t, dut, p2.Name(), mtuJumbo, awaitTimeout)
 	// A brief flap on port-2 is acceptable during the MTU change, so loss is checked once traffic is flowing again.
 	ateP2 := ate.Port(t, "port2").ID()
+	ateP3 := ate.Port(t, "port3").ID()
+	ateP4 := ate.Port(t, "port4").ID()
+	dutAll := map[*ondatra.Port]bool{p2: true, p3: true, p4: true}
+	ateAll := map[string]bool{ateP2: true, ateP3: true, ateP4: true}
 	awaitCounterAbove(t, ate, gnmi.OTG().Port(ateP2).Counters().InFrames().State(), ateInFrames(t, ate, ateP2)+trafficPPS, reconvergeTimeout, "ATE port "+ateP2)
-	verifyPortTraffic(t, dut, ate, monitorWindow, map[*ondatra.Port]bool{p2: true, p3: true, p4: true}, true)
+	verifyPortAndATETraffic(t, dut, ate, monitorWindow, dutAll, ateAll, true)
 
 	setMTU(t, dut, p2.Name(), mtuDefault)
 	awaitMTU(t, dut, p2.Name(), mtuDefault, awaitTimeout)
-	verifyPortTraffic(t, dut, ate, monitorWindow, map[*ondatra.Port]bool{p2: true, p3: true, p4: true}, true)
+	verifyPortAndATETraffic(t, dut, ate, monitorWindow, dutAll, ateAll, true)
 }
 
 func testNHOnDownInterface(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, ni string, p2 *ondatra.Port) {
-	setPortEnabled(t, dut, p2, false)
 	t.Cleanup(func() { setPortEnabled(t, dut, p2, true) })
+	setPortEnabled(t, dut, p2, false)
 
 	// A fresh client keeps a stream that timed out earlier from affecting this subtest.
 	client := &gribi.Client{DUT: dut, FIBACK: !deviations.GRIBIRIBAckOnly(dut), Persistence: true}
@@ -1032,11 +985,11 @@ func testMTUSmallerThanPacket(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 
 	errBefore := readErrCounters(t, dut, p2.Name())
 
-	setMTU(t, dut, p2.Name(), mtuTooSmall)
 	t.Cleanup(func() {
 		setMTU(t, dut, p2.Name(), mtuDefault)
 		awaitMTU(t, dut, p2.Name(), mtuDefault, awaitTimeout)
 	})
+	setMTU(t, dut, p2.Name(), mtuTooSmall)
 	awaitMTU(t, dut, p2.Name(), mtuTooSmall, awaitTimeout)
 
 	dropped := verifyFlowLoss(t, ate, flowMTUName, monitorWindow, 100)

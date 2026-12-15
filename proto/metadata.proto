@@ -1670,11 +1670,12 @@ message Metadata {
     // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
     bool bgp_distance_preempts_bgp_best_path = 496;
 
-    // Device does not support the OpenConfig AFT telemetry required by the test.
-    bool gribi_aft_unsupported = 497;
+    // Device does not support IPv4 sFlow collector or source addresses.
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+    bool sflow_ipv4_collector_unsupported = 497;
 
-    //static ip arp
-    bool gribi_static_arp_unique_next_hop_ip_required = 498;
+    // Device does not support the OpenConfig AFT telemetry required by the test.
+    bool gribi_aft_unsupported = 498;
 
     //convert default MTU from 1500 to 1514
     bool interface_mtu_1500_maps_to_1514 = 499;
@@ -1682,9 +1683,7 @@ message Metadata {
     //out-pkts counter
     bool interface_out_pkts_counter_includes_unsent = 500;
     
-    // Device does not support IPv4 sFlow collector or source addresses.
-    // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
-    bool sflow_ipv4_collector_unsupported = 501;
+
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
