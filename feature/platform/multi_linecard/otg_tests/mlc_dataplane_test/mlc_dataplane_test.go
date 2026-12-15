@@ -386,6 +386,21 @@ func TestMLCDataplane(t *testing.T) {
 		aggID := netutil.NextAggregateInterface(t, f.dut)
 		lagDUT := attrs.Attributes{Desc: "mlcLag", IPv4: "192.0.2.65", IPv4Len: plen}
 		lagATE := attrs.Attributes{Name: "ateLag", MAC: "02:00:01:01:02:01", IPv4: "192.0.2.66", IPv4Len: plen}
+		t.Cleanup(func() {
+			for _, m := range members {
+				mlc.Try(t, func(t testing.TB) {
+					gnmi.Delete(t, f.dut, gnmi.OC().Interface(f.ports[m].Name()).Ethernet().AggregateId().Config())
+				})
+			}
+			if deviations.ExplicitInterfaceInDefaultVRF(f.dut) {
+				mlc.Try(t, func(t testing.TB) {
+					gnmi.Delete(t, f.dut, gnmi.OC().NetworkInstance(ni).Interface(aggID+".0").Config())
+				})
+			}
+			mlc.Try(t, func(t testing.TB) {
+				gnmi.Delete(t, f.dut, gnmi.OC().Interface(aggID).Config())
+			})
+		})
 		f.configureLAG(t, aggID, members, lagDUT)
 
 		// ATE: ingress device on port `in`, static LAG on the member ports.
