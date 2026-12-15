@@ -1682,7 +1682,7 @@ message Metadata {
 
     // Device does not support configuring
     // /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/config/enabled.
-    // Arista: https://github.com/openconfig/featureprofiles/issues/4233
+    // Arista, Nokia: https://github.com/openconfig/featureprofiles/issues/4233
     bool bgp_global_afi_safi_multipath_enabled_unsupported = 499;
 
     // Reserved field numbers and identifiers.

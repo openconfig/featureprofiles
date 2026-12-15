@@ -1741,7 +1741,7 @@ type Metadata_Deviations struct {
 	AftOriginProtocolStaleOnSharedNhPrefChange bool `protobuf:"varint,498,opt,name=aft_origin_protocol_stale_on_shared_nh_pref_change,json=aftOriginProtocolStaleOnSharedNhPrefChange,proto3" json:"aft_origin_protocol_stale_on_shared_nh_pref_change,omitempty"`
 	// Device does not support configuring
 	// /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/config/enabled.
-	// Arista: https://github.com/openconfig/featureprofiles/issues/4233
+	// Arista, Nokia: https://github.com/openconfig/featureprofiles/issues/4233
 	BgpGlobalAfiSafiMultipathEnabledUnsupported bool `protobuf:"varint,499,opt,name=bgp_global_afi_safi_multipath_enabled_unsupported,json=bgpGlobalAfiSafiMultipathEnabledUnsupported,proto3" json:"bgp_global_afi_safi_multipath_enabled_unsupported,omitempty"`
 	unknownFields                               protoimpl.UnknownFields
 	sizeCache                                   protoimpl.SizeCache

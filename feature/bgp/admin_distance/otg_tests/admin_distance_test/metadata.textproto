@@ -53,6 +53,7 @@ platform_exceptions:  {
     static_protocol_name: "static"
     bgp_distance_preempts_bgp_best_path: true
     bgp_multipath_paths_under_peer_group_unsupported: true
+    bgp_global_afi_safi_multipath_enabled_unsupported: true
   }
 }
 

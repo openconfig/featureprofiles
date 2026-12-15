@@ -2659,7 +2659,7 @@ func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
 // BgpGlobalAfiSafiMultipathEnabledUnsupported returns true if the device does
 // not support configuring
 // /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/config/enabled.
-// Arista: https://github.com/openconfig/featureprofiles/issues/4233
+// Arista, Nokia: https://github.com/openconfig/featureprofiles/issues/4233
 func BgpGlobalAfiSafiMultipathEnabledUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpGlobalAfiSafiMultipathEnabledUnsupported()
 }

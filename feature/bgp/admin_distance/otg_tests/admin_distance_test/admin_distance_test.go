@@ -1386,8 +1386,7 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 		port2Down = false
 		env.setPort4BGPState(t, true)
 		port4Down = false
-		otgutils.WaitForARP(t, ate.OTG(), env.ateTop, "IPv4")
-		otgutils.WaitForARP(t, ate.OTG(), env.ateTop, "IPv6")
+		env.awaitARPForDevices(t, env.ateIntf2, env.ateIntf4)
 		snhAwaitBGPSessionState(t, dutClient, dut, allPeers, true)
 		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, v4SharedNHs, v6SharedNHs)
 		snhAwaitAFTOriginAndNextHops(t, dut, snhEBGPOnlyV4Prefixes, snhEBGPOnlyV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, v4SharedNHs, v6SharedNHs)
@@ -1506,8 +1505,7 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 		t.Log("Re-enabling DUT ports 2 and 4 and verifying eBGP preempts static routes on recovery")
 		snhSetDUTInterfacesEnabled(t, dut, []string{dp2, dp4}, true)
 		snhAwaitDUTInterfacesOperStatus(t, dut, []string{dp2, dp4}, oc.Interface_OperStatus_UP)
-		otgutils.WaitForARP(t, ate.OTG(), env.ateTop, "IPv4")
-		otgutils.WaitForARP(t, ate.OTG(), env.ateTop, "IPv6")
+		env.awaitARPForDevices(t, env.ateIntf2, env.ateIntf4)
 		snhAwaitBGPSessionState(t, dutClient, dut, allPeers, true)
 		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, v4SharedNHs, v6SharedNHs)
 		snhAwaitAFTOriginAndNextHops(t, dut, snhEBGPOnlyV4Prefixes, snhEBGPOnlyV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, v4SharedNHs, v6SharedNHs)
@@ -1595,33 +1593,47 @@ func (env *snhEnv) cleanupAll(t *testing.T) {
 	t.Log("Cleanup: stopping OTG traffic/protocols and reverting DUT interface, static, BGP, policy, and CLI config")
 
 	// Always run OC DUT restoration even if OTG teardown or CLI cleanup aborts early.
-	// Delete items independently so a missing path or policy-reference error cannot
-	// roll back the rest of cleanup.
+	// Run interface restore, static-route deletes, BGP delete, and policy delete as
+	// separate bounded commits so a missing path or policy-reference error cannot
+	// roll back the remaining cleanup steps, while avoiding slow per-prefix commits.
 	defer func() {
 		ni := deviations.DefaultNetworkInstance(env.dut)
-		// t.Context() is already canceled during t.Cleanup(); use a fresh bounded context.
-		ctx, cancel := context.WithTimeout(context.Background(), snhGNMITimeout)
-		defer cancel()
+		// t.Context() is already canceled during t.Cleanup(); use fresh bounded contexts.
+		runStep := func(desc string, fn func(context.Context) error) {
+			ctx, cancel := context.WithTimeout(context.Background(), snhGNMITimeout)
+			defer cancel()
+			if err := fn(ctx); err != nil {
+				t.Logf("Cleanup: %s returned: %v", desc, err)
+			}
+		}
 
-		for _, p := range []string{"port2", "port4"} {
-			if _, err := ygnmi.Update(ctx, env.dutClient, gnmi.OC().Interface(env.dut.Port(t, p).Name()).Enabled().Config(), true); err != nil {
-				t.Logf("Cleanup: restoring interface %s enabled state returned: %v", p, err)
+		runStep("restoring interfaces port2/port4 enabled state", func(ctx context.Context) error {
+			sb := &ygnmi.SetBatch{}
+			for _, p := range []string{"port2", "port4"} {
+				ygnmi.BatchUpdate(sb, gnmi.OC().Interface(env.dut.Port(t, p).Name()).Enabled().Config(), true)
 			}
-		}
-		sp := gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(env.dut))
-		for _, p := range append(snhAllStaticV4(), snhAllStaticV6()...) {
-			if _, err := ygnmi.Delete(ctx, env.dutClient, sp.Static(p.cidr()).Config()); err != nil {
-				t.Logf("Cleanup: deleting static route %s returned: %v", p.cidr(), err)
+			_, err := sb.Set(ctx, env.dutClient)
+			return err
+		})
+		runStep("deleting static routes", func(ctx context.Context) error {
+			sp := gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(env.dut))
+			sb := &ygnmi.SetBatch{}
+			for _, p := range append(snhAllStaticV4(), snhAllStaticV6()...) {
+				ygnmi.BatchDelete(sb, sp.Static(p.cidr()).Config())
 			}
-		}
+			_, err := sb.Set(ctx, env.dutClient)
+			return err
+		})
 		if env.bgpConfigured {
-			if _, err := ygnmi.Delete(ctx, env.dutClient, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(env.dut)).Config()); err != nil {
-				t.Logf("Cleanup: deleting BGP protocol returned: %v", err)
-			}
+			runStep("deleting BGP protocol", func(ctx context.Context) error {
+				_, err := ygnmi.Delete(ctx, env.dutClient, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(env.dut)).Config())
+				return err
+			})
 		}
-		if _, err := ygnmi.Delete(ctx, env.dutClient, gnmi.OC().RoutingPolicy().PolicyDefinition(snhAllowPolicyName).Config()); err != nil {
-			t.Logf("Cleanup: deleting routing policy %s returned: %v", snhAllowPolicyName, err)
-		}
+		runStep("deleting routing policy "+snhAllowPolicyName, func(ctx context.Context) error {
+			_, err := ygnmi.Delete(ctx, env.dutClient, gnmi.OC().RoutingPolicy().PolicyDefinition(snhAllowPolicyName).Config())
+			return err
+		})
 	}()
 
 	if env.otgPushed {
@@ -1868,6 +1880,27 @@ func (env *snhEnv) pushAndStartOTG(t *testing.T) {
 	env.ate.OTG().StartProtocols(t)
 	otgutils.WaitForARP(t, env.ate.OTG(), env.ateTop, "IPv4")
 	otgutils.WaitForARP(t, env.ate.OTG(), env.ateTop, "IPv6")
+}
+
+// awaitARPForDevices waits for IPv4 ARP and IPv6 ND resolution on the specified
+// OTG devices (e.g. active ports 2 and 4) without failing if an unused link's
+// neighbor entry (such as port1) has aged out.
+func (env *snhEnv) awaitARPForDevices(t *testing.T, devs ...gosnappi.Device) {
+	t.Helper()
+	otg := env.ate.OTG()
+	for _, d := range devs {
+		eth := d.Ethernets().Items()[0]
+		if got, ok := gnmi.WatchAll(t, otg, gnmi.OTG().Interface(eth.Name()).Ipv4NeighborAny().LinkLayerAddress().State(), 2*time.Minute, func(val *ygnmi.Value[string]) bool {
+			return val.IsPresent()
+		}).Await(t); !ok {
+			t.Fatalf("Did not receive OTG IPv4 Neighbor entry for interface %s, last got: %v", eth.Name(), got)
+		}
+		if got, ok := gnmi.WatchAll(t, otg, gnmi.OTG().Interface(eth.Name()).Ipv6NeighborAny().LinkLayerAddress().State(), 2*time.Minute, func(val *ygnmi.Value[string]) bool {
+			return val.IsPresent()
+		}).Await(t); !ok {
+			t.Fatalf("Did not receive OTG IPv6 Neighbor entry for interface %s, last got: %v", eth.Name(), got)
+		}
+	}
 }
 
 func snhConfigureStaticRoutesWithPreference(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, v6Pfxs []snhPrefix, v4NHs, v6NHs []string, pref uint32) {
