@@ -90,7 +90,6 @@ const (
 	port2ID = uint32(2)
 	port3ID = uint32(3)
 	port4ID = uint32(4)
-	lag1ID  = uint32(10)
 
 	// gRIBI next hops and next-hop-groups.
 	nhIndexV4 = uint64(1)
@@ -395,7 +394,8 @@ func configureDUT(t *testing.T, s *testState) {
 	gnmi.Replace(t, dut, d.Interface(p1.Name()).Config(), dutInterface(dut, p1.Name(), port1ID, &dutPort1, oc.IETFInterfaces_InterfaceType_ethernetCsmacd))
 	gnmi.Replace(t, dut, d.Interface(p4.Name()).Config(), dutInterface(dut, p4.Name(), port4ID, &dutPort4, oc.IETFInterfaces_InterfaceType_ethernetCsmacd))
 
-	// lag1: LACP ACTIVE / FAST, IPv4/IPv6 addresses and P4RT interface ID 10.
+	// lag1: LACP ACTIVE / FAST, IPv4/IPv6 addresses and no P4RT interface ID
+	// (PacketIn messages identify the LAG member ports).
 	lacp := &oc.Lacp_Interface{Name: ygot.String(s.aggID), LacpMode: oc.Lacp_LacpActivityType_ACTIVE, Interval: oc.Lacp_LacpPeriodType_FAST}
 	if deviations.AggregateAtomicUpdate(dut) {
 		// The DUT requires the aggregate interface to exist before the LACP
@@ -404,7 +404,7 @@ func configureDUT(t *testing.T, s *testState) {
 		setupAggregateAtomically(t, s, lacp)
 	}
 	gnmi.Replace(t, dut, d.Lacp().Interface(s.aggID).Config(), lacp)
-	agg := dutInterface(dut, s.aggID, lag1ID, &dutLAG, oc.IETFInterfaces_InterfaceType_ieee8023adLag)
+	agg := dutInterface(dut, s.aggID, 0, &dutLAG, oc.IETFInterfaces_InterfaceType_ieee8023adLag)
 	agg.GetOrCreateAggregation().LagType = oc.IfAggregate_AggregationType_LACP
 	gnmi.Replace(t, dut, d.Interface(s.aggID).Config(), agg)
 	if deviations.LacpConfigAfterAggregateReplace(dut) {
@@ -507,11 +507,11 @@ func configureNodeIDs(t *testing.T, s *testState) {
 	t.Logf("Bound DUT ports are hosted on %d integrated circuit(s): %v (multi-IC coverage is best effort and depends on testbed cabling)", len(s.nodes), names)
 }
 
-// verifyInterfaceIDs verifies /interfaces/interface/state/id for all interfaces
-// that have a P4RT interface ID.
+// verifyInterfaceIDs verifies /interfaces/interface/state/id for DUT port-1 to
+// DUT port-4 (no P4RT interface ID is configured on lag1).
 func verifyInterfaceIDs(t *testing.T, s *testState) {
 	t.Helper()
-	want := map[string]uint32{s.aggID: lag1ID}
+	want := map[string]uint32{}
 	for pid, id := range portIDs {
 		want[s.dut.Port(t, pid).Name()] = id
 	}
