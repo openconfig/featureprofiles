@@ -16,6 +16,7 @@ package singleton_test
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -251,6 +252,7 @@ func (tc *testCase) verifyInterfaceDUT(
 	atea *attrs.Attributes,
 ) {
 	dip := gnmi.OC().Interface(dp.Name())
+	gnmi.Await(t, tc.dut, dip.OperStatus().State(), time.Minute, opUp)
 	di := gnmi.Get(t, tc.dut, dip.State())
 	fptest.LogQuery(t, dp.String(), dip.State(), di)
 
@@ -268,6 +270,12 @@ func (tc *testCase) verifyInterfaceDUT(
 	diMacAddress := gnmi.Get(t, tc.dut, dip.Ethernet().MacAddress().State())
 	di.GetOrCreateEthernet().MacAddress = &diMacAddress
 
+	if hwMac, present := gnmi.Lookup(t, tc.dut, dip.Ethernet().HwMacAddress().State()).Val(); !present || hwMac == "" {
+		t.Errorf("%s ethernet hw-mac-address got (%q, present=%v), want non-empty MAC address", dp, hwMac, present)
+	} else if _, err := net.ParseMAC(hwMac); err != nil {
+		t.Errorf("%s ethernet hw-mac-address %q is not a valid MAC address: %v", dp, hwMac, err)
+	}
+
 	wantdi.GetOrCreateEthernet().SetMacAddress(strings.ToUpper(wantdi.GetOrCreateEthernet().GetMacAddress()))
 	di.GetOrCreateEthernet().SetMacAddress(strings.ToUpper(di.GetOrCreateEthernet().GetMacAddress()))
 
@@ -282,6 +290,18 @@ func (tc *testCase) verifyInterfaceDUT(
 	}
 
 	disp := dip.Subinterface(0)
+	if !deviations.Subinterface0StateUnsupported(tc.dut) {
+		if !gnmi.Get(t, tc.dut, disp.Enabled().State()) {
+			t.Errorf("%s subinterface 0 enabled got false, want true", dp)
+		}
+	}
+	if !deviations.Subinterface0StateUnsupported(tc.dut) && !deviations.SubinterfacePacketCountersMissing(tc.dut) && !deviations.DefaultSubinterfacePacketCountersMissing(tc.dut) {
+		if inOctets, present := gnmi.Lookup(t, tc.dut, disp.Counters().InOctets().State()).Val(); !present {
+			t.Errorf("%s subinterface 0 in-octets not present", dp)
+		} else {
+			t.Logf("%s subinterface 0 in-octets: %d", dp, inOctets)
+		}
+	}
 
 	if !deviations.IPNeighborMissing(tc.dut) {
 		// IPv4 neighbor discovered by ARP.
@@ -294,6 +314,12 @@ func (tc *testCase) verifyInterfaceDUT(
 		dis6np := disp.Ipv6().Neighbor(atea.IPv6)
 		if got := gnmi.Get(t, tc.dut, dis6np.Origin().State()); got != dynamic {
 			t.Errorf("%s IPv6 neighbor %s origin got %v, want %v", dp, atea.IPv6, got, dynamic)
+		}
+		if got := gnmi.Get(t, tc.dut, dis6np.Ip().State()); !strings.EqualFold(got, atea.IPv6) {
+			t.Errorf("%s IPv6 neighbor %s ip got %v, want %v", dp, atea.IPv6, got, atea.IPv6)
+		}
+		if got := gnmi.Get(t, tc.dut, dis6np.LinkLayerAddress().State()); !strings.EqualFold(got, atea.MAC) {
+			t.Errorf("%s IPv6 neighbor %s link-layer-address got %v, want %v", dp, atea.IPv6, got, atea.MAC)
 		}
 	}
 }
@@ -323,6 +349,7 @@ func (tc *testCase) verifyDUT(t *testing.T, breakoutGroup *oc.Component_Port_Bre
 
 func (tc *testCase) verifyInterfaceATE(t *testing.T, ap *ondatra.Port) {
 	aip := gnmi.OTG().Port(ap.ID())
+	gnmi.Await(t, tc.ate.OTG(), aip.Link().State(), time.Minute, otgtelemetry.Port_Link_UP)
 	ai := gnmi.Get(t, tc.ate.OTG(), aip.State())
 	fptest.LogQuery(t, ap.String(), aip.State(), ai)
 
@@ -395,11 +422,20 @@ func outCounters(tic *oc.Interface_Counters) *counters {
 		multicast: tic.GetOutMulticastPkts(), broadcast: tic.GetOutBroadcastPkts(), drop: tic.GetInDiscards()}
 }
 
+func safeSub(after, before uint64) uint64 {
+	if after < before {
+		return 0
+	}
+	return after - before
+}
+
 func diffCounters(before, after *counters) *counters {
-	return &counters{unicast: after.unicast - before.unicast,
-		multicast: after.multicast - before.multicast,
-		broadcast: after.broadcast - before.broadcast,
-		drop:      after.drop - before.drop}
+	return &counters{
+		unicast:   safeSub(after.unicast, before.unicast),
+		multicast: safeSub(after.multicast, before.multicast),
+		broadcast: safeSub(after.broadcast, before.broadcast),
+		drop:      safeSub(after.drop, before.drop),
+	}
 }
 
 // testFlow returns whether the traffic flow from ATE port1 to ATE
@@ -454,21 +490,21 @@ func (tc *testCase) testFlow(t *testing.T, packetSize uint16, configIPHeader otg
 	ateOutPkts := fpc.GetOutPkts()
 	ateInPkts := fpc.GetInPkts()
 
-	if deviations.InterfaceCountersUpdateDelayed(tc.dut) {
-		batch := gnmi.OCBatch()
-		batch.AddPaths(
-			gnmi.OC().Interface(p1.Name()).Counters(),
-			gnmi.OC().Interface(p2.Name()).Counters(),
-		)
-		gnmi.Watch(t, tc.dut, batch.State(), time.Second*60, func(v *ygnmi.Value[*oc.Root]) bool {
-			got, present := v.Val()
-			if !present {
-				return false
-			}
-			diffP1 := diffCounters(p1InBefore, inCounters(got.GetInterface(p1.Name()).GetCounters()))
-			diffP2 := diffCounters(p2OutBefore, outCounters(got.GetInterface(p2.Name()).GetCounters()))
-			return (diffP1.unicast+diffP1.drop >= ateOutPkts) && (diffP2.unicast >= ateInPkts-diffP2.drop)
-		}).Await(t)
+	batch := gnmi.OCBatch()
+	batch.AddPaths(
+		gnmi.OC().Interface(p1.Name()).Counters(),
+		gnmi.OC().Interface(p2.Name()).Counters(),
+	)
+	if _, ok := gnmi.Watch(t, tc.dut, batch.State(), time.Second*60, func(v *ygnmi.Value[*oc.Root]) bool {
+		got, present := v.Val()
+		if !present {
+			return false
+		}
+		diffP1 := diffCounters(p1InBefore, inCounters(got.GetInterface(p1.Name()).GetCounters()))
+		diffP2 := diffCounters(p2OutBefore, outCounters(got.GetInterface(p2.Name()).GetCounters()))
+		return (diffP1.unicast+diffP1.drop >= ateOutPkts) && (diffP2.unicast+diffP2.drop >= ateInPkts)
+	}).Await(t); !ok {
+		t.Logf("Warning: DUT interface counters on %s/%s did not converge within 60s (ateOutPkts=%d, ateInPkts=%d)", p1.Name(), p2.Name(), ateOutPkts, ateInPkts)
 	}
 
 	// After Traffic Unicast, Multicast, Broadcast Counter
@@ -486,7 +522,7 @@ func (tc *testCase) testFlow(t *testing.T, packetSize uint16, configIPHeader otg
 	if p1InDiff.broadcast > 100 {
 		t.Errorf("Large number of inbound Broad packets %d, want <= 100)", p1InDiff.broadcast)
 	}
-	if p2OutDiff.multicast > 100 {
+	if p2OutDiff.broadcast > 100 {
 		t.Errorf("Large number of outbound Broadcast packets %d, want <= 100)", p2OutDiff.broadcast)
 	}
 

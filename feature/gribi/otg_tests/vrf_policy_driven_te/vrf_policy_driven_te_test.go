@@ -28,10 +28,12 @@ import (
 	"github.com/google/gopacket/pcap"
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
+	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gribi"
 	"github.com/openconfig/featureprofiles/internal/helpers"
+	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/gribigo/chk"
 	"github.com/openconfig/gribigo/constants"
 	"github.com/openconfig/gribigo/fluent"
@@ -681,6 +683,10 @@ func configNonDefaultNetworkInstance(t *testing.T, dut *ondatra.DUTDevice) {
 // configureDUT configures port1-8 on the DUT.
 func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
+	if deviations.VendorPreConfigRequired(dut) {
+		cfgplugins.ConfigureDecapVrfSelection(t, dut)
+	}
+
 	d := gnmi.OC()
 
 	p1 := dut.Port(t, "port1")
@@ -1552,18 +1558,14 @@ func sendTraffic(t *testing.T, args *testArgs, capturePortList []string, flowLis
 	args.otg.StartProtocols(t)
 	time.Sleep(60 * time.Second)
 
-	cs := gosnappi.NewControlState()
-	cs.Port().Capture().SetState(gosnappi.StatePortCaptureState.START)
-	args.otg.SetControlState(t, cs)
+	cs := otgutils.StartCapture(t, args.otg)
+	defer otgutils.StopCapture(t, args.otg, cs)
 
 	t.Logf("Starting traffic")
 	args.otg.StartTraffic(t)
 	time.Sleep(15 * time.Second)
 	t.Logf("Stop traffic")
 	args.otg.StopTraffic(t)
-
-	cs.Port().Capture().SetState(gosnappi.StatePortCaptureState.STOP)
-	args.otg.SetControlState(t, cs)
 }
 
 func verifyTraffic(t *testing.T, args *testArgs, flowList []string, wantLoss bool) {
@@ -1672,7 +1674,7 @@ func captureAndValidatePackets(t *testing.T, args *testArgs, packetVal *packetVa
 	}
 	f.Close()
 	if packetVal.validateTTL {
-		validateTrafficTTL(t, f)
+		validateTrafficTTL(t, f, packetVal.inHdrIP)
 	}
 	if packetVal.validateDecap {
 		validateTrafficDecap(t, f, packetVal.inHdrIP, packetVal.inHdrIPv6, packetVal.inHdrDscp, packetVal.inHdrEcn)
@@ -1688,7 +1690,7 @@ func captureAndValidatePackets(t *testing.T, args *testArgs, packetVal *packetVa
 	time.Sleep(30 * time.Second)
 }
 
-func validateTrafficTTL(t *testing.T, captureFile *os.File) {
+func validateTrafficTTL(t *testing.T, captureFile *os.File, expectedInHdrIP string) {
 	t.Helper()
 	pcapFileHandle, err := pcap.OpenOffline(captureFile.Name())
 	if err != nil {
@@ -1698,22 +1700,50 @@ func validateTrafficTTL(t *testing.T, captureFile *os.File) {
 	var packetCheckCount uint32 = 0
 	packetSource := gopacket.NewPacketSource(pcapFileHandle, pcapFileHandle.LinkType())
 	for packet := range packetSource.Packets() {
+		if packet.Layer(layers.LayerTypeUDP) == nil {
+			continue
+		}
 		ipLayer := packet.Layer(layers.LayerTypeIPv4)
-		if ipLayer != nil && packetCheckCount <= 3 {
-			packetCheckCount++
-			ipPacket, _ := ipLayer.(*layers.IPv4)
-			if ipPacket.TTL != (correspondingTTL - 1) {
-				t.Errorf("Decap TTL doesnt match; got:%d, want:%d", ipPacket.TTL, (correspondingTTL - 1))
+		if ipLayer == nil {
+			continue
+		}
+		ipPacket, ok := ipLayer.(*layers.IPv4)
+		if !ok || ipPacket == nil {
+			continue
+		}
+		innerPacket := gopacket.NewPacket(ipPacket.Payload, ipPacket.NextLayerType(), gopacket.Default)
+		ipInnerLayer := innerPacket.Layer(layers.LayerTypeIPv4)
+		ipv6InnerLayer := innerPacket.Layer(layers.LayerTypeIPv6)
+
+		var dstIP string
+		if ipInnerLayer != nil {
+			if ipInner, ok := ipInnerLayer.(*layers.IPv4); ok && ipInner != nil {
+				dstIP = ipInner.DstIP.String()
 			}
-			innerPacket := gopacket.NewPacket(ipPacket.Payload, ipPacket.NextLayerType(), gopacket.Default)
-			ipInnerLayer := innerPacket.Layer(layers.LayerTypeIPv4)
-			ipv6InnerLayer := innerPacket.Layer(layers.LayerTypeIPv6)
-			if ipInnerLayer != nil {
-				t.Errorf("validateTrafficTTL: packets are not decapped, inner IP header is not removed")
+		} else if ipv6InnerLayer != nil {
+			if ipv6Inner, ok := ipv6InnerLayer.(*layers.IPv6); ok && ipv6Inner != nil {
+				dstIP = ipv6Inner.DstIP.String()
 			}
-			if ipv6InnerLayer != nil {
-				t.Errorf("validateTrafficTTL: packets are not decapped, inner IPv6 header is not removed")
-			}
+		} else {
+			dstIP = ipPacket.DstIP.String()
+		}
+
+		if dstIP != expectedInHdrIP {
+			continue
+		}
+
+		packetCheckCount++
+		if ipPacket.TTL != (correspondingTTL - 1) {
+			t.Errorf("Decap TTL doesnt match; got:%d, want:%d", ipPacket.TTL, (correspondingTTL - 1))
+		}
+		if ipInnerLayer != nil {
+			t.Errorf("validateTrafficTTL: packets are not decapped, inner IP header is not removed")
+		}
+		if ipv6InnerLayer != nil {
+			t.Errorf("validateTrafficTTL: packets are not decapped, inner IPv6 header is not removed")
+		}
+		if packetCheckCount >= 5 {
+			break
 		}
 	}
 	if packetCheckCount == 0 {
@@ -1857,23 +1887,22 @@ func validateTrafficNonDecap(t *testing.T, captureFile *os.File, outDstIP, inHdr
 		if ipLayer == nil {
 			continue
 		}
-		if packetCheckCount >= 5 {
-			break
-		}
-		packetCheckCount++
 		ipPacket, _ := ipLayer.(*layers.IPv4)
 		innerPacket := gopacket.NewPacket(ipPacket.Payload, ipPacket.NextLayerType(), gopacket.Default)
 		ipInnerLayer := innerPacket.Layer(layers.LayerTypeIPv4)
 		if ipInnerLayer != nil {
+			ipInnerPacket, _ := ipInnerLayer.(*layers.IPv4)
+			if ipInnerPacket.DstIP.String() != inHdrIP {
+				continue
+			}
+			packetCheckCount++
 			if ipPacket.DstIP.String() != outDstIP {
 				t.Errorf("Negatice test for Decap failed. Traffic sent to route which does not match the decap route are decaped")
 			}
-			ipInnerPacket, _ := ipInnerLayer.(*layers.IPv4)
-			if ipInnerPacket.DstIP.String() != inHdrIP {
-				t.Errorf("Negatice test for Decap failed. Traffic sent to route which does not match the decap route are decaped")
-			}
 			t.Logf("Traffic for non decap routes passed")
-			break
+			if packetCheckCount >= 5 {
+				break
+			}
 		}
 	}
 	if packetCheckCount == 0 {
@@ -1896,16 +1925,17 @@ func validateTrafficEncap(t *testing.T, captureFile *os.File, outDstIP []string,
 		if ipLayer == nil {
 			continue
 		}
-		if packetCheckCount >= 5 {
-			break
-		}
-		packetCheckCount++
 		ipPacket, _ := ipLayer.(*layers.IPv4)
 		innerPacket := gopacket.NewPacket(ipPacket.Payload, ipPacket.NextLayerType(), gopacket.Default)
 		ipInnerLayer := innerPacket.Layer(layers.LayerTypeIPv4)
 		if ipInnerLayer != nil {
+			ipInnerPacket, _ := ipInnerLayer.(*layers.IPv4)
+			if ipInnerPacket.DstIP.String() != innerIP {
+				continue
+			}
+			packetCheckCount++
 			if len(outDstIP) == 2 {
-				if ipPacket.DstIP.String() != outDstIP[0] || ipPacket.DstIP.String() != outDstIP[1] {
+				if ipPacket.DstIP.String() != outDstIP[0] && ipPacket.DstIP.String() != outDstIP[1] {
 					t.Errorf("Packets are not encapsulated as expected")
 				}
 			} else {
@@ -1914,7 +1944,9 @@ func validateTrafficEncap(t *testing.T, captureFile *os.File, outDstIP []string,
 				}
 			}
 			t.Logf("Traffic for encap routes passed")
-			break
+			if packetCheckCount >= 5 {
+				break
+			}
 		}
 	}
 	if packetCheckCount == 0 {
