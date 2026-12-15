@@ -77,6 +77,12 @@ rpcs:
 }
 ```
 
+## Cleanup
+
+*   Revert any configured LAG interfaces and restore member ports to their
+    original state.
+*   Flush and close any active gRIBI client sessions.
+
 ## Required DUT platform
 
 *   Modular chassis with at least two linecards and at least two forwarding
