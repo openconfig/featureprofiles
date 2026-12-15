@@ -3,8 +3,8 @@
 ## Summary
 
 Test `gnsi.acctz.v1.AcctzStream.RecordSubscribe` for non-gRPC (`CommandService`) accounting records
-over SSH using ephemeral SSH public-key or certificate authentication and local role-based command
-authorization (with zero TACACS+ and zero SSH password login).
+over SSH using ephemeral SSH public-key authentication and local role-based command authorization
+(without TACACS+ or SSH password login).
 
 ## Testbed type
 
@@ -18,17 +18,17 @@ authorization (with zero TACACS+ and zero SSH password login).
 * Capture the DUT's exact pre-test AAA configuration baseline and register cleanup before mutating
   AAA or user configuration.
 * Provision a permitted local test user (admin role) and a restricted local test user (assigned a
-  local deny-command role) with ephemeral SSH public keys or user certificates (via
-  `gnsi.Credentialz` and OpenConfig AAA where supported; do not enable SSH password authentication
-  or TACACS+), and enable local command authorization.
+  local deny-command role) with ephemeral SSH public keys (via `gnsi.Credentialz` and OpenConfig
+  AAA where supported; do not enable SSH password authentication or TACACS+), and enable local
+  command authorization.
 
 ### Test execution
 
 * Record the DUT's current router time `T0` from `/system/state/current-datetime`.
 * For each supported service class in `gnsi.acctz.v1.CommandService.CmdServiceType`
   (`CMD_SERVICE_TYPE_CLI`, and `CMD_SERVICE_TYPE_SHELL` where supported):
-  * Connect to the DUT over SSH using the ephemeral SSH key or certificate (recording local and
-    remote IP addresses and port numbers where applicable).
+  * Connect to the DUT over SSH using the ephemeral SSH key (recording local and remote IP
+    addresses and port numbers where applicable).
   * Run commands that should be permitted as the permitted user and commands that should be denied
     as the restricted user. If command abbreviation is permitted on the platform, at least one
     command and its arguments should be abbreviated.
@@ -46,9 +46,8 @@ authorization (with zero TACACS+ and zero SSH password login).
       * `channel_id` is a non-empty `string` identifying the session/channel (where supported).
       * `tty` is populated and accurate for SSH sessions.
       * `status` matches the session operation (or `SESSION_STATUS_UNSPECIFIED` if none applies).
-        When `authn` is populated, `authn.type` equals the SSH key/certificate authentication
-        method used and `authn.status` equals the authentication outcome (if `FAIL` or `ERROR`,
-        `authn.cause` should be populated).
+        When `authn` is populated, `authn.type` equals `AUTHN_TYPE_SSHKEY` and `authn.status`
+        equals the authentication outcome (if `FAIL` or `ERROR`, `authn.cause` should be populated).
       * `user.identity` matches the authenticated username.
       * `user.role` matches the user's role if applicable to the platform.
     * `timestamp` is strictly greater than `T0` and distinct across sequential commands.
