@@ -316,11 +316,19 @@ func TestMLCDataplane(t *testing.T) {
 		before := counters(t, f.dut, f.ports)
 		f.runFlows(t, nil)
 		f.checkNoLoss(t, []string{"gribi_nhg"})
-		after := counters(t, f.dut, f.ports)
 		for _, e := range []int{eg1, eg2} {
 			p := f.ports[e]
-			if after[p.Name()][1]-before[p.Name()][1] < 100 {
-				t.Errorf("%s (slot %d): next hop egress carried %d packets; want traffic on both linecards", p.Name(), f.slot[p.Name()], after[p.Name()][1]-before[p.Name()][1])
+			b := before[p.Name()][1]
+			var gotOut uint64
+			w := gnmi.Watch(t, f.dut, gnmi.OC().Interface(p.Name()).Counters().OutPkts().State(), 10*time.Second, func(v *ygnmi.Value[uint64]) bool {
+				val, present := v.Val()
+				if present {
+					gotOut = val
+				}
+				return present && val >= b+100
+			})
+			if _, ok := w.Await(t); !ok {
+				t.Errorf("%s (slot %d): next hop egress did not carry at least 100 packets (%d -> %d)", p.Name(), f.slot[p.Name()], b, gotOut)
 			}
 		}
 	})
