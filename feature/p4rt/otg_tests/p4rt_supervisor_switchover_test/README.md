@@ -229,12 +229,11 @@ aborted, and no `PRESERVE` gRIBI state or P4RT state is left on the DUT:
   and its LACP configuration, and restore the original configuration of DUT
   port-1, DUT port-2, DUT port-3, DUT port-4 (including the P4RT interface
   IDs), the integrated circuit node IDs and `/lldp/config/enabled`. For a DUT
-  port that
-  had no configuration before the test, remove only the configuration the
-  test added (P4RT interface ID, description, subinterface `0` on DUT port-1
-  and DUT port-4, and `enabled`) instead of deleting the interface. If the
-  test ends after disabling DUT port-3 in P4RT-1.4.2 Step 1, re-enable DUT
-  port-3.
+  port that had no configuration before the test, remove only the
+  configuration the test added (P4RT interface ID, description, subinterface
+  `0` on DUT port-1 and DUT port-4, and `enabled`) instead of deleting the
+  interface. If the test ends after disabling DUT port-3 in P4RT-1.4.2 Step 1,
+  re-enable DUT port-3.
 * Use gNMI Subscribe to wait, up to `switchover_timeout`, until the primary
   controller card reports `/components/component/state/switchover-ready` as
   `true` (the standby controller card is ready to take over).
