@@ -183,11 +183,11 @@ func (f *fixture) expectLinecardCycle(t *testing.T, lc string, on, off []*ondatr
 	t.Helper()
 	restored := false
 	if restore != nil {
-		defer func() {
+		t.Cleanup(func() {
 			if !restored {
 				mlc.Try(t, func(testing.TB) { restore(t) })
 			}
-		}()
+		})
 	}
 	q := gnmi.OC().Component(lc).OperStatus().State()
 	down := gnmi.Watch(t, f.dut, q, linecardTimeout, func(v *ygnmi.Value[oc.E_PlatformTypes_COMPONENT_OPER_STATUS]) bool {
