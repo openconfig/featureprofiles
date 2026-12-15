@@ -443,6 +443,12 @@ func TestMLCInventory(t *testing.T) {
 		for _, p := range ports[:len(ports)-1] {
 			wasUp[p.Name()] = gnmi.Get(t, f.dut, gnmi.OC().Interface(p.Name()).OperStatus().State()) == oc.Interface_OperStatus_UP
 		}
+		restored := false
+		t.Cleanup(func() {
+			if !restored {
+				gnmi.Replace(t, f.dut, gnmi.OC().Interface(victim.Name()).Enabled().Config(), true)
+			}
+		})
 		gnmi.Replace(t, f.dut, gnmi.OC().Interface(victim.Name()).Enabled().Config(), false)
 		gnmi.Await(t, f.dut, gnmi.OC().Interface(victim.Name()).OperStatus().State(), linkTimeout, oc.Interface_OperStatus_DOWN)
 		for _, p := range ports[:len(ports)-1] {
@@ -453,6 +459,7 @@ func TestMLCInventory(t *testing.T) {
 				t.Errorf("disabling %q changed %q oper-status to %v", victim.Name(), p.Name(), st)
 			}
 		}
+		restored = true
 		gnmi.Replace(t, f.dut, gnmi.OC().Interface(victim.Name()).Enabled().Config(), true)
 		gnmi.Await(t, f.dut, gnmi.OC().Interface(victim.Name()).OperStatus().State(), linkTimeout, oc.Interface_OperStatus_UP)
 	})
