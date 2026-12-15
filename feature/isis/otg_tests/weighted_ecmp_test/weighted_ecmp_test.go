@@ -36,8 +36,8 @@ const (
 	trafficv6PPS      = 50000 // Should be 5000000 // Should be 1000 for kne env(SW)
 	srcTrafficV4      = "198.18.0.0/23"
 	srcTrafficV6      = "2001:db8:99::/119"
-	dstTrafficV4      = "100.0.1.1"
-	dstTrafficV6      = "2010:db8:64:64::1"
+	dstTrafficV4      = "100.64.1.1"
+	dstTrafficV6      = "2001:db8:64:64::1"
 	v4Count           = 254
 	v6Count           = 1000 // Should be 10000000
 	fixedPackets      = 1000000
@@ -76,21 +76,21 @@ var (
 	dutSrc = attrs.Attributes{
 		Desc:    "DUT to ATE source",
 		IPv4:    "192.0.2.1",
-		IPv6:    "2000:db8::1",
+		IPv6:    "2001:db8::1",
 		IPv4Len: ipv4PLen,
 		IPv6Len: ipv6PLen,
 	}
 	dutagg1 = attrs.Attributes{
 		Desc:    "DUT to ATE LAG1",
 		IPv4:    "192.0.2.5",
-		IPv6:    "2001:db8::1",
+		IPv6:    "2001:db8::5",
 		IPv4Len: ipv4PLen,
 		IPv6Len: ipv6PLen,
 	}
 	dutagg2 = attrs.Attributes{
 		Desc:    "DUT to ATE LAG2",
 		IPv4:    "192.0.2.9",
-		IPv6:    "2002:db8::1",
+		IPv6:    "2001:db8::9",
 		IPv4Len: ipv4PLen,
 		IPv6Len: ipv6PLen,
 	}
@@ -98,8 +98,8 @@ var (
 		name:         "srcPort",
 		dutIPv4:      "192.0.2.1",
 		ateIPv4:      "192.0.2.2",
-		dutIPv6:      "2000:db8::1",
-		ateIPv6:      "2000:db8::2",
+		dutIPv6:      "2001:db8::1",
+		ateIPv6:      "2001:db8::2",
 		atePortMAC:   "02:00:01:01:01:02",
 		ateISISSysID: "640000000002",
 	}
@@ -108,32 +108,32 @@ var (
 		dutAttr:      dutagg1,
 		dutIPv4:      "192.0.2.5",
 		ateIPv4:      "192.0.2.6",
-		dutIPv6:      "2001:db8::1",
-		ateIPv6:      "2001:db8::2",
+		dutIPv6:      "2001:db8::5",
+		ateIPv6:      "2001:db8::6",
 		ateAggName:   "lag1",
 		ateAggMAC:    "02:00:01:01:01:04",
 		ports:        []string{"port2", "port3"},
 		atePortMACs:  []string{"02:00:01:01:01:05", "02:00:01:01:01:06"},
 		ateISISSysID: "640000000003",
-		v4Route:      "100.0.1.1",
+		v4Route:      "100.64.1.1",
 		v4RouteCount: 254,
-		v6Route:      "2010:db8:64:64::1",
+		v6Route:      "2001:db8:64:64::1",
 		v6RouteCount: 1000,
 	}
 	agg2 = &aggPortData{
 		dutAttr:      dutagg2,
 		dutIPv4:      "192.0.2.9",
 		ateIPv4:      "192.0.2.10",
-		dutIPv6:      "2002:db8::1",
-		ateIPv6:      "2002:db8::2",
+		dutIPv6:      "2001:db8::9",
+		ateIPv6:      "2001:db8::a",
 		ateAggName:   "lag2",
 		ateAggMAC:    "02:00:01:01:01:07",
 		ports:        []string{"port4"},
 		atePortMACs:  []string{"02:00:01:01:01:08"},
 		ateISISSysID: "640000000004",
-		v4Route:      "100.0.1.1",
+		v4Route:      "100.64.1.1",
 		v4RouteCount: 254,
-		v6Route:      "2010:db8:64:64::1",
+		v6Route:      "2001:db8:64:64::1",
 		v6RouteCount: 1000,
 	}
 
@@ -196,14 +196,14 @@ func TestWeightedECMPForISIS(t *testing.T) {
 		awaitOTGLagUp(t, ate, a.ateAggName, uint64(len(a.ports)))
 	}
 
-	v4Prefix := "100.0.1.0/24"
+	v4Prefix := "100.64.1.0/24"
 	if got, ok := gnmi.Watch(t, dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Afts().Ipv4Entry(v4Prefix).State(), 2*time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
 		ipv4Entry, present := val.Val()
 		return present && ipv4Entry.GetPrefix() == v4Prefix
 	}).Await(t); !ok {
 		t.Fatalf("IPv4 route %s not found in AFT, got %v", v4Prefix, got)
 	}
-	v6Prefix := "2010:db8:64:64::/64"
+	v6Prefix := "2001:db8:64:64::/64"
 	if got, ok := gnmi.Watch(t, dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Afts().Ipv6Entry(v6Prefix).State(), 2*time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
 		ipv6Entry, present := val.Val()
 		return present && ipv6Entry.GetPrefix() == v6Prefix

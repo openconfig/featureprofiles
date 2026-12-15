@@ -60,13 +60,13 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
     advertise these prefixes over its ISIS peering with the DUT. The DUT in turn
     should advertise these prefixes with ATE1
 
-    *   Please use `IPv4 prefix = 100.0.1.0/24` and `IPv6 prefix =
-        2010:db8:64:64::/64`
+    *   Please use `IPv4 prefix = 100.64.1.0/24` and `IPv6 prefix =
+        2001:db8:64:64::/64`
 
 *   Similarly, attach a different network to ATE1 with IPv4 and IPv6 prefixes
     and advertise the same over ISIS with the DUT.
 
-    *   Please use `IPv4 prefix = 100.0.2.0/24` and `IPv6 prefix =
+    *   Please use `IPv4 prefix = 100.64.2.0/24` and `IPv6 prefix =
         2001:db8:64:65::/64`
 
 *   On the DUT, enable WECMP loadbalancing for multipath IS-IS routes and set
@@ -116,10 +116,10 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
                   "address": [
                     {
                       "config": {
-                        "ip": "2000:db8::1",
+                        "ip": "2001:db8::1",
                         "prefix-length": 126
                       },
-                      "ip": "2000:db8::1"
+                      "ip": "2001:db8::1"
                     }
                   ]
                 }
@@ -204,10 +204,10 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
                   "address": [
                     {
                       "config": {
-                        "ip": "2001:db8::1",
+                        "ip": "2001:db8::5",
                         "prefix-length": 126
                       },
-                      "ip": "2001:db8::1"
+                      "ip": "2001:db8::5"
                     }
                   ]
                 }
@@ -253,10 +253,10 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
                   "address": [
                     {
                       "config": {
-                        "ip": "2002:db8::1",
+                        "ip": "2001:db8::9",
                         "prefix-length": 126
                       },
-                      "ip": "2002:db8::1"
+                      "ip": "2001:db8::9"
                     }
                   ]
                 }
@@ -533,16 +533,16 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
 *   Disable one of the member interfaces (`port3`) in `ATE2:LAG1` so both `LAG1`
     and `LAG2` have equal bandwidth (1x100G each).
 
-*   Start flows from IPv4 addresses in `198.18.0.0/23` (512 IPs) to `100.0.1.0/24`
+*   Start flows from IPv4 addresses in `198.18.0.0/23` (512 IPs) to `100.64.1.0/24`
 
 *   Start flows from IPv6 addresses in `2001:db8:99::/119` (512 IPs) to
-    `2010:db8:64:64::/64`
+    `2001:db8:64:64::/64`
 
 
 ### Verification
 
-*   Ensure that the DUT has learnt the routes for prefixes `100.0.1.0/24` and
-    `2010:db8:64:64::/64` over ISIS. Following paths:
+*   Ensure that the DUT has learnt the routes for prefixes `100.64.1.0/24` and
+    `2001:db8:64:64::/64` over ISIS. Following paths:
 
     *   /network-instances/network-instance/afts/next-hops/next-hop/state/ip-address
 
@@ -576,10 +576,10 @@ E[DUT:LAG2] <-- IS-IS --> F[LAG2:ATE2];
 *   Stop traffic from RT-2.13.1 and re-enable the member interface (`port3`) in
     `ATE2:LAG1` so `LAG1` has 2x100G and `LAG2` has 1x100G.
 
-*   Restart flows from IPv4 addresses in `198.18.0.0/23` (512 IPs) to `100.0.1.0/24`
+*   Restart flows from IPv4 addresses in `198.18.0.0/23` (512 IPs) to `100.64.1.0/24`
 
 *   Restart flows from IPv6 addresses in `2001:db8:99::/119` (512 IPs) to
-    `2010:db8:64:64::/64`
+    `2001:db8:64:64::/64`
 
 
 ### Verification
@@ -709,10 +709,10 @@ State                        | Expected share (`LAG1` / `LAG2`) | Accepted `LAG1
 *   Verify that the AFT reflects the re-computed weights, for both address
     families:
 
-    *   Read the next-hop group of `100.0.1.0/24` from
-        `/network-instances/network-instance/afts/ipv4-unicast/ipv4-entry[prefix=100.0.1.0/24]/state/next-hop-group`,
-        and the next-hop group of `2010:db8:64:64::/64` from
-        `/network-instances/network-instance/afts/ipv6-unicast/ipv6-entry[prefix=2010:db8:64:64::/64]/state/next-hop-group`.
+    *   Read the next-hop group of `100.64.1.0/24` from
+        `/network-instances/network-instance/afts/ipv4-unicast/ipv4-entry[prefix=100.64.1.0/24]/state/next-hop-group`,
+        and the next-hop group of `2001:db8:64:64::/64` from
+        `/network-instances/network-instance/afts/ipv6-unicast/ipv6-entry[prefix=2001:db8:64:64::/64]/state/next-hop-group`.
 
     *   Map each next hop of the group to its egress LAG bundle using
         `/network-instances/network-instance/afts/next-hops/next-hop/interface-ref/state/interface`,
@@ -726,10 +726,10 @@ State                        | Expected share (`LAG1` / `LAG2`) | Accepted `LAG1
     seconds each, so that each address family is evaluated on its own:
 
     *   Window 1 (IPv4): flows from the 512 IPv4 addresses in `198.18.0.0/23`
-        to `100.0.1.0/24`.
+        to `100.64.1.0/24`.
 
     *   Window 2 (IPv6): flows from the 512 IPv6 addresses in
-        `2001:db8:99::/119` to `2010:db8:64:64::/64`.
+        `2001:db8:99::/119` to `2001:db8:64:64::/64`.
 
     *   In both windows, vary the UDP source port and the UDP destination port
         across at least 5,000 values each, so that each flow offers more than
