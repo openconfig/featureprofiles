@@ -409,8 +409,15 @@ func TestEstablishAndDisconnect(t *testing.T) {
 	if !codeok {
 		t.Errorf("On disconnect: expected error code %v", oc.BgpTypes_BGP_ERROR_CODE_CEASE)
 	}
-	if _, notifOk := notifWatch.Await(t); !notifOk {
-		t.Errorf("On disconnect: received NOTIFICATION count got 0, want > 0")
+	switch dut.Vendor() {
+	case ondatra.JUNIPER:
+		if got := gnmi.Get(t, dut, nbrPath.Messages().Received().NOTIFICATION().State()); got == 0 {
+			t.Errorf("On disconnect: received NOTIFICATION count got 0, want > 0")
+		}
+	default:
+		if _, notifOk := notifWatch.Await(t); !notifOk {
+			t.Errorf("On disconnect: received NOTIFICATION count got 0, want > 0")
+		}
 	}
 	if got := gnmi.Get(t, dut, nbrPath.Messages().Received().LastNotificationErrorSubcode().State()); got != oc.BgpTypes_BGP_ERROR_SUBCODE_OTHER_CONFIG_CHANGE {
 		t.Errorf("On disconnect: received last-notification-error-subcode got %v, want %v", got, oc.BgpTypes_BGP_ERROR_SUBCODE_OTHER_CONFIG_CHANGE)
