@@ -2,10 +2,10 @@
 
 ## Summary
 
-Test that `gnsi.Credentialz` enforces the hardened post-TACACS SSH authentication posture:
-disallowing password-based SSH authentication (`AUTHENTICATION_TYPE_PUBKEY` only), permitting
-certificate-based SSH authentication (`TrustedUserCA` and `AuthorizedPrincipals`), updating SSH
-reject/accept telemetry counters, and accounting the authenticated session via `gnsi.Acctz`.
+Test that `gnsi.Credentialz` enforces hardened SSH authentication: disallowing password-based SSH
+authentication (`AUTHENTICATION_TYPE_PUBKEY` only), permitting certificate-based SSH
+authentication (`TrustedUserCA` and `AuthorizedPrincipals`), updating SSH reject/accept telemetry
+counters, and accounting the authenticated session via `gnsi.Acctz`.
 
 ## Testbed type
 
