@@ -67,6 +67,10 @@ rpcs:
 }
 ```
 
+## Cleanup
+
+*   Ensure all linecards are powered back on and restored to the ACTIVE state.
+
 ## Required DUT platform
 
 *   Modular chassis with at least two linecards and at least two forwarding
