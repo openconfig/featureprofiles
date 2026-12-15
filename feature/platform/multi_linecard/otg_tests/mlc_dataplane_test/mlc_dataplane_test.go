@@ -447,10 +447,14 @@ func TestMLCDataplane(t *testing.T) {
 		before := counters(t, f.dut, f.ports)
 		f.runFlows(t, nil)
 		f.checkNoLoss(t, []string{"to_lag"})
-		after := counters(t, f.dut, f.ports)
 		for _, m := range members {
 			p := f.ports[m]
-			if after[p.Name()][1] <= before[p.Name()][1] {
+			b := before[p.Name()][1]
+			w := gnmi.Watch(t, f.dut, gnmi.OC().Interface(p.Name()).Counters().OutPkts().State(), 10*time.Second, func(v *ygnmi.Value[uint64]) bool {
+				val, present := v.Val()
+				return present && val > b
+			})
+			if _, ok := w.Await(t); !ok {
 				t.Errorf("LAG member %s (slot %d) carried no traffic", p.Name(), f.slot[p.Name()])
 			}
 		}
