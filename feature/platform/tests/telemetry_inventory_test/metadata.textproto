@@ -4,7 +4,7 @@
 uuid: "44fed7d9-4c79-4952-8b83-fbd5f7138ae9"
 plan_id: "gNMI-1.4"
 description: "Telemetry: Inventory"
-testbed: TESTBED_DUT_ATE_2LINKS
+testbed: TESTBED_DUT
 platform_exceptions: {
   platform: {
     vendor: ARISTA
@@ -21,6 +21,7 @@ platform_exceptions: {
   deviations: {
     install_position_and_install_component_unsupported: true
     model_name_unsupported: true
+    power_supply_telemetry_unsupported: true
   }
 }
 platform_exceptions: {
