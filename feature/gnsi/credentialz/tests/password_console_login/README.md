@@ -4,8 +4,8 @@
 
 Test that `gnsi.Credentialz` properly sets a local account password for a user,
 updates OpenConfig password telemetry, and enforces authentication for valid and
-invalid credentials. Local user passwords remain required for break-glass
-console recovery after TACACS+ deprecation and SSH password login disablement.
+invalid credentials. Local user passwords remain required for break-glass serial console recovery even
+when SSH password login is disabled and TACACS+ is not used.
 
 ## Testbed type
 
@@ -22,12 +22,14 @@ console recovery after TACACS+ deprecation and SSH password login disablement.
   the following restrictions:
   * Must be 24-32 characters long.
   * Must use 4 of the 5 character classes (`[a-z]`, `[A-Z]`, `[0-9]`, `[!@#$%^&*(){}[]\:;'"]`, `[ ]`).
-* **Verification transport note:** Serial console login is the normative target for local
-  break-glass password verification because SSH password login is disabled by default on hardened
-  devices. Where the testbed binding does not provide an authenticated serial console interface,
-  automation may temporarily enable SSH password authentication alongside `public-key` during test
-  setup (capturing the exact pre-test SSH authentication policy beforehand) and must restore the
-  exact pre-test baseline in cleanup.
+* **Verification transport note:** Serial console login is the normative target for verifying
+  break-glass local password authentication because SSH password login is disabled by default on
+  hardened devices. Where interactive serial-console login automation is not yet available in the
+  testbed binding, automation may temporarily enable SSH password authentication alongside
+  `public-key` during test setup (capturing the exact pre-test SSH authentication policy
+  beforehand and restoring the exact pre-test baseline in cleanup). Note that this interim SSH
+  workaround only verifies `gnsi.Credentialz` password rotation and OpenConfig password telemetry;
+  it does not validate the serial console authentication path itself.
 
 ### Test cases
 
