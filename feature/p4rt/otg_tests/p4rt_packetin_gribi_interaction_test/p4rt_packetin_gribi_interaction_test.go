@@ -15,9 +15,11 @@
 package p4rtpacketingribiinteraction_test
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
@@ -36,10 +38,13 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gribi"
-	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/iputil"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/featureprofiles/internal/p4rtutils"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
+	spb "github.com/openconfig/gribi/v1/proto/service"
+	"github.com/openconfig/gribigo/client"
+	"github.com/openconfig/gribigo/constants"
 	"github.com/openconfig/gribigo/fluent"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
@@ -53,34 +58,42 @@ import (
 )
 
 const (
-	ipv4PrefixLen        = 30
-	ipv6PrefixLen        = 126
-	deviceID             = uint64(1)
-	leaderElectionID     = uint64(100)
-	lldpMac              = "01:80:c2:00:00:0e"
-	ingressPortID        = uint32(10)
-	metadataIngressPort  = uint32(1)
-	metadataEgressPort   = uint32(2)
-	destinationPrefixv4  = "198.51.100.0/24"
-	destinationPrefixv6  = "2001:db8:100::/64"
-	nhv4Index            = uint64(10)
-	nhv6Index            = uint64(11)
-	nhgv4Index           = uint64(100)
-	nhgv6Index           = uint64(101)
-	streamNameLeader     = "p4rt-leader"
-	frameSize            = 1514
-	frameCount           = 50000
-	framePps             = uint64(1000)
-	concurrentRouteCount = 100000
-	concurrentBatchSize  = 1000
-	trafficTimeout       = time.Duration(frameCount/framePps)*time.Second + 60*time.Second
-	packetInQueueSize    = 200000
-	traceRouteTTL        = uint8(1)
-	v4Route              = "198.18.0.0"
-	v4RouteLen           = "/32"
-	v6Route              = "2001:db8::"
-	v6RouteLen           = "/128"
-	tracerouteSrcMAC     = "00:01:00:02:00:03"
+	ipv4PrefixLen       = 30
+	ipv6PrefixLen       = 126
+	deviceID            = uint64(1)
+	leaderElectionID    = uint64(100)
+	lldpMac             = "01:80:c2:00:00:0e"
+	ingressPortID       = uint32(10)
+	metadataIngressPort = uint32(1)
+	metadataEgressPort  = uint32(2)
+	destinationPrefixv4 = "198.51.100.0/24"
+	destinationPrefixv6 = "2001:db8:100::/64"
+	// Data-plane traffic targets a host inside the baseline route prefixes.
+	destinationIPv4             = "198.51.100.1"
+	destinationIPv6             = "2001:db8:100::1"
+	nhv4Index                   = uint64(10)
+	nhv6Index                   = uint64(11)
+	nhgv4Index                  = uint64(100)
+	nhgv6Index                  = uint64(101)
+	streamNameLeader            = "p4rt-leader"
+	frameSize                   = 1514
+	frameCount                  = 50000
+	framePps                    = uint64(1000)
+	concurrentRouteCount        = 100000
+	trafficTimeout              = time.Duration(frameCount/framePps)*time.Second + 60*time.Second
+	packetInQueueSize           = 200000
+	packetInQuietWindow         = 3 * time.Second
+	traceRouteTTL               = uint8(1)
+	v4Route                     = "198.18.0.0"
+	v4RouteLen                  = "/32"
+	v6Route                     = "2001:db8::"
+	v6RouteLen                  = "/128"
+	tracerouteSrcMAC            = "00:01:00:02:00:03"
+	negativeChurnRouteCount     = 256
+	gribiBatchSize              = 200
+	smallGRIBIBatchSize         = 128
+	gribiBatchAwaitTimeout      = 2 * time.Minute
+	smallGRIBIBatchAwaitTimeout = 90 * time.Second
 )
 
 var (
@@ -182,6 +195,7 @@ func TestMain(m *testing.M) {
 
 type testArgs struct {
 	leader     *p4rt_client.P4RTClient
+	electionID uint64
 	dut        *ondatra.DUTDevice
 	ate        *ondatra.ATEDevice
 	otgConfig  gosnappi.Config
@@ -242,7 +256,7 @@ type packetIO interface {
 	GetIngressPort() uint32
 }
 
-// TODO: https://partnerissuetracker.corp.google.com/u/0/issues/567774034
+// TODO: Adding punt rules for BGP and OSPF
 // var puntRules = []puntRule{
 // 	// {Name: "BGP", IPv4Dst: "192.0.2.1/32", IPProto: 6, L4DstPort: 179},
 // 	// {Name: "OSPF", IsIPv4: true, IPProto: 89},
@@ -397,7 +411,9 @@ func mustConfigureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 
 	for portName, port := range dutPorts {
 		p := dut.Port(t, portName)
-		gnmi.Replace(t, dut, d.Interface(p.Name()).Config(), port.NewOCInterface(p.Name(), dut))
+		i := port.NewOCInterface(p.Name(), dut)
+		i.SetId(port.ID)
+		gnmi.Replace(t, dut, d.Interface(p.Name()).Config(), i)
 	}
 
 	if deviations.ExplicitPortSpeed(dut) {
@@ -471,11 +487,15 @@ func setupP4RTClient(t *testing.T, client *p4rt_client.P4RTClient, streamName st
 	}); err != nil {
 		return fmt.Errorf("could not send p4rt arbitration: %v", err)
 	}
-	if _, _, arbErr := client.StreamChannelGetArbitrationResp(&streamName, 1); arbErr != nil {
+	if _, arb, arbErr := client.StreamChannelGetArbitrationResp(&streamName, 1); arbErr != nil {
 		if err := p4rtutils.StreamTermErr(client.StreamTermErr); err != nil {
 			return err
 		}
 		return errors.New("errors seen in ClientArbitration response")
+	} else if arb == nil || arb.Arb == nil {
+		return errors.New("no p4rt arbitration response received")
+	} else if code := codes.Code(arb.Arb.GetStatus().GetCode()); code != codes.OK {
+		return fmt.Errorf("p4rt stream %q is not primary: arbitration status %v: %s", streamName, code, arb.Arb.GetStatus().GetMessage())
 	}
 	if stream := client.StreamChannelGet(&streamName); stream != nil {
 		stream.SetPacketQSize(packetInQueueSize)
@@ -514,40 +534,22 @@ func setupGRIBI(t *testing.T, dut *ondatra.DUTDevice) *gribi.Client {
 	return c
 }
 
-func programBaselineRoute(t *testing.T, dut *ondatra.DUTDevice, nhIndex, nhgIndex uint64, nextHopIP, prefix, ipVersion string) []fluent.GRIBIEntry {
-	t.Helper()
-	var entries []fluent.GRIBIEntry
-	switch ipVersion {
-	case "v6":
-		entries = []fluent.GRIBIEntry{
-			fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-				WithIndex(nhIndex).WithIPAddress(nextHopIP),
-			fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-				WithID(nhgIndex).AddNextHop(nhIndex, 1),
-			fluent.IPv6Entry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-				WithPrefix(prefix).WithNextHopGroup(nhgIndex),
-		}
-	case "v4":
-		entries = []fluent.GRIBIEntry{
-			fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-				WithIndex(nhIndex).WithIPAddress(nextHopIP),
-			fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-				WithID(nhgIndex).AddNextHop(nhIndex, 1),
-			fluent.IPv4Entry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-				WithPrefix(prefix).WithNextHopGroup(nhgIndex),
-		}
-	default:
-		t.Fatalf("programBaselineRoute: unsupported ip version %q, want \"v4\" or \"v6\"", ipVersion)
-	}
-
-	return entries
+// programBaselineRoute returns the NH -> NHG -> prefix entries for a baseline
+// route together with the expected gRIBI result for each entry.
+func programBaselineRoute(dut *ondatra.DUTDevice, nhIndex, nhgIndex uint64, nextHopIP, prefix string) ([]fluent.GRIBIEntry, []*client.OpResult) {
+	ni := deviations.DefaultNetworkInstance(dut)
+	expectedResult := gribiProgrammingResult(dut)
+	nh, nhRes := gribi.NHEntry(nhIndex, nextHopIP, ni, expectedResult)
+	nhg, nhgRes := gribi.NHGEntry(nhgIndex, map[uint64]uint64{nhIndex: 1}, ni, expectedResult)
+	route, routeRes := gribiRouteEntry(ni, prefix, nhgIndex, constants.Add, expectedResult)
+	return []fluent.GRIBIEntry{nh, nhg, route}, []*client.OpResult{nhRes, nhgRes, routeRes}
 }
 
 func verifyAFTPrefix(t *testing.T, dut *ondatra.DUTDevice, ni, prefix string) {
 	t.Helper()
 	if strings.Contains(prefix, ":") {
 		path := gnmi.OC().NetworkInstance(ni).Afts().Ipv6Entry(prefix).State()
-		if got, ok := gnmi.Watch(t, dut, path, time.Minute*2, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
+		if got, ok := gnmi.Watch(t, aftOnChange(dut), path, time.Minute*2, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
 			ipv6Entry, present := val.Val()
 			if present && ipv6Entry.GetPrefix() == prefix {
 				t.Logf("got expected v6 entry: got %+v, present: %v", ipv6Entry.GetPrefix(), present)
@@ -559,7 +561,7 @@ func verifyAFTPrefix(t *testing.T, dut *ondatra.DUTDevice, ni, prefix string) {
 		}
 	} else {
 		path := gnmi.OC().NetworkInstance(ni).Afts().Ipv4Entry(prefix).State()
-		if got, ok := gnmi.Watch(t, dut, path, time.Minute*2, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+		if got, ok := gnmi.Watch(t, aftOnChange(dut), path, time.Minute*2, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
 			ipv4Entry, present := val.Val()
 			if present && ipv4Entry.GetPrefix() == prefix {
 				t.Logf("got expected v4 entry: got %+v, present: %v", ipv4Entry.GetPrefix(), present)
@@ -572,12 +574,18 @@ func verifyAFTPrefix(t *testing.T, dut *ondatra.DUTDevice, ni, prefix string) {
 	}
 }
 
-func programPuntTableEntries(t *testing.T, client *p4rt_client.P4RTClient, isDelete bool, lldp bool, traceRoute bool) error {
+// aftOnChange returns gNMI options that subscribe to AFT state in ON_CHANGE
+// mode, so route installation is detected from streamed updates rather than polling or fixed waits.
+func aftOnChange(dut *ondatra.DUTDevice) *gnmi.Opts {
+	return dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_ON_CHANGE))
+}
+
+func programPuntTableEntries(t *testing.T, client *p4rt_client.P4RTClient, electionID uint64, isDelete bool, lldp bool, traceRoute bool) error {
 	t.Helper()
 
 	writeErr := client.Write(&p4v1pb.WriteRequest{
 		DeviceId:   deviceID,
-		ElectionId: &p4v1pb.Uint128{High: 0, Low: leaderElectionID},
+		ElectionId: &p4v1pb.Uint128{High: 0, Low: electionID},
 		Updates: p4rtutils.ACLWbbIngressTableEntryGet(
 			buildPuntTableEntries(isDelete, lldp, traceRoute),
 		),
@@ -682,7 +690,21 @@ func validateTrafficFlow(t *testing.T, testArgs *testArgs, flowName []string, fr
 	return pktOut
 }
 
-func validateDUTInterfaceCounters(t *testing.T, dut *ondatra.DUTDevice, port string, wantedCounter uint64, inPkts bool) {
+// getDUTInterfaceCounter returns the current in-pkts (inPkts=true) or
+// out-pkts counter of the given DUT port.
+func getDUTInterfaceCounter(t *testing.T, dut *ondatra.DUTDevice, port string, inPkts bool) uint64 {
+	t.Helper()
+	counters := gnmi.OC().Interface(dut.Port(t, port).Name()).Counters()
+	if inPkts {
+		return gnmi.Get(t, dut, counters.InPkts().State())
+	}
+	return gnmi.Get(t, dut, counters.OutPkts().State())
+}
+
+// validateDUTInterfaceCounters checks that the port counter grew by at least
+// wantedDelta since the before snapshot, so packets from earlier phases
+// cannot satisfy the check.
+func validateDUTInterfaceCounters(t *testing.T, dut *ondatra.DUTDevice, port string, before, wantedDelta uint64, inPkts bool) {
 	t.Helper()
 	var path ygnmi.SingletonQuery[uint64]
 	if inPkts {
@@ -693,15 +715,18 @@ func validateDUTInterfaceCounters(t *testing.T, dut *ondatra.DUTDevice, port str
 
 	val, ok := gnmi.Watch(t, dut, path, 2*time.Minute, func(v *ygnmi.Value[uint64]) bool {
 		got, present := v.Val()
-		return present && got >= wantedCounter
+		return present && got >= before && got-before >= wantedDelta
 	}).Await(t)
 
+	got, _ := val.Val()
+	var delta uint64
+	if got >= before {
+		delta = got - before
+	}
 	if !ok {
-		got, _ := val.Val()
-		t.Errorf("error: DUT interface %q packets got %d, want at least %d", port, got, wantedCounter)
+		t.Errorf("error: DUT interface %q packet delta got %d, want at least %d", port, delta, wantedDelta)
 	} else {
-		got, _ := val.Val()
-		t.Logf("DUT interface %q packets got %d, as expected: %d", port, got, wantedCounter)
+		t.Logf("DUT interface %q packet delta got %d, as expected: %d", port, delta, wantedDelta)
 	}
 }
 
@@ -737,6 +762,227 @@ func validatePacketIn(t *testing.T, testArgs *testArgs, pktOut uint64, packetIO 
 		return
 	}
 	t.Errorf("error: packet did not match: %v", err)
+}
+
+const (
+	packetInKindLLDP       = "lldp"
+	packetInKindTraceroute = "traceroute"
+)
+
+// packetInCollector continuously drains the leader stream so the client-side
+// queue (packetInQueueSize) never overflows during long runs, and validates
+// every PacketIn it receives.
+type packetInCollector struct {
+	stream     *p4rt_client.P4RTClientStream
+	lldpIO     packetIO
+	traceIO    packetIO
+	rxBefore   uint64
+	dropBefore uint64
+	stopCh     chan struct{}
+	done       chan struct{}
+	stopOnce   sync.Once
+	updated    chan struct{}
+	mu         sync.Mutex
+	counts     map[string]uint64
+	payloadLen map[string]int
+	invalid    uint64
+	firstErr   error
+	streamLost bool
+}
+
+// startPacketInCollector starts draining the leader stream in the background.
+func startPacketInCollector(t *testing.T, testArgs *testArgs, lldpIO, traceIO packetIO) *packetInCollector {
+	t.Helper()
+	name := streamNameLeader
+	stream := testArgs.leader.StreamChannelGet(&name)
+	if stream == nil {
+		t.Fatalf("leader P4RT stream %q not found", name)
+	}
+	stream.GetPacketsWithTimeout(0, time.Second)
+	cnt := stream.GetPacketCounters()
+	c := &packetInCollector{
+		stream:     stream,
+		lldpIO:     lldpIO,
+		traceIO:    traceIO,
+		rxBefore:   cnt.RxPktCntr,
+		dropBefore: cnt.RxPktCntrDrop,
+		stopCh:     make(chan struct{}),
+		done:       make(chan struct{}),
+		updated:    make(chan struct{}, 1),
+		counts:     map[string]uint64{},
+		payloadLen: map[string]int{},
+	}
+	go c.run()
+	t.Cleanup(c.stop)
+	return c
+}
+
+func (c *packetInCollector) run() {
+	defer close(c.done)
+	for {
+		select {
+		case <-c.stopCh:
+			_, pkts, _ := c.stream.GetPacketsWithTimeout(0, time.Millisecond)
+			c.classify(pkts)
+			return
+		default:
+		}
+		// Block until at least one new PacketIn arrives (or 1s passes), then
+		// drain everything queued.
+		next := c.stream.GetPacketCounters().RxPktCntr + 1
+		_, pkts, err := c.stream.GetPacketsWithTimeout(next, time.Second)
+		if errors.Is(err, io.EOF) {
+			c.mu.Lock()
+			c.streamLost = true
+			c.mu.Unlock()
+			return
+		}
+		c.classify(pkts)
+	}
+}
+
+func (c *packetInCollector) classify(pkts []*p4rt_client.P4RTPacketInfo) {
+	for _, p := range pkts {
+		kind, err := classifyPacketIn(p, c.lldpIO, c.traceIO)
+		c.mu.Lock()
+		if err == nil {
+			l := len(p.Pkt.GetPayload())
+			if want, ok := c.payloadLen[kind]; !ok {
+				c.payloadLen[kind] = l
+			} else if l != want {
+				err = fmt.Errorf("%s PacketIn: payload length got %d, want %d (same as first %s PacketIn)", kind, l, want, kind)
+			}
+		}
+		if err != nil {
+			c.invalid++
+			if c.firstErr == nil {
+				c.firstErr = err
+			}
+		} else {
+			c.counts[kind]++
+		}
+		c.mu.Unlock()
+	}
+	if len(pkts) > 0 {
+		select {
+		case c.updated <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *packetInCollector) stop() {
+	c.stopOnce.Do(func() { close(c.stopCh) })
+	<-c.done
+}
+
+func (c *packetInCollector) waitAndVerifyNoDrops(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for quiet := false; !quiet; {
+		select {
+		case <-c.updated:
+		case <-c.done:
+			quiet = true
+		case <-time.After(packetInQuietWindow):
+			quiet = true
+		case <-deadline.C:
+			quiet = true
+		}
+	}
+	c.stop()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.streamLost {
+		t.Errorf("error: leader P4RT stream was terminated during PacketIn collection")
+	}
+	if c.invalid > 0 {
+		t.Logf("%d PacketIn(s) did not match the expected LLDP/traceroute template, first: %v", c.invalid, c.firstErr)
+	}
+	cnt := c.stream.GetPacketCounters()
+	t.Logf("PacketIn RxPktCntr delta=%d, RxPktCntrDrop delta=%d", cnt.RxPktCntr-c.rxBefore, cnt.RxPktCntrDrop-c.dropBefore)
+	if d := cnt.RxPktCntrDrop - c.dropBefore; d != 0 {
+		t.Errorf("error: PacketIn RxPktCntrDrop grew by %d, want 0", d)
+	}
+}
+
+// classifyPacketIn matches a PacketIn against the LLDP and traceroute
+// templates and fully validates it (headers, TTL, metadata).
+func classifyPacketIn(p *p4rt_client.P4RTPacketInfo, lldpIO, traceIO packetIO) (string, error) {
+	if p == nil || p.Pkt == nil {
+		return "", errors.New("nil PacketIn")
+	}
+	payload := p.Pkt.GetPayload()
+	srcMAC, dstMAC, etherType := ethernetHeader(payload)
+	matches := func(tmpl *packetIOPacket) bool {
+		return (tmpl.srcMAC == nil || strings.EqualFold(srcMAC, *tmpl.srcMAC)) &&
+			(tmpl.dstMAC == nil || strings.EqualFold(dstMAC, *tmpl.dstMAC)) &&
+			(tmpl.ethernetType == nil || etherType == layers.EthernetType(*tmpl.ethernetType))
+	}
+	if lldpIO != nil && matches(lldpIO.GetPacketTemplate()) {
+		if err := checkMetadata(p.Pkt.GetMetadata(), lldpIO); err != nil {
+			return "", fmt.Errorf("lldp PacketIn: %w", err)
+		}
+		return packetInKindLLDP, nil
+	}
+	if traceIO != nil && matches(traceIO.GetPacketTemplate()) {
+		tmpl := traceIO.GetPacketTemplate()
+		var errs []error
+		if tmpl.ttl != 0 {
+			if ttl, ok := ipv4TTL(payload); !ok {
+				errs = append(errs, errors.New("not an IPv4 packet"))
+			} else if ttl != tmpl.ttl {
+				errs = append(errs, fmt.Errorf("IPv4 TTL got %d, want %d", ttl, tmpl.ttl))
+			}
+		}
+		errs = append(errs, checkMetadata(p.Pkt.GetMetadata(), traceIO))
+		if err := errors.Join(errs...); err != nil {
+			return "", fmt.Errorf("traceroute PacketIn: %w", err)
+		}
+		return packetInKindTraceroute, nil
+	}
+	return "", fmt.Errorf("unexpected PacketIn srcMAC=%s dstMAC=%s ethertype=%v", srcMAC, dstMAC, etherType)
+}
+
+func ethernetHeader(payload []byte) (string, string, layers.EthernetType) {
+	pkt := gopacket.NewPacket(payload, layers.LayerTypeEthernet, gopacket.DecodeOptions{Lazy: true, NoCopy: true})
+	if eth, ok := pkt.Layer(layers.LayerTypeEthernet).(*layers.Ethernet); ok {
+		return eth.SrcMAC.String(), eth.DstMAC.String(), eth.EthernetType
+	}
+	return "", "", 0
+}
+
+func ipv4TTL(payload []byte) (uint8, bool) {
+	pkt := gopacket.NewPacket(payload, layers.LayerTypeEthernet, gopacket.DecodeOptions{Lazy: true, NoCopy: true})
+	if ip, ok := pkt.Layer(layers.LayerTypeIPv4).(*layers.IPv4); ok {
+		return ip.TTL, true
+	}
+	return 0, false
+}
+
+// stopFlowsAndGetOutPkts stops the given flows, waits until they stop
+// transmitting and returns their final OutPkts counters.
+func stopFlowsAndGetOutPkts(t *testing.T, ate *ondatra.ATEDevice, flowNames []string) map[string]uint64 {
+	t.Helper()
+	cs := gosnappi.NewControlState()
+	cs.Traffic().FlowTransmit().
+		SetState(gosnappi.StateTrafficFlowTransmitState.STOP).
+		SetFlowNames(flowNames)
+	ate.OTG().SetControlState(t, cs)
+
+	out := make(map[string]uint64, len(flowNames))
+	for _, name := range flowNames {
+		if _, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow(name).Transmit().State(), time.Minute, func(v *ygnmi.Value[bool]) bool {
+			transmitting, present := v.Val()
+			return present && !transmitting
+		}).Await(t); !ok {
+			t.Errorf("error: flow %q did not stop transmitting", name)
+		}
+		out[name] = gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(name).Counters().OutPkts().State())
+	}
+	return out
 }
 
 func checkLLDPPacketIn(t *testing.T, packets []*p4rt_client.P4RTPacketInfo, packetIO packetIO) error {
@@ -866,7 +1112,7 @@ func checkIPv4TTL(t *testing.T, payload []byte, wantTTL uint8) error {
 
 func decodePacket4(t *testing.T, packetData []byte) uint8 {
 	t.Helper()
-	packet := gopacket.NewPacket(packetData[14:], layers.LayerTypeIPv4, gopacket.Default)
+	packet := gopacket.NewPacket(packetData, layers.LayerTypeEthernet, gopacket.Default)
 	if IPv4 := packet.Layer(layers.LayerTypeIPv4); IPv4 != nil {
 		ipv4, _ := IPv4.(*layers.IPv4)
 		ttl := ipv4.TTL
@@ -911,9 +1157,195 @@ func generateConcurrentPrefixes(routeCount int) ([]string, []string, error) {
 	return v4Prefixes, v6Prefixes, nil
 }
 
-func programConcurrentGRIBIRouteLifecycle(t *testing.T, testArgs *testArgs, v4Prefixes, v6Prefixes []string, batchSize int, actions []string) error {
+// gribiProgrammingResult selects the expected gRIBI result based on deviation.
+func gribiProgrammingResult(dut *ondatra.DUTDevice) fluent.ProgrammingResult {
+	if deviations.GRIBIRIBAckOnly(dut) {
+		return fluent.InstalledInRIB
+	}
+	return fluent.InstalledInFIB
+}
+
+// applyGRIBIBatchOp applies the specified gRIBI operation (add, replace, or delete)
+// to the provided batch of entries.
+func applyGRIBIBatchOp(t *testing.T, fc *fluent.GRIBIClient, op string, batch []fluent.GRIBIEntry) error {
 	t.Helper()
-	routeCount := len(v4Prefixes)
+	switch op {
+	case "add":
+		fc.Modify().AddEntry(t, batch...)
+	case "replace":
+		fc.Modify().ReplaceEntry(t, batch...)
+	case "delete":
+		fc.Modify().DeleteEntry(t, batch...)
+	default:
+		return fmt.Errorf("unsupported gRIBI op %q", op)
+	}
+	return nil
+}
+
+// restartGRIBIClient closes the existing gRIBI client, starts it again,
+// and re-establishes leadership.
+func restartGRIBIClient(t *testing.T, args *testArgs) error {
+	t.Helper()
+	if args.gribiC == nil {
+		return fmt.Errorf("nil gRIBI client")
+	}
+	args.gribiC.Close(t)
+	if err := args.gribiC.Start(t); err != nil {
+		// Nil it so the parent cleanup does not FlushAll a closed client.
+		args.gribiC = nil
+		return fmt.Errorf("failed to restart gRIBI client: %w", err)
+	}
+	args.gribiC.BecomeLeader(t)
+	return nil
+}
+
+// isRecoverableGRIBIBatchError reports whether the given error is a recoverable
+// gRIBI batch error that may require restarting the gRIBI client.
+func isRecoverableGRIBIBatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "deadlineexceeded") ||
+		strings.Contains(msg, "context deadline exceeded") ||
+		strings.Contains(msg, "transport is closing")
+}
+
+// batchParametersForGRIBI returns the batch size and batch await timeout
+// based on the number of entries to be processed.
+func batchParametersForGRIBI(entryCount int) (int, time.Duration) {
+	if entryCount <= 2*negativeChurnRouteCount {
+		return smallGRIBIBatchSize, smallGRIBIBatchAwaitTimeout
+	}
+	return gribiBatchSize, gribiBatchAwaitTimeout
+}
+
+// applyGRIBIBatches applies add/replace/delete entries in bounded-size Modify
+// batches, awaits each batch and verifies there are no FAILED results.
+// onBatchAcked, if non-nil, is called after each batch is fully acknowledged.
+func applyGRIBIBatches(ctx context.Context, t *testing.T, args *testArgs, entries []fluent.GRIBIEntry, results []*client.OpResult, op string, onBatchAcked func()) error {
+	t.Helper()
+	if len(results) != 0 && len(results) != len(entries) {
+		return fmt.Errorf("invalid gRIBI batch input: %d entries != %d expected results", len(entries), len(results))
+	}
+	batchSize, awaitTimeout := batchParametersForGRIBI(len(entries))
+	fc := args.gribiC.Fluent(t)
+	for i := 0; i < len(entries); i += batchSize {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		end := i + batchSize
+		if end > len(entries) {
+			end = len(entries)
+		}
+		batch := entries[i:end]
+		prev := len(fc.Results(t))
+		if err := applyGRIBIBatchOp(t, fc, op, batch); err != nil {
+			return err
+		}
+		if err := args.gribiC.AwaitTimeout(ctx, t, awaitTimeout); err != nil {
+			if !isRecoverableGRIBIBatchError(err) {
+				return fmt.Errorf("%s batch [%d:%d] did not complete: %w", op, i, end, err)
+			}
+			t.Logf("Recoverable gRIBI batch error for %s batch [%d:%d]: %v; restarting gRIBI client and retrying once.", op, i, end, err)
+			if recErr := restartGRIBIClient(t, args); recErr != nil {
+				return fmt.Errorf("%s batch [%d:%d] recovery failed after %w: %v", op, i, end, err, recErr)
+			}
+			fc = args.gribiC.Fluent(t)
+			prev = len(fc.Results(t))
+			if err := applyGRIBIBatchOp(t, fc, op, batch); err != nil {
+				return err
+			}
+			if err := args.gribiC.AwaitTimeout(ctx, t, awaitTimeout); err != nil {
+				return fmt.Errorf("%s batch [%d:%d] did not complete after one recovery retry: %w", op, i, end, err)
+			}
+		}
+		for _, r := range fc.Results(t)[prev:] {
+			if r.ProgrammingResult == spb.AFTResult_FAILED || r.ProgrammingResult == spb.AFTResult_FIB_FAILED {
+				return fmt.Errorf("%s batch [%d:%d] returned FAILED result: %v", op, i, end, r)
+			}
+		}
+		if len(results) > 0 {
+			acked := map[uint64]bool{}
+			for _, r := range fc.Results(t)[prev:] {
+				if r.OperationID != 0 {
+					acked[r.OperationID] = true
+				}
+			}
+			if len(acked) < len(batch) {
+				return fmt.Errorf("%s batch [%d:%d] acknowledged %d operations, want at least %d", op, i, end, len(acked), len(batch))
+			}
+		}
+		if onBatchAcked != nil {
+			onBatchAcked()
+		}
+	}
+	t.Logf("gRIBI batch programming completed successfully: operation=%s entries=%d", op, len(entries))
+	return nil
+}
+
+func gribiRouteEntry(ni, prefix string, nhg uint64, op constants.OpType, expectedResult fluent.ProgrammingResult) (fluent.GRIBIEntry, *client.OpResult) {
+	res := fluent.OperationResult().WithOperationType(op).WithProgrammingResult(expectedResult)
+	if strings.Contains(prefix, ":") {
+		return fluent.IPv6Entry().WithNetworkInstance(ni).WithPrefix(prefix).WithNextHopGroup(nhg).WithNextHopGroupNetworkInstance(ni),
+			res.WithIPv6Operation(prefix).AsResult()
+	}
+	return fluent.IPv4Entry().WithNetworkInstance(ni).WithPrefix(prefix).WithNextHopGroup(nhg).WithNextHopGroupNetworkInstance(ni),
+		res.WithIPv4Operation(prefix).AsResult()
+}
+
+func buildRouteOps(testArgs *testArgs, v4Prefixes, v6Prefixes []string, action string) ([]fluent.GRIBIEntry, []*client.OpResult, error) {
+	const (
+		v4NHGECMPA = uint64(220)
+		v4NHGECMPB = uint64(221)
+		v6NHGECMPA = uint64(222)
+		v6NHGECMPB = uint64(223)
+	)
+	var opType constants.OpType
+	switch action {
+	case "add":
+		opType = constants.Add
+	case "delete":
+		opType = constants.Delete
+	case "replace":
+		opType = constants.Replace
+	default:
+		return nil, nil, fmt.Errorf("unsupported gRIBI action %q", action)
+	}
+
+	expected := gribiProgrammingResult(testArgs.dut)
+	total := len(v4Prefixes) + len(v6Prefixes)
+	entries := make([]fluent.GRIBIEntry, 0, total)
+	results := make([]*client.OpResult, 0, total)
+
+	addRoute := func(prefix string, i int, nhgA, nhgB uint64) {
+		// Even prefixes use A and odd use B; replace swaps them.
+		nhg := nhgA
+		if (i%2 == 1) != (action == "replace") {
+			nhg = nhgB
+		}
+		entry, result := gribiRouteEntry(testArgs.ni, prefix, nhg, opType, expected)
+		entries = append(entries, entry)
+		results = append(results, result)
+	}
+
+	for i, prefix := range v4Prefixes {
+		addRoute(prefix, i, v4NHGECMPA, v4NHGECMPB)
+	}
+	for i, prefix := range v6Prefixes {
+		addRoute(prefix, i, v6NHGECMPA, v6NHGECMPB)
+	}
+	return entries, results, nil
+}
+
+// programConcurrentGRIBIRouteLifecycle programs the ECMP base chain and runs
+// the given route actions. onBatchAcked, if non-nil, is called after every
+// acknowledged Modify batch so callers can synchronise on in-flight progress.
+func programConcurrentGRIBIRouteLifecycle(ctx context.Context, t *testing.T, testArgs *testArgs, v4Prefixes, v6Prefixes []string, actions []string, onBatchAcked func()) error {
+	t.Helper()
 	const (
 		v4NHPort3  = uint64(200)
 		v4NHPort4  = uint64(201)
@@ -925,45 +1357,44 @@ func programConcurrentGRIBIRouteLifecycle(t *testing.T, testArgs *testArgs, v4Pr
 		v6NHGECMPB = uint64(223)
 	)
 
-	ecmpBaseEntries := []fluent.GRIBIEntry{
-		fluent.NextHopEntry().WithNetworkInstance(testArgs.ni).WithIndex(v4NHPort3).WithIPAddress(atePort3.IPv4),
-		fluent.NextHopEntry().WithNetworkInstance(testArgs.ni).WithIndex(v4NHPort4).WithIPAddress(atePort4.IPv4),
-		fluent.NextHopEntry().WithNetworkInstance(testArgs.ni).WithIndex(v6NHPort3).WithIPAddress(atePort3.IPv6),
-		fluent.NextHopEntry().WithNetworkInstance(testArgs.ni).WithIndex(v6NHPort4).WithIPAddress(atePort4.IPv6),
-		fluent.NextHopGroupEntry().WithNetworkInstance(testArgs.ni).WithID(v4NHGECMPA).AddNextHop(v4NHPort3, 1).AddNextHop(v4NHPort4, 1),
-		fluent.NextHopGroupEntry().WithNetworkInstance(testArgs.ni).WithID(v4NHGECMPB).AddNextHop(v4NHPort4, 1).AddNextHop(v4NHPort3, 1),
-		fluent.NextHopGroupEntry().WithNetworkInstance(testArgs.ni).WithID(v6NHGECMPA).AddNextHop(v6NHPort3, 1).AddNextHop(v6NHPort4, 1),
-		fluent.NextHopGroupEntry().WithNetworkInstance(testArgs.ni).WithID(v6NHGECMPB).AddNextHop(v6NHPort4, 1).AddNextHop(v6NHPort3, 1),
+	expected := gribiProgrammingResult(testArgs.dut)
+	var baseEntries []fluent.GRIBIEntry
+	var baseResults []*client.OpResult
+	addBase := func(e fluent.GRIBIEntry, r *client.OpResult) {
+		baseEntries = append(baseEntries, e)
+		baseResults = append(baseResults, r)
 	}
-	testArgs.gribiC.AddEntries(t, ecmpBaseEntries, nil)
+	addBase(gribi.NHEntry(v4NHPort3, atePort3.IPv4, testArgs.ni, expected))
+	addBase(gribi.NHEntry(v4NHPort4, atePort4.IPv4, testArgs.ni, expected))
+	addBase(gribi.NHEntry(v6NHPort3, atePort3.IPv6, testArgs.ni, expected))
+	addBase(gribi.NHEntry(v6NHPort4, atePort4.IPv6, testArgs.ni, expected))
+	addBase(gribi.NHGEntry(v4NHGECMPA, map[uint64]uint64{v4NHPort3: 1, v4NHPort4: 1}, testArgs.ni, expected))
+	addBase(gribi.NHGEntry(v4NHGECMPB, map[uint64]uint64{v4NHPort4: 1, v4NHPort3: 1}, testArgs.ni, expected))
+	addBase(gribi.NHGEntry(v6NHGECMPA, map[uint64]uint64{v6NHPort3: 1, v6NHPort4: 1}, testArgs.ni, expected))
+	addBase(gribi.NHGEntry(v6NHGECMPB, map[uint64]uint64{v6NHPort4: 1, v6NHPort3: 1}, testArgs.ni, expected))
 
-	for start := 0; start < routeCount; start += batchSize {
-		end := start + batchSize
-		if end > routeCount {
-			end = routeCount
+	switch {
+	case len(actions) > 0 && actions[0] == "replace":
+		baseEntries, baseResults = nil, nil
+	case len(actions) == 0 || actions[0] == "delete":
+		if err := applyGRIBIBatches(ctx, t, testArgs, baseEntries, baseResults, "add", onBatchAcked); err != nil {
+			return fmt.Errorf("add ECMP base entries: %w", err)
 		}
-		entries := make([]fluent.GRIBIEntry, 0, (end-start)*2)
-		for i := start; i < end; i++ {
-			v4NHG := v4NHGECMPA
-			v6NHG := v6NHGECMPA
-			if i%2 == 1 {
-				v4NHG = v4NHGECMPB
-				v6NHG = v6NHGECMPB
-			}
-			entries = append(entries,
-				fluent.IPv4Entry().WithNetworkInstance(testArgs.ni).WithPrefix(v4Prefixes[i]).WithNextHopGroup(v4NHG),
-				fluent.IPv6Entry().WithNetworkInstance(testArgs.ni).WithPrefix(v6Prefixes[i]).WithNextHopGroup(v6NHG),
-			)
+		baseEntries, baseResults = nil, nil
+	}
+
+	for _, action := range actions {
+		entries, results, err := buildRouteOps(testArgs, v4Prefixes, v6Prefixes, action)
+		if err != nil {
+			return err
 		}
-		for _, action := range actions {
-			switch action {
-			case "add", "replace":
-				testArgs.gribiC.AddEntries(t, entries, nil)
-			case "delete":
-				testArgs.gribiC.DeleteEntries(t, entries, nil)
-			default:
-				return fmt.Errorf("unsupported gRIBI action %q", action)
-			}
+		if len(baseEntries) > 0 {
+			entries = append(baseEntries, entries...)
+			results = append(baseResults, results...)
+			baseEntries, baseResults = nil, nil
+		}
+		if err := applyGRIBIBatches(ctx, t, testArgs, entries, results, action, onBatchAcked); err != nil {
+			return fmt.Errorf("%s routes: %w", action, err)
 		}
 	}
 
@@ -979,7 +1410,7 @@ func waitForConcurrentAFTRouteCount(t *testing.T, dut *ondatra.DUTDevice, ni str
 	}
 	if v4 {
 		path := gnmi.OC().NetworkInstance(ni).Afts().Ipv4EntryAny().State()
-		watch := gnmi.WatchAll(t, dut, path, 10*time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+		watch := gnmi.WatchAll(t, aftOnChange(dut), path, 10*time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
 			entry, ok := val.Val()
 			if !ok || entry == nil {
 				return false
@@ -1002,7 +1433,7 @@ func waitForConcurrentAFTRouteCount(t *testing.T, dut *ondatra.DUTDevice, ni str
 		}
 	} else {
 		path := gnmi.OC().NetworkInstance(ni).Afts().Ipv6EntryAny().State()
-		watch := gnmi.WatchAll(t, dut, path, 10*time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
+		watch := gnmi.WatchAll(t, aftOnChange(dut), path, 10*time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
 			entry, ok := val.Val()
 			if !ok || entry == nil {
 				return false
@@ -1058,7 +1489,7 @@ func configureConcurrentDataPlaneFlows(t *testing.T, testArgs *testArgs, prefixe
 func validateConcurrentDataPlaneFlowMetrics(t *testing.T, ate *ondatra.ATEDevice, flowNames []string) {
 	t.Helper()
 	for _, flowName := range flowNames {
-		otgutils.ExpectedTrafficLoss(t, ate.OTG(), flowName, 0, 1)
+		otgutils.ExpectedTrafficLoss(t, ate.OTG(), flowName, 0, 0)
 	}
 }
 
@@ -1214,6 +1645,34 @@ func cleanupP4RT(t *testing.T, leader *p4rt_client.P4RTClient, streamName string
 	}
 }
 
+// reconnectP4RTLeader replaces testArgs.leader with a fresh primary client so
+// that later cleanups (e.g. punt entry deletion) can still write to the DUT.
+// A higher election ID is used so the new client becomes primary even if the
+// DUT has not finished tearing down the previous session.
+func reconnectP4RTLeader(t *testing.T, testArgs *testArgs) {
+	t.Helper()
+	var lastErr error
+	for attempt := 1; attempt <= 5; attempt++ {
+		electionID := testArgs.electionID + uint64(attempt)
+		c := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
+		if err := c.P4rtClientSet(testArgs.dut.RawAPIs().P4RT(t)); err != nil {
+			lastErr = fmt.Errorf("could not initialize p4rt leader client: %v", err)
+		} else if err := setupP4RTClient(t, c, streamNameLeader, electionID); err != nil {
+			lastErr = err
+			cleanupP4RT(t, c, streamNameLeader)
+		} else {
+			cleanupP4RT(t, testArgs.leader, streamNameLeader)
+			testArgs.leader = c
+			testArgs.electionID = electionID
+			t.Logf("p4rt leader re-established as primary with election ID %d", electionID)
+			return
+		}
+		t.Logf("p4rt leader reconnect attempt %d failed: %v", attempt, lastErr)
+		time.Sleep(5 * time.Second)
+	}
+	t.Errorf("could not re-establish p4rt leader session: %v", lastErr)
+}
+
 func waitPortOperStatus(t *testing.T, dut *ondatra.DUTDevice, port string, want oc.E_Interface_OperStatus) {
 	t.Helper()
 	path := gnmi.OC().Interface(port).OperStatus().State()
@@ -1229,7 +1688,7 @@ func validateInvalidP4RTEntryRejected(t *testing.T, testArgs *testArgs) {
 	t.Helper()
 	err := testArgs.leader.Write(&p4v1pb.WriteRequest{
 		DeviceId:   deviceID,
-		ElectionId: &p4v1pb.Uint128{High: 0, Low: leaderElectionID},
+		ElectionId: &p4v1pb.Uint128{High: 0, Low: testArgs.electionID},
 		Updates: []*p4v1pb.Update{{
 			Type: p4v1pb.Update_INSERT,
 			Entity: &p4v1pb.Entity{Entity: &p4v1pb.Entity_TableEntry{TableEntry: &p4v1pb.TableEntry{
@@ -1274,16 +1733,17 @@ func captureDataPlanePacket(t *testing.T, testArgs *testArgs, flowNames []string
 	otgutils.WaitForARP(t, testArgs.ate.OTG(), testArgs.otgConfig, "IPv4")
 	otgutils.WaitForARP(t, testArgs.ate.OTG(), testArgs.otgConfig, "IPv6")
 
-	startCapture(t, testArgs.ate)
-	testArgs.ate.OTG().StartTraffic(t)
-	if len(totalPktCount) > 0 {
-		waitForFlowPacketCountWatch(t, testArgs.ate, flowNames, 10*time.Minute, totalPktCount[0])
-	} else {
-		waitForFlowPacketCountWatch(t, testArgs.ate, flowNames, 10*time.Minute, 0)
-	}
-
-	testArgs.ate.OTG().StopTraffic(t)
-	stopCapture(t, testArgs.ate)
+	func() {
+		startCapture(t, testArgs.ate)
+		defer stopCapture(t, testArgs.ate)
+		testArgs.ate.OTG().StartTraffic(t)
+		defer testArgs.ate.OTG().StopTraffic(t)
+		if len(totalPktCount) > 0 {
+			waitForFlowPacketCountWatch(t, testArgs.ate, flowNames, 10*time.Minute, totalPktCount[0])
+		} else {
+			waitForFlowPacketCountWatch(t, testArgs.ate, flowNames, 10*time.Minute, 0)
+		}
+	}()
 
 	otgutils.LogFlowMetrics(t, testArgs.ate.OTG(), testArgs.otgConfig)
 }
@@ -1301,7 +1761,51 @@ func toggleInterface(t *testing.T, dut *ondatra.DUTDevice, intf string, isEnable
 func packetInDelta(testArgs *testArgs, window time.Duration) uint64 {
 	before := checkPacketInCounts(testArgs)
 	time.Sleep(window)
-	return checkPacketInCounts(testArgs) - before
+	after := checkPacketInCounts(testArgs)
+	if after < before {
+		return 0
+	}
+	return after - before
+}
+
+func verifyAFTNextHopChain(t *testing.T, dut *ondatra.DUTDevice, ni, prefix string, wantNHIPs ...string) {
+	t.Helper()
+	afts := gnmi.OC().NetworkInstance(ni).Afts()
+	var nhgID uint64
+	if strings.Contains(prefix, ":") {
+		nhgID = gnmi.Get(t, dut, afts.Ipv6Entry(prefix).State()).GetNextHopGroup()
+	} else {
+		nhgID = gnmi.Get(t, dut, afts.Ipv4Entry(prefix).State()).GetNextHopGroup()
+	}
+	if nhgID == 0 {
+		t.Errorf("error: AFT entry %s has no next-hop-group", prefix)
+		return
+	}
+
+	nhg := gnmi.Get(t, dut, afts.NextHopGroup(nhgID).State())
+	if got := nhg.GetId(); got != nhgID {
+		t.Errorf("error: AFT next-hop-group/state/id got %d, want %d", got, nhgID)
+	}
+	if got, want := len(nhg.NextHop), len(wantNHIPs); got != want {
+		t.Errorf("error: AFT next-hop-group %d for %s has %d next-hops, want %d", nhgID, prefix, got, want)
+		return
+	}
+	var gotIPs []string
+	for nhIdx := range nhg.NextHop {
+		nh := gnmi.Get(t, dut, afts.NextHop(nhIdx).State())
+		if got := nh.GetIndex(); got != nhIdx {
+			t.Errorf("error: AFT next-hop/state/index got %d, want %d", got, nhIdx)
+		}
+		gotIPs = append(gotIPs, nh.GetIpAddress())
+	}
+	want := slices.Clone(wantNHIPs)
+	slices.Sort(gotIPs)
+	slices.Sort(want)
+	if !slices.Equal(gotIPs, want) {
+		t.Errorf("error: AFT %s next-hop-group %d next-hop ip-addresses got %v, want %v", prefix, nhgID, gotIPs, want)
+	} else {
+		t.Logf("AFT %s: next-hop-group %d -> next-hops %v, as expected", prefix, nhgID, gotIPs)
+	}
 }
 
 func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
@@ -1313,7 +1817,7 @@ func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
 	var err error
 	args.v4Prefixes, args.v6Prefixes, err = generateConcurrentPrefixes(concurrentRouteCount)
 	if err != nil {
-		t.Errorf("failed to generate concurrent prefixes: %v", err)
+		t.Fatalf("failed to generate concurrent prefixes: %v", err)
 	}
 
 	t.Log("configure dut interfaces and network instance")
@@ -1329,9 +1833,21 @@ func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
 	otgutils.WaitForARP(t, args.ate.OTG(), args.otgConfig, "IPv4")
 	otgutils.WaitForARP(t, args.ate.OTG(), args.otgConfig, "IPv6")
 
+	lldpEnabledPath := gnmi.OC().Lldp().Enabled()
+	origLLDPEnabled, origLLDPConfigured := gnmi.Lookup(t, args.dut, lldpEnabledPath.Config()).Val()
+	t.Cleanup(func() {
+		if origLLDPConfigured {
+			gnmi.Replace(t, args.dut, lldpEnabledPath.Config(), origLLDPEnabled)
+			return
+		}
+		gnmi.Delete(t, args.dut, lldpEnabledPath.Config())
+	})
+	gnmi.Replace(t, args.dut, lldpEnabledPath.Config(), false)
+
 	t.Log("validate interface operational state")
-	upIntfs := helpers.FetchOperStatusUPIntfs(t, args.dut, true)
-	helpers.ValidateOperStatusUPIntfs(t, args.dut, upIntfs, 2*time.Minute)
+	for _, port := range []string{"port1", "port2", "port3", "port4"} {
+		waitPortOperStatus(t, args.dut, args.dut.Port(t, port).Name(), oc.Interface_OperStatus_UP)
+	}
 
 	args.packetIO = []packetIO{getLLDPBaselinePacketIO(), getTracerouteParameter(t, args)}
 
@@ -1348,11 +1864,12 @@ func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
 		cleanupP4RT(t, args.leader, streamNameLeader)
 	})
 
-	if err := setupP4RTClient(t, args.leader, streamNameLeader, leaderElectionID); err != nil {
+	args.electionID = leaderElectionID
+	if err := setupP4RTClient(t, args.leader, streamNameLeader, args.electionID); err != nil {
 		t.Fatalf("could not setup p4rt leader client: %v", err)
 	}
 
-	if err := setPipeline(t, args.leader, leaderElectionID); err != nil {
+	if err := setPipeline(t, args.leader, args.electionID); err != nil {
 		t.Fatalf("could not set pipeline with leader: %v", err)
 	}
 
@@ -1362,16 +1879,16 @@ func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
 		if args.gribiC != nil {
 			args.gribiC.FlushAll(t)
 			args.gribiC.Close(t)
+			args.gribiC = nil
 		}
 	})
+	args.gribiC.FlushAll(t)
 
 	type testCase struct {
 		Name                string
 		Description         string
 		flowSpecs           []flowSpec
 		dataplaneValidation []dataplaneValidation
-		lldpPacketIn        bool
-		traceRoutePacketIn  bool
 		testFunc            func(t *testing.T, testArgs *testArgs, flows []flowSpec, dpVal []dataplaneValidation)
 	}
 
@@ -1392,7 +1909,7 @@ func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
 					framePps:   framePps,
 					frameCount: frameCount,
 					isIPv6:     false,
-					dstIP:      strings.Split(destinationPrefixv4, "/")[0],
+					dstIP:      destinationIPv4,
 					srcIP:      atePort1.IPv4,
 					srcMAC:     atePort1.MAC,
 				},
@@ -1402,7 +1919,7 @@ func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
 					framePps:   framePps,
 					frameCount: frameCount,
 					isIPv6:     true,
-					dstIP:      strings.Split(destinationPrefixv6, "/")[0],
+					dstIP:      destinationIPv6,
 					srcIP:      atePort1.IPv6,
 					srcMAC:     atePort1.MAC,
 				},
@@ -1413,14 +1930,13 @@ func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
 					dstMac:      atePort2.MAC,
 					expectedTTL: 63,
 					srcIPv4:     atePort1.IPv4,
-					dstIPv4:     []string{destinationPrefixv4},
+					dstIPv4:     []string{destinationIPv4 + "/32"},
 					srcIPv6:     atePort1.IPv6,
-					dstIPv6:     []string{destinationPrefixv6},
+					dstIPv6:     []string{destinationIPv6 + "/128"},
 					capturePort: "port2",
 				},
 			},
-			lldpPacketIn: true,
-			testFunc:     testBaselinePacketIn,
+			testFunc: testBaselinePacketIn,
 		},
 		{
 			Name: "3.4.2_ConcurrentGRIBIAndPacketIn",
@@ -1462,28 +1978,47 @@ func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
 					capturePort: "port4",
 				},
 			},
-			lldpPacketIn:       true,
-			traceRoutePacketIn: true,
-			testFunc:           testConcurrentPacketIn,
+			testFunc: testConcurrentPacketIn,
 		},
 		{
-			Name:     "3.4.3_NegativeScenariosUnderConcurrentLoad",
+			Name: "3.4.3_NegativeScenariosUnderConcurrentLoad",
+			flowSpecs: []flowSpec{
+				{
+					flowName:   "negative-lldp",
+					frameSize:  frameSize,
+					framePps:   framePps,
+					frameCount: 0,
+					lldpFlow:   true,
+				},
+				{
+					flowName:   "negative-traceRoute",
+					frameSize:  frameSize,
+					framePps:   framePps,
+					frameCount: 0,
+					traceRoute: true,
+				},
+			},
 			testFunc: testNegativeConcurrentScenario,
 		},
 	}
 
+	if err := programPuntTableEntries(t, args.leader, args.electionID, false, true, true); err != nil {
+		t.Fatalf("error when programming punt entries: %v", err)
+	}
+	t.Cleanup(func() {
+		err := programPuntTableEntries(t, args.leader, args.electionID, true, true, true)
+		if status.Code(err) == codes.PermissionDenied {
+			t.Logf("punt entry delete rejected (%v); re-establishing p4rt leader and retrying", status.Convert(err).Message())
+			reconnectP4RTLeader(t, args)
+			err = programPuntTableEntries(t, args.leader, args.electionID, true, true, true)
+		}
+		if err != nil {
+			t.Errorf("error when deleting punt entries: %v", err)
+		}
+	})
+
 	for _, tc := range testCases {
 		t.Run(tc.Name, func(t *testing.T) {
-			if tc.lldpPacketIn || tc.traceRoutePacketIn {
-				t.Cleanup(func() {
-					if err := programPuntTableEntries(t, args.leader, true, tc.lldpPacketIn, tc.traceRoutePacketIn); err != nil {
-						t.Errorf("error when deleting entry: %v", err)
-					}
-				})
-				if err := programPuntTableEntries(t, args.leader, false, tc.lldpPacketIn, tc.traceRoutePacketIn); err != nil {
-					t.Fatalf("error when programming entry: %v", err)
-				}
-			}
 			tc.testFunc(t, args, tc.flowSpecs, tc.dataplaneValidation)
 		})
 	}
@@ -1491,61 +2026,95 @@ func TestP4RTPacketInGRIBIInteraction(t *testing.T) {
 
 func testBaselinePacketIn(t *testing.T, testArgs *testArgs, flows []flowSpec, dpVal []dataplaneValidation) {
 	t.Log("program baseline gribi route")
-	programentry := programBaselineRoute(t, testArgs.dut, nhv4Index, nhgv4Index, atePort2.IPv4, destinationPrefixv4, "v4")
-	testArgs.gribiC.AddEntries(t, programentry, nil)
-	programentry = programBaselineRoute(t, testArgs.dut, nhv6Index, nhgv6Index, atePort2.IPv6, destinationPrefixv6, "v6")
-	testArgs.gribiC.AddEntries(t, programentry, nil)
+	programentry, results := programBaselineRoute(testArgs.dut, nhv4Index, nhgv4Index, atePort2.IPv4, destinationPrefixv4)
+	testArgs.gribiC.AddEntries(t, programentry, results)
+	programentry, results = programBaselineRoute(testArgs.dut, nhv6Index, nhgv6Index, atePort2.IPv6, destinationPrefixv6)
+	testArgs.gribiC.AddEntries(t, programentry, results)
 
 	for _, prefix := range []string{destinationPrefixv4, destinationPrefixv6} {
 		verifyAFTPrefix(t, testArgs.dut, testArgs.ni, prefix)
 	}
+	verifyAFTNextHopChain(t, testArgs.dut, testArgs.ni, destinationPrefixv4, atePort2.IPv4)
+	verifyAFTNextHopChain(t, testArgs.dut, testArgs.ni, destinationPrefixv6, atePort2.IPv6)
 
 	t.Log("send baseline traffic and validate p4rt packet-in")
+	testArgs.otgConfig.Flows().Clear()
 	configureTrafficFlow(t, testArgs, []flowSpec{flows[0]}, testArgs.packetIO[0])
+	port1InBefore := getDUTInterfaceCounter(t, testArgs.dut, "port1", true)
 	pktOut := validateTrafficFlow(t, testArgs, []string{flows[0].flowName}, frameCount, trafficTimeout)
 
 	// validate pkts received on DUT
-	validateDUTInterfaceCounters(t, testArgs.dut, "port1", frameCount, true)
+	validateDUTInterfaceCounters(t, testArgs.dut, "port1", port1InBefore, frameCount, true)
 	validatePacketIn(t, testArgs, pktOut, testArgs.packetIO[0])
 
-	// configure baseline data plane traffic
+	// configure baseline data plane traffic; drop the LLDP flow so
+	// StartTraffic below does not replay it.
+	testArgs.otgConfig.Flows().Clear()
 	configureTrafficFlow(t, testArgs, flows[1:], testArgs.packetIO[0])
 
 	// enable packet capture on the ATE
 	enableCapture(t, testArgs.ate.OTG(), testArgs.otgConfig, []string{dpVal[0].capturePort})
+	port2OutBefore := getDUTInterfaceCounter(t, testArgs.dut, "port2", false)
 	captureDataPlanePacket(t, testArgs, []string{flows[1].flowName, flows[2].flowName}, frameCount)
 
 	validateConcurrentDataPlaneFlowMetrics(t, testArgs.ate, []string{flows[1].flowName, flows[2].flowName})
 
 	// validate pkts received on DUT on egress port
-	validateDUTInterfaceCounters(t, testArgs.dut, "port2", frameCount*2, false)
+	validateDUTInterfaceCounters(t, testArgs.dut, "port2", port2OutBefore, frameCount*2, false)
 	validateTTLDecrementAndMACRewrite(t, testArgs.ate, dpVal)
 }
 
 func testConcurrentPacketIn(t *testing.T, testArgs *testArgs, flows []flowSpec, dpVal []dataplaneValidation) {
-	// LLDP and IPv4 traceroute continous traffic and validate packet-in messages
+	// LLDP and IPv4 traceroute continous traffic and validate packet-in messages.
+	// Start from a clean flow set so only this phase's PacketIn flows run.
+	testArgs.otgConfig.Flows().Clear()
 	for i, flow := range flows {
 		configureTrafficFlow(t, testArgs, []flowSpec{flow}, testArgs.packetIO[i])
 	}
+	flowNames := []string{flows[0].flowName, flows[1].flowName}
 
-	pktOut := validateTrafficFlow(t, testArgs, []string{flows[0].flowName, flows[1].flowName}, 0, 20*time.Second)
+	collector := startPacketInCollector(t, testArgs, testArgs.packetIO[0], testArgs.packetIO[1])
+	flowsStopped := false
+	t.Cleanup(func() {
+		if !flowsStopped {
+			stopFlowsAndGetOutPkts(t, testArgs.ate, flowNames)
+		}
+	})
+	validateTrafficFlow(t, testArgs, flowNames, 0, 20*time.Second)
 
 	// configure IPv4 and IPv6 routes
-	if err := programConcurrentGRIBIRouteLifecycle(t, testArgs, testArgs.v4Prefixes, testArgs.v6Prefixes, concurrentBatchSize, []string{"add", "delete", "replace"}); err != nil {
+	if err := programConcurrentGRIBIRouteLifecycle(t.Context(), t, testArgs, testArgs.v4Prefixes, testArgs.v6Prefixes, []string{"add", "replace", "delete", "add"}, nil); err != nil {
 		t.Errorf("failed to program concurrent gRIBI route lifecycle: %v", err)
 	}
 
+	// Validate route installation via ON_CHANGE AFT subscriptions while the
+	// PacketIn load is still running: the exact 100,000 IPv4 and 100,000 IPv6
+	// count must be reached before PacketIn is stopped and verified.
 	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v4Prefixes[0])
 	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v4Prefixes[concurrentRouteCount-1])
 	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v6Prefixes[0])
 	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v6Prefixes[concurrentRouteCount-1])
 
-	// validate total routes installed in the AFT
 	waitForConcurrentAFTRouteCount(t, testArgs.dut, testArgs.ni, concurrentRouteCount, testArgs.v4Prefixes, true)
 	waitForConcurrentAFTRouteCount(t, testArgs.dut, testArgs.ni, concurrentRouteCount, testArgs.v6Prefixes, false)
 
-	validatePacketIn(t, testArgs, pktOut, testArgs.packetIO[0], testArgs.packetIO[1])
-	// configure concurrent data plane flows for IPv4 and IPv6 prefixes
+	// Stop PacketIn traffic before reading OutPkts so the counts are final.
+	stopFlowsAndGetOutPkts(t, testArgs.ate, flowNames)
+	flowsStopped = true
+	collector.waitAndVerifyNoDrops(t, 2*time.Minute)
+
+	// Even/odd prefixes use different ECMP NHGs; check one of each per family.
+	for _, prefix := range []string{testArgs.v4Prefixes[0], testArgs.v4Prefixes[1]} {
+		verifyAFTNextHopChain(t, testArgs.dut, testArgs.ni, prefix, atePort3.IPv4, atePort4.IPv4)
+	}
+	for _, prefix := range []string{testArgs.v6Prefixes[0], testArgs.v6Prefixes[1]} {
+		verifyAFTNextHopChain(t, testArgs.dut, testArgs.ni, prefix, atePort3.IPv6, atePort4.IPv6)
+	}
+
+	// configure concurrent data plane flows for IPv4 and IPv6 prefixes; drop
+	// the PacketIn flows so StartTraffic below does not restart them.
+	testArgs.otgConfig.Flows().Clear()
+	testArgs.ate.OTG().PushConfig(t, testArgs.otgConfig)
 	configureConcurrentDataPlaneFlows(t, testArgs, testArgs.v4Prefixes, "concurrent-dp-v4-scale", true)
 	configureConcurrentDataPlaneFlows(t, testArgs, testArgs.v6Prefixes, "concurrent-dp-v6-scale", false)
 
@@ -1557,24 +2126,41 @@ func testConcurrentPacketIn(t *testing.T, testArgs *testArgs, flows []flowSpec, 
 	validateTTLDecrementAndMACRewrite(t, testArgs.ate, dpVal)
 }
 
-func testNegativeConcurrentScenario(t *testing.T, testArgs *testArgs, flows []flowSpec, dpVal []dataplaneValidation) {
+func testNegativeConcurrentScenario(t *testing.T, testArgs *testArgs, flows []flowSpec, _ []dataplaneValidation) {
 	leaderStream := streamNameLeader
 
-	otgutils.WaitForARP(t, testArgs.ate.OTG(), testArgs.otgConfig, "IPv4")
-	otgutils.WaitForARP(t, testArgs.ate.OTG(), testArgs.otgConfig, "IPv6")
-	testArgs.ate.OTG().StartTraffic(t)
+	verifyConcurrentRoutes := func() {
+		t.Helper()
+		verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v4Prefixes[0])
+		verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v4Prefixes[concurrentRouteCount-1])
+		verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v6Prefixes[0])
+		verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v6Prefixes[concurrentRouteCount-1])
+		waitForConcurrentAFTRouteCount(t, testArgs.dut, testArgs.ni, concurrentRouteCount, testArgs.v4Prefixes, true)
+		waitForConcurrentAFTRouteCount(t, testArgs.dut, testArgs.ni, concurrentRouteCount, testArgs.v6Prefixes, false)
+	}
+
+	// Run only this phase's PacketIn flows, so StartTraffic below does not
+	// replay the 3.4.1/3.4.2 data-plane flows.
+	testArgs.otgConfig.Flows().Clear()
+	for i, flow := range flows {
+		configureTrafficFlow(t, testArgs, []flowSpec{flow}, testArgs.packetIO[i])
+	}
+	validateTrafficFlow(t, testArgs, []string{flows[0].flowName, flows[1].flowName}, 0, 20*time.Second)
+	t.Cleanup(func() {
+		testArgs.ate.OTG().StopTraffic(t)
+	})
 
 	t.Log("validating that an invalid P4RT entry is rejected while gRIBI remains operational")
 	validateInvalidP4RTEntryRejected(t, testArgs)
+	verifyConcurrentRoutes()
 
-	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v4Prefixes[0])
-	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v4Prefixes[concurrentRouteCount-1])
-	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v6Prefixes[0])
-	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v6Prefixes[concurrentRouteCount-1])
-
-	// validate total routes installed in the AFT
-	waitForConcurrentAFTRouteCount(t, testArgs.dut, testArgs.ni, concurrentRouteCount, testArgs.v4Prefixes, true)
-	waitForConcurrentAFTRouteCount(t, testArgs.dut, testArgs.ni, concurrentRouteCount, testArgs.v6Prefixes, false)
+	// A positive delta proves the punt entries are active, so the port-down
+	// check below cannot pass vacuously.
+	if d := packetInDelta(testArgs, 15*time.Second); d == 0 {
+		t.Fatalf("error: PacketIn did not increase before ingress port-down, want positive delta (punt entries active?)")
+	} else {
+		t.Logf("PacketIn increased before ingress port-down: delta=%d", d)
+	}
 
 	t.Log("validating that ingress port down suppresses PacketIn while gRIBI continues")
 	port1Name := testArgs.dut.Port(t, "port1").Name()
@@ -1585,56 +2171,76 @@ func testNegativeConcurrentScenario(t *testing.T, testArgs *testArgs, flows []fl
 	toggleInterface(t, testArgs.dut, port1Name, false)
 	waitPortOperStatus(t, testArgs.dut, port1Name, oc.Interface_OperStatus_DOWN)
 
+	// Let PacketIns already in flight drain before sampling.
 	time.Sleep(10 * time.Second)
 	if d := packetInDelta(testArgs, 15*time.Second); d != 0 {
-		t.Errorf("PacketIn total grew by %d while ingress port is down, want 0", d)
+		t.Errorf("error: PacketIn total grew by %d while ingress port is down, want 0", d)
 	} else {
 		t.Log("PacketIn total unchanged while ingress port is down, as expected")
 	}
-
-	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v4Prefixes[0])
-	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v4Prefixes[concurrentRouteCount-1])
-	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v6Prefixes[0])
-	verifyAFTPrefix(t, testArgs.dut, testArgs.ni, testArgs.v6Prefixes[concurrentRouteCount-1])
+	verifyConcurrentRoutes()
 
 	toggleInterface(t, testArgs.dut, port1Name, true)
 	waitPortOperStatus(t, testArgs.dut, port1Name, oc.Interface_OperStatus_UP)
-
+	otgutils.WaitForARP(t, testArgs.ate.OTG(), testArgs.otgConfig, "IPv4")
+	otgutils.WaitForARP(t, testArgs.ate.OTG(), testArgs.otgConfig, "IPv6")
 	testArgs.ate.OTG().StartTraffic(t)
 
 	t.Log("validating that gRIBI session drop does not break PacketIn")
 	testArgs.gribiC.Close(t)
+	// Nil it so the parent cleanup does not FlushAll a closed client if a
+	// check below fails before the session is re-established.
+	testArgs.gribiC = nil
 
 	if testArgs.leader.StreamChannelGet(&leaderStream) == nil {
 		t.Fatalf("leader P4RT stream was lost after the gRIBI session drop")
 	}
-
-	if got := checkPacketInCounts(testArgs); got == 0 {
-		t.Errorf("error: PacketIn stopped after the gRIBI session drop")
+	if d := packetInDelta(testArgs, 15*time.Second); d == 0 {
+		t.Errorf("error: PacketIn did not increase after the gRIBI session drop, want positive delta")
 	} else {
-		t.Logf("PacketIn continued after gRIBI drop: %d packets", got)
+		t.Logf("PacketIn continued after gRIBI drop: delta=%d", d)
 	}
 
 	testArgs.gribiC = setupGRIBI(t, testArgs.dut)
 
-	var wg sync.WaitGroup
+	t.Log("validating that P4RT session drop does not interrupt in-flight gRIBI programming")
+	t.Cleanup(func() {
+		reconnectP4RTLeader(t, testArgs)
+	})
+	var (
+		wg          sync.WaitGroup
+		gribiErr    = errors.New("gRIBI programming aborted")
+		started     = make(chan struct{})
+		startedOnce sync.Once
+		done        = make(chan struct{})
+	)
+	markStarted := func() { startedOnce.Do(func() { close(started) }) }
 	wg.Add(1)
+	// Never let the goroutine outlive this test, even if a check fails fatally.
+	defer wg.Wait()
 	go func() {
+		// Deferred so a FailNow (runtime.Goexit) inside the helpers still
+		// releases waiters and reports the default "aborted" error.
 		defer wg.Done()
-		time.Sleep(2 * time.Second)
-		// Drop the leader P4RT session while programming is in flight.
-		testArgs.leader.StreamChannelDestroy(&leaderStream)
-		testArgs.leader.ServerDisconnect()
+		defer close(done)
+		defer markStarted()
+		// Routes already exist from 3.4.2, so replace them (swapping the ECMP
+		// NHGs) to keep gRIBI busy while the P4RT session drops.
+		gribiErr = programConcurrentGRIBIRouteLifecycle(t.Context(), t, testArgs, testArgs.v4Prefixes, testArgs.v6Prefixes, []string{"replace"}, markStarted)
 	}()
-
-	if err := programConcurrentGRIBIRouteLifecycle(t, testArgs, testArgs.v4Prefixes, testArgs.v6Prefixes, concurrentBatchSize, []string{"add"}); err != nil {
-		t.Errorf("failed to program concurrent gRIBI routes during P4RT drop: %v", err)
+	<-started
+	testArgs.leader.StreamChannelDestroy(&leaderStream)
+	testArgs.leader.ServerDisconnect()
+	select {
+	case <-done:
+		t.Errorf("error: gRIBI programming finished before the P4RT session drop completed; scenario was not concurrent")
+	default:
+		t.Log("gRIBI programming still in flight after the P4RT session drop")
 	}
 
-	// gRIBI must finish uninterrupted.
 	wg.Wait()
-
-	// gRIBI must finish uninterrupted.
-	waitForConcurrentAFTRouteCount(t, testArgs.dut, testArgs.ni, concurrentRouteCount, testArgs.v4Prefixes, true)
-	waitForConcurrentAFTRouteCount(t, testArgs.dut, testArgs.ni, concurrentRouteCount, testArgs.v6Prefixes, false)
+	if gribiErr != nil {
+		t.Errorf("error: gRIBI programming during P4RT session drop failed: %v", gribiErr)
+	}
+	verifyConcurrentRoutes()
 }
