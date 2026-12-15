@@ -110,6 +110,11 @@ rpcs:
 }
 ```
 
+## Cleanup
+
+*   Re-enable any disabled interfaces to restore the DUT to its baseline
+    operational state.
+
 ## Required DUT platform
 
 *   Modular chassis with at least two linecards and at least two forwarding
