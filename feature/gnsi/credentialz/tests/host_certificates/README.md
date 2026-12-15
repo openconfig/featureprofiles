@@ -16,15 +16,13 @@ password authentication, and updates OpenConfig host certificate telemetry.
 
 * Ensure gNSI services are enabled and authenticated via mTLS.
 * Generate an ephemeral SSH CA keypair for signing the DUT's host certificate.
-* Fetch the DUT's existing SSH host public key using `gnsi.credentialz.v1.Credentialz.GetPublicKeys`.
-  * If a matching host public key is present on the DUT, sign that public key with the test CA to
-    create a host certificate and push the certificate to the DUT using
-    `gnsi.credentialz.v1.Credentialz.RotateHostParameters` (`ServerKeysRequest`) with explicit
-    `version` and `created_on` metadata.
-  * If no matching host public key is present on the DUT, generate a host keypair, sign its public
-    key with the test CA, and push the host key and signed host certificate via
-    `RotateHostParameters` (atomic keypair plus certificate rotation in a single request is
-    permitted for platforms that require paired metadata).
+* Fetch the DUT's existing SSH host public keys using `gnsi.credentialz.v1.Credentialz.GetPublicKeys`
+  and select a supported host public key (asserting that at least one host public key is present on
+  the DUT).
+* Sign the selected DUT host public key with the test CA to create a host certificate, and push
+  the signed host certificate to the DUT using
+  `gnsi.credentialz.v1.Credentialz.RotateHostParameters` (`ServerKeysRequest`) with explicit
+  `version` and `created_on` metadata (reusing the DUT's existing host private key).
 
 ### Test cases
 
@@ -42,12 +40,10 @@ Perform the following test and assert the expected result:
 
 ### Cleanup
 
-* Restore the DUT's pre-test host authentication artifacts unconditionally upon test completion—both
-  the SSH host certificate (even when the DUT's existing host private key was reused during setup)
-  and the host private key if it was modified—so the DUT is not left presenting an ephemeral
-  test-CA-signed host certificate. Where `gnsi.Credentialz` cannot read back an existing host
-  certificate, clear or re-rotate the test certificate to the platform's baseline state via
-  `RotateHostParameters` or platform teardown.
+* Restore the DUT's pre-test SSH host certificate unconditionally upon test completion so the DUT is
+  not left presenting an ephemeral test-CA-signed host certificate. Where `gnsi.Credentialz` cannot
+  read back an existing host certificate, clear or re-rotate the test certificate to the platform's
+  baseline state via `RotateHostParameters` or platform teardown.
 
 ## Canonical OC
 
