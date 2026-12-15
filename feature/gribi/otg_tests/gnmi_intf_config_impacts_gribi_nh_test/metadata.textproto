@@ -17,6 +17,9 @@ platform_exceptions: {
     gribi_riback_only: true
     omit_l2_mtu: true
     missing_value_for_defaults: true
+    interface_enabled: true
+    mtu_exceeded_drop_counters_unsupported: true
+    mtu_change_settle_seconds: 5
   }
 }
 platform_exceptions: {

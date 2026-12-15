@@ -1740,8 +1740,15 @@ type Metadata_Deviations struct {
 	InterfaceMtu_1500MapsTo_1514 bool `protobuf:"varint,499,opt,name=interface_mtu_1500_maps_to_1514,json=interfaceMtu1500MapsTo1514,proto3" json:"interface_mtu_1500_maps_to_1514,omitempty"`
 	// out-pkts counter
 	InterfaceOutPktsCounterIncludesUnsent bool `protobuf:"varint,500,opt,name=interface_out_pkts_counter_includes_unsent,json=interfaceOutPktsCounterIncludesUnsent,proto3" json:"interface_out_pkts_counter_includes_unsent,omitempty"`
-	unknownFields                         protoimpl.UnknownFields
-	sizeCache                             protoimpl.SizeCache
+	// Device does not increment any interface or IPv4 subinterface error or
+	// discard counter for packets dropped because they exceed the interface MTU.
+	// TODO: add the issue tracker URL.
+	MtuExceededDropCountersUnsupported bool `protobuf:"varint,501,opt,name=mtu_exceeded_drop_counters_unsupported,json=mtuExceededDropCountersUnsupported,proto3" json:"mtu_exceeded_drop_counters_unsupported,omitempty"`
+	// Seconds that forwarding lags the interface MTU state leaf after an MTU change.
+	// TODO: add the issue tracker URL.
+	MtuChangeSettleSeconds uint32 `protobuf:"varint,502,opt,name=mtu_change_settle_seconds,json=mtuChangeSettleSeconds,proto3" json:"mtu_change_settle_seconds,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -5001,6 +5008,20 @@ func (x *Metadata_Deviations) GetInterfaceOutPktsCounterIncludesUnsent() bool {
 	return false
 }
 
+func (x *Metadata_Deviations) GetMtuExceededDropCountersUnsupported() bool {
+	if x != nil {
+		return x.MtuExceededDropCountersUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetMtuChangeSettleSeconds() uint32 {
+	if x != nil {
+		return x.MtuChangeSettleSeconds
+	}
+	return 0
+}
+
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5057,7 +5078,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xba\x9c\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"˝\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5069,7 +5090,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xaf\x90\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xc0\x91\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5536,7 +5557,9 @@ const file_metadata_proto_rawDesc = "" +
 	" sflow_ipv4_collector_unsupported\x18\xf1\x03 \x01(\bR\x1dsflowIpv4CollectorUnsupported\x123\n" +
 	"\x15gribi_aft_unsupported\x18\xf2\x03 \x01(\bR\x13gribiAftUnsupported\x12D\n" +
 	"\x1finterface_mtu_1500_maps_to_1514\x18\xf3\x03 \x01(\bR\x1ainterfaceMtu1500MapsTo1514\x12Z\n" +
-	"*interface_out_pkts_counter_includes_unsent\x18\xf4\x03 \x01(\bR%interfaceOutPktsCounterIncludesUnsentJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"*interface_out_pkts_counter_includes_unsent\x18\xf4\x03 \x01(\bR%interfaceOutPktsCounterIncludesUnsent\x12S\n" +
+	"&mtu_exceeded_drop_counters_unsupported\x18\xf5\x03 \x01(\bR\"mtuExceededDropCountersUnsupported\x12:\n" +
+	"\x19mtu_change_settle_seconds\x18\xf6\x03 \x01(\rR\x16mtuChangeSettleSecondsJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +

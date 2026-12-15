@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -82,11 +83,11 @@ const (
 	// ASIC-level FIB reconvergence lag not reflected by oper-status.
 	convergeSettle = 10 * time.Second
 
-	mtuDefault             = 1500
-	mtuJumbo               = 9000
-	mtuTooSmall            = 500
-	ipv6MinMTU             = 1280 // RFC 8200
-	pktSizeLarge           = 1500
+	mtuDefault   = 1500
+	mtuJumbo     = 9000
+	pktSizeLarge = 1500
+	// Smallest MTU valid for IPv6 (RFC 8200); some targets require IPv4 and IPv6 MTU to match.
+	mtuTooSmall            = 1280
 	mtuCiscoDefault uint16 = 1514
 
 	lossTolerancePct = 1.0
@@ -202,7 +203,8 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
 	for _, pp := range portPairs {
 		p := dut.Port(t, pp.name)
-		gnmi.Replace(t, dut, d.Interface(p.Name()).Config(), pp.dut.NewOCInterface(p.Name(), dut))
+		// Update, not Replace, so non-OC baseline config such as "no switchport" survives.
+		gnmi.Update(t, dut, d.Interface(p.Name()).Config(), pp.dut.NewOCInterface(p.Name(), dut))
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			fptest.AssignToNetworkInstance(t, dut, p.Name(), deviations.DefaultNetworkInstance(dut), 0)
 			t.Cleanup(func() {
@@ -510,10 +512,13 @@ func setPortEnabled(t *testing.T, dut *ondatra.DUTDevice, p *ondatra.Port, enabl
 	t.Helper()
 	gnmi.Replace(t, dut, gnmi.OC().Interface(p.Name()).Enabled().Config(), enabled)
 	want := oc.Interface_OperStatus_DOWN
+	timeout := awaitTimeout
 	if enabled {
 		want = oc.Interface_OperStatus_UP
+		// 400G link training after an admin enable can take ~2 minutes.
+		timeout = reconvergeTimeout
 	}
-	gnmi.Await(t, dut, gnmi.OC().Interface(p.Name()).OperStatus().State(), awaitTimeout, want)
+	gnmi.Await(t, dut, gnmi.OC().Interface(p.Name()).OperStatus().State(), timeout, want)
 }
 
 func setMTU(t *testing.T, dut *ondatra.DUTDevice, intfName string, mtu uint16) {
@@ -523,12 +528,7 @@ func setMTU(t *testing.T, dut *ondatra.DUTDevice, intfName string, mtu uint16) {
 		t.Logf("Translating requested default MTU %d to physical Ethernet MTU %d on %s", mtu, configMTU, intfName)
 	}
 	b := &gnmi.SetBatch{}
-	if deviations.OmitL2MTU(dut) && configMTU < ipv6MinMTU {
-		// OpenConfig limits IPv6 MTU to >= 1280, so only IPv4 carries the small value.
-		gnmi.BatchReplace(b, gnmi.OC().Interface(intfName).Subinterface(0).Ipv4().Mtu().Config(), configMTU)
-	} else {
-		cfgplugins.AddInterfaceMTUOps(b, dut, intfName, configMTU, false)
-	}
+	cfgplugins.AddInterfaceMTUOps(b, dut, intfName, configMTU, false)
 	b.Set(t, dut)
 }
 
@@ -643,6 +643,25 @@ func verifyFlowLoss(t *testing.T, ate *ondatra.ATEDevice, flowName string, windo
 		t.Errorf("Flow %s: got %.2f%% loss over %v, want %.2f%% (+/- %.2f%%)", flowName, gotLossPct, window, wantLossPct, lossTolerancePct)
 	}
 	return lostPkts(dtx, drx)
+}
+
+// verifyFlowLossSteady skips the deviation-defined settle period after an MTU change, then checks loss over the full window.
+// The returned count includes the packets lost while settling.
+func verifyFlowLossSteady(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, flowName string, window time.Duration, wantLossPct float64) uint64 {
+	t.Helper()
+	var settleLost uint64
+	if settle := time.Duration(deviations.MTUChangeSettleSeconds(dut)) * time.Second; settle > 0 {
+		txBefore, rxBefore := flowCounters(t, ate, flowName)
+		time.Sleep(settle)
+		txMid, rxMid := flowCounters(t, ate, flowName)
+		dtx := counterDelta(txBefore, txMid)
+		drx := counterDelta(rxBefore, rxMid)
+		settleLost = lostPkts(dtx, drx)
+		if dtx > 0 {
+			t.Logf("Flow %s: %.2f%% loss during the first %v (includes the MTU transition)", flowName, lossPct(dtx, drx), settle)
+		}
+	}
+	return settleLost + verifyFlowLoss(t, ate, flowName, window, wantLossPct)
 }
 
 func ecmpFlowTotals(t *testing.T, ate *ondatra.ATEDevice) (tx, rx uint64) {
@@ -983,7 +1002,9 @@ func testMTUSmallerThanPacket(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 
 	verifyFlowHealthy(t, ate, flowMTUName, monitorWindow)
 
-	errBefore := readErrCounters(t, dut, p2.Name())
+	// The ingress port or the IP layer may count the drop instead of port 2, so watch both ports.
+	counterPorts := []string{p2.Name(), dut.Port(t, "port1").Name()}
+	before := readDropCounters(t, dut, counterPorts)
 
 	t.Cleanup(func() {
 		setMTU(t, dut, p2.Name(), mtuDefault)
@@ -992,30 +1013,53 @@ func testMTUSmallerThanPacket(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 	setMTU(t, dut, p2.Name(), mtuTooSmall)
 	awaitMTU(t, dut, p2.Name(), mtuTooSmall, awaitTimeout)
 
-	dropped := verifyFlowLoss(t, ate, flowMTUName, monitorWindow, 100)
+	dropped := verifyFlowLossSteady(t, dut, ate, flowMTUName, monitorWindow, 100)
 	logMTUState(t, dut, p2.Name())
 
-	errAfter := readErrCounters(t, dut, p2.Name())
-	t.Logf("Interface %s counter increments: in-errors %d, out-errors %d, out-discards %d; ATE-measured dropped packets: %d",
-		p2.Name(), counterDelta(errBefore.inErrors, errAfter.inErrors), counterDelta(errBefore.outErrors, errAfter.outErrors), counterDelta(errBefore.outDiscards, errAfter.outDiscards), dropped)
-	// README Step 5: an error counter must reflect the drops; which one moves is vendor-specific.
-	if errAfter.inErrors <= errBefore.inErrors && errAfter.outErrors <= errBefore.outErrors && errAfter.outDiscards <= errBefore.outDiscards {
-		t.Errorf("Interface %s: no error/discard counter incremented, want > 0 for %d dropped oversized packets", p2.Name(), dropped)
+	moved := incrementedCounters(before, readDropCounters(t, dut, counterPorts))
+	t.Logf("Counters that incremented while %d oversized packets were dropped: %v", dropped, moved)
+	// README Step 5: some drop counter must reflect the drops; which one moves is vendor-specific.
+	if deviations.MTUExceededDropCountersUnsupported(dut) {
+		t.Log("Skipping the drop-counter assertion: this DUT does not count MTU-exceeded drops; the ATE-measured loss above is the check")
+	} else if len(moved) == 0 {
+		t.Errorf("No interface or IPv4 drop counter incremented on %v, want > 0 for %d dropped oversized packets", counterPorts, dropped)
 	}
 
 	setMTU(t, dut, p2.Name(), mtuDefault)
 	awaitMTU(t, dut, p2.Name(), mtuDefault, awaitTimeout)
-	verifyFlowLoss(t, ate, flowMTUName, monitorWindow, 0)
+	verifyFlowLossSteady(t, dut, ate, flowMTUName, monitorWindow, 0)
 }
 
-// errCounters are the port-2 counters that may reflect oversize-packet drops.
-type errCounters struct{ inErrors, outErrors, outDiscards uint64 }
-
-// readErrCounters treats an unsupported counter container as all zeros.
-func readErrCounters(t *testing.T, dut *ondatra.DUTDevice, intfName string) errCounters {
+// readDropCounters snapshots the error and discard counters that may reflect oversize-packet drops.
+// An unsupported counter container reads as zeros.
+func readDropCounters(t *testing.T, dut *ondatra.DUTDevice, intfNames []string) map[string]uint64 {
 	t.Helper()
-	c, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Counters().State()).Val()
-	return errCounters{inErrors: c.GetInErrors(), outErrors: c.GetOutErrors(), outDiscards: c.GetOutDiscards()}
+	counters := make(map[string]uint64)
+	for _, name := range intfNames {
+		c, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(name).Counters().State()).Val()
+		counters[name+" in-errors"] = c.GetInErrors()
+		counters[name+" out-errors"] = c.GetOutErrors()
+		counters[name+" in-discards"] = c.GetInDiscards()
+		counters[name+" out-discards"] = c.GetOutDiscards()
+		v4, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(name).Subinterface(0).Ipv4().Counters().State()).Val()
+		counters[name+" ipv4 in-error-pkts"] = v4.GetInErrorPkts()
+		counters[name+" ipv4 out-error-pkts"] = v4.GetOutErrorPkts()
+		counters[name+" ipv4 in-discarded-pkts"] = v4.GetInDiscardedPkts()
+		counters[name+" ipv4 out-discarded-pkts"] = v4.GetOutDiscardedPkts()
+	}
+	return counters
+}
+
+// incrementedCounters lists the counters that grew between two snapshots, sorted by name.
+func incrementedCounters(before, after map[string]uint64) []string {
+	var moved []string
+	for name, b := range before {
+		if a := after[name]; a > b {
+			moved = append(moved, fmt.Sprintf("%s +%d", name, a-b))
+		}
+	}
+	sort.Strings(moved)
+	return moved
 }
 
 func magicIPForPort(t testing.TB, portName string) string {

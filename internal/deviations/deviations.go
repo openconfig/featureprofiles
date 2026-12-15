@@ -172,6 +172,20 @@ func InterfaceOutPktsCounterIncludesUnsent(dut *ondatra.DUTDevice) bool {
 		GetInterfaceOutPktsCounterIncludesUnsent()
 }
 
+// MTUExceededDropCountersUnsupported reports whether the DUT does not increment
+// any interface or IPv4 subinterface error or discard counter for packets
+// dropped because they exceed the interface MTU.
+// TODO: add the issue tracker URL.
+func MTUExceededDropCountersUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMtuExceededDropCountersUnsupported()
+}
+
+// MTUChangeSettleSeconds returns how long forwarding lags an interface MTU change; 0 means none.
+// TODO: add the issue tracker URL.
+func MTUChangeSettleSeconds(dut *ondatra.DUTDevice) uint32 {
+	return lookupDUTDeviations(dut).GetMtuChangeSettleSeconds()
+}
+
 // ISISRestartSuppressUnsupported returns whether the device should skip isis restart-suppress check.
 func ISISRestartSuppressUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetIsisRestartSuppressUnsupported()

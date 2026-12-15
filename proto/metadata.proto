@@ -1682,8 +1682,15 @@ message Metadata {
 
     //out-pkts counter
     bool interface_out_pkts_counter_includes_unsent = 500;
-    
 
+    // Device does not increment any interface or IPv4 subinterface error or
+    // discard counter for packets dropped because they exceed the interface MTU.
+    // TODO: add the issue tracker URL.
+    bool mtu_exceeded_drop_counters_unsupported = 501;
+
+    // Seconds that forwarding lags the interface MTU state leaf after an MTU change.
+    // TODO: add the issue tracker URL.
+    uint32 mtu_change_settle_seconds = 502;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
