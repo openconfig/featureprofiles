@@ -66,6 +66,7 @@ const (
 	Metadata_TESTBED_DUT_1_LOOP_400G          Metadata_Testbed = 22
 	Metadata_TESTBED_DUT_1_LOOP_800G          Metadata_Testbed = 23
 	Metadata_TESTBED_DUT_DUT_2LINKS           Metadata_Testbed = 24
+	Metadata_TESTBED_DUT_2_LOOP_100G          Metadata_Testbed = 25
 )
 
 // Enum value maps for Metadata_Testbed.
@@ -96,6 +97,7 @@ var (
 		22: "TESTBED_DUT_1_LOOP_400G",
 		23: "TESTBED_DUT_1_LOOP_800G",
 		24: "TESTBED_DUT_DUT_2LINKS",
+		25: "TESTBED_DUT_2_LOOP_100G",
 	}
 	Metadata_Testbed_value = map[string]int32{
 		"TESTBED_UNSPECIFIED":              0,
@@ -123,6 +125,7 @@ var (
 		"TESTBED_DUT_1_LOOP_400G":          22,
 		"TESTBED_DUT_1_LOOP_800G":          23,
 		"TESTBED_DUT_DUT_2LINKS":           24,
+		"TESTBED_DUT_2_LOOP_100G":          25,
 	}
 )
 
@@ -5042,7 +5045,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"ɛ\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xe6\x9b\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5525,7 +5528,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
 	"\n" +
 	"deviations\x18\x02 \x01(\v2'.openconfig.testing.Metadata.DeviationsR\n" +
-	"deviations\"\xd7\x05\n" +
+	"deviations\"\xf4\x05\n" +
 	"\aTestbed\x12\x17\n" +
 	"\x13TESTBED_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vTESTBED_DUT\x10\x01\x12\x1a\n" +
@@ -5552,7 +5555,8 @@ const file_metadata_proto_rawDesc = "" +
 	"\x17TESTBED_DUT_1_LOOP_100G\x10\x15\x12\x1b\n" +
 	"\x17TESTBED_DUT_1_LOOP_400G\x10\x16\x12\x1b\n" +
 	"\x17TESTBED_DUT_1_LOOP_800G\x10\x17\x12\x1a\n" +
-	"\x16TESTBED_DUT_DUT_2LINKS\x10\x18\"m\n" +
+	"\x16TESTBED_DUT_DUT_2LINKS\x10\x18\x12\x1b\n" +
+	"\x17TESTBED_DUT_2_LOOP_100G\x10\x19\"m\n" +
 	"\x04Tags\x12\x14\n" +
 	"\x10TAGS_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10TAGS_AGGREGATION\x10\x01\x12\x18\n" +
