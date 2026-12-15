@@ -2581,12 +2581,14 @@ func MountPointStorageComponentUnsupported(dut *ondatra.DUTDevice) bool {
 // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
 // multicast packets at the subinterface state level.
 // Nokia: b/513402739
+// Juniper: https://partnerissuetracker.corp.google.com/issues/570573973
 func SubintfCountersInMulticastPktsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubintfCountersInmulticastpktsUnsupported()
 }
 
 // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
 // in-fcs-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/570573973
 func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
 }
@@ -2645,4 +2647,32 @@ func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
 func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
+}
+
+// SubinterfaceCountersInDiscardsUnsupported returns true if the DUT does not support
+// in-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInDiscardsUnsupported()
+}
+
+// SubinterfaceCountersInErrorsUnsupported returns true if the DUT does not support
+// in-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInErrorsUnsupported()
+}
+
+// SubinterfaceCountersOutDiscardsUnsupported returns true if the DUT does not support
+// out-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutDiscardsUnsupported()
+}
+
+// SubinterfaceCountersOutErrorsUnsupported returns true if the DUT does not support
+// out-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
 }
