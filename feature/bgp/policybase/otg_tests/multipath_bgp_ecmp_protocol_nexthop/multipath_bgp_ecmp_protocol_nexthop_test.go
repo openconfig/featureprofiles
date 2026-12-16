@@ -279,6 +279,11 @@ func TestMultipathBGPEcmpProtocolNexthop(t *testing.T) {
 				}
 				verifyBGPSessionTelemetry(t, dut)
 				verifyBGPPrefixesTelemetry(t, dut, []string{ateP2Lo0IP, ateP3Lo0IP, ateP4Lo0IP}, 1, true)
+				wantPaths := 1
+				if tc.multipath {
+					wantPaths = 3
+				}
+				cfgplugins.VerifyRouteNextHopCount(t, dut, deviations.DefaultNetworkInstance(dut), fmt.Sprintf("%s/%d", prefixMin, prefixLen), cfgplugins.IPv4, wantPaths, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				otg.StartTraffic(t)
 				time.Sleep(30 * time.Second)
 				otg.StopTraffic(t)
@@ -300,6 +305,11 @@ func TestMultipathBGPEcmpProtocolNexthop(t *testing.T) {
 				}
 				verifyBGPSessionTelemetry(t, dut)
 				verifyBGPPrefixesTelemetry(t, dut, []string{ateP2Lo0IPv6, ateP3Lo0IPv6, ateP4Lo0IPv6}, 1, false)
+				wantPaths := 1
+				if tc.multipath {
+					wantPaths = 3
+				}
+				cfgplugins.VerifyRouteNextHopCount(t, dut, deviations.DefaultNetworkInstance(dut), fmt.Sprintf("%s/%d", prefixV6Min, prefixV6Len), cfgplugins.IPv6, wantPaths, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				otg.StartTraffic(t)
 				time.Sleep(30 * time.Second)
 				otg.StopTraffic(t)
@@ -423,9 +433,8 @@ func enableMultipath(t *testing.T, dut *ondatra.DUTDevice, maxpaths uint32, ipv4
 					}
 				}
 			`, peerGrpName1)
-		t.Logf("Now applying CLI config for applicable vendor on DUT %s, sleep for 10 seconds", dut.Vendor())
+		t.Logf("Now applying CLI config for applicable vendor on DUT %s", dut.Vendor())
 		helpers.GnmiCLIConfig(t, dut, cliConfig)
-		time.Sleep(10 * time.Second)
 	}
 	if deviations.BgpMultipathPathsUnderPeerGroupUnsupported(dut) {
 		instanceStr := "instance BGP"
@@ -441,9 +450,8 @@ func enableMultipath(t *testing.T, dut *ondatra.DUTDevice, maxpaths uint32, ipv4
 						address-family ipv6 unicast
 						multipath
 			`, dutAS, instanceStr, maxpaths, maxpaths, peerGrpName1)
-		t.Logf("Now applying CLI config for applicable vendor on DUT %s, sleep for 10 seconds", dut.Vendor())
+		t.Logf("Now applying CLI config for applicable vendor on DUT %s", dut.Vendor())
 		helpers.GnmiCLIConfig(t, dut, cliConfig)
-		time.Sleep(10 * time.Second)
 	}
 
 	if !deviations.IbgpMultipathPathUnsupported(dut) {
@@ -467,9 +475,8 @@ func enableMultipath(t *testing.T, dut *ondatra.DUTDevice, maxpaths uint32, ipv4
 	} else {
 		cliConfig = fmt.Sprintf("router bgp %v\nmaximum-paths %v\n", dutAS, maxpaths)
 		t.Logf("CLI config: \n%v", cliConfig)
-		t.Logf("Now applying CLI config on DUT, sleep for 30 seconds")
+		t.Logf("Now applying CLI config on DUT")
 		helpers.GnmiCLIConfig(t, dut, cliConfig)
-		time.Sleep(30 * time.Second)
 	}
 }
 

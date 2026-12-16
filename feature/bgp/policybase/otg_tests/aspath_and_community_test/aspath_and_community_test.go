@@ -297,12 +297,32 @@ func TestCommunitySet(t *testing.T) {
 	configureImportBGPPolicy(t, bs.DUT, ipv4, ipv6, aspathMatch, communityMatch, aspathSetName, communitySetName, commMatchSetOptions, aspMatchSetOptions)
 	sleepTime := time.Duration(totalPackets/trafficPps) + 5
 
+	baselineV4 := map[string]cfgplugins.RouteInfo{
+		fmt.Sprintf("%s/%d", prefixesV4[0][0], prefixV4Len): {IPType: cfgplugins.IPv4},
+		fmt.Sprintf("%s/%d", prefixesV4[0][1], prefixV4Len): {IPType: cfgplugins.IPv4},
+	}
+	baselineV6 := map[string]cfgplugins.RouteInfo{
+		fmt.Sprintf("%s/%d", prefixesV6[0][0], prefixV6Len): {IPType: cfgplugins.IPv6},
+		fmt.Sprintf("%s/%d", prefixesV6[0][1], prefixV6Len): {IPType: cfgplugins.IPv6},
+	}
+
 	for index, prefixPairV4 := range prefixesV4 {
 		bs.ATETop.Flows().Clear()
 		t.Logf("Running traffic test for IPv4 prefixes: [%s, %s]. Expected Result: [%t]", prefixPairV4[0], prefixPairV4[1], testResults[index])
 		configureFlow(t, bs, prefixPairV4, "ipv4", index)
 		bs.PushAndStartATE(t)
-		time.Sleep(sleepTime * time.Second)
+		cfgplugins.VerifyDUTBGPEstablished(t, bs.DUT)
+		cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE)
+		routesV4 := map[string]cfgplugins.RouteInfo{
+			fmt.Sprintf("%s/%d", prefixPairV4[0], prefixV4Len): {IPType: cfgplugins.IPv4},
+			fmt.Sprintf("%s/%d", prefixPairV4[1], prefixV4Len): {IPType: cfgplugins.IPv4},
+		}
+		if testResults[index] {
+			cfgplugins.VerifyRoutes(t, bs.DUT, routesV4, cfgplugins.VerifyRoutesOptions{Fatal: true})
+		} else {
+			cfgplugins.VerifyRoutes(t, bs.DUT, baselineV4, cfgplugins.VerifyRoutesOptions{Fatal: true})
+			cfgplugins.VerifyRoutesAbsent(t, bs.DUT, routesV4, cfgplugins.VerifyRoutesOptions{Fatal: true})
+		}
 		bs.ATE.OTG().StartTraffic(t)
 		time.Sleep(sleepTime * time.Second)
 		bs.ATE.OTG().StopTraffic(t)
@@ -312,7 +332,18 @@ func TestCommunitySet(t *testing.T) {
 		t.Logf("Running traffic test for IPv6 prefixes: [%s, %s]. Expected Result: [%t]", prefixesV6[index][0], prefixesV6[index][1], testResults[index])
 		configureFlow(t, bs, prefixesV6[index], "ipv6", index)
 		bs.PushAndStartATE(t)
-		time.Sleep(sleepTime * time.Second)
+		cfgplugins.VerifyDUTBGPEstablished(t, bs.DUT)
+		cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE)
+		routesV6 := map[string]cfgplugins.RouteInfo{
+			fmt.Sprintf("%s/%d", prefixesV6[index][0], prefixV6Len): {IPType: cfgplugins.IPv6},
+			fmt.Sprintf("%s/%d", prefixesV6[index][1], prefixV6Len): {IPType: cfgplugins.IPv6},
+		}
+		if testResults[index] {
+			cfgplugins.VerifyRoutes(t, bs.DUT, routesV6, cfgplugins.VerifyRoutesOptions{Fatal: true})
+		} else {
+			cfgplugins.VerifyRoutes(t, bs.DUT, baselineV6, cfgplugins.VerifyRoutesOptions{Fatal: true})
+			cfgplugins.VerifyRoutesAbsent(t, bs.DUT, routesV6, cfgplugins.VerifyRoutesOptions{Fatal: true})
+		}
 		bs.ATE.OTG().StartTraffic(t)
 		time.Sleep(sleepTime * time.Second)
 		bs.ATE.OTG().StopTraffic(t)

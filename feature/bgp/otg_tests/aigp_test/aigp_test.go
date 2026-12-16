@@ -1418,6 +1418,17 @@ func testAIGPAttributeValidation(t *testing.T, dutTestData []*dutData, ate *onda
 	otgutils.WaitForARP(t, otg, otgConfig, "IPv4")
 	otgutils.WaitForARP(t, otg, otgConfig, "IPv6")
 
+	for _, vrf := range []string{deviations.DefaultNetworkInstance(dut1), niTestInstance} {
+		routes := make(map[string]cfgplugins.RouteInfo, len(ateIPv4Prefixes)+len(ateIPv6Prefixes))
+		for _, pfx := range ateIPv4Prefixes {
+			routes[pfx+"/24"] = cfgplugins.RouteInfo{VRF: vrf, IPType: cfgplugins.IPv4}
+		}
+		for _, pfx := range ateIPv6Prefixes {
+			routes[pfx+"/64"] = cfgplugins.RouteInfo{VRF: vrf, IPType: cfgplugins.IPv6}
+		}
+		cfgplugins.VerifyRoutes(t, dut1, routes, cfgplugins.VerifyRoutesOptions{Fatal: true})
+	}
+
 	// Traffic test
 	otg.StartTraffic(t)
 	validateTrafficFlows(t, otg, otgConfig, otgConfig.Flows().Items())
