@@ -802,6 +802,13 @@ rpcs:
     gNMI.Subscribe:
 ```
 
+## Cleanup
+
+All configurations and state changes introduced during this test (including the
+static LAG interfaces, loopback interfaces, edge VLAN subinterfaces, static
+routes, routing policies, and eBGPv6 configurations) must be completely
+reverted, restoring the DUTs to their baseline operational state.
+
 ## Required Minimum DUT platform
 
 *   KNE

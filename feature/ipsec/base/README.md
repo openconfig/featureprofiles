@@ -798,6 +798,13 @@ rpcs:
     gNMI.Subscribe:
 ```
 
+## Cleanup
+
+All configurations and state changes introduced during this test (including the
+logical tunnel interfaces, static routes, underlay staging configuration, and
+cryptographic profiles/policies) must be completely reverted, restoring the
+DUTs to their baseline operational state.
+
 ## Required Minimum DUT platform
 
 *   KNE - containerized router device

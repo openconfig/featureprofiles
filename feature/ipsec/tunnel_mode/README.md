@@ -1540,6 +1540,14 @@ rpcs:
     gNMI.Subscribe:
 ```
 
+## Cleanup
+
+All configurations and state changes introduced during this test (including the
+tenant L3VRFs, logical tunnel interfaces, static routes, next-hop groups,
+policy-forwarding decap policies, static LSPs, and cryptographic
+profiles/policies) must be completely reverted, restoring the DUTs to their
+baseline operational state.
+
 ## Required Minimum DUT platform
 
 *   FFF - fixed form factor

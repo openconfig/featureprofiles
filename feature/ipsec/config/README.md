@@ -483,6 +483,13 @@ rpcs:
     gNMI.Get:
 ```
 
+## Cleanup
+
+All configurations and state changes introduced during this test (including
+keychains, IKEv2 proposals/policies, IPsec proposals/policies, traffic-selector
+policies, and IPsec profiles) must be completely reverted, restoring the DUT to
+its baseline operational state.
+
 ## Required Minimum DUT platform
 
 *   KNE
