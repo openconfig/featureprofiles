@@ -238,12 +238,14 @@ func watchPrefixNHG(t testing.TB, dut *ondatra.DUTDevice, vrfName, prefix, ipTyp
 			return prevNHG == 0 || e.GetNextHopGroup() != prevNHG
 		}).Await(t)
 		if !found {
-			if e, present := val.Val(); present && e != nil && e.GetNextHopGroup() != 0 {
-				nhgNI = e.GetNextHopGroupNetworkInstance()
-				if nhgNI == "" {
-					nhgNI = vrfName
+			if val != nil {
+				if e, present := val.Val(); present && e != nil && e.GetNextHopGroup() != 0 {
+					nhgNI = e.GetNextHopGroupNetworkInstance()
+					if nhgNI == "" {
+						nhgNI = vrfName
+					}
+					return e.GetNextHopGroup(), nhgNI, false
 				}
-				return e.GetNextHopGroup(), nhgNI, false
 			}
 			return 0, "", false
 		}
