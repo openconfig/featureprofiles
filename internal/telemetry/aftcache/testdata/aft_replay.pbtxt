@@ -1,0 +1,325 @@
+# Sanitized gNMI AFT notification replay fixture (documentation addresses per
+# RFC 5737 / RFC 3849; records separated by lines starting with "---").
+# Covers: standard entry-level atomic adds/replaces, truly empty prefix,
+# short /afts prefix, deep descendant prefix, stale & zero timestamps, and
+# entry/sub-entry/table deletes.
+
+update {
+  timestamp: 100
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "next-hops" }
+    elem { name: "next-hop" key { key: "index" value: "1" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "index" } }
+    val { uint_val: 1 }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "ip-address" } }
+    val { string_val: "192.0.2.2" }
+  }
+  update {
+    path { elem { name: "interface-ref" } elem { name: "state" } elem { name: "interface" } }
+    val { string_val: "Ethernet1" }
+  }
+}
+---
+update {
+  timestamp: 100
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "next-hops" }
+    elem { name: "next-hop" key { key: "index" value: "2" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "index" } }
+    val { uint_val: 2 }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "ip-address" } }
+    val { string_val: "192.0.2.6" }
+  }
+  update {
+    path { elem { name: "interface-ref" } elem { name: "state" } elem { name: "interface" } }
+    val { string_val: "Ethernet2" }
+  }
+}
+---
+update {
+  timestamp: 100
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "next-hops" }
+    elem { name: "next-hop" key { key: "index" value: "3" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "index" } }
+    val { uint_val: 3 }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "ip-address" } }
+    val { string_val: "2001:db8::2" }
+  }
+  update {
+    path { elem { name: "interface-ref" } elem { name: "state" } elem { name: "interface" } }
+    val { string_val: "Ethernet1" }
+  }
+}
+---
+update {
+  timestamp: 100
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "next-hop-groups" }
+    elem { name: "next-hop-group" key { key: "id" value: "10" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "id" } }
+    val { uint_val: 10 }
+  }
+  update {
+    path { elem { name: "next-hops" } elem { name: "next-hop" key { key: "index" value: "1" } } elem { name: "state" } elem { name: "index" } }
+    val { uint_val: 1 }
+  }
+  update {
+    path { elem { name: "next-hops" } elem { name: "next-hop" key { key: "index" value: "1" } } elem { name: "state" } elem { name: "weight" } }
+    val { uint_val: 1 }
+  }
+  update {
+    path { elem { name: "next-hops" } elem { name: "next-hop" key { key: "index" value: "2" } } elem { name: "state" } elem { name: "index" } }
+    val { uint_val: 2 }
+  }
+  update {
+    path { elem { name: "next-hops" } elem { name: "next-hop" key { key: "index" value: "2" } } elem { name: "state" } elem { name: "weight" } }
+    val { uint_val: 1 }
+  }
+}
+---
+update {
+  timestamp: 100
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "next-hop-groups" }
+    elem { name: "next-hop-group" key { key: "id" value: "20" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "id" } }
+    val { uint_val: 20 }
+  }
+  update {
+    path { elem { name: "next-hops" } elem { name: "next-hop" key { key: "index" value: "3" } } elem { name: "state" } elem { name: "index" } }
+    val { uint_val: 3 }
+  }
+  update {
+    path { elem { name: "next-hops" } elem { name: "next-hop" key { key: "index" value: "3" } } elem { name: "state" } elem { name: "weight" } }
+    val { uint_val: 1 }
+  }
+}
+---
+update {
+  timestamp: 100
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "ipv4-unicast" }
+    elem { name: "ipv4-entry" key { key: "prefix" value: "198.51.100.1/32" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "prefix" } }
+    val { string_val: "198.51.100.1/32" }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "next-hop-group" } }
+    val { uint_val: 10 }
+  }
+}
+---
+update {
+  timestamp: 100
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "ipv4-unicast" }
+    elem { name: "ipv4-entry" key { key: "prefix" value: "198.51.100.2/32" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "prefix" } }
+    val { string_val: "198.51.100.2/32" }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "next-hop-group" } }
+    val { uint_val: 10 }
+  }
+}
+---
+# Truly empty Notification.prefix (full path in every Update).
+update {
+  timestamp: 150
+  atomic: true
+  update {
+    path {
+      elem { name: "network-instances" }
+      elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+      elem { name: "afts" }
+      elem { name: "ipv6-unicast" }
+      elem { name: "ipv6-entry" key { key: "prefix" value: "2001:db8:1::1/128" } }
+      elem { name: "state" }
+      elem { name: "prefix" }
+    }
+    val { string_val: "2001:db8:1::1/128" }
+  }
+  update {
+    path {
+      elem { name: "network-instances" }
+      elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+      elem { name: "afts" }
+      elem { name: "ipv6-unicast" }
+      elem { name: "ipv6-entry" key { key: "prefix" value: "2001:db8:1::1/128" } }
+      elem { name: "state" }
+      elem { name: "next-hop-group" }
+    }
+    val { uint_val: 20 }
+  }
+}
+---
+# Stale update (ts=50 < 100) must be ignored.
+update {
+  timestamp: 50
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "ipv4-unicast" }
+    elem { name: "ipv4-entry" key { key: "prefix" value: "198.51.100.1/32" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "prefix" } }
+    val { string_val: "198.51.100.1/32" }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "next-hop-group" } }
+    val { uint_val: 999 }
+  }
+}
+---
+# Zero-timestamp update must be ignored as stale against ts=100.
+update {
+  timestamp: 0
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "ipv4-unicast" }
+    elem { name: "ipv4-entry" key { key: "prefix" value: "198.51.100.1/32" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "prefix" } }
+    val { string_val: "198.51.100.1/32" }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "next-hop-group" } }
+    val { uint_val: 888 }
+  }
+}
+---
+# Deep descendant prefix (below NHG 10 entry key) replaces NHG 10 with {1} and
+# increments deepPrefixAtomicCount.
+update {
+  timestamp: 200
+  atomic: true
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+    elem { name: "next-hop-groups" }
+    elem { name: "next-hop-group" key { key: "id" value: "10" } }
+    elem { name: "next-hops" }
+    elem { name: "next-hop" key { key: "index" value: "1" } }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "index" } }
+    val { uint_val: 1 }
+  }
+  update {
+    path { elem { name: "state" } elem { name: "weight" } }
+    val { uint_val: 1 }
+  }
+}
+---
+# Sub-entry delete removes entire entry 198.51.100.2/32; stale delete on
+# 198.51.100.1/32 (ts=50 < 100) is ignored.
+update {
+  timestamp: 250
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+  }
+  delete {
+    elem { name: "ipv4-unicast" }
+    elem { name: "ipv4-entry" key { key: "prefix" value: "198.51.100.2/32" } }
+    elem { name: "state" }
+    elem { name: "origin-protocol" }
+  }
+}
+---
+update {
+  timestamp: 50
+  prefix {
+    origin: "openconfig"
+    target: "dut"
+    elem { name: "network-instances" }
+    elem { name: "network-instance" key { key: "name" value: "DEFAULT" } }
+    elem { name: "afts" }
+  }
+  delete {
+    elem { name: "ipv4-unicast" }
+    elem { name: "ipv4-entry" key { key: "prefix" value: "198.51.100.1/32" } }
+  }
+}
+---
+sync_response: true
