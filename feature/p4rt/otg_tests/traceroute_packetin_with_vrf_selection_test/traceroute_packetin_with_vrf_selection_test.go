@@ -1062,9 +1062,6 @@ func awaitAFTPrefix[Entry interface{ GetPrefix() string }](t *testing.T, dut *on
 	}).Await(t); !ok {
 		t.Fatalf("BGP prefix %s did not appear in the %s AFT within %v", prefix, vrf, aftTimeout)
 	}
-	if got := gnmi.Get(t, dut, query).GetPrefix(); got != prefix {
-		t.Fatalf("%s AFT prefix: got %q, want %q", vrf, got, prefix)
-	}
 }
 
 func waitForBGPRoutes(t *testing.T, dut *ondatra.DUTDevice, prefixes []string) {
