@@ -204,6 +204,7 @@ func TestAdminDistance(t *testing.T) {
 				otgutils.WaitForARP(t, ts.ATE.OTG(), ts.ATETop, "IPv4")
 				otgutils.WaitForARP(t, ts.ATE.OTG(), ts.ATETop, "IPv6")
 
+				awaitOTGISISUp(t, ts)
 				ts.MustAdjacency(t)
 				port2Nbrs := []string{isissession.ATETrafficAttrs.IPv4, isissession.ATETrafficAttrs.IPv6}
 				awaitOTGPeersEstablished(t, ts, otgBGPPeerNames(ts.ATEIntf2))
@@ -955,6 +956,21 @@ func awaitPrefixesReceived(t *testing.T, ts *isissession.TestSession, nbrs []str
 			t.Logf("DUT BGP neighbor %s did not report received prefixes within %v", nbr, prefixReceivedTimeout)
 		}
 	}
+}
+
+// awaitOTGISISUp waits until the ATE OTG IS-IS router ("devIsis") brings up
+// a fresh Level-2 adjacency and exchanges LSPs after PushConfig, so stale DUT
+// IS-IS adjacency and AFT state from a prior subtest is not used.
+func awaitOTGISISUp(t *testing.T, ts *isissession.TestSession) {
+	t.Helper()
+	l2 := gnmi.OTG().IsisRouter("devIsis").Counters().Level2()
+	if _, ok := gnmi.Watch(t, ts.ATE.OTG(), l2.State(), isisTimeout, func(v *ygnmi.Value[*otgtelemetry.IsisRouter_Counters_Level2]) bool {
+		c, present := v.Val()
+		return present && c != nil && c.GetSessionsUp() >= 1 && c.GetInLsp() >= 1 && c.GetOutLsp() >= 1
+	}).Await(t); !ok {
+		t.Fatalf("OTG IS-IS router devIsis Level-2 did not establish session and exchange LSPs within %v", isisTimeout)
+	}
+	t.Log("OTG IS-IS router devIsis Level-2 session is up and LSPs exchanged")
 }
 
 // awaitOTGPeersEstablished waits until the given ATE BGP peers report the
