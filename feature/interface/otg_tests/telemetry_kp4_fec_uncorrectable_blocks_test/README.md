@@ -256,6 +256,7 @@ paths:
   /interfaces/interface/ethernet/state/counters/fec-uncorrectable-blocks:
   /interfaces/interface/ethernet/state/fec-mode:
   /interfaces/interface/state/oper-status:
+  /interfaces/interface/state/transceiver:
 
 rpcs:
   gnmi:
