@@ -1013,13 +1013,13 @@ func TestInterfacesubIntfs(t *testing.T) {
 							} else if c.desc == "InMulticastPkts" && deviations.SubintfCountersInMulticastPktsUnsupported(dut) {
 								t.Skipf("INFO: Skipping test due to deviation subintf_counters_inmulticastpkts_unsupported")
 							} else if c.desc == "InDiscards" && deviations.SubinterfaceCountersInDiscardsUnsupported(dut) {
-								t.Skipf("INFO: Skipping test due to deviation subinterface_counters_in_discards_unsupported")
+								t.Skip("INFO: Skipping test due to deviation subinterface_counters_in_discards_unsupported")
 							} else if c.desc == "InErrors" && deviations.SubinterfaceCountersInErrorsUnsupported(dut) {
-								t.Skipf("INFO: Skipping test due to deviation subinterface_counters_in_errors_unsupported")
+								t.Skip("INFO: Skipping test due to deviation subinterface_counters_in_errors_unsupported")
 							} else if c.desc == "OutDiscards" && deviations.SubinterfaceCountersOutDiscardsUnsupported(dut) {
-								t.Skipf("INFO: Skipping test due to deviation subinterface_counters_out_discards_unsupported")
+								t.Skip("INFO: Skipping test due to deviation subinterface_counters_out_discards_unsupported")
 							} else if c.desc == "OutErrors" && deviations.SubinterfaceCountersOutErrorsUnsupported(dut) {
-								t.Skipf("INFO: Skipping test due to deviation subinterface_counters_out_errors_unsupported")
+								t.Skip("INFO: Skipping test due to deviation subinterface_counters_out_errors_unsupported")
 							}
 							if val, present := gnmi.Lookup(t, dut, c.counter).Val(); present {
 								t.Logf("INFO: %s: %d", c.counter, val)

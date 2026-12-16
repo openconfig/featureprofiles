@@ -1725,9 +1725,11 @@ type Metadata_Deviations struct {
 	// SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
 	// multicast packets at the subinterface state level.
 	// Nokia: b/513402739
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 	SubintfCountersInmulticastpktsUnsupported bool `protobuf:"varint,494,opt,name=subintf_counters_inmulticastpkts_unsupported,json=subintfCountersInmulticastpktsUnsupported,proto3" json:"subintf_counters_inmulticastpkts_unsupported,omitempty"`
 	// SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
 	// in-fcs-errors counters at the subinterface state level.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 	SubinterfaceCountersInFcsErrorsUnsupported bool `protobuf:"varint,495,opt,name=subinterface_counters_in_fcs_errors_unsupported,json=subinterfaceCountersInFcsErrorsUnsupported,proto3" json:"subinterface_counters_in_fcs_errors_unsupported,omitempty"`
 	// Device maps BGP external/internal route-distance to its route preference
 	// and evaluates it as the first BGP best-path selection criterion, before

@@ -1659,10 +1659,12 @@ message Metadata {
     // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
     // multicast packets at the subinterface state level.
     // Nokia: b/513402739
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subintf_counters_inmulticastpkts_unsupported = 494;
 
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
 
     // Device maps BGP external/internal route-distance to its route preference
