@@ -463,7 +463,7 @@ func VerifyAFTSummaryCount(t *testing.T, dut *ondatra.DUTDevice, vrf, ipType str
 				return false
 			}
 			if protocol == oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_UNSET || e.GetOriginProtocol() == protocol {
-				seen[e.GetPrefix()] = struct{}{}
+				seen[normalizeAFTPrefix(e.GetPrefix())] = struct{}{}
 			}
 			return uint64(len(seen)) >= minCount
 		}).Await(t)
@@ -475,7 +475,7 @@ func VerifyAFTSummaryCount(t *testing.T, dut *ondatra.DUTDevice, vrf, ipType str
 				return false
 			}
 			if protocol == oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_UNSET || e.GetOriginProtocol() == protocol {
-				seen[e.GetPrefix()] = struct{}{}
+				seen[normalizeAFTPrefix(e.GetPrefix())] = struct{}{}
 			}
 			return uint64(len(seen)) >= minCount
 		}).Await(t)
