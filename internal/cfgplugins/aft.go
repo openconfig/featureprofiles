@@ -30,9 +30,38 @@ import (
 )
 
 const (
-	defaultAFTRouteTimeout = 60 * time.Second
-	nhgCheckSliceTimeout   = 10 * time.Second
+	defaultAFTRouteTimeout    = 60 * time.Second
+	nhgCheckSliceTimeout      = 10 * time.Second
+	absenceStreamMaxSlice     = 10 * time.Second
+	absenceLookupPollInterval = 2 * time.Second
 )
+
+func absenceStreamTimeout(total time.Duration) time.Duration {
+	if total <= 0 {
+		return 0
+	}
+	half := total / 2
+	if half > absenceStreamMaxSlice {
+		return absenceStreamMaxSlice
+	}
+	return half
+}
+
+func isIPv4EntryAbsent(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+	if val == nil {
+		return true
+	}
+	entry, present := val.Val()
+	return !present || entry == nil || (entry.Prefix == nil && entry.NextHopGroup == nil)
+}
+
+func isIPv6EntryAbsent(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
+	if val == nil {
+		return true
+	}
+	entry, present := val.Val()
+	return !present || entry == nil || (entry.Prefix == nil && entry.NextHopGroup == nil)
+}
 
 // RouteInfo describes a prefix to verify in the DUT's Abstract Forwarding Table (AFT).
 type RouteInfo struct {
@@ -90,8 +119,62 @@ func reportAFTFailure(t testing.TB, fatal bool, format string, args ...any) {
 type aftRouteWatch struct {
 	route   string
 	vrf     string
+	isIPv4  bool
 	v4Watch *gnmi.Watcher[*oc.NetworkInstance_Afts_Ipv4Entry]
 	v6Watch *gnmi.Watcher[*oc.NetworkInstance_Afts_Ipv6Entry]
+}
+
+// pollRoutesAbsent verifies route removal with fresh ONCE lookups for routes
+// whose keyed STREAM watch timed out. Some NOS gNMI implementations do not emit
+// a full container delete on a keyed AFT STREAM subscription that opened before
+// the route was withdrawn; ONCE lookups start with a fresh GoStruct and reflect
+// the current DUT AFT state.
+func pollRoutesAbsent(t testing.TB, dut *ondatra.DUTDevice, remaining []aftRouteWatch, deadline time.Time) []aftRouteWatch {
+	t.Helper()
+	checkRemaining := func() {
+		stillPresent := remaining[:0]
+		for _, w := range remaining {
+			var absent bool
+			if w.isIPv4 {
+				aft := gnmi.OC().NetworkInstance(w.vrf).Afts().Ipv4Entry(w.route)
+				absent = isIPv4EntryAbsent(gnmi.Lookup(t, dut, aft.State()))
+			} else {
+				aft := gnmi.OC().NetworkInstance(w.vrf).Afts().Ipv6Entry(w.route)
+				absent = isIPv6EntryAbsent(gnmi.Lookup(t, dut, aft.State()))
+			}
+			if absent {
+				t.Logf("Route %s removed from AFT for VRF %q", w.route, w.vrf)
+			} else {
+				stillPresent = append(stillPresent, w)
+			}
+		}
+		remaining = stillPresent
+	}
+
+	checkRemaining()
+	if len(remaining) == 0 {
+		return nil
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return remaining
+	}
+
+	ticker := time.NewTicker(absenceLookupPollInterval)
+	defer ticker.Stop()
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+
+	for len(remaining) > 0 {
+		select {
+		case <-timer.C:
+			checkRemaining()
+			return remaining
+		case <-ticker.C:
+			checkRemaining()
+		}
+	}
+	return nil
 }
 
 func watchRoutesPresence(t testing.TB, dut *ondatra.DUTDevice, routes map[string]RouteInfo, wantPresent bool, opts ...VerifyRoutesOptions) {
@@ -100,6 +183,11 @@ func watchRoutesPresence(t testing.TB, dut *ondatra.DUTDevice, routes map[string
 		return
 	}
 	timeout, fatal := resolveVerifyOptions(opts)
+	deadline := time.Now().Add(timeout)
+	watchTimeout := timeout
+	if !wantPresent {
+		watchTimeout = absenceStreamTimeout(timeout)
+	}
 
 	// Sort keys for deterministic log and error ordering.
 	keys := make([]string, 0, len(routes))
@@ -119,16 +207,19 @@ func watchRoutesPresence(t testing.TB, dut *ondatra.DUTDevice, routes map[string
 	// Start all gNMI STREAM watches concurrently on the test goroutine before awaiting,
 	// achieving ~1xRTT total wait without spawning goroutines that call testing.TB methods.
 	watches := make([]aftRouteWatch, 0, len(keys))
-	defer func() {
-		for _, w := range watches {
-			if w.v4Watch != nil {
-				w.v4Watch.Cancel()
+	cancelWatches := func() {
+		for i := range watches {
+			if watches[i].v4Watch != nil {
+				watches[i].v4Watch.Cancel()
+				watches[i].v4Watch = nil
 			}
-			if w.v6Watch != nil {
-				w.v6Watch.Cancel()
+			if watches[i].v6Watch != nil {
+				watches[i].v6Watch.Cancel()
+				watches[i].v6Watch = nil
 			}
 		}
-	}()
+	}
+	defer cancelWatches()
 	for _, route := range keys {
 		info := routes[route]
 		vrfName := resolveVRFName(dut, info.VRF, info.DefaultName)
@@ -136,20 +227,27 @@ func watchRoutesPresence(t testing.TB, dut *ondatra.DUTDevice, routes map[string
 
 		if strings.EqualFold(info.IPType, IPv4) {
 			aft := gnmi.OC().NetworkInstance(vrfName).Afts().Ipv4Entry(normalized)
-			w := gnmi.Watch(t, dut, aft.State(), timeout, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
-				return val.IsPresent() == wantPresent
+			w := gnmi.Watch(t, dut, aft.State(), watchTimeout, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+				if wantPresent {
+					return val != nil && val.IsPresent()
+				}
+				return isIPv4EntryAbsent(val)
 			})
-			watches = append(watches, aftRouteWatch{route: normalized, vrf: vrfName, v4Watch: w})
+			watches = append(watches, aftRouteWatch{route: normalized, vrf: vrfName, isIPv4: true, v4Watch: w})
 		} else {
 			aft := gnmi.OC().NetworkInstance(vrfName).Afts().Ipv6Entry(normalized)
-			w := gnmi.Watch(t, dut, aft.State(), timeout, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
-				return val.IsPresent() == wantPresent
+			w := gnmi.Watch(t, dut, aft.State(), watchTimeout, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
+				if wantPresent {
+					return val != nil && val.IsPresent()
+				}
+				return isIPv6EntryAbsent(val)
 			})
-			watches = append(watches, aftRouteWatch{route: normalized, vrf: vrfName, v6Watch: w})
+			watches = append(watches, aftRouteWatch{route: normalized, vrf: vrfName, isIPv4: false, v6Watch: w})
 		}
 	}
 
 	var failed []string
+	var remainingAbsent []aftRouteWatch
 	for _, w := range watches {
 		var ok bool
 		if w.v4Watch != nil {
@@ -161,7 +259,7 @@ func watchRoutesPresence(t testing.TB, dut *ondatra.DUTDevice, routes map[string
 			if wantPresent {
 				failed = append(failed, w.route+" (VRF "+w.vrf+"): not installed")
 			} else {
-				failed = append(failed, w.route+" (VRF "+w.vrf+"): still present")
+				remainingAbsent = append(remainingAbsent, w)
 			}
 			continue
 		}
@@ -169,6 +267,13 @@ func watchRoutesPresence(t testing.TB, dut *ondatra.DUTDevice, routes map[string
 			t.Logf("Route %s installed in AFT for VRF %q", w.route, w.vrf)
 		} else {
 			t.Logf("Route %s removed from AFT for VRF %q", w.route, w.vrf)
+		}
+	}
+	cancelWatches()
+
+	if !wantPresent && len(remainingAbsent) > 0 {
+		for _, w := range pollRoutesAbsent(t, dut, remainingAbsent, deadline) {
+			failed = append(failed, w.route+" (VRF "+w.vrf+"): still present")
 		}
 	}
 
