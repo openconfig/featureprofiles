@@ -1,4 +1,4 @@
-# proto-file: third_party/openconfig/featureprofiles/proto/metadata.proto
+# proto-file: openconfig/featureprofiles/proto/metadata.proto
 # proto-message: Metadata
 uuid: "b96e5f94-9ba2-4f81-b466-d34c537ae3b5"
 plan_id: "gNMI-1.31"
