@@ -2683,4 +2683,3 @@ func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
 func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
 }
-
