@@ -16,7 +16,6 @@ package pmtu_handing_test
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -35,6 +34,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
@@ -57,6 +57,8 @@ const (
 	trafficRunDuration      = 15 * time.Second
 	trafficStopWaitDuration = 10 * time.Second
 	tgWaitDuration          = 30 * time.Second
+	minCaptureDuration      = 1 * time.Second
+	minCaptureFrames        = 200
 	subInterfaceIndex       = 0
 	lineRatePrecentage      = 50
 )
@@ -311,16 +313,24 @@ func createFlowAndVerifyTraffic(t *testing.T, td testData, tt testDefinition, wa
 	time.Sleep(tgWaitDuration)
 	td.otg.StartProtocols(t)
 	waitF(t)
+	baseline := readPacketProcessingAggregateDrops(t, td.dut)
+	// Cap the PCAP window once enough return frames arrive to avoid exceeding OTG's per-port capture buffer limit.
+	baseInFrames := gnmi.Get(t, td.otg, gnmi.OTG().Port(ateSrc.Name).Counters().InFrames().State())
 	cs := otgutils.StartCapture(t, td.otg)
 	defer otgutils.StopCapture(t, td.otg, cs)
-	baselineCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	baseline := readPacketProcessingAggregateDrops(baselineCtx, t, td.dut)
-	cancel()
+	captureStart := time.Now()
 	td.otg.StartTraffic(t)
-	time.Sleep(trafficRunDuration)
+	time.Sleep(minCaptureDuration)
+	_, _ = gnmi.Watch(t, td.otg, gnmi.OTG().Port(ateSrc.Name).Counters().InFrames().State(), trafficRunDuration-minCaptureDuration, func(val *ygnmi.Value[uint64]) bool {
+		inFrames, ok := val.Val()
+		return ok && inFrames >= baseInFrames+minCaptureFrames
+	}).Await(t)
+	otgutils.StopCapture(t, td.otg, cs)
+	if remaining := trafficRunDuration - time.Since(captureStart); remaining > 0 {
+		time.Sleep(remaining)
+	}
 	td.otg.StopTraffic(t)
 	time.Sleep(trafficStopWaitDuration)
-	otgutils.StopCapture(t, td.otg, cs)
 	otgutils.LogFlowMetrics(t, td.otg, td.otgConfig)
 	otgutils.LogPortMetrics(t, td.otg, td.otgConfig)
 	flow := gnmi.OTG().Flow(tt.name)
@@ -349,59 +359,90 @@ func getCPUUtilization(t *testing.T, dut *ondatra.DUTDevice) map[string]uint8 {
 }
 
 // readPacketProcessingAggregateDrops requires a present counter on every matching IC.
-func readPacketProcessingAggregateDrops(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice) map[string]uint64 {
+func readPacketProcessingAggregateDrops(t *testing.T, dut *ondatra.DUTDevice) map[string]uint64 {
 	t.Helper()
 	if deviations.PacketProcessingAggregateDropsUnsupported(dut) {
 		t.Fatalf("Required packet-processing-aggregate telemetry is unsupported on %v", dut.Vendor())
 	}
-	client, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.ID()))
-	if err != nil {
-		t.Fatalf("Create aggregate-drop client: %v", err)
-	}
-	values := make(map[string]uint64)
+	batch := gnmi.OCBatch()
+	var names []string
 	for _, name := range components.FindComponentsByType(t, dut, oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_INTEGRATED_CIRCUIT) {
 		if !isCompNameExpected(t, name, dut.Vendor(), icPattern) {
 			continue
 		}
-		query := gnmi.OC().Component(name).IntegratedCircuit().PipelineCounters().Drop().PacketProcessingAggregate().State()
-		result, err := ygnmi.Lookup(ctx, client, query)
-		if err != nil {
-			t.Fatalf("Read packet-processing-aggregate for %s: %v", name, err)
-		}
-		value, ok := result.Val()
-		if !ok {
+		batch.AddPaths(gnmi.OC().Component(name).IntegratedCircuit().PipelineCounters().Drop().PacketProcessingAggregate())
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		t.Fatal("No matching integrated circuits with packet-processing-aggregate telemetry")
+	}
+	opts := dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(time.Second))
+	val, ok := gnmi.Watch(t, opts, batch.State(), 30*time.Second, func(*ygnmi.Value[*oc.Root]) bool {
+		return true // Use the first synchronized snapshot, including missing telemetry.
+	}).Await(t)
+	if !ok {
+		t.Fatal("packet-processing-aggregate baseline did not arrive within 30 seconds")
+	}
+	root, present := val.Val()
+	if !present {
+		t.Fatal("Missing packet-processing-aggregate baseline")
+	}
+	values := make(map[string]uint64)
+	for _, name := range names {
+		comp := root.GetComponent(name)
+		if comp == nil || comp.GetIntegratedCircuit() == nil || comp.GetIntegratedCircuit().GetPipelineCounters() == nil || comp.GetIntegratedCircuit().GetPipelineCounters().GetDrop() == nil || comp.GetIntegratedCircuit().GetPipelineCounters().GetDrop().PacketProcessingAggregate == nil {
 			t.Fatalf("Missing packet-processing-aggregate for %s", name)
 		}
-		values[name] = value
-		t.Logf("%s packet-processing-aggregate: %d", name, value)
-	}
-	if len(values) == 0 {
-		t.Fatal("No matching integrated circuits with packet-processing-aggregate telemetry")
+		values[name] = comp.GetIntegratedCircuit().GetPipelineCounters().GetDrop().GetPacketProcessingAggregate()
 	}
 	return values
 }
 
 func verifyPacketProcessingAggregateDrops(t *testing.T, td testData, baseline map[string]uint64) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	for {
-		current := readPacketProcessingAggregateDrops(ctx, t, td.dut)
+	batch := gnmi.OCBatch()
+	var names []string
+	for _, name := range components.FindComponentsByType(t, td.dut, oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_INTEGRATED_CIRCUIT) {
+		if !isCompNameExpected(t, name, td.dut.Vendor(), icPattern) {
+			continue
+		}
+		batch.AddPaths(gnmi.OC().Component(name).IntegratedCircuit().PipelineCounters().Drop().PacketProcessingAggregate())
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		t.Fatal("No matching integrated circuits with packet-processing-aggregate telemetry")
+	}
+
+	var validationErr error
+	opts := td.dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(time.Second))
+	_, ok := gnmi.Watch(t, opts, batch.State(), 30*time.Second, func(val *ygnmi.Value[*oc.Root]) bool {
+		root, present := val.Val()
+		if !present {
+			validationErr = fmt.Errorf("missing packet-processing-aggregate telemetry")
+			return true
+		}
+		current := make(map[string]uint64)
+		for _, name := range names {
+			comp := root.GetComponent(name)
+			if comp == nil || comp.GetIntegratedCircuit() == nil || comp.GetIntegratedCircuit().GetPipelineCounters() == nil || comp.GetIntegratedCircuit().GetPipelineCounters().GetDrop() == nil || comp.GetIntegratedCircuit().GetPipelineCounters().GetDrop().PacketProcessingAggregate == nil {
+				validationErr = fmt.Errorf("missing packet-processing-aggregate for %s", name)
+				return true
+			}
+			current[name] = comp.GetIntegratedCircuit().GetPipelineCounters().GetDrop().GetPacketProcessingAggregate()
+		}
 		increased, err := aggregateDropsIncreased(baseline, current)
 		if err != nil {
-			t.Fatalf("Invalid aggregate-drop telemetry: %v", err)
+			validationErr = err
+			return true
 		}
-		if increased {
-			for name, before := range baseline {
-				t.Logf("%s aggregate-drop delta: %d", name, current[name]-before)
-			}
-			return
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("packet-processing-aggregate did not increase within 30 seconds after traffic")
-		case <-time.After(time.Second):
-		}
+		return increased
+	}).Await(t)
+
+	if validationErr != nil {
+		t.Fatalf("Invalid aggregate-drop telemetry: %v", validationErr)
+	}
+	if !ok {
+		t.Fatal("packet-processing-aggregate did not increase within 30 seconds after traffic")
 	}
 }
 
@@ -520,18 +561,18 @@ func aggregateDropsIncreased(before, after map[string]uint64) (bool, error) {
 	return increased, nil
 }
 
-func matchesPMTUResponse(packet gopacket.Packet, protocol, sourceIPv4, sourceIPv6 string) bool {
+func matchesPMTUResponse(packet gopacket.Packet, protocol string, srcIP net.IP) bool {
 	switch protocol {
 	case "IPv4":
 		ip, ok := packet.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
-		if !ok || !ip.DstIP.Equal(net.ParseIP(sourceIPv4)) {
+		if !ok || !ip.DstIP.Equal(srcIP) {
 			return false
 		}
 		icmp, ok := packet.Layer(layers.LayerTypeICMPv4).(*layers.ICMPv4)
 		return ok && icmp.TypeCode.Type() == layers.ICMPv4TypeDestinationUnreachable && icmp.TypeCode.Code() == layers.ICMPv4CodeFragmentationNeeded
 	case "IPv6":
 		ip, ok := packet.Layer(layers.LayerTypeIPv6).(*layers.IPv6)
-		if !ok || !ip.DstIP.Equal(net.ParseIP(sourceIPv6)) {
+		if !ok || !ip.DstIP.Equal(srcIP) {
 			return false
 		}
 		icmp, ok := packet.Layer(layers.LayerTypeICMPv6).(*layers.ICMPv6)
@@ -544,6 +585,16 @@ func matchesPMTUResponse(packet gopacket.Packet, protocol, sourceIPv4, sourceIPv
 func validatePMTUCapture(data []byte, protocol, sourceIPv4, sourceIPv6 string) error {
 	if len(data) == 0 {
 		return fmt.Errorf("OTG returned an empty capture (0 bytes); no ICMP response can be validated")
+	}
+	var srcIP net.IP
+	switch protocol {
+	case "IPv4":
+		srcIP = net.ParseIP(sourceIPv4)
+	case "IPv6":
+		srcIP = net.ParseIP(sourceIPv6)
+	}
+	if srcIP == nil {
+		return fmt.Errorf("invalid source IP address for protocol %s", protocol)
 	}
 	reader, err := pcapgo.NewReader(bytes.NewReader(data))
 	if err != nil {
@@ -566,7 +617,7 @@ func validatePMTUCapture(data []byte, protocol, sourceIPv4, sourceIPv6 string) e
 		if packet.Layer(layers.LayerTypeICMPv6) != nil {
 			icmpv6Packets++
 		}
-		if matchesPMTUResponse(packet, protocol, sourceIPv4, sourceIPv6) {
+		if matchesPMTUResponse(packet, protocol, srcIP) {
 			return nil
 		}
 	}
