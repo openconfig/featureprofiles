@@ -483,6 +483,28 @@ func flushActiveSupervisor(t *testing.T, dut *ondatra.DUTDevice, timeout time.Du
 	c.FlushAll(t)
 }
 
+// switchControlProcessor dials a fresh gNOI client, triggers a supervisor
+// switchover to controller, and waits for controller to become PRIMARY.
+func switchControlProcessor(t *testing.T, dut *ondatra.DUTDevice, controller string) {
+	t.Helper()
+	gnoiCtx, gnoiCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer gnoiCancel()
+	gnoiClient, err := dut.RawAPIs().BindingDUT().DialGNOI(gnoiCtx, grpc.WithDisableRetry())
+	if err != nil {
+		t.Fatalf("DialGNOI() failed: %v", err)
+	}
+	resp, err := gnoigo.Execute(gnoiCtx, gnoiClient, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(controller, deviations.GNOISubcomponentPath(dut))))
+	if err != nil {
+		if status.Code(err) != codes.Unavailable && status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("SwitchControlProcessor(%q) failed: %v", controller, err)
+		}
+		t.Logf("SwitchControlProcessor(%q) returned %v; verifying switchover", controller, err)
+	} else {
+		t.Logf("SwitchControlProcessor(%q) response: %v", controller, resp)
+	}
+	validateSwitchover(t, dut, controller, cmp.SwitchoverTimeout(dut, switchoverTimeout))
+}
+
 // cleanBothSupervisors removes leftover gRIBI state from both supervisors, so
 // that entries found on the new active supervisor after the test switchover can
 // only come from state synchronized during that switchover and not from a
@@ -499,23 +521,7 @@ func cleanBothSupervisors(t *testing.T, dut *ondatra.DUTDevice, controllers []st
 
 	awaitSwitchoverReady(t, dut, primary, 5*time.Minute+extraWait)
 	t.Logf("Pre-test cleanup: switching over to %s to flush its gRIBI entries...", secondary)
-	gnoiCtx, gnoiCancel := context.WithTimeout(t.Context(), 30*time.Second)
-	gnoiClient, err := dut.RawAPIs().BindingDUT().DialGNOI(gnoiCtx, grpc.WithDisableRetry())
-	if err != nil {
-		gnoiCancel()
-		t.Fatalf("Pre-test DialGNOI() failed: %v", err)
-	}
-	resp, err := gnoigo.Execute(gnoiCtx, gnoiClient, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(secondary, deviations.GNOISubcomponentPath(dut))))
-	gnoiCancel()
-	if err != nil {
-		if status.Code(err) != codes.Unavailable && status.Code(err) != codes.DeadlineExceeded {
-			t.Fatalf("Pre-test SwitchControlProcessor(%q) failed: %v", secondary, err)
-		}
-		t.Logf("Pre-test cleanup: SwitchControlProcessor(%q) returned %v; verifying switchover", secondary, err)
-	} else {
-		t.Logf("Pre-test cleanup: SwitchControlProcessor() response: %v", resp)
-	}
-	validateSwitchover(t, dut, secondary, cmp.SwitchoverTimeout(dut, switchoverTimeout))
+	switchControlProcessor(t, dut, secondary)
 
 	t.Logf("Pre-test cleanup: flushing gRIBI entries on active supervisor %s...", secondary)
 	flushActiveSupervisor(t, dut, gribiTimeout)
@@ -603,24 +609,7 @@ func TestSupFailure(t *testing.T) {
 	})
 
 	t.Logf("TE-8.2.1: Validate: Supervisor switchover is triggered using gNOI SwitchControlProcessor...")
-	gnoiCtx, gnoiCancel := context.WithTimeout(t.Context(), 30*time.Second)
-	gnoiClient, err := dut.RawAPIs().BindingDUT().DialGNOI(gnoiCtx, grpc.WithDisableRetry())
-	if err != nil {
-		gnoiCancel()
-		t.Fatalf("TE-8.2.1 DialGNOI() failed: %v", err)
-	}
-	switchoverResponse, err := gnoigo.Execute(gnoiCtx, gnoiClient, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(secondaryBeforeSwitch, deviations.GNOISubcomponentPath(dut))))
-	gnoiCancel()
-	if err != nil {
-		if status.Code(err) != codes.Unavailable && status.Code(err) != codes.DeadlineExceeded {
-			t.Fatalf("TE-8.2.1 SwitchControlProcessor(%q) failed: %v", secondaryBeforeSwitch, err)
-		}
-		t.Logf("TE-8.2.1: SwitchControlProcessor(%q) returned %v; verifying switchover", secondaryBeforeSwitch, err)
-	} else {
-		t.Logf("gnoiClient.System().SwitchControlProcessor() response: %v", switchoverResponse)
-	}
-
-	validateSwitchover(t, dut, secondaryBeforeSwitch, cmp.SwitchoverTimeout(dut, switchoverTimeout))
+	switchControlProcessor(t, dut, secondaryBeforeSwitch)
 
 	// Old secondary controller becomes primary after switchover.
 	primaryAfterSwitch := secondaryBeforeSwitch
