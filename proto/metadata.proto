@@ -1674,21 +1674,21 @@ message Metadata {
     // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
     bool sflow_ipv4_collector_unsupported = 497;
 
-    // Device does not support interface counters InDiscards
+    // Device does not support subinterface counters InDiscards
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-    bool interface_counters_in_discards_errors_unsupported = 498;
+    bool subinterface_counters_in_discards_unsupported = 498;
 
-    // Device does not support interface counters InErrors
+    // Device does not support subinterface counters InErrors
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-    bool interface_counters_in_errors_unsupported = 499;
+    bool subinterface_counters_in_errors_unsupported = 499;
 
-    // Device does not support interface counters OutDiscards
+    // Device does not support subinterface counters OutDiscards
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-    bool interface_counters_out_discards_errors_unsupported = 500;
+    bool subinterface_counters_out_discards_unsupported = 500;
 
-    // Device does not support interface counters OutErrors
+    // Device does not support subinterface counters OutErrors
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-    bool interface_counters_out_errors_unsupported = 501;
+    bool subinterface_counters_out_errors_unsupported = 501;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;

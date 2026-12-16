@@ -1734,20 +1734,20 @@ type Metadata_Deviations struct {
 	// Device does not support IPv4 sFlow collector or source addresses.
 	// Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
 	SflowIpv4CollectorUnsupported bool `protobuf:"varint,497,opt,name=sflow_ipv4_collector_unsupported,json=sflowIpv4CollectorUnsupported,proto3" json:"sflow_ipv4_collector_unsupported,omitempty"`
-	// Device does not support interface counters InDiscards
+	// Device does not support subinterface counters InDiscards
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-	InterfaceCountersInDiscardsErrorsUnsupported bool `protobuf:"varint,498,opt,name=interface_counters_in_discards_errors_unsupported,json=interfaceCountersInDiscardsErrorsUnsupported,proto3" json:"interface_counters_in_discards_errors_unsupported,omitempty"`
-	// Device does not support interface counters InErrors
+	SubinterfaceCountersInDiscardsUnsupported bool `protobuf:"varint,498,opt,name=subinterface_counters_in_discards_unsupported,json=subinterfaceCountersInDiscardsUnsupported,proto3" json:"subinterface_counters_in_discards_unsupported,omitempty"`
+	// Device does not support subinterface counters InErrors
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-	InterfaceCountersInErrorsUnsupported bool `protobuf:"varint,499,opt,name=interface_counters_in_errors_unsupported,json=interfaceCountersInErrorsUnsupported,proto3" json:"interface_counters_in_errors_unsupported,omitempty"`
-	// Device does not support interface counters OutDiscards
+	SubinterfaceCountersInErrorsUnsupported bool `protobuf:"varint,499,opt,name=subinterface_counters_in_errors_unsupported,json=subinterfaceCountersInErrorsUnsupported,proto3" json:"subinterface_counters_in_errors_unsupported,omitempty"`
+	// Device does not support subinterface counters OutDiscards
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-	InterfaceCountersOutDiscardsErrorsUnsupported bool `protobuf:"varint,500,opt,name=interface_counters_out_discards_errors_unsupported,json=interfaceCountersOutDiscardsErrorsUnsupported,proto3" json:"interface_counters_out_discards_errors_unsupported,omitempty"`
-	// Device does not support interface counters OutErrors
+	SubinterfaceCountersOutDiscardsUnsupported bool `protobuf:"varint,500,opt,name=subinterface_counters_out_discards_unsupported,json=subinterfaceCountersOutDiscardsUnsupported,proto3" json:"subinterface_counters_out_discards_unsupported,omitempty"`
+	// Device does not support subinterface counters OutErrors
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
-	InterfaceCountersOutErrorsUnsupported bool `protobuf:"varint,501,opt,name=interface_counters_out_errors_unsupported,json=interfaceCountersOutErrorsUnsupported,proto3" json:"interface_counters_out_errors_unsupported,omitempty"`
-	unknownFields                         protoimpl.UnknownFields
-	sizeCache                             protoimpl.SizeCache
+	SubinterfaceCountersOutErrorsUnsupported bool `protobuf:"varint,501,opt,name=subinterface_counters_out_errors_unsupported,json=subinterfaceCountersOutErrorsUnsupported,proto3" json:"subinterface_counters_out_errors_unsupported,omitempty"`
+	unknownFields                            protoimpl.UnknownFields
+	sizeCache                                protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -4986,30 +4986,30 @@ func (x *Metadata_Deviations) GetSflowIpv4CollectorUnsupported() bool {
 	return false
 }
 
-func (x *Metadata_Deviations) GetInterfaceCountersInDiscardsErrorsUnsupported() bool {
+func (x *Metadata_Deviations) GetSubinterfaceCountersInDiscardsUnsupported() bool {
 	if x != nil {
-		return x.InterfaceCountersInDiscardsErrorsUnsupported
+		return x.SubinterfaceCountersInDiscardsUnsupported
 	}
 	return false
 }
 
-func (x *Metadata_Deviations) GetInterfaceCountersInErrorsUnsupported() bool {
+func (x *Metadata_Deviations) GetSubinterfaceCountersInErrorsUnsupported() bool {
 	if x != nil {
-		return x.InterfaceCountersInErrorsUnsupported
+		return x.SubinterfaceCountersInErrorsUnsupported
 	}
 	return false
 }
 
-func (x *Metadata_Deviations) GetInterfaceCountersOutDiscardsErrorsUnsupported() bool {
+func (x *Metadata_Deviations) GetSubinterfaceCountersOutDiscardsUnsupported() bool {
 	if x != nil {
-		return x.InterfaceCountersOutDiscardsErrorsUnsupported
+		return x.SubinterfaceCountersOutDiscardsUnsupported
 	}
 	return false
 }
 
-func (x *Metadata_Deviations) GetInterfaceCountersOutErrorsUnsupported() bool {
+func (x *Metadata_Deviations) GetSubinterfaceCountersOutErrorsUnsupported() bool {
 	if x != nil {
-		return x.InterfaceCountersOutErrorsUnsupported
+		return x.SubinterfaceCountersOutErrorsUnsupported
 	}
 	return false
 }
@@ -5070,7 +5070,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xed\x9d\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xeb\x9d\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5082,7 +5082,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xe2\x91\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xe0\x91\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5546,11 +5546,11 @@ const file_metadata_proto_rawDesc = "" +
 	",subintf_counters_inmulticastpkts_unsupported\x18\xee\x03 \x01(\bR)subintfCountersInmulticastpktsUnsupported\x12d\n" +
 	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupported\x12L\n" +
 	"#bgp_distance_preempts_bgp_best_path\x18\xf0\x03 \x01(\bR\x1ebgpDistancePreemptsBgpBestPath\x12H\n" +
-	" sflow_ipv4_collector_unsupported\x18\xf1\x03 \x01(\bR\x1dsflowIpv4CollectorUnsupported\x12h\n" +
-	"1interface_counters_in_discards_errors_unsupported\x18\xf2\x03 \x01(\bR,interfaceCountersInDiscardsErrorsUnsupported\x12W\n" +
-	"(interface_counters_in_errors_unsupported\x18\xf3\x03 \x01(\bR$interfaceCountersInErrorsUnsupported\x12j\n" +
-	"2interface_counters_out_discards_errors_unsupported\x18\xf4\x03 \x01(\bR-interfaceCountersOutDiscardsErrorsUnsupported\x12Y\n" +
-	")interface_counters_out_errors_unsupported\x18\xf5\x03 \x01(\bR%interfaceCountersOutErrorsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	" sflow_ipv4_collector_unsupported\x18\xf1\x03 \x01(\bR\x1dsflowIpv4CollectorUnsupported\x12a\n" +
+	"-subinterface_counters_in_discards_unsupported\x18\xf2\x03 \x01(\bR)subinterfaceCountersInDiscardsUnsupported\x12]\n" +
+	"+subinterface_counters_in_errors_unsupported\x18\xf3\x03 \x01(\bR'subinterfaceCountersInErrorsUnsupported\x12c\n" +
+	".subinterface_counters_out_discards_unsupported\x18\xf4\x03 \x01(\bR*subinterfaceCountersOutDiscardsUnsupported\x12_\n" +
+	",subinterface_counters_out_errors_unsupported\x18\xf5\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
