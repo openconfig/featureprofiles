@@ -674,11 +674,7 @@ func TestRouteRemovalDuringFailover(t *testing.T) {
 		prefixEntryList = append(prefixEntryList, entry[0])
 	}
 
-	var flushRes *gpb.FlushResponse
-	select {
-	case flushRes = <-flushCh:
-	default:
-	}
+	flushRes := <-flushCh
 
 	if len(prefixEntryList) != 0 && flushRes.GetResult() == gpb.FlushResponse_OK {
 		t.Errorf("Network instance has %d entries before switchover, found after switchover: %d", entriesBefore, len(prefixEntryList))
