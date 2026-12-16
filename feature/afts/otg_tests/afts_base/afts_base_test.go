@@ -704,6 +704,9 @@ func TestBGP(t *testing.T) {
 		if err := helpers.ConfigureHwProfile(t, tc.dut); err != nil {
 			t.Fatalf("failed to configure DUT HW profile: %v", err)
 		}
+	} else if tc.dut.Vendor() == ondatra.ARISTA {
+		t.Log("Configuring l3-xxl MDB profile for Arista and rebooting DUT")
+		helpers.ConfigureSandMdbProfile(t, tc.dut, "l3-xxl")
 	}
 
 	// Defer cleanup to ensure it runs at the end of the test
