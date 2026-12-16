@@ -446,11 +446,15 @@ func getLinkBandwidthV4(ec *otgtelemetry.BgpPeer_UnicastIpv4Prefix_ExtendedCommu
 	}
 	if ec.Structured.Transitive_2OctetAsType != nil && ec.Structured.Transitive_2OctetAsType.LinkBandwidthSubtype != nil {
 		lb := ec.Structured.Transitive_2OctetAsType.LinkBandwidthSubtype
-		return ygot.BinaryToFloat32(lb.GetBandwidth()), lb.GetGlobal_2ByteAs(), true
+		if len(lb.GetBandwidth()) == 4 {
+			return ygot.BinaryToFloat32(lb.GetBandwidth()), lb.GetGlobal_2ByteAs(), true
+		}
 	}
 	if ec.Structured.NonTransitive_2OctetAsType != nil && ec.Structured.NonTransitive_2OctetAsType.LinkBandwidthSubtype != nil {
 		lb := ec.Structured.NonTransitive_2OctetAsType.LinkBandwidthSubtype
-		return ygot.BinaryToFloat32(lb.GetBandwidth()), lb.GetGlobal_2ByteAs(), true
+		if len(lb.GetBandwidth()) == 4 {
+			return ygot.BinaryToFloat32(lb.GetBandwidth()), lb.GetGlobal_2ByteAs(), true
+		}
 	}
 	return 0, 0, false
 }
@@ -466,11 +470,15 @@ func getLinkBandwidthV6(ec *otgtelemetry.BgpPeer_UnicastIpv6Prefix_ExtendedCommu
 	}
 	if ec.Structured.Transitive_2OctetAsType != nil && ec.Structured.Transitive_2OctetAsType.LinkBandwidthSubtype != nil {
 		lb := ec.Structured.Transitive_2OctetAsType.LinkBandwidthSubtype
-		return ygot.BinaryToFloat32(lb.GetBandwidth()), lb.GetGlobal_2ByteAs(), true
+		if len(lb.GetBandwidth()) == 4 {
+			return ygot.BinaryToFloat32(lb.GetBandwidth()), lb.GetGlobal_2ByteAs(), true
+		}
 	}
 	if ec.Structured.NonTransitive_2OctetAsType != nil && ec.Structured.NonTransitive_2OctetAsType.LinkBandwidthSubtype != nil {
 		lb := ec.Structured.NonTransitive_2OctetAsType.LinkBandwidthSubtype
-		return ygot.BinaryToFloat32(lb.GetBandwidth()), lb.GetGlobal_2ByteAs(), true
+		if len(lb.GetBandwidth()) == 4 {
+			return ygot.BinaryToFloat32(lb.GetBandwidth()), lb.GetGlobal_2ByteAs(), true
+		}
 	}
 	return 0, 0, false
 }
