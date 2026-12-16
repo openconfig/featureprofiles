@@ -269,6 +269,11 @@ func TestComponentStatus(t *testing.T) {
 			} else {
 				t.Logf("INFO: Component %s Healthz Check Status: %s", component, checkResponse.GetStatus().GetStatus())
 			}
+			if checkResponse != nil && checkResponse.GetStatus() != nil {
+				t.Cleanup(func() {
+					acknowledgeHealthzEvent(t, dut, healthPath, checkResponse)
+				})
+			}
 
 			getReq := &hpb.GetRequest{
 				Path: healthPath,
@@ -1292,5 +1297,27 @@ func validateNoHighCPUSpike(t *testing.T, dut *ondatra.DUTDevice, component stri
 		if longest > c.maxConsecutive {
 			t.Errorf("ERROR: %s high CPU utilization: %s exceeded threshold %d%% for %d consecutive samples (peak %d%%), want at most %d", component, c.name, *cpuUtilizationThreshold, longest, peak, c.maxConsecutive)
 		}
+	}
+}
+
+func acknowledgeHealthzEvent(t *testing.T, dut *ondatra.DUTDevice, healthPath *tpb.Path, chkRes *hpb.CheckResponse) {
+	t.Helper()
+	if chkRes == nil || chkRes.GetStatus() == nil {
+		return
+	}
+	eventID := strings.TrimSpace(chkRes.GetStatus().GetId())
+	if eventID == "" {
+		t.Logf("Healthz Check response has empty event ID; skipping Acknowledge RPC")
+		return
+	}
+	t.Logf("Acknowledging Healthz event %v to release generated artifacts", eventID)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	ackReq := &hpb.AcknowledgeRequest{
+		Path: healthPath,
+		Id:   eventID,
+	}
+	if _, err := dut.RawAPIs().GNOI(t).Healthz().Acknowledge(ctx, ackReq); err != nil {
+		t.Logf("Warning: Failed to acknowledge Healthz event %v: %v", eventID, err)
 	}
 }
