@@ -547,7 +547,6 @@ hardware tcam
          ipv4-unicast
          ipv6-unicast
          route-summary
-   agent OpenConfig terminate
    `
 
 	aristaNGPRTcamProfile = `
