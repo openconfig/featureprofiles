@@ -577,10 +577,13 @@ func verifyTraffic(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice,
 		base := baselineDUTPkts[egressPort]
 		wantMinDelta := uint64(float64(portRxPkts[egressPort]) * (1 - tolerance))
 		egressPktPath := gnmi.OC().Interface(port.Name()).Counters().OutUnicastPkts().State()
-		val, _ := gnmi.Watch(t, dut, egressPktPath, counterWatchTimeout, func(v *ygnmi.Value[uint64]) bool {
+		val, ok := gnmi.Watch(t, dut, egressPktPath, counterWatchTimeout, func(v *ygnmi.Value[uint64]) bool {
 			curr, present := v.Val()
 			return present && curr >= base && (curr-base) >= wantMinDelta
 		}).Await(t)
+		if !ok {
+			t.Errorf("timed out after %v waiting for DUT port %s (%s) OutUnicastPkts delta >= %d", counterWatchTimeout, egressPort, port.Name(), wantMinDelta)
+		}
 		var curr uint64
 		var present bool
 		if val != nil {
@@ -1233,10 +1236,12 @@ func TestGUEEncap(t *testing.T) {
 			t.Log("Starting TTL=1 traffic test")
 			otgutils.RunTrafficAndWaitForTx(t, bs.ATE.OTG(), tc.flowName, packetCount, trafficTimeout)
 
-			_, _ = gnmi.Watch(t, bs.ATE.OTG(), gnmi.OTG().Port(port1ID).Counters().InFrames().State(), icmpRxWatchTimeout, func(v *ygnmi.Value[uint64]) bool {
+			if _, ok := gnmi.Watch(t, bs.ATE.OTG(), gnmi.OTG().Port(port1ID).Counters().InFrames().State(), icmpRxWatchTimeout, func(v *ygnmi.Value[uint64]) bool {
 				curr, present := v.Val()
 				return present && curr > basePort1Rx
-			}).Await(t)
+			}).Await(t); !ok {
+				t.Errorf("timed out after %v waiting for port1 InFrames to increase above %d", icmpRxWatchTimeout, basePort1Rx)
+			}
 
 			otgutils.StopCapture(t, bs.ATE.OTG(), cs)
 			captureName := mustProcessCapture(t, bs.ATE.OTG(), "port1")
