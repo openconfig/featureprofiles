@@ -646,6 +646,20 @@ func configureFlowV6(t *testing.T, bs *cfgplugins.BGPSession) {
 }
 
 func verifyTrafficV4AndV6(t *testing.T, bs *cfgplugins.BGPSession, testResults [6]bool) {
+	presentRoutes := make(map[string]cfgplugins.RouteInfo)
+	absentRoutes := make(map[string]cfgplugins.RouteInfo)
+	for index, prefixPairV4 := range prefixesV4 {
+		target := absentRoutes
+		if testResults[index] {
+			target = presentRoutes
+		}
+		target[fmt.Sprintf("%s/%d", prefixPairV4[0], prefixV4Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv4}
+		target[fmt.Sprintf("%s/%d", prefixPairV4[1], prefixV4Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv4}
+		target[fmt.Sprintf("%s/%d", prefixesV6[index][0], prefixV6Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv6}
+		target[fmt.Sprintf("%s/%d", prefixesV6[index][1], prefixV6Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv6}
+	}
+	cfgplugins.VerifyRoutes(t, bs.DUT, presentRoutes, cfgplugins.VerifyRoutesOptions{Fatal: true})
+	cfgplugins.VerifyRoutesAbsent(t, bs.DUT, absentRoutes, cfgplugins.VerifyRoutesOptions{Fatal: true})
 
 	sleepTime := time.Duration(totalPackets/trafficPps) + 2
 	bs.ATE.OTG().StartTraffic(t)

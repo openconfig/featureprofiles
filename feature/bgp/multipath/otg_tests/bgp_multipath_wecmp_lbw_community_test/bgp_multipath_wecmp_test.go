@@ -16,6 +16,7 @@ package bgp_multipath_wecmp_test
 
 import (
 	"fmt"
+	"net/netip"
 	"sort"
 	"strconv"
 	"testing"
@@ -288,21 +289,38 @@ func TestBGPSetup(t *testing.T) {
 	}
 
 	aftsPath := gnmi.OC().NetworkInstance(dni).Afts()
-	prefix := prefixesStart + "/" + strconv.Itoa(prefixP4Len)
+	prefixes := make([]string, 0, prefixesCount)
+	addr := netip.MustParseAddr(prefixesStart)
+	for i := 0; i < prefixesCount; i++ {
+		prefixes = append(prefixes, addr.String()+"/"+strconv.Itoa(prefixP4Len))
+		addr = addr.Next()
+	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			linkBw = tc.linkBw
 			attachLBWithInternalNetwork(t, bs.ATE, bs.ATETop)
-			time.Sleep(30 * time.Second)
+			cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE)
+			cfgplugins.VerifyDUTBGPEstablished(t, bs.DUT)
 
-			ipv4Entry := gnmi.Get[*oc.NetworkInstance_Afts_Ipv4Entry](t, bs.DUT, aftsPath.Ipv4Entry(prefix).State())
-			hopGroup := gnmi.Get[*oc.NetworkInstance_Afts_NextHopGroup](t, bs.DUT, aftsPath.NextHopGroup(ipv4Entry.GetNextHopGroup()).State())
-			if got, want := len(hopGroup.NextHop), 2; got != want {
-				t.Errorf("prefix: %s, found %d hops, want %d", ipv4Entry.GetPrefix(), got, want)
-			} else {
-				for i, nh := range hopGroup.NextHop {
-					t.Logf("Prefix %s, NextHop(%d) weight: %d", ipv4Entry.GetPrefix(), i, nh.GetWeight())
+			expectUnequal := len(tc.linkBw) == 2 && tc.linkBw[0] != tc.linkBw[1]
+			for _, prefix := range prefixes {
+				cfgplugins.VerifyRouteNextHopCount(t, bs.DUT, dni, prefix, cfgplugins.IPv4, 2, cfgplugins.VerifyRoutesOptions{Fatal: true})
+				if expectUnequal {
+					awaitUnequalNHGWeights(t, bs.DUT, dni, prefix, 20*time.Second)
+				}
+				ipv4Entry := gnmi.Get[*oc.NetworkInstance_Afts_Ipv4Entry](t, bs.DUT, aftsPath.Ipv4Entry(prefix).State())
+				nhgNI := ipv4Entry.GetNextHopGroupNetworkInstance()
+				if nhgNI == "" {
+					nhgNI = dni
+				}
+				hopGroup := gnmi.Get[*oc.NetworkInstance_Afts_NextHopGroup](t, bs.DUT, gnmi.OC().NetworkInstance(nhgNI).Afts().NextHopGroup(ipv4Entry.GetNextHopGroup()).State())
+				if got, want := len(hopGroup.NextHop), 2; got != want {
+					t.Errorf("prefix: %s, found %d hops, want %d", ipv4Entry.GetPrefix(), got, want)
+				} else {
+					for i, nh := range hopGroup.NextHop {
+						t.Logf("Prefix %s, NextHop(%d) weight: %d", ipv4Entry.GetPrefix(), i, nh.GetWeight())
+					}
 				}
 			}
 
@@ -315,4 +333,43 @@ func TestBGPSetup(t *testing.T) {
 			verifyECMPLoadBalance(t, bs.ATE, int(cfgplugins.PortCount4), 2)
 		})
 	}
+}
+
+// awaitUnequalNHGWeights watches AFT NextHopGroup weights for prefix until 2 next-hops
+// report non-zero unequal weights (non-fatal if a platform does not populate AFT weight telemetry).
+func awaitUnequalNHGWeights(t *testing.T, dut *ondatra.DUTDevice, dni, prefix string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	aftsPath := gnmi.OC().NetworkInstance(dni).Afts()
+	for time.Now().Before(deadline) {
+		val := gnmi.Lookup(t, dut, aftsPath.Ipv4Entry(prefix).State())
+		e, present := val.Val()
+		if !present || e == nil || e.GetNextHopGroup() == 0 {
+			continue
+		}
+		nhgID := e.GetNextHopGroup()
+		nhgNI := e.GetNextHopGroupNetworkInstance()
+		if nhgNI == "" {
+			nhgNI = dni
+		}
+		sliceDur := min(time.Until(deadline), 5*time.Second)
+		if sliceDur <= 0 {
+			break
+		}
+		_, matched := gnmi.Watch(t, dut, gnmi.OC().NetworkInstance(nhgNI).Afts().NextHopGroup(nhgID).State(), sliceDur, func(v *ygnmi.Value[*oc.NetworkInstance_Afts_NextHopGroup]) bool {
+			nhg, ok := v.Val()
+			if !ok || nhg == nil || len(nhg.NextHop) != 2 {
+				return false
+			}
+			var weights []uint64
+			for _, nh := range nhg.NextHop {
+				weights = append(weights, nh.GetWeight())
+			}
+			return weights[0] > 0 && weights[1] > 0 && weights[0] != weights[1]
+		}).Await(t)
+		if matched {
+			return
+		}
+	}
+	t.Logf("Prefix %s: AFT NextHopGroup weights did not report distinct non-zero values within %v; proceeding to traffic validation", prefix, timeout)
 }

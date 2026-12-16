@@ -296,9 +296,18 @@ func TestAsPathSet(t *testing.T) {
 			for index, prefixPairV4 := range prefixesV4 {
 				t.Logf("Running traffic test for IPv4 prefixes: [%s, %s]. Expected Result: [%t]", prefixPairV4[0], prefixPairV4[1], tc.testResults[index])
 				configureFlow(bs, prefixPairV4, "ipv4", dstMac, index)
-				bs.ATE.OTG().PushConfig(t, bs.ATETop)
-				bs.ATE.OTG().StartProtocols(t)
+				bs.PushAndStartATE(t)
 				cfgplugins.VerifyDUTBGPEstablished(t, bs.DUT)
+				cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE)
+				routesV4 := map[string]cfgplugins.RouteInfo{
+					prefixPairV4[0] + "/" + strconv.Itoa(prefixV4Len): {IPType: cfgplugins.IPv4},
+					prefixPairV4[1] + "/" + strconv.Itoa(prefixV4Len): {IPType: cfgplugins.IPv4},
+				}
+				if tc.testResults[index] {
+					cfgplugins.VerifyRoutes(t, bs.DUT, routesV4, cfgplugins.VerifyRoutesOptions{Fatal: true})
+				} else {
+					cfgplugins.VerifyRoutesAbsent(t, bs.DUT, routesV4, cfgplugins.VerifyRoutesOptions{Fatal: true})
+				}
 				bs.ATE.OTG().StartTraffic(t)
 				time.Sleep(sleepTime * time.Second)
 				bs.ATE.OTG().StopTraffic(t)
@@ -306,6 +315,15 @@ func TestAsPathSet(t *testing.T) {
 
 				t.Logf("Running traffic test for IPv6 prefixes: [%s, %s]. Expected Result: [%t]", prefixesV6[index][0], prefixesV6[index][1], tc.testResults[index])
 				configureFlow(bs, prefixesV6[index], "ipv6", dstMac, index)
+				routesV6 := map[string]cfgplugins.RouteInfo{
+					prefixesV6[index][0] + "/" + strconv.Itoa(prefixV6Len): {IPType: cfgplugins.IPv6},
+					prefixesV6[index][1] + "/" + strconv.Itoa(prefixV6Len): {IPType: cfgplugins.IPv6},
+				}
+				if tc.testResults[index] {
+					cfgplugins.VerifyRoutes(t, bs.DUT, routesV6, cfgplugins.VerifyRoutesOptions{Fatal: true})
+				} else {
+					cfgplugins.VerifyRoutesAbsent(t, bs.DUT, routesV6, cfgplugins.VerifyRoutesOptions{Fatal: true})
+				}
 				bs.ATE.OTG().StartTraffic(t)
 				time.Sleep(sleepTime * time.Second)
 				bs.ATE.OTG().StopTraffic(t)

@@ -153,6 +153,7 @@ type testCase struct {
 	applyPolicy func(t *testing.T, dut *ondatra.DUTDevice)
 	validate    func(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice)
 	ipv4        bool
+	routePrefix string
 	flowConfig  flowConfig
 }
 
@@ -192,6 +193,7 @@ func TestBGPNestedPolicies(t *testing.T) {
 			applyPolicy: configureImportRoutingPolicy,
 			validate:    validateImportRoutingPolicy,
 			ipv4:        true,
+			routePrefix: advertisedIPv41.cidr(t),
 			flowConfig:  flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev1", dstIP: v41TrafficStart},
 		},
 		{
@@ -200,6 +202,7 @@ func TestBGPNestedPolicies(t *testing.T) {
 			applyPolicy: configureExportRoutingPolicy,
 			validate:    validateExportRoutingPolicy,
 			ipv4:        true,
+			routePrefix: advertisedIPv42.cidr(t),
 			flowConfig:  flowConfig{src: atePort1, dstNw: "v4-bgpNet-dev2", dstIP: v42TrafficStart},
 		},
 		{
@@ -208,6 +211,7 @@ func TestBGPNestedPolicies(t *testing.T) {
 			applyPolicy: configureImportRoutingPolicyV6,
 			validate:    validateImportRoutingPolicyV6,
 			ipv4:        false,
+			routePrefix: advertisedIPv61.cidr(t),
 			flowConfig:  flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev1", dstIP: v61TrafficStart},
 		},
 		{
@@ -216,6 +220,7 @@ func TestBGPNestedPolicies(t *testing.T) {
 			applyPolicy: configureExportRoutingPolicyV6,
 			validate:    validateExportRoutingPolicyV6,
 			ipv4:        false,
+			routePrefix: advertisedIPv62.cidr(t),
 			flowConfig:  flowConfig{src: atePort1, dstNw: "v6-bgpNet-dev2", dstIP: v62TrafficStart},
 		},
 	}
@@ -229,11 +234,17 @@ func TestBGPNestedPolicies(t *testing.T) {
 				createFlow(t, td, tc.flowConfig)
 				td.verifyDUTBGPEstablished(t)
 				td.verifyOTGBGPEstablished(t)
+				cfgplugins.VerifyRoutes(t, dut, map[string]cfgplugins.RouteInfo{
+					tc.routePrefix: {VRF: deviations.DefaultNetworkInstance(dut), IPType: cfgplugins.IPv4},
+				}, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				checkTraffic(t, td, v4Flow)
 			} else {
 				createFlowV6(t, td, tc.flowConfig)
 				td.verifyDUTBGPEstablished(t)
 				td.verifyOTGBGPEstablished(t)
+				cfgplugins.VerifyRoutes(t, dut, map[string]cfgplugins.RouteInfo{
+					tc.routePrefix: {VRF: deviations.DefaultNetworkInstance(dut), IPType: cfgplugins.IPv6},
+				}, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				checkTraffic(t, td, v6Flow)
 			}
 		})
@@ -727,7 +738,6 @@ func createFlowV6(t *testing.T, td testData, fc flowConfig) {
 	td.ate.OTG().PushConfig(t, td.top)
 	td.ate.OTG().StartProtocols(t)
 	otgutils.WaitForARP(t, td.ate.OTG(), td.top, "IPv6")
-	time.Sleep(3 * time.Second)
 }
 
 func checkTraffic(t *testing.T, td testData, flowName string) {

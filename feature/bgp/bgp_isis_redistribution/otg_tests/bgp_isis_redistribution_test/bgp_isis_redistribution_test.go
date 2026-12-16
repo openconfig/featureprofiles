@@ -259,8 +259,14 @@ func TestBGPToISISRedistribution(t *testing.T) {
 			tc.verifyTelemetryFunc(t, ts)
 			if tc.testTraffic {
 				if tc.ipv4 {
+					cfgplugins.VerifyRoutes(t, ts.DUT, map[string]cfgplugins.RouteInfo{
+						advertisedIPv4.cidr(t): {VRF: deviations.DefaultNetworkInstance(ts.DUT), IPType: cfgplugins.IPv4},
+					}, cfgplugins.VerifyRoutesOptions{Fatal: true})
 					checkTraffic(t, ts, v4FlowName)
 				} else {
+					cfgplugins.VerifyRoutes(t, ts.DUT, map[string]cfgplugins.RouteInfo{
+						advertisedIPv6.cidr(t): {VRF: deviations.DefaultNetworkInstance(ts.DUT), IPType: cfgplugins.IPv6},
+					}, cfgplugins.VerifyRoutesOptions{Fatal: true})
 					checkTraffic(t, ts, v6FlowName)
 				}
 			}
