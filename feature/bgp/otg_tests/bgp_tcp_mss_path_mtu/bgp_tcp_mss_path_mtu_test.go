@@ -109,6 +109,17 @@ const (
 	holdTimeout     = 5 * time.Minute
 	monitorTimeout  = 20 * time.Minute
 	resetWindow     = 30 * time.Second
+
+	// Some hardware ATEs record port captures only while their traffic engine
+	// transmits, so the capture filler flow runs for the whole capture. Its
+	// unowned unicast destination MAC makes DUT1 drop the frames on ingress, so
+	// the BGP sessions under test are unaffected.
+	fillerFlowName = "captureFiller"
+	fillerSrcMAC   = "02:00:01:01:01:fe"
+	fillerDstMAC   = "02:00:01:01:01:ff"
+	fillerSrcIPv4  = "198.51.100.1"
+	fillerDstIPv4  = "198.51.100.2"
+	fillerPPS      = 10
 )
 
 type bgpNeighbor struct {
@@ -387,13 +398,7 @@ func verifyMSSPass(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATEDevice
 	t.Helper()
 	o := ate.OTG()
 	before := establishedTransitions(t, dut1, allNeighbors)
-	cs := otgutils.StartCapture(t, o)
-	captureStopped := false
-	t.Cleanup(func() {
-		if !captureStopped {
-			otgutils.StopCapture(t, o, cs)
-		}
-	})
+	stopCapture := startCaptureWithFiller(t, o)
 
 	stopMonitor := monitorSessions(t, dut1)
 	setDUTBGPPeersEnabled(t, dut1, rxNeighbors, true)
@@ -408,8 +413,7 @@ func verifyMSSPass(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATEDevice
 		verifyNoExtraFlaps(t, dut1, base, stopMonitor(t))
 	})
 
-	otgutils.StopCapture(t, o, cs)
-	captureStopped = true
+	stopCapture(t)
 	t.Run("Capture", func(t *testing.T) {
 		pcap := o.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(ate.Port(t, "port1").ID()))
 		stats, err := parseCapture(pcap, dut1Port1.IPv4, dut1Port1.IPv6, int(mssNeighbor))
@@ -480,7 +484,7 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 	setNeighborPMTUD(t, dut2, rxNeighbors, &enabled)
 
 	before := establishedTransitions(t, dut2, allNeighbors)
-	cs := otgutils.StartCapture(t, o)
+	stopCapture := startCaptureWithFiller(t, o)
 
 	stopMonitor := monitorSessions(t, dut2)
 	setDUTBGPPeersEnabled(t, dut2, rxNeighbors, true)
@@ -495,7 +499,7 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 		verifyNoExtraFlaps(t, dut2, base, stopMonitor(t))
 	})
 
-	otgutils.StopCapture(t, o, cs)
+	stopCapture(t)
 	t.Run("Capture", func(t *testing.T) {
 		pcap := o.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(ate.Port(t, "port1").ID()))
 		stats, err := parseCapture(pcap, dut2Port1.IPv4, dut2Port1.IPv6, 0)
@@ -839,7 +843,38 @@ func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, peerV4, peerV6 string,
 	}
 
 	cfg.Captures().Add().SetName(port1.Name() + ".capture").SetPortNames([]string{port1.Name()}).SetFormat(gosnappi.CaptureFormat.PCAP)
+	filler := cfg.Flows().Add().SetName(fillerFlowName)
+	filler.TxRx().Port().SetTxName(port1.Name())
+	filler.Rate().SetPps(fillerPPS)
+	filler.Duration().Continuous()
+	fillerEth := filler.Packet().Add().Ethernet()
+	fillerEth.Src().SetValue(fillerSrcMAC)
+	fillerEth.Dst().SetValue(fillerDstMAC)
+	fillerIP := filler.Packet().Add().Ipv4()
+	fillerIP.Src().SetValue(fillerSrcIPv4)
+	fillerIP.Dst().SetValue(fillerDstIPv4)
 	return cfg, eths
+}
+
+// startCaptureWithFiller starts the ATE port1 capture and then the capture
+// filler flow. The returned function stops the filler flow before the capture;
+// it is also registered as a cleanup and runs at most once.
+func startCaptureWithFiller(t *testing.T, o *otg.OTG) func(*testing.T) {
+	t.Helper()
+	cs := otgutils.StartCapture(t, o)
+	stopped := false
+	stop := func(t *testing.T) {
+		t.Helper()
+		if stopped {
+			return
+		}
+		stopped = true
+		o.StopTraffic(t)
+		otgutils.StopCapture(t, o, cs)
+	}
+	t.Cleanup(func() { stop(t) })
+	o.StartTraffic(t)
+	return stop
 }
 
 // setOTGBGPPassive sets passive mode on every BGP peer in cfg. OTG requires
