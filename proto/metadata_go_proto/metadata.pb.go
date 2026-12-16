@@ -21,13 +21,12 @@
 package metadata_go_proto
 
 import (
-	reflect "reflect"
-	sync "sync"
-	unsafe "unsafe"
-
 	proto "github.com/openconfig/ondatra/proto"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	reflect "reflect"
+	sync "sync"
+	unsafe "unsafe"
 )
 
 const (
@@ -66,6 +65,7 @@ const (
 	Metadata_TESTBED_DUT_1_LOOP_400G          Metadata_Testbed = 22
 	Metadata_TESTBED_DUT_1_LOOP_800G          Metadata_Testbed = 23
 	Metadata_TESTBED_DUT_DUT_2LINKS           Metadata_Testbed = 24
+	Metadata_TESTBED_DUT_2_LOOP_100G          Metadata_Testbed = 25
 )
 
 // Enum value maps for Metadata_Testbed.
@@ -96,6 +96,7 @@ var (
 		22: "TESTBED_DUT_1_LOOP_400G",
 		23: "TESTBED_DUT_1_LOOP_800G",
 		24: "TESTBED_DUT_DUT_2LINKS",
+		25: "TESTBED_DUT_2_LOOP_100G",
 	}
 	Metadata_Testbed_value = map[string]int32{
 		"TESTBED_UNSPECIFIED":              0,
@@ -123,6 +124,7 @@ var (
 		"TESTBED_DUT_1_LOOP_400G":          22,
 		"TESTBED_DUT_1_LOOP_800G":          23,
 		"TESTBED_DUT_DUT_2LINKS":           24,
+		"TESTBED_DUT_2_LOOP_100G":          25,
 	}
 )
 
@@ -1421,7 +1423,7 @@ type Metadata_Deviations struct {
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/570573973
 	// Device is missing subinterface state packet counters.
 	DefaultSubinterfacePacketCountersMissing bool `protobuf:"varint,409,opt,name=default_subinterface_packet_counters_missing,json=defaultSubinterfacePacketCountersMissing,proto3" json:"default_subinterface_packet_counters_missing,omitempty"`
-	// Device Does not support session channel id
+	// Device does not support session channel id
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/494474526
 	AcctzRecordSessionChannelIdUnsupported bool `protobuf:"varint,410,opt,name=acctz_record_session_channel_id_unsupported,json=acctzRecordSessionChannelIdUnsupported,proto3" json:"acctz_record_session_channel_id_unsupported,omitempty"`
 	// Functional translator to be used for carrier-transitions paths.
@@ -1731,13 +1733,21 @@ type Metadata_Deviations struct {
 	// local preference and AS-path length.
 	// Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
 	BgpDistancePreemptsBgpBestPath bool `protobuf:"varint,496,opt,name=bgp_distance_preempts_bgp_best_path,json=bgpDistancePreemptsBgpBestPath,proto3" json:"bgp_distance_preempts_bgp_best_path,omitempty"`
+	// Device does not support IPv4 sFlow collector or source addresses.
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+	SflowIpv4CollectorUnsupported bool `protobuf:"varint,497,opt,name=sflow_ipv4_collector_unsupported,json=sflowIpv4CollectorUnsupported,proto3" json:"sflow_ipv4_collector_unsupported,omitempty"`
+	// Devices that reject a gNOI System.Reboot request for a non-existent
+	// subcomponent with gRPC status INTERNAL instead of INVALID_ARGUMENT or
+	// NOT_FOUND. Nothing is rebooted; only the status code differs.
+	// Cisco: https://issuetracker.google.com/issues/595888007
+	GnoiRebootInvalidSubcomponentInternalError bool `protobuf:"varint,498,opt,name=gnoi_reboot_invalid_subcomponent_internal_error,json=gnoiRebootInvalidSubcomponentInternalError,proto3" json:"gnoi_reboot_invalid_subcomponent_internal_error,omitempty"`
 	// Device manages QoS output configuration at the physical interface level.
 	// Output queues, scheduler policy and queue management profile bindings are
 	// configured on the physical interface entry under /qos/interfaces rather
 	// than on a logical subinterface, and a queue management profile binding is
 	// removed by deleting that /qos/interfaces/interface entry.
 	// Juniper: https://issuetracker.google.com/486890469
-	QosOutputInterfaceRequiresIfd bool `protobuf:"varint,497,opt,name=qos_output_interface_requires_ifd,json=qosOutputInterfaceRequiresIfd,proto3" json:"qos_output_interface_requires_ifd,omitempty"`
+	QosOutputInterfaceRequiresIfd bool `protobuf:"varint,499,opt,name=qos_output_interface_requires_ifd,json=qosOutputInterfaceRequiresIfd,proto3" json:"qos_output_interface_requires_ifd,omitempty"`
 	unknownFields                 protoimpl.UnknownFields
 	sizeCache                     protoimpl.SizeCache
 }
@@ -4971,6 +4981,20 @@ func (x *Metadata_Deviations) GetBgpDistancePreemptsBgpBestPath() bool {
 	return false
 }
 
+func (x *Metadata_Deviations) GetSflowIpv4CollectorUnsupported() bool {
+	if x != nil {
+		return x.SflowIpv4CollectorUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetGnoiRebootInvalidSubcomponentInternalError() bool {
+	if x != nil {
+		return x.GnoiRebootInvalidSubcomponentInternalError
+	}
+	return false
+}
+
 func (x *Metadata_Deviations) GetQosOutputInterfaceRequiresIfd() bool {
 	if x != nil {
 		return x.QosOutputInterfaceRequiresIfd
@@ -5034,7 +5058,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xe4\x9a\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xb1\x9c\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5046,7 +5070,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1aَ\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\x89\x90\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5509,14 +5533,16 @@ const file_metadata_proto_rawDesc = "" +
 	"*p4rt_device_down_rpc_not_found_unsupported\x18\xed\x03 \x01(\bR$p4rtDeviceDownRpcNotFoundUnsupported\x12`\n" +
 	",subintf_counters_inmulticastpkts_unsupported\x18\xee\x03 \x01(\bR)subintfCountersInmulticastpktsUnsupported\x12d\n" +
 	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupported\x12L\n" +
-	"#bgp_distance_preempts_bgp_best_path\x18\xf0\x03 \x01(\bR\x1ebgpDistancePreemptsBgpBestPath\x12I\n" +
-	"!qos_output_interface_requires_ifd\x18\xf1\x03 \x01(\bR\x1dqosOutputInterfaceRequiresIfdJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"#bgp_distance_preempts_bgp_best_path\x18\xf0\x03 \x01(\bR\x1ebgpDistancePreemptsBgpBestPath\x12H\n" +
+	" sflow_ipv4_collector_unsupported\x18\xf1\x03 \x01(\bR\x1dsflowIpv4CollectorUnsupported\x12d\n" +
+	"/gnoi_reboot_invalid_subcomponent_internal_error\x18\xf2\x03 \x01(\bR*gnoiRebootInvalidSubcomponentInternalError\x12I\n" +
+	"!qos_output_interface_requires_ifd\x18\xf3\x03 \x01(\bR\x1dqosOutputInterfaceRequiresIfdJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
 	"\n" +
 	"deviations\x18\x02 \x01(\v2'.openconfig.testing.Metadata.DeviationsR\n" +
-	"deviations\"\xd7\x05\n" +
+	"deviations\"\xf4\x05\n" +
 	"\aTestbed\x12\x17\n" +
 	"\x13TESTBED_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vTESTBED_DUT\x10\x01\x12\x1a\n" +
@@ -5543,7 +5569,8 @@ const file_metadata_proto_rawDesc = "" +
 	"\x17TESTBED_DUT_1_LOOP_100G\x10\x15\x12\x1b\n" +
 	"\x17TESTBED_DUT_1_LOOP_400G\x10\x16\x12\x1b\n" +
 	"\x17TESTBED_DUT_1_LOOP_800G\x10\x17\x12\x1a\n" +
-	"\x16TESTBED_DUT_DUT_2LINKS\x10\x18\"m\n" +
+	"\x16TESTBED_DUT_DUT_2LINKS\x10\x18\x12\x1b\n" +
+	"\x17TESTBED_DUT_2_LOOP_100G\x10\x19\"m\n" +
 	"\x04Tags\x12\x14\n" +
 	"\x10TAGS_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10TAGS_AGGREGATION\x10\x01\x12\x18\n" +
