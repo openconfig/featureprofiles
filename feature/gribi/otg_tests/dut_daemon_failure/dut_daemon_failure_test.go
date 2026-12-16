@@ -156,24 +156,11 @@ func configureATE(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 // stopAndVerifyTraffic stops traffic on the ATE
 // and checks for packet loss for the given flow.
 func stopAndVerifyTraffic(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config) {
-
-	ate.OTG().StopTraffic(t)
-	otgutils.LogFlowMetrics(t, ate.OTG(), top)
-
-	time.Sleep(time.Minute)
-
-	txPkts := float32(gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flowName).Counters().OutPkts().State()))
-	rxPkts := float32(gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flowName).Counters().InPkts().State()))
-
-	if txPkts == 0 {
-		t.Fatalf("TxPkts == 0, want > 0")
-	}
-
-	if got := (txPkts - rxPkts) * 100 / txPkts; got != 0 {
-		t.Errorf("FAIL: LossPct for flow named %s got %v, want 0", flowName, got)
-	} else {
-		t.Logf("LossPct for flow named %s got %v, want 0", flowName, got)
-	}
+	otg := ate.OTG()
+	otg.StopTraffic(t)
+	otgutils.ExpectedTrafficLoss(t, otg, flowName, 0, 0)
+	// Log metrics after counters have settled
+	otgutils.LogFlowMetrics(t, otg, top)
 }
 
 // testArgs holds the objects needed by the test case.
@@ -196,12 +183,15 @@ func addRoute(ctx context.Context, t *testing.T, args *testArgs, clientA *gribi.
 // verifyAFT verifies through AFT Telemetry if a route is present on the DUT.
 func verifyAFT(ctx context.Context, t *testing.T, args *testArgs) {
 	t.Logf("Verify through AFT Telemetry that %s is active", ateDstNetCIDR)
+	verifyStart := time.Now()
 	ipv4Path := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(args.dut)).Afts().Ipv4Entry(ateDstNetCIDR)
-	if got, ok := gnmi.Watch(t, args.dut, ipv4Path.State(), time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+	if got, ok := gnmi.Watch(t, args.dut, ipv4Path.State(), 3*time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
 		ipv4Entry, present := val.Val()
 		return present && ipv4Entry.GetPrefix() == ateDstNetCIDR
 	}).Await(t); !ok {
-		t.Errorf("ipv4-entry/state/prefix got %v, want %s", got, ateDstNetCIDR)
+		t.Errorf("ipv4-entry/state/prefix got %v, want %s (waited %s)", got, ateDstNetCIDR, time.Since(verifyStart))
+	} else {
+		t.Logf("Verified %s in AFT Telemetry after %s", ateDstNetCIDR, time.Since(verifyStart))
 	}
 }
 

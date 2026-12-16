@@ -15,12 +15,15 @@
 package telemetry_interface_packet_counters_test
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
+	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
@@ -35,6 +38,33 @@ import (
 
 func TestMain(m *testing.M) {
 	fptest.RunTests(m)
+}
+
+func clearInterfaceCounters(t *testing.T, dut *ondatra.DUTDevice, intfName string) {
+	t.Helper()
+	var cmd string
+	switch dut.Vendor() {
+	case ondatra.ARISTA:
+		cmd = fmt.Sprintf("clear counters %s", intfName)
+	case ondatra.CISCO:
+		cmd = fmt.Sprintf("clear counters interface %s", intfName)
+	case ondatra.JUNIPER:
+		cmd = fmt.Sprintf("clear interfaces statistics %s", intfName)
+	case ondatra.NOKIA:
+		cmd = fmt.Sprintf("tools interface %s statistics clear", intfName)
+		helpers.ExecuteShowCLI(t, dut, cmd)
+		t.Logf("Cleared interface counters with gNMI CLI origin %q", cmd)
+		return
+	default:
+		t.Logf("No CLI counter clear command defined for vendor %v", dut.Vendor())
+		return
+	}
+	res, err := dut.RawAPIs().CLI(t).RunCommand(context.Background(), cmd)
+	if err != nil {
+		t.Logf("Failed to run CLI command %q on %s: %v", cmd, dut.Name(), err)
+		return
+	}
+	t.Logf("Cleared interface counters with %q: %s", cmd, res.Output())
 }
 
 func TestEthernetCounters(t *testing.T) {
@@ -72,6 +102,10 @@ func TestEthernetCounters(t *testing.T) {
 		desc:    "InJabberFrames",
 		path:    ethCounterPath + "in-jabber-frames",
 		counter: gnmi.Lookup(t, dut, counters.InJabberFrames().State()),
+	}, {
+		desc:    "InOversizeFrames",
+		path:    ethCounterPath + "in-oversize-frames",
+		counter: gnmi.Lookup(t, dut, counters.InOversizeFrames().State()),
 	}}
 
 	for _, tc := range cases {
@@ -109,6 +143,7 @@ func TestInterfaceCounters(t *testing.T) {
 
 	skipSubinterfacePacketCountersMissing := deviations.SubinterfacePacketCountersMissing(dut)
 	skipSubinterfaceStateCounters := skipSubinterfacePacketCountersMissing || deviations.DefaultSubinterfacePacketCountersMissing(dut)
+	skipSubinterfaceInOctets := deviations.Subinterface0StateUnsupported(dut)
 	skipIpv6DiscardedPkts := skipSubinterfacePacketCountersMissing || deviations.Ipv6DiscardedPktsUnsupported(dut)
 
 	cases := []struct {
@@ -181,6 +216,11 @@ func TestInterfaceCounters(t *testing.T) {
 		path:    intfCounterPath + "out-unicast-pkts",
 		counter: intfCounters.OutUnicastPkts().State(),
 	}, {
+		desc:    "SubinterfaceInOctets",
+		path:    subinterfaceCounterPath + "in-octets",
+		counter: subinterfaceCounters.InOctets().State(),
+		skip:    skipSubinterfaceInOctets,
+	}, {
 		desc:    "SubinterfaceOutBroadcastPkts",
 		path:    subinterfaceCounterPath + "out-broadcast-pkts",
 		counter: subinterfaceCounters.OutBroadcastPkts().State(),
@@ -216,6 +256,16 @@ func TestInterfaceCounters(t *testing.T) {
 		counter: subinterfaceCounters.InBroadcastPkts().State(),
 		skip:    skipSubinterfaceStateCounters,
 	}, {
+		desc:    "SubinterfaceInUnicastPkts",
+		path:    subinterfaceCounterPath + "in-unicast-pkts",
+		counter: subinterfaceCounters.InUnicastPkts().State(),
+		skip:    skipSubinterfaceStateCounters,
+	}, {
+		desc:    "SubinterfaceOutMulticastPkts",
+		path:    subinterfaceCounterPath + "out-multicast-pkts",
+		counter: subinterfaceCounters.OutMulticastPkts().State(),
+		skip:    skipSubinterfaceStateCounters,
+	}, {
 		desc:    "IPv4InPkts",
 		path:    ipv4CounterPath + "in-pkts",
 		counter: ipv4Counters.InPkts().State(),
@@ -245,6 +295,11 @@ func TestInterfaceCounters(t *testing.T) {
 		path:    ipv6CounterPath + "out-discarded-pkts",
 		counter: ipv6Counters.OutDiscardedPkts().State(),
 		skip:    skipIpv6DiscardedPkts,
+	}, {
+		desc:    "LastClear",
+		path:    intfCounterPath + "last-clear",
+		counter: intfCounters.LastClear().State(),
+		skip:    deviations.InterfaceLastClearUnsupported(dut),
 	},
 	}
 
@@ -252,6 +307,19 @@ func TestInterfaceCounters(t *testing.T) {
 		t.Run(tc.desc, func(t *testing.T) {
 			if tc.skip {
 				t.Skipf("Counter %v is not supported.", tc.desc)
+			}
+			if tc.desc == "LastClear" {
+				clearInterfaceCounters(t, dut, dp.Name())
+				val, ok := gnmi.Watch(t, dut, tc.counter, 35*time.Second, func(v *ygnmi.Value[uint64]) bool {
+					return v.IsPresent()
+				}).Await(t)
+				if !ok {
+					t.Errorf("Get IsPresent status for path %q: got false, want true", tc.path)
+					return
+				}
+				v, _ := val.Val()
+				t.Logf("Got path/value: %s:%d", tc.path, v)
+				return
 			}
 			val, present := gnmi.Lookup(t, dut, tc.counter).Val()
 			if !present {
@@ -262,35 +330,48 @@ func TestInterfaceCounters(t *testing.T) {
 	}
 }
 
-// verifyCounters verifies the interface counters are updated on every subscription request spaced at 30s time interval.
+// verifyCounters checks that in-pkts and out-pkts each strictly increment on
+// every ~30s SAMPLE interval. Cross-port |inDelta-outDelta| is not compared
+// per interval because the two Collect streams are independent subscriptions
+// whose DUT stats-batching windows are not synchronized.
 func verifyCounters(t *testing.T, dut *ondatra.DUTDevice, inPkts, outPkts []*ygnmi.Value[uint64]) bool {
+	t.Helper()
 	counterOK := true
-	inValFirst, _ := inPkts[0].Val()
-	outValFirst, _ := outPkts[0].Val()
-	inValFinal, _ := inPkts[len(inPkts)-1].Val()
-	outValFinal, _ := outPkts[len(inPkts)-1].Val()
 
-	if inValFinal == inValFirst || outValFinal == outValFirst {
-		t.Errorf("Counters not incremented: Initial Incoming Packets: %d, Final Incoming Packets: %d, Initial Outgoing Packets: %d,  Final Outgoing Packets: %d", inValFirst, inValFinal, outValFirst, outValFinal)
-		counterOK = false
-		return counterOK
+	if len(inPkts) < 2 || len(outPkts) < 2 {
+		t.Errorf("Need at least 2 SAMPLE values, got in=%d out=%d", len(inPkts), len(outPkts))
+		return false
 	}
 
-	t.Logf("Logging, length of inPkts: %d, length of outPkts: %d", len(inPkts), len(outPkts))
-	t.Logf("inpkts: %v, outPkts: %v", inPkts, outPkts)
-	tolerance := uint64(70)
+	t.Logf("in-pkts: %d samples, out-pkts: %d samples", len(inPkts), len(outPkts))
 	for i := 1; i < len(inPkts); i++ {
-		inValOld, _ := inPkts[i-1].Val()
-		outValOld, _ := outPkts[i-1].Val()
-		inValLatest, _ := inPkts[i].Val()
-		outValLatest, _ := outPkts[i].Val()
-		inValDelta := inValLatest - inValOld
-		outValDelta := outValLatest - outValOld
-		t.Logf("Incoming Packets: %d, Outgoing Packets: %d", inValLatest, outValLatest)
-		if inValLatest == inValOld || outValLatest == outValOld || outValDelta <= inValDelta-tolerance || outValDelta >= inValDelta+tolerance {
-			t.Errorf("Comparison with previous iteration: Incoming Packets Delta : %d, Outgoing Packets Delta: %d, Tolerance: %d", inValDelta, outValDelta, tolerance)
+		inOld, okOld := inPkts[i-1].Val()
+		inNew, okNew := inPkts[i].Val()
+		if !okOld || !okNew {
+			t.Errorf("in-pkts sample %d (present: %t) or %d (present: %t) is missing", i-1, okOld, i, okNew)
 			counterOK = false
-			break
+			continue
+		}
+		inDelta := inNew - inOld
+		t.Logf("in-pkts sample %d: %d (delta %d)", i, inNew, inDelta)
+		if inNew <= inOld {
+			t.Errorf("in-pkts did not increment between sample %d and %d: %d -> %d", i-1, i, inOld, inNew)
+			counterOK = false
+		}
+	}
+	for i := 1; i < len(outPkts); i++ {
+		outOld, okOld := outPkts[i-1].Val()
+		outNew, okNew := outPkts[i].Val()
+		if !okOld || !okNew {
+			t.Errorf("out-pkts sample %d (present: %t) or %d (present: %t) is missing", i-1, okOld, i, okNew)
+			counterOK = false
+			continue
+		}
+		outDelta := outNew - outOld
+		t.Logf("out-pkts sample %d: %d (delta %d)", i, outNew, outDelta)
+		if outNew <= outOld {
+			t.Errorf("out-pkts did not increment between sample %d and %d: %d -> %d", i-1, i, outOld, outNew)
+			counterOK = false
 		}
 	}
 	return counterOK
@@ -312,24 +393,31 @@ func validateInAndOutPktsPerSecond(t *testing.T, dut *ondatra.DUTDevice, i1, i2 
 		t.Fatalf("Interface Packet Counters are not updated every 30 second")
 	}
 
-	// Subscribe to sub-interface ipv4 counters
-	inSubInterfaceSamples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i1.Subinterface(0).Ipv4().Counters().InPkts().State(), 300*time.Second)
-	outSubInterfaceSamples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i2.Subinterface(0).Ipv4().Counters().OutPkts().State(), 300*time.Second)
-	inSubInterfacePkts := inSubInterfaceSamples.Await(t)
-	outSubInterfacePkts := outSubInterfaceSamples.Await(t)
-	if got := verifyCounters(t, dut, inSubInterfacePkts, outSubInterfacePkts); got == false {
-		pktCounterOK = false
-		t.Fatalf("Sub-interface IPv4 Packet Counters are not updated every 30 second")
+	if deviations.SubinterfacePacketCountersMissing(dut) {
+		t.Log("Skipping IPv4/IPv6 subinterface SAMPLE: SubinterfacePacketCountersMissing")
+		return pktCounterOK
 	}
 
-	// Subscribe to sub-interface ipv6 counters
-	inSubInterfaceIpv6Samples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i1.Subinterface(0).Ipv6().Counters().InPkts().State(), 300*time.Second)
-	outSubInterfaceIpv6Samples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i2.Subinterface(0).Ipv6().Counters().OutPkts().State(), 300*time.Second)
-	inSubInterfaceIpv6Pkts := inSubInterfaceIpv6Samples.Await(t)
-	outSubInterfaceIpv6Pkts := outSubInterfaceIpv6Samples.Await(t)
-	if got := verifyCounters(t, dut, inSubInterfaceIpv6Pkts, outSubInterfaceIpv6Pkts); got == false {
-		pktCounterOK = false
-		t.Fatalf("Sub-interface IPv6 Packet Counters are not updated every 30 second")
+	if !deviations.DefaultSubinterfaceIPCountersUnsupported(dut) {
+		// Subscribe to sub-interface ipv4 counters
+		inSubInterfaceSamples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i1.Subinterface(0).Ipv4().Counters().InPkts().State(), 300*time.Second)
+		outSubInterfaceSamples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i2.Subinterface(0).Ipv4().Counters().OutPkts().State(), 300*time.Second)
+		inSubInterfacePkts := inSubInterfaceSamples.Await(t)
+		outSubInterfacePkts := outSubInterfaceSamples.Await(t)
+		if got := verifyCounters(t, dut, inSubInterfacePkts, outSubInterfacePkts); got == false {
+			pktCounterOK = false
+			t.Fatalf("Sub-interface IPv4 Packet Counters are not updated every 30 second")
+		}
+
+		// Subscribe to sub-interface ipv6 counters
+		inSubInterfaceIpv6Samples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i1.Subinterface(0).Ipv6().Counters().InPkts().State(), 300*time.Second)
+		outSubInterfaceIpv6Samples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i2.Subinterface(0).Ipv6().Counters().OutPkts().State(), 300*time.Second)
+		inSubInterfaceIpv6Pkts := inSubInterfaceIpv6Samples.Await(t)
+		outSubInterfaceIpv6Pkts := outSubInterfaceIpv6Samples.Await(t)
+		if got := verifyCounters(t, dut, inSubInterfaceIpv6Pkts, outSubInterfaceIpv6Pkts); got == false {
+			pktCounterOK = false
+			t.Fatalf("Sub-interface IPv6 Packet Counters are not updated every 30 second")
+		}
 	}
 
 	return pktCounterOK
@@ -358,26 +446,62 @@ func fetchInAndOutPkts(t *testing.T, dut *ondatra.DUTDevice, i1, i2 *interfaces.
 
 func waitForCountersUpdate(t *testing.T, dut *ondatra.DUTDevice, i1, i2 *interfaces.InterfacePath,
 	inTarget, outTarget uint64) (map[string]uint64, map[string]uint64) {
-	inWatcher := gnmi.Watch(t, dut, i1.Counters().InUnicastPkts().State(), time.Second*60, func(v *ygnmi.Value[uint64]) bool {
+	const timeout = 60 * time.Second
+	if deviations.InterfaceCountersFromContainer(dut) {
+		inWatcher := gnmi.Watch(t, dut, i1.Counters().State(), timeout, func(v *ygnmi.Value[*oc.Interface_Counters]) bool {
+			c, present := v.Val()
+			return present && c != nil && c.InUnicastPkts != nil && *c.InUnicastPkts >= inTarget
+		})
+		outWatcher := gnmi.Watch(t, dut, i2.Counters().State(), timeout, func(v *ygnmi.Value[*oc.Interface_Counters]) bool {
+			c, present := v.Val()
+			return present && c != nil && c.OutUnicastPkts != nil && *c.OutUnicastPkts >= outTarget
+		})
+		inVal, inOK := inWatcher.Await(t)
+		outVal, outOK := outWatcher.Await(t)
+		var inGot, outGot uint64
+		if inVal != nil && inVal.IsPresent() {
+			if c, ok := inVal.Val(); ok && c != nil && c.InUnicastPkts != nil {
+				inGot = *c.InUnicastPkts
+			}
+		}
+		if !inOK {
+			t.Logf("Warning: InUnicastPkts counter did not reach %d within %v (last got %d)", inTarget, timeout, inGot)
+		}
+		if outVal != nil && outVal.IsPresent() {
+			if c, ok := outVal.Val(); ok && c != nil && c.OutUnicastPkts != nil {
+				outGot = *c.OutUnicastPkts
+			}
+		}
+		if !outOK {
+			t.Logf("Warning: OutUnicastPkts counter did not reach %d within %v (last got %d)", outTarget, timeout, outGot)
+		}
+		return map[string]uint64{"parent": inGot}, map[string]uint64{"parent": outGot}
+	}
+
+	inWatcher := gnmi.Watch(t, dut, i1.Counters().InUnicastPkts().State(), timeout, func(v *ygnmi.Value[uint64]) bool {
 		got, present := v.Val()
 		return present && got >= inTarget
 	})
-	outWatcher := gnmi.Watch(t, dut, i2.Counters().OutUnicastPkts().State(),
-		time.Second*60, func(v *ygnmi.Value[uint64]) bool {
-			got, present := v.Val()
-			return present && got >= outTarget
-		})
+	outWatcher := gnmi.Watch(t, dut, i2.Counters().OutUnicastPkts().State(), timeout, func(v *ygnmi.Value[uint64]) bool {
+		got, present := v.Val()
+		return present && got >= outTarget
+	})
 
-	inPktsV, ok := inWatcher.Await(t)
-	if !ok {
-		t.Fatalf("InPkts counter did not update in time")
+	inPktsV, inOK := inWatcher.Await(t)
+	outPktsV, outOK := outWatcher.Await(t)
+	var inPkts, outPkts uint64
+	if inPktsV != nil && inPktsV.IsPresent() {
+		inPkts, _ = inPktsV.Val()
 	}
-	outPktsV, ok := outWatcher.Await(t)
-	if !ok {
-		t.Fatalf("OutPkts counter did not update in time")
+	if !inOK {
+		t.Logf("Warning: InUnicastPkts counter did not reach %d within %v (last got %d)", inTarget, timeout, inPkts)
 	}
-	inPkts, _ := inPktsV.Val()
-	outPkts, _ := outPktsV.Val()
+	if outPktsV != nil && outPktsV.IsPresent() {
+		outPkts, _ = outPktsV.Val()
+	}
+	if !outOK {
+		t.Logf("Warning: OutUnicastPkts counter did not reach %d within %v (last got %d)", outTarget, timeout, outPkts)
+	}
 	return map[string]uint64{"parent": inPkts}, map[string]uint64{"parent": outPkts}
 }
 
@@ -456,16 +580,9 @@ func TestIntfCounterUpdate(t *testing.T) {
 
 	otg.StartTraffic(t)
 	time.Sleep(2 * time.Second)
-	// Validate per second interface counters are updated
-	t.Run("Check intf counters subscription", func(t *testing.T) {
-		inAndOutPktsPerSecoundCounterOK := validateInAndOutPktsPerSecond(t, dut, i1, i2)
-		if !inAndOutPktsPerSecoundCounterOK {
-			t.Errorf("Interface Packet Counters are not updated per second")
-		}
-	})
-	otg.StopTraffic(t)
 
-	// Check interface status is up.
+	// Check interface status before the long SAMPLE Collect; the 300s
+	// subscription can leave Ondatra's cached gNMI client unusable.
 	ds1 := gnmi.Get(t, dut, gnmi.OC().Interface(dp1.Name()).OperStatus().State())
 	if want := oc.Interface_OperStatus_UP; ds1 != want {
 		t.Errorf("Get(DUT port1 status): got %v, want %v", ds1, want)
@@ -474,6 +591,15 @@ func TestIntfCounterUpdate(t *testing.T) {
 	if want := oc.Interface_OperStatus_UP; ds2 != want {
 		t.Errorf("Get(DUT port2 status): got %v, want %v", ds2, want)
 	}
+
+	// Validate per second interface counters are updated
+	t.Run("Check intf counters subscription", func(t *testing.T) {
+		inAndOutPktsPerSecondCounterOK := validateInAndOutPktsPerSecond(t, dut, i1, i2)
+		if !inAndOutPktsPerSecondCounterOK {
+			t.Errorf("Interface Packet Counters are not updated per second")
+		}
+	})
+	otg.StopTraffic(t)
 
 	// Verifying the ate port link state
 	for _, p := range config.Ports().Items() {
@@ -520,21 +646,20 @@ func TestIntfCounterUpdate(t *testing.T) {
 		}
 	}
 
-	var dutInPktsAfterTraffic, dutOutPktsAfterTraffic map[string]uint64
-	if deviations.InterfaceCountersUpdateDelayed(dut) {
-		dutInPktsAfterTraffic, dutOutPktsAfterTraffic = waitForCountersUpdate(t, dut, i1, i2,
-			dutInPktsBeforeTraffic["parent"]+ateInPkts["parent"],
-			dutOutPktsBeforeTraffic["parent"]+ateOutPkts["parent"])
-	} else {
-		dutInPktsAfterTraffic, dutOutPktsAfterTraffic = fetchInAndOutPkts(t, dut, i1, i2)
-	}
+	dutInPktsAfterTraffic, dutOutPktsAfterTraffic := waitForCountersUpdate(t, dut, i1, i2,
+		dutInPktsBeforeTraffic["parent"]+ateOutPkts["parent"],
+		dutOutPktsBeforeTraffic["parent"]+ateInPkts["parent"])
 
 	t.Logf("inPkts: %v and outPkts: %v after traffic: ", dutInPktsAfterTraffic, dutOutPktsAfterTraffic)
 	for k := range dutInPktsAfterTraffic {
-		if got, want := dutInPktsAfterTraffic[k]-dutInPktsBeforeTraffic[k], ateInPkts[k]; got < want {
+		if dutInPktsAfterTraffic[k] < dutInPktsBeforeTraffic[k] {
+			t.Errorf("inPkts decreased: got %v, want >= %v", dutInPktsAfterTraffic[k], dutInPktsBeforeTraffic[k])
+		} else if got, want := dutInPktsAfterTraffic[k]-dutInPktsBeforeTraffic[k], ateOutPkts[k]; got < want {
 			t.Errorf("Get less inPkts from telemetry: got %v, want >= %v", got, want)
 		}
-		if got, want := dutOutPktsAfterTraffic[k]-dutOutPktsBeforeTraffic[k], ateOutPkts[k]; got < want {
+		if dutOutPktsAfterTraffic[k] < dutOutPktsBeforeTraffic[k] {
+			t.Errorf("outPkts decreased: got %v, want >= %v", dutOutPktsAfterTraffic[k], dutOutPktsBeforeTraffic[k])
+		} else if got, want := dutOutPktsAfterTraffic[k]-dutOutPktsBeforeTraffic[k], ateInPkts[k]; got < want {
 			t.Errorf("Get less outPkts from telemetry: got %v, want >= %v", got, want)
 		}
 	}
@@ -608,9 +733,16 @@ func ConfigureDUTIntf(t *testing.T, dut *ondatra.DUTDevice) {
 			li.SetLoadInterval(intf.loadInterval)
 			gnmi.Update(t, dut, gnmi.OC().Interface(intf.intfName).Config(), i)
 		}
-		t.Logf("Validate that IPv4 and IPv6 addresses are enabled: %s", intf.intfName)
+		t.Logf("Validate that subinterface and IPv4 and IPv6 addresses are enabled: %s", intf.intfName)
 		subint := gnmi.OC().Interface(intf.intfName).Subinterface(0)
 
+		if !deviations.Subinterface0StateUnsupported(dut) {
+			if !gnmi.Get(t, dut, subint.Enabled().State()) {
+				t.Errorf("Subinterface(0).Enabled().Get(t) for interface %v: got false, want true", intf.intfName)
+			} else {
+				t.Logf("Subinterface(0).Enabled().Get(t) for interface %v: got true, want true", intf.intfName)
+			}
+		}
 		if !deviations.IPv4MissingEnabled(dut) {
 			if !gnmi.Get(t, dut, subint.Ipv4().Enabled().State()) {
 				t.Errorf("Ipv4().Enabled().Get(t) for interface %v: got false, want true", intf.intfName)

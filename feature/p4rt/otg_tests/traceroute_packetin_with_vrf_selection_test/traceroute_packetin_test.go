@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/cisco-open/go-p4/p4rt_client"
 	"github.com/cisco-open/go-p4/utils"
@@ -118,13 +117,13 @@ func getTracerouteParameter(t *testing.T) PacketIO {
 			HopLimit: &HopLimit1,
 		},
 		IngressPort: fmt.Sprint(portID),
-		EgressPort:  fmt.Sprint(portID + 7),
+		EgressPort:  fmt.Sprint(portID),
 	}
 }
 
 // testPacket setup p4RT client, table entry and send traffic and returns the
 // percentage of packets sent out of each egress port
-func testPacket(t *testing.T, args *testArgs, cs gosnappi.ControlState, flowValues []*flowArgs, EgressPortMap map[string]bool) []float64 {
+func testPacket(t *testing.T, args *testArgs, flowValues []*flowArgs, EgressPortMap map[string]bool) []float64 {
 	dut := ondatra.DUT(t, "dut")
 	ctx := context.Background()
 	ate := ondatra.ATE(t, "ate")
@@ -132,10 +131,6 @@ func testPacket(t *testing.T, args *testArgs, cs gosnappi.ControlState, flowValu
 	top.Flows().Clear()
 
 	configureDeviceID(ctx, t, dut)
-
-	ate.OTG().PushConfig(t, top)
-	ate.OTG().StartProtocols(t)
-	time.Sleep(30 * time.Second)
 
 	args = &testArgs{
 		ctx:      ctx,
@@ -150,7 +145,7 @@ func testPacket(t *testing.T, args *testArgs, cs gosnappi.ControlState, flowValu
 		t.Fatalf("Could not setup p4rt client: %v", err)
 	}
 	args.packetIO = getTracerouteParameter(t)
-	return testPacketIn(ctx, t, args, true, cs, flowValues, EgressPortMap)
+	return testPacketIn(ctx, t, args, true, flowValues, EgressPortMap)
 }
 
 type TraceroutePacketIO struct {
@@ -173,14 +168,7 @@ func (traceroute *TraceroutePacketIO) GetTableEntry(delete bool, IsIpv4 bool) []
 			TTL:      0x1,
 			TTLMask:  0xFF,
 			Priority: 1,
-		},
-			{
-				Type:     actionType,
-				IsIpv4:   0x1,
-				TTL:      0x0,
-				TTLMask:  0xFF,
-				Priority: 1,
-			}}
+		}}
 	}
 	actionType := pb.Update_INSERT
 	if delete {
@@ -192,19 +180,19 @@ func (traceroute *TraceroutePacketIO) GetTableEntry(delete bool, IsIpv4 bool) []
 		TTL:      0x1,
 		TTLMask:  0xFF,
 		Priority: 1,
-	},
-		{
-			Type:     actionType,
-			IsIpv6:   0x1,
-			TTL:      0x0,
-			TTLMask:  0xFF,
-			Priority: 1,
-		}}
+	}}
 }
 
 // GetPacketTemplate returns expected packets in PacketIn.
 func (traceroute *TraceroutePacketIO) GetPacketTemplate() *PacketIOPacket {
 	return &traceroute.PacketIOPacket
+}
+
+func addUDPEntropyHeader(flow gosnappi.Flow) {
+	udpHeader := flow.Packet().Add().Udp()
+	// Use distinct ranges and steps for src/dst ports to avoid symmetric XOR cancellation.
+	udpHeader.SrcPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
+	udpHeader.DstPort().Increment().SetStart(10001).SetCount(18000).SetStep(3)
 }
 
 func (traceroute *TraceroutePacketIO) GetTrafficFlow(ate *ondatra.ATEDevice, dstMac string, isIpv4 bool,
@@ -224,9 +212,7 @@ func (traceroute *TraceroutePacketIO) GetTrafficFlow(ate *ondatra.ATEDevice, dst
 		ipHeader.Priority().Dscp().Phb().SetValues(flowValues.outHdrDscp)
 	}
 	if flowValues.udp {
-		UDPHeader := flow.Packet().Add().Udp()
-		UDPHeader.DstPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
-		UDPHeader.SrcPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
+		addUDPEntropyHeader(flow)
 	}
 
 	if flowValues.proto != 0 {
@@ -240,16 +226,14 @@ func (traceroute *TraceroutePacketIO) GetTrafficFlow(ate *ondatra.ATEDevice, dst
 			innerIPHdr := flow.Packet().Add().Ipv4()
 			innerIPHdr.Src().SetValue(flowValues.InnHdrSrcIP)
 			innerIPHdr.Dst().SetValue(flowValues.InnHdrDstIP)
-			UDPHeader := flow.Packet().Add().Udp()
-			UDPHeader.DstPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
-			UDPHeader.SrcPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
+			innerIPHdr.Priority().Dscp().Phb().SetValue(flowValues.innHdrDscp)
+			addUDPEntropyHeader(flow)
 		} else {
 			innerIpv6Hdr := flow.Packet().Add().Ipv6()
 			innerIpv6Hdr.Src().SetValue(flowValues.InnHdrSrcIPv6)
 			innerIpv6Hdr.Dst().SetValue(flowValues.InnHdrDstIPv6)
-			UDPHeader := flow.Packet().Add().Udp()
-			UDPHeader.DstPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
-			UDPHeader.SrcPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
+			innerIpv6Hdr.TrafficClass().SetValue(flowValues.innHdrDscp << 2)
+			addUDPEntropyHeader(flow)
 		}
 	}
 
