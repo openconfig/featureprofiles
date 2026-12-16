@@ -413,7 +413,7 @@ func verifyMSSPass(t *testing.T, dut1 *ondatra.DUTDevice, ate *ondatra.ATEDevice
 		verifyNoExtraFlaps(t, dut1, base, stopMonitor(t))
 	})
 
-	stopCapture(t)
+	stopCapture()
 	t.Run("Capture", func(t *testing.T) {
 		pcap := o.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(ate.Port(t, "port1").ID()))
 		stats, err := parseCapture(pcap, dut1Port1.IPv4, dut1Port1.IPv6, int(mssNeighbor))
@@ -499,7 +499,7 @@ func testNeighborPMTUD(t *testing.T, dut1, dut2 *ondatra.DUTDevice, ate *ondatra
 		verifyNoExtraFlaps(t, dut2, base, stopMonitor(t))
 	})
 
-	stopCapture(t)
+	stopCapture()
 	t.Run("Capture", func(t *testing.T) {
 		pcap := o.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(ate.Port(t, "port1").ID()))
 		stats, err := parseCapture(pcap, dut2Port1.IPv4, dut2Port1.IPv6, 0)
@@ -859,11 +859,11 @@ func buildOTGConfig(t *testing.T, ate *ondatra.ATEDevice, peerV4, peerV6 string,
 // startCaptureWithFiller starts the ATE port1 capture and then the capture
 // filler flow. The returned function stops the filler flow before the capture;
 // it is also registered as a cleanup and runs at most once.
-func startCaptureWithFiller(t *testing.T, o *otg.OTG) func(*testing.T) {
+func startCaptureWithFiller(t *testing.T, o *otg.OTG) func() {
 	t.Helper()
 	cs := otgutils.StartCapture(t, o)
 	stopped := false
-	stop := func(t *testing.T) {
+	stop := func() {
 		t.Helper()
 		if stopped {
 			return
@@ -872,7 +872,7 @@ func startCaptureWithFiller(t *testing.T, o *otg.OTG) func(*testing.T) {
 		o.StopTraffic(t)
 		otgutils.StopCapture(t, o, cs)
 	}
-	t.Cleanup(func() { stop(t) })
+	t.Cleanup(stop)
 	o.StartTraffic(t)
 	return stop
 }
