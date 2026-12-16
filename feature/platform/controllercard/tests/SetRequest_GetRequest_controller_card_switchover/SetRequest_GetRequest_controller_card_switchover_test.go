@@ -46,6 +46,8 @@ const (
 	setRequestTimeout               = 30 * time.Second
 	getRequestTimeout               = 10 * time.Second
 	controllerCardSwitchoverTimeout = 2 * time.Minute
+	switchoverRoleChangeTimeout     = 15 * time.Minute
+	switchoverReadyTimeout          = 30 * time.Minute
 	sleepTimeBtwAttempts            = 10 * time.Second
 	lastRequestTime                 = 120 * time.Second
 	maxResponseTime                 = 150 * time.Second
@@ -94,8 +96,7 @@ func switchoverControllerCards(ctx context.Context, t *testing.T, dut *ondatra.D
 	// Check if active RP is ready for switchover
 	controllerCards := &config.controllerCards
 	switchoverReady := gnmi.OC().Component((*controllerCards).activeControllerCard).SwitchoverReady()
-	switchOverReadyTimeout := 30 * time.Minute
-	gnmi.Await(t, dut, switchoverReady.State(), switchOverReadyTimeout, true)
+	gnmi.Await(t, dut, switchoverReady.State(), switchoverReadyTimeout, true)
 	t.Logf("SwitchoverReady().Get(t): %v", gnmi.Get(t, dut, switchoverReady.State()))
 	if got, want := gnmi.Get(t, dut, switchoverReady.State()), true; got != want {
 		t.Errorf("switchoverReady.Get(t): got %v, want %v", got, want)
@@ -117,6 +118,13 @@ func switchoverControllerCards(ctx context.Context, t *testing.T, dut *ondatra.D
 	}
 	t.Logf("gnoiClient.System().SwitchControlProcessor() response: %v, err: %v", switchoverResponse, err)
 
+	// Wait for the triggered switchover to finish before the next subtest or
+	// subsequent test uses the DUT, even if this subtest fails early.
+	prev := *config.controllerCards
+	t.Cleanup(func() {
+		awaitSwitchoverComplete(t, dut, prev)
+	})
+
 	want := (*controllerCards).standbyControllerCard
 	var got string
 	if useNameOnly {
@@ -128,6 +136,39 @@ func switchoverControllerCards(ctx context.Context, t *testing.T, dut *ondatra.D
 		t.Fatalf("switchoverResponse.GetControlProcessor().GetElem()[0].GetName(): got %v, want %v", got, want)
 	}
 	t.Logf("success: switchoverResponse.GetControlProcessor().GetElem()[0].GetName(): got %v, want %v", got, want)
+}
+
+// awaitSwitchoverComplete waits until the previously standby controller card
+// transitions to PRIMARY, the previously active card returns as SECONDARY, and
+// the new active card reports switchover-ready. Checking role transitions before
+// switchover-ready avoids returning early on platforms where
+// SwitchControlProcessor responds before the old active supervisor reboots and
+// both cards still report switchover-ready.
+func awaitSwitchoverComplete(t *testing.T, dut *ondatra.DUTDevice, prev activeStandByControllerCards) {
+	t.Helper()
+	newActive := prev.standbyControllerCard
+	newStandby := prev.activeControllerCard
+
+	roleTimeout := components.SwitchoverTimeout(dut, switchoverRoleChangeTimeout)
+	t.Logf("Waiting up to %v for controller card %s to become PRIMARY", roleTimeout, newActive)
+	if got, ok := components.AwaitRedundantRole(t, dut, newActive, oc.Platform_ComponentRedundantRole_PRIMARY, roleTimeout); !ok {
+		t.Errorf("Controller card %s did not become PRIMARY within %v (last role: %v)", newActive, roleTimeout, got)
+		return
+	}
+
+	readyTimeout := components.SwitchoverTimeout(dut, switchoverReadyTimeout)
+	t.Logf("Waiting up to %v for controller card %s to return as SECONDARY", readyTimeout, newStandby)
+	if got, ok := components.AwaitRedundantRole(t, dut, newStandby, oc.Platform_ComponentRedundantRole_SECONDARY, readyTimeout); !ok {
+		t.Errorf("Controller card %s did not become SECONDARY within %v (last role: %v)", newStandby, readyTimeout, got)
+		return
+	}
+
+	t.Logf("Waiting up to %v for new active controller card %s to become switchover-ready", readyTimeout, newActive)
+	if notReady, ok := components.AwaitComponentsSwitchoverReady(t, dut, []string{newActive}, readyTimeout); !ok {
+		t.Errorf("Controller card(s) %v did not become switchover-ready within %v", notReady, readyTimeout)
+		return
+	}
+	t.Logf("Switchover complete: %s is PRIMARY and switchover-ready, %s is SECONDARY", newActive, newStandby)
 }
 
 func buildGetRequest(t *testing.T) *gpb.GetRequest {
