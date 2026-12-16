@@ -801,7 +801,11 @@ func waitForOTGProtocolsUpWithRetry(t *testing.T, ate *ondatra.ATEDevice, config
 				return present && state == otgtelemetry.Port_Link_UP
 			}).Await(t)
 		if !ok {
-			state, present := lastVal.Val()
+			var state otgtelemetry.E_Port_Link
+			var present bool
+			if lastVal != nil {
+				state, present = lastVal.Val()
+			}
 			t.Logf("Port %s did not come UP within %v (present=%v, lastState=%v)", p.Name(), pushStartWaitTime, present, state)
 			if strict {
 				return fmt.Errorf("port %s not UP (present=%v, lastState=%v)", p.Name(), present, state)
