@@ -280,6 +280,8 @@ func TestCommunitySet(t *testing.T) {
 
 			// Verify BGP session after its reset with OTG push config & start
 			cfgplugins.VerifyDUTBGPEstablished(t, bs.DUT)
+			cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE)
+			verifyExpectedAFTRoutes(t, bs.DUT, tc.testResults)
 
 			t.Logf("Starting traffic for IPv4 and v6")
 			defer otgutils.LogFlowMetrics(t, bs.ATE.OTG(), bs.ATETop)
@@ -345,10 +347,29 @@ func TestCommunitySetUpdate(t *testing.T) {
 	validateCommunitySetUpdateTraffic(t, bs)
 }
 
+func verifyExpectedAFTRoutes(t *testing.T, dut *ondatra.DUTDevice, testResults [4]bool) {
+	t.Helper()
+	presentRoutes := make(map[string]cfgplugins.RouteInfo)
+	absentRoutes := make(map[string]cfgplugins.RouteInfo)
+	for index, prefixPairV4 := range prefixesV4 {
+		target := absentRoutes
+		if testResults[index] {
+			target = presentRoutes
+		}
+		target[fmt.Sprintf("%s/%d", prefixPairV4[0], prefixV4Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv4}
+		target[fmt.Sprintf("%s/%d", prefixPairV4[1], prefixV4Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv4}
+		target[fmt.Sprintf("%s/%d", prefixesV6[index][0], prefixV6Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv6}
+		target[fmt.Sprintf("%s/%d", prefixesV6[index][1], prefixV6Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv6}
+	}
+	cfgplugins.VerifyRoutes(t, dut, presentRoutes, cfgplugins.VerifyRoutesOptions{Fatal: true})
+	cfgplugins.VerifyRoutesAbsent(t, dut, absentRoutes, cfgplugins.VerifyRoutesOptions{Fatal: true})
+}
+
 func validateCommunitySetUpdateTraffic(t *testing.T, bs *cfgplugins.BGPSession) {
 	t.Helper()
 
 	sleepTime := time.Duration(totalPackets/trafficPps) + 2
+	testResults := [4]bool{false, false, true, true}
 	bs.ATETop.Flows().Clear()
 	for index, prefixPairV4 := range prefixesV4 {
 		configureFlow(t, bs, prefixPairV4, "ipv4", index)
@@ -358,6 +379,8 @@ func validateCommunitySetUpdateTraffic(t *testing.T, bs *cfgplugins.BGPSession) 
 
 	// Verify BGP session after its reset with OTG push config & start
 	cfgplugins.VerifyDUTBGPEstablished(t, bs.DUT)
+	cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE)
+	verifyExpectedAFTRoutes(t, bs.DUT, testResults)
 
 	t.Logf("Starting traffic for IPv4 and v6")
 	defer otgutils.LogFlowMetrics(t, bs.ATE.OTG(), bs.ATETop)
@@ -366,7 +389,6 @@ func validateCommunitySetUpdateTraffic(t *testing.T, bs *cfgplugins.BGPSession) 
 	time.Sleep(sleepTime * time.Second)
 	bs.ATE.OTG().StopTraffic(t)
 
-	testResults := [4]bool{false, false, true, true}
 	for index, prefixPairV4 := range prefixesV4 {
 		t.Logf("Validating traffic test for IPv4 prefixes: [%s, %s]. Expected Result: [%t]", prefixPairV4[0], prefixPairV4[1], testResults[index])
 		verifyTraffic(t, bs.ATE, "ipv4", testResults[index], index)

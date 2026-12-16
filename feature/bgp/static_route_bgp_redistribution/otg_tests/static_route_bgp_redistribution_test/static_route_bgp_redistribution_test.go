@@ -847,6 +847,9 @@ func redistributeIPv4PrefixRoutePolicy(t *testing.T, dut *ondatra.DUTDevice, ate
 	otgConfig = configureTrafficFlow(t, otgConfig, isV4, "StaticRoutesV4Flow", atePort1.Name+".IPv4", atePort2.Name+".IPv4", atePort1.MAC, atePort1.IPv4, "192.168.10.0")
 	ate.OTG().PushConfig(t, otgConfig)
 	ate.OTG().StartProtocols(t)
+	otgutils.WaitForARP(t, ate.OTG(), otgConfig, "IPv4")
+	otgutils.WaitForARP(t, ate.OTG(), otgConfig, "IPv6")
+	awaitBGPEstablished(t, dut, []string{atePort1.IPv4, atePort3.IPv4, atePort1.IPv6, atePort3.IPv6})
 
 	dutOcRoot := &oc.Root{}
 	redistributePolicy := dutOcRoot.GetOrCreateRoutingPolicy()
@@ -887,6 +890,9 @@ func redistributeIPv4PrefixRoutePolicy(t *testing.T, dut *ondatra.DUTDevice, ate
 	}
 	configureTableConnection(t, dut, isV4, metricPropagate, redistributeStaticPolicyNameV4, oc.RoutingPolicy_DefaultPolicyType_ACCEPT_ROUTE)
 
+	cfgplugins.VerifyRoutes(t, dut, map[string]cfgplugins.RouteInfo{
+		"192.168.10.0/24": {IPType: cfgplugins.IPv4},
+	}, cfgplugins.VerifyRoutesOptions{Fatal: true})
 	sendTraffic(t, ate.OTG())
 	verifyTraffic(t, ate, otgConfig)
 }
@@ -1140,6 +1146,9 @@ func redistributeNullNextHopStaticRoute(t *testing.T, dut *ondatra.DUTDevice, at
 	}
 	ate.OTG().PushConfig(t, otgConfig)
 	ate.OTG().StartProtocols(t)
+	otgutils.WaitForARP(t, ate.OTG(), otgConfig, "IPv4")
+	otgutils.WaitForARP(t, ate.OTG(), otgConfig, "IPv6")
+	awaitBGPEstablished(t, dut, []string{atePort1.IPv4, atePort3.IPv4, atePort1.IPv6, atePort3.IPv6})
 
 	dutOcRoot := &oc.Root{}
 	networkInstance := dutOcRoot.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut))
@@ -1185,6 +1194,9 @@ func redistributeIPv6StaticRoutePolicy(t *testing.T, dut *ondatra.DUTDevice, ate
 	otgConfig = configureTrafficFlow(t, otgConfig, !isV4, "StaticRoutesV6Flow", atePort1.Name+".IPv6", atePort2.Name+".IPv6", atePort1.MAC, atePort1.IPv6, "2024:db8:128:128::")
 	ate.OTG().PushConfig(t, otgConfig)
 	ate.OTG().StartProtocols(t)
+	otgutils.WaitForARP(t, ate.OTG(), otgConfig, "IPv4")
+	otgutils.WaitForARP(t, ate.OTG(), otgConfig, "IPv6")
+	awaitBGPEstablished(t, dut, []string{atePort1.IPv4, atePort3.IPv4, atePort1.IPv6, atePort3.IPv6})
 
 	dutOcRoot := &oc.Root{}
 	redistributePolicy := dutOcRoot.GetOrCreateRoutingPolicy()
@@ -1225,6 +1237,9 @@ func redistributeIPv6StaticRoutePolicy(t *testing.T, dut *ondatra.DUTDevice, ate
 		}
 	}
 
+	cfgplugins.VerifyRoutes(t, dut, map[string]cfgplugins.RouteInfo{
+		"2024:db8:128:128::/64": {IPType: cfgplugins.IPv6},
+	}, cfgplugins.VerifyRoutesOptions{Fatal: true})
 	sendTraffic(t, ate.OTG())
 	verifyTraffic(t, ate, otgConfig)
 }

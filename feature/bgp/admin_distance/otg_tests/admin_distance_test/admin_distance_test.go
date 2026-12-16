@@ -204,8 +204,13 @@ func TestAdminDistance(t *testing.T) {
 				otgutils.WaitForARP(t, ts.ATE.OTG(), ts.ATETop, "IPv4")
 				otgutils.WaitForARP(t, ts.ATE.OTG(), ts.ATETop, "IPv6")
 
-				// b/374639328 #3 30 sec delay added for bgp and isis to come up
-				time.Sleep(30 * time.Second)
+				ts.MustAdjacency(t)
+				port2Nbrs := []string{isissession.ATETrafficAttrs.IPv4, isissession.ATETrafficAttrs.IPv6}
+				awaitOTGPeersEstablished(t, ts, otgBGPPeerNames(ts.ATEIntf2))
+				awaitDUTNeighborsEstablished(t, ts, port2Nbrs)
+				awaitPrefixesReceived(t, ts, port2Nbrs)
+				verifyRouteNextHopsForPort(t, ts, tc.port)
+
 				ts.ATE.OTG().StartTraffic(t)
 				// added 30 seconds for sleep for traffic flow
 				time.Sleep(30 * time.Second)
@@ -1005,6 +1010,26 @@ func setOTGFlowsTransmitState(t *testing.T, ts *isissession.TestSession, flowNam
 	ts.ATE.OTG().SetControlState(t, cs)
 }
 
+func verifyRouteNextHopsForPort(t *testing.T, ts *isissession.TestSession, wantPort string) {
+	t.Helper()
+	var v4NH, v6NH string
+	switch wantPort {
+	case "port1":
+		v4NH = isissession.ATEISISAttrs.IPv4
+		v6NH = isissession.ATEISISAttrs.IPv6
+	case "port2":
+		v4NH = isissession.ATETrafficAttrs.IPv4
+		v6NH = isissession.ATETrafficAttrs.IPv6
+	default:
+		t.Fatalf("unexpected wantPort %q (want port1 or port2)", wantPort)
+	}
+	dni := deviations.DefaultNetworkInstance(ts.DUT)
+	v4Prefix := fmt.Sprintf("%s/%d", advertisedIPv4.address, advertisedIPv4.prefix)
+	v6Prefix := fmt.Sprintf("%s/%d", advertisedIPv6.address, advertisedIPv6.prefix)
+	cfgplugins.VerifyRouteNextHops(t, ts.DUT, dni, v4Prefix, cfgplugins.IPv4, []string{v4NH}, cfgplugins.VerifyRoutesOptions{Fatal: true})
+	cfgplugins.VerifyRouteNextHops(t, ts.DUT, dni, v6Prefix, cfgplugins.IPv6, []string{v6NH}, cfgplugins.VerifyRoutesOptions{Fatal: true})
+}
+
 // verifyTrafficOnPort runs only the flows that expect traffic on wantPort and
 // verifies that the difference between transmitted and received packets is
 // within lossTolerance. Since these flows only count frames received on
@@ -1012,6 +1037,7 @@ func setOTGFlowsTransmitState(t *testing.T, ts *isissession.TestSession, flowNam
 // per-port flow is run once per ATE config push.
 func verifyTrafficOnPort(t *testing.T, ts *isissession.TestSession, wantPort string) {
 	t.Helper()
+	verifyRouteNextHopsForPort(t, ts, wantPort)
 	otg := ts.ATE.OTG()
 	flows := otgPortFlowNames(wantPort)
 	defer func() {
