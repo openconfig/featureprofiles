@@ -15,6 +15,7 @@ Verify QoS ECN feature configuration.
 *   Connect DUT port-1 to ATE port-1, DUT port-2 to ATE port-2.
 *   Create an input IPv4 classifier to match traffic intended for the QoS queue being tested (e.g., using `dscp` values).
 *   Apply the classifier to the input of `DUT port-1` using `/qos/interfaces/interface/input/classifiers/classifier/config/name`.
+*   On Juniper, bind the input classifier to subinterface 0 and the output scheduler policy to the physical port. Include only the queue under test in the output policy so that every configured output queue has an ECN profile.
 *   ECN configuration parameters:
     *   This test verifies the DUT's ability to accept an ECN configuration with a vertical buffer utilization cut-off line. If the buffer is utilized below that cut-off value, no packet is ECN CE marked. If the buffer is utilized at or above that cut-off value, all packets are ECN CE marked.
     *   An ECN profile can be created for different queues. ECN profiles per queue can be applied to the output side of interfaces.
