@@ -145,6 +145,14 @@ following conceptual network requirements:
     MPLS service label (10000) and an outer UDPv6 header (MPLSoUDP) resolved
     recursively in DEFAULT.
 
+*   **Arbitrary Remote Tenant Destinations**: The inner destination address
+    reached over the LSP path is not limited to directly connected edge
+    interface subnets and MAY be any remote tenant prefix behind the LSP peer.
+    In this profile, the remote tenant endpoint 2001:CAFE::A/128 behind ATE
+    port2 (decoupled from the port2 underlay address 2001:3::10/64) illustrates
+    forwarding and return traffic for arbitrary tenant routes behind the LSP
+    edge.
+
 ### 5. Multi-Tenant Ingress Steering from an LSP Path — MPLSoUDP to IPv6
 
 *   **Global MPLSoUDP Decapsulation**: On the DEFAULT LSP-facing edge
@@ -203,21 +211,21 @@ IPv6 forwarding across Tunnel1:
     switched/forwarded via LSP paths in DEFAULT.
 
 ```text
-+---------------+      +----------------------------------------+                      +----------------------------------------+      +---------------+
-| ATE (port1)   |      |                  DUT1                  |                      |                  DUT2                  |      | ATE (port2)   |
-| 2001:1::10/64 |<---->| +------------------------------------+ |                      | +------------------------------------+ |<---->| 2001:3::10/64 |
-|               | V100 | | VRF: INGRESS (port5.100)           | |                      | | VRF: DEFAULT (port5.100)           | | V100 |               |
-|  Plain IPv6   |      | | 0/0, ::/0 -> Tunnel1 (DEFAULT)     | |                      | | 2.1.2:                             | |      |   MPLSoUDP    |
-+---------------+      | +-----------------+------------------+ |     IPsec Tunnel     | |   2001:3::10/128 -> MPLS 10000+UDP | |      | (2.1.2: 10k,  |
-                       |                   ^                    |   Mode (ESP VTI,     | |   2001:3::100/128 -> 2001:3::10    | |      |  2.1.3: 20k)  |
-                       |                   v                    |     plain IPv6)      | | 2.1.3:                             | |      +---------------+
-                       | +------------------------------------+ |                      | |   DECAP 2001:2:2:2::200:6080       | |
-                       | | VRF: DEFAULT                       | |                      | |   LSP in:20000 -> DEFAULT          | |
-                       | | 2.1.3: 2001:1::10/128 -> INGRESS   | |                      | |   2001:1::10/128 -> Tunnel1        | |
-                       | | Tunnel1                            +=+======================+=+ Tunnel1                            | |
-                       | | lag1.0 (eBGPv6)                    +-+----------------------+-+ lag1.0 (eBGPv6)                    | |
-                       | +------------------------------------+ |      STATIC LAG      | +------------------------------------+ |
-                       +----------------------------------------+                      +----------------------------------------+
++---------------+      +----------------------------------------+                      +------------------------------------------+      +-----------------+
+| ATE (port1)   |      |                  DUT1                  |                      |                   DUT2                   |      | ATE (port2)     |
+| 2001:1::10/64 |<---->| +------------------------------------+ |                      | +--------------------------------------+ |<---->| 2001:3::10/64   |
+|               | V100 | | VRF: INGRESS (port5.100)           | |                      | | VRF: DEFAULT (port5.100)             | | V100 | (2001:CAFE::A)  |
+|  Plain IPv6   |      | | 0/0, ::/0 -> Tunnel1 (DEFAULT)     | |                      | | 2.1.2:                               | |      |   MPLSoUDP      |
++---------------+      | +-----------------+------------------+ |     IPsec Tunnel     | |   2001:CAFE::A/128 -> MPLS 10000+UDP | |      | (2.1.2: 10k,    |
+                       |                   ^                    |   Mode (ESP VTI,     | |   2001:3::100/128 -> 2001:3::10      | |      |  2.1.3: 20k)    |
+                       |                   v                    |     plain IPv6)      | | 2.1.3:                               | |      +-----------------+
+                       | +------------------------------------+ |                      | |   DECAP 2001:2:2:2::200:6080         | |
+                       | | VRF: DEFAULT                       | |                      | |   LSP in:20000 -> DEFAULT            | |
+                       | | 2.1.3: 2001:1::10/128 -> INGRESS   | |                      | |   2001:1::10/128 -> Tunnel1          | |
+                       | | Tunnel1                            +=+======================+=+ Tunnel1                              | |
+                       | | lag1.0 (eBGPv6)                    +-+----------------------+-+ lag1.0 (eBGPv6)                      | |
+                       | +------------------------------------+ |      STATIC LAG      | +--------------------------------------+ |
+                       +----------------------------------------+                      +------------------------------------------+
 ```
 
 ### Packet Headers per Interface
@@ -241,7 +249,7 @@ without outer UDP encapsulation:
 *   **IPSEC-2.1.2 (Multi-Tenant Forward)**: After IPSEC-2.1.0 moves DUT2
     port5.100 to DEFAULT, DUT1 encrypts plain IPv6 across the IPsec Tunnel Mode
     interface. On DUT2, after ESP decryption exposes the inner IPv6 packet in
-    DEFAULT, the static route for 2001:3::10/128 points to an encapsulating
+    DEFAULT, the static route for 2001:CAFE::A/128 points to an encapsulating
     next-hop group in DEFAULT that imposes MPLS service label 10000 and outer
     UDPv6 (2001:2:2:2::2 -> 2001:3::100, destination port 6080), resolving
     recursively via 2001:3::100/128 -> 2001:3::10 out DUT2 port5.100 (DEFAULT)
@@ -296,30 +304,30 @@ port2.
 
 ```text
 1. ATE:port1 (Tx) ---> DUT1:port5.100 (Rx, VRF: INGRESS)
-   +-------------------+----------+--------------------------+---------+
-   | Eth               | 802.1Q   | IPv6                     | Payload |
-   | ATE:p1 -> DUT1:p5 | VLAN 100 | 2001:1::10 -> 2001:3::10 |         |
-   +-------------------+----------+--------------------------+---------+
+   +-------------------+----------+----------------------------+---------+
+   | Eth               | 802.1Q   | IPv6                       | Payload |
+   | ATE:p1 -> DUT1:p5 | VLAN 100 | 2001:1::10 -> 2001:CAFE::A |         |
+   +-------------------+----------+----------------------------+---------+
         |
         |  DUT1 VRF INGRESS: default static route forwards cross-VRF into Tunnel1 in DEFAULT
         |  DUT1 Tunnel1 (IPsec ESP Tunnel Mode):
         |    encrypts inner IPv6 and prepends Outer IPv6 (2001:1:1:1::1 -> 2001:2:2:2::2, NH=50)
         v
 2. DUT1:lag1.0 (Tx) ---> DUT2:lag1.0 (Rx, VRF: DEFAULT) — IPsec Tunnel Mode (ESP)
-   +-----+----------------------------------+----------+=============================================+----------+
-   | Eth | Outer IPv6 (NH=50, ESP)          | ESP Hdr  | Encrypted: Inner IPv6 (2001:1::10 ->        | ESP Trlr |
-   |     | 2001:1:1:1::1 -> 2001:2:2:2::2   | SPI, Seq | 2001:3::10) | Payload  [Next Hdr = 41 IPv6] | + ICV    |
-   +-----+----------------------------------+----------+=============================================+----------+
+   +-----+----------------------------------+----------+===============================================+----------+
+   | Eth | Outer IPv6 (NH=50, ESP)          | ESP Hdr  | Encrypted: Inner IPv6 (2001:1::10 ->          | ESP Trlr |
+   |     | 2001:1:1:1::1 -> 2001:2:2:2::2   | SPI, Seq | 2001:CAFE::A) | Payload  [Next Hdr = 41 IPv6] | + ICV    |
+   +-----+----------------------------------+----------+===============================================+----------+
         |
         |  DUT2 Tunnel1: decrypts ESP and strips Outer IPv6 + ESP -> exposes plain Inner IPv6 in DEFAULT
-        |  DUT2 DEFAULT: 2001:3::10/128 pushes MPLS(10000, BoS=1) + UDP(dport=6080) + Outer IPv6
+        |  DUT2 DEFAULT: 2001:CAFE::A/128 pushes MPLS(10000, BoS=1) + UDP(dport=6080) + Outer IPv6
         |    toward 2001:3::100/128 -> routed to 2001:3::10 out DUT2:port5.100
         v
 3. DUT2:port5.100 (Tx, VRF: DEFAULT) ---> ATE:port2 (Rx, PCAP verified)
-   +-------------------+----------+----------------------------------+----------+--------------+--------------------------+---------+
-   | Eth               | 802.1Q   | Outer IPv6                       | UDP      | MPLS         | Inner IPv6               | Payload |
-   | DUT2:p5 -> ATE:p2 | VLAN 100 | 2001:2:2:2::2 -> 2001:3::100     | dst=6080 | 10000, BoS=1 | 2001:1::10 -> 2001:3::10 |         |
-   +-------------------+----------+----------------------------------+----------+--------------+--------------------------+---------+
+   +-------------------+----------+----------------------------------+----------+--------------+----------------------------+---------+
+   | Eth               | 802.1Q   | Outer IPv6                       | UDP      | MPLS         | Inner IPv6                 | Payload |
+   | DUT2:p5 -> ATE:p2 | VLAN 100 | 2001:2:2:2::2 -> 2001:3::100     | dst=6080 | 10000, BoS=1 | 2001:1::10 -> 2001:CAFE::A |         |
+   +-------------------+----------+----------------------------------+----------+--------------+----------------------------+---------+
 ```
 
 #### IPSEC-2.1.3 — Multi-Tenant Cross-VRF Reverse
@@ -333,10 +341,10 @@ to deliver plain IPv6 to ATE port1.
 
 ```text
 1. ATE:port2 (Tx) ---> DUT2:port5.100 (Rx, VRF: DEFAULT) — Pre-Encapsulated IPv6oMPLSoUDP (destined to DUT2)
-   +-------------------+----------+-----------------------------------+----------+--------------+--------------------------+---------+
-   | Eth               | 802.1Q   | Outer IPv6 (NH=17, UDP)           | UDP      | MPLS         | Inner IPv6               | Payload |
-   | ATE:p2 -> DUT2:p5 | VLAN 100 | 2001:FFFF::200 -> 2001:2:2:2::200 | dst=6080 | 20000, BoS=1 | 2001:3::10 -> 2001:1::10 |         |
-   +-------------------+----------+-----------------------------------+----------+--------------+--------------------------+---------+
+   +-------------------+----------+-----------------------------------+----------+--------------+----------------------------+---------+
+   | Eth               | 802.1Q   | Outer IPv6 (NH=17, UDP)           | UDP      | MPLS         | Inner IPv6                 | Payload |
+   | ATE:p2 -> DUT2:p5 | VLAN 100 | 2001:FFFF::200 -> 2001:2:2:2::200 | dst=6080 | 20000, BoS=1 | 2001:CAFE::A -> 2001:1::10 |         |
+   +-------------------+----------+-----------------------------------+----------+--------------+----------------------------+---------+
         |
         |  DUT2 DEFAULT global decap policy (2001:2:2:2::200:6080): strips Outer IPv6 + UDP -> exposes MPLS(20000, BoS=1)
         |  DUT2 DEFAULT static egress LSP: matches incoming label 20000 and pops MPLS label in DEFAULT
@@ -344,7 +352,7 @@ to deliver plain IPv6 to ATE port1.
         v
 2. DUT2:lag1.0 (Tx) ---> DUT1:lag1.0 (Rx, VRF: DEFAULT) — IPsec Tunnel Mode (ESP)
    +-----+----------------------------------+----------+=============================================+----------+
-   | Eth | Outer IPv6 (NH=50, ESP)          | ESP Hdr  | Encrypted: Inner IPv6 (2001:3::10 ->        | ESP Trlr |
+   | Eth | Outer IPv6 (NH=50, ESP)          | ESP Hdr  | Encrypted: Inner IPv6 (2001:CAFE::A ->      | ESP Trlr |
    |     | 2001:2:2:2::2 -> 2001:1:1:1::1   | SPI, Seq | 2001:1::10) | Payload  [Next Hdr = 41 IPv6] | + ICV    |
    +-----+----------------------------------+----------+=============================================+----------+
         |
@@ -352,10 +360,10 @@ to deliver plain IPv6 to ATE port1.
         |  DUT1 DEFAULT: 2001:1::10/128 -> VRF lookup in VRF INGRESS -> connected 2001:1::/64
         v
 3. DUT1:port5.100 (Tx, VRF: INGRESS) ---> ATE:port1 (Rx, 1000/1000 plain IPv6 + PCAP verified)
-   +-------------------+----------+--------------------------+---------+
-   | Eth               | 802.1Q   | Inner IPv6               | Payload |
-   | DUT1:p5 -> ATE:p1 | VLAN 100 | 2001:3::10 -> 2001:1::10 |         |
-   +-------------------+----------+--------------------------+---------+
+   +-------------------+----------+----------------------------+---------+
+   | Eth               | 802.1Q   | Inner IPv6                 | Payload |
+   | DUT1:p5 -> ATE:p1 | VLAN 100 | 2001:CAFE::A -> 2001:1::10 |         |
+   +-------------------+----------+----------------------------+---------+
 ```
 
 ## Procedure
@@ -406,19 +414,20 @@ to deliver plain IPv6 to ATE port1.
     *   **DUT2 MPLSoUDP Encapsulation**: Retaining DUT1's VRF INGRESS cross-VRF
         default routes into the IPsec tunnel in DEFAULT, install on DUT2 in
         DEFAULT static route 2001:3::100/128 -> 2001:3::10 and route
-        2001:3::10/128 to an encapsulating next-hop group imposing MPLS label
+        2001:CAFE::A/128 to an encapsulating next-hop group imposing MPLS label
         10000 and outer UDPv6 (2001:2:2:2::2 -> 2001:3::100, destination port
         6080).
 
     *   **Traffic and Header Verification**: Transmit 1000 plain IPv6 packets
-        from ATE port1, capture on ATE port2, and verify 0% loss with headers:
+        destined to 2001:CAFE::A from ATE port1, capture on ATE port2, and
+        verify 0% loss with headers:
 
         *   **Outer Transport**: Outer IPv6 (2001:2:2:2::2 -> 2001:3::100), UDP
             (destination port 6080).
 
         *   **MPLS Header**: MPLS (label 10000, BoS=1).
 
-        *   **Inner Payload**: Inner IPv6 (2001:1::10 -> 2001:3::10).
+        *   **Inner Payload**: Inner IPv6 (2001:1::10 -> 2001:CAFE::A).
 
 *   **IPSEC-2.1.3 — Multi-Tenant Steering from LSP Path to Secure Path**:
 
@@ -436,8 +445,8 @@ to deliver plain IPv6 to ATE port1.
         pre-encapsulated IPv6oMPLSoUDP packets destined to DUT2
         (2001:2:2:2::200, UDP port 6080, MPLS label 20000) from ATE port2,
         capture on ATE port1, and verify 0% loss (1000/1000) with plain inner
-        IPv6 (2001:3::10 -> 2001:1::10) frames and zero packets retaining outer
-        UDP or MPLS headers.
+        IPv6 (2001:CAFE::A -> 2001:1::10) frames and zero packets retaining
+        outer UDP or MPLS headers.
 
 ### Canonical OC — IPSEC-2.1.1 (Topology 1)
 
@@ -1260,14 +1269,14 @@ to deliver plain IPv6 to ATE port1.
                 "static": [
                   {
                     "config": {
-                      "prefix": "2001:3::10/128"
+                      "prefix": "2001:CAFE::A/128"
                     },
                     "next-hop-group": {
                       "config": {
                         "name": "NHG-MPLSOUDP-EGRESS"
                       }
                     },
-                    "prefix": "2001:3::10/128"
+                    "prefix": "2001:CAFE::A/128"
                   },
                   {
                     "config": {
@@ -1488,6 +1497,9 @@ to deliver plain IPv6 to ATE port1.
 
 ```yaml
 paths:
+  # Staging paths are covered by IPSEC-1.1 (feature/ipsec/staging/README.md).
+  # Keychain, IKEv2, and IPsec artifact paths are covered by IPSEC-1.2 (feature/ipsec/config/README.md).
+  # IPsec Tunnel Mode Tunnel1 paths are covered by IPSEC-2.0.1 (feature/ipsec/base/README.md).
   /interfaces/interface/ipsec/config/ipsec-profile:
   /interfaces/interface/ipsec/state/ipsec-profile:
   /interfaces/interface/tunnel/config/dst:
@@ -1552,3 +1564,4 @@ baseline operational state.
 
 *   FFF - fixed form factor
 *   MFF - modular form factor
+*   vRX - virtual router device
