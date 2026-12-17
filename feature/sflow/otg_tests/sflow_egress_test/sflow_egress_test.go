@@ -269,6 +269,8 @@ func TestSFlowEgressTraffic(t *testing.T) {
 	}).Await(t); ok {
 		port2IfIndex, _ = val.Val()
 		t.Logf("DUT port2 (%s) SNMP ifIndex: %d", p2.Name(), port2IfIndex)
+	} else {
+		t.Fatalf("DUT port2 (%s) SNMP ifIndex not found: got %v", p2.Name(), val)
 	}
 
 	t.Run("SFLOW-2.2_TestFlowEgress", func(t *testing.T) {
@@ -289,14 +291,14 @@ func TestSFlowEgressTraffic(t *testing.T) {
 
 	t.Run("SFLOW-2.3_DisableEgressSamplingAndVerifyTeardown", func(t *testing.T) {
 		cfgplugins.DisableSFlowEgressCfg(t, dut, p2.Name())
-		gnmi.Watch(t, dut, gnmi.OC().Sampling().Sflow().Interface(p2.Name()).Enabled().State(), 30*time.Second, func(val *ygnmi.Value[bool]) bool {
+		if val, ok := gnmi.Watch(t, dut, gnmi.OC().Sampling().Sflow().Interface(p2.Name()).Enabled().State(), 30*time.Second, func(val *ygnmi.Value[bool]) bool {
 			v, present := val.Val()
 			return !present || !v
-		}).Await(t)
-		teardownIP := IPv4
-		if deviations.SflowIPv4CollectorUnsupported(dut) {
-			teardownIP = IPv6
+		}).Await(t); !ok {
+			t.Errorf("sFlow interface %s enabled state did not become disabled or absent: got %v", p2.Name(), val)
 		}
+		// SFLOW-2.2.2_IPv6 replaces /sampling/sflow/config with only the IPv6 collector.
+		teardownIP := IPv6
 		enableCapture(t, ate, config, teardownIP)
 		fc := flowConfigs[0]
 		if slices.Contains(kneDeviceModelList, dut.Model()) {
@@ -363,56 +365,76 @@ func configSflowEgress(t *testing.T, dut *ondatra.DUTDevice, loopbackIntfName st
 		sfBatch.Set(t, dut)
 
 		// Verify /sampling/sflow/state/enabled and /sampling/sflow/state/sample-size
-		gnmi.Watch(t, dut, gnmi.OC().Sampling().Sflow().Enabled().State(), 30*time.Second, func(val *ygnmi.Value[bool]) bool {
+		if val, ok := gnmi.Watch(t, dut, gnmi.OC().Sampling().Sflow().Enabled().State(), 30*time.Second, func(val *ygnmi.Value[bool]) bool {
 			v, present := val.Val()
 			return present && v
-		}).Await(t)
-		gnmi.Watch(t, dut, gnmi.OC().Sampling().Sflow().SampleSize().State(), 30*time.Second, func(val *ygnmi.Value[uint16]) bool {
+		}).Await(t); !ok {
+			t.Errorf("/sampling/sflow/state/enabled: got %v, want true", val)
+		}
+		if val, ok := gnmi.Watch(t, dut, gnmi.OC().Sampling().Sflow().SampleSize().State(), 30*time.Second, func(val *ygnmi.Value[uint16]) bool {
 			v, present := val.Val()
 			return present && v == 256
-		}).Await(t)
+		}).Await(t); !ok {
+			t.Errorf("/sampling/sflow/state/sample-size: got %v, want 256", val)
+		}
 
 		// Verify /sampling/sflow/collectors/collector/state/...
 		collectorState := gnmi.OC().Sampling().Sflow().Collector(collectorAddr, collectorPort)
-		gnmi.Watch(t, dut, collectorState.Address().State(), 30*time.Second, func(val *ygnmi.Value[string]) bool {
+		if val, ok := gnmi.Watch(t, dut, collectorState.Address().State(), 30*time.Second, func(val *ygnmi.Value[string]) bool {
 			v, present := val.Val()
 			return present && v == collectorAddr
-		}).Await(t)
-		gnmi.Watch(t, dut, collectorState.Port().State(), 30*time.Second, func(val *ygnmi.Value[uint16]) bool {
+		}).Await(t); !ok {
+			t.Errorf("sFlow collector address: got %v, want %q", val, collectorAddr)
+		}
+		if val, ok := gnmi.Watch(t, dut, collectorState.Port().State(), 30*time.Second, func(val *ygnmi.Value[uint16]) bool {
 			v, present := val.Val()
 			return present && v == collectorPort
-		}).Await(t)
-		gnmi.Watch(t, dut, collectorState.NetworkInstance().State(), 30*time.Second, func(val *ygnmi.Value[string]) bool {
+		}).Await(t); !ok {
+			t.Errorf("sFlow collector port: got %v, want %d", val, collectorPort)
+		}
+		if val, ok := gnmi.Watch(t, dut, collectorState.NetworkInstance().State(), 30*time.Second, func(val *ygnmi.Value[string]) bool {
 			v, present := val.Val()
 			return present && v == p.Ni
-		}).Await(t)
+		}).Await(t); !ok {
+			t.Errorf("sFlow collector network-instance: got %v, want %q", val, p.Ni)
+		}
 		if !deviations.SflowSourceAddressUpdateUnsupported(dut) {
-			gnmi.Watch(t, dut, collectorState.SourceAddress().State(), 30*time.Second, func(val *ygnmi.Value[string]) bool {
+			if val, ok := gnmi.Watch(t, dut, collectorState.SourceAddress().State(), 30*time.Second, func(val *ygnmi.Value[string]) bool {
 				v, present := val.Val()
 				return present && v == srcAddr
-			}).Await(t)
+			}).Await(t); !ok {
+				t.Errorf("sFlow collector source-address: got %v, want %q", val, srcAddr)
+			}
 		}
 
 		// Verify /sampling/sflow/interfaces/interface/state/...
 		intfState := gnmi.OC().Sampling().Sflow().Interface(p2Name)
-		gnmi.Watch(t, dut, intfState.Name().State(), 30*time.Second, func(val *ygnmi.Value[string]) bool {
+		if val, ok := gnmi.Watch(t, dut, intfState.Name().State(), 30*time.Second, func(val *ygnmi.Value[string]) bool {
 			v, present := val.Val()
 			return present && v == p2Name
-		}).Await(t)
-		gnmi.Watch(t, dut, intfState.Enabled().State(), 30*time.Second, func(val *ygnmi.Value[bool]) bool {
+		}).Await(t); !ok {
+			t.Errorf("sFlow interface %s name: got %v, want %q", p2Name, val, p2Name)
+		}
+		if val, ok := gnmi.Watch(t, dut, intfState.Enabled().State(), 30*time.Second, func(val *ygnmi.Value[bool]) bool {
 			v, present := val.Val()
 			return present && v
-		}).Await(t)
+		}).Await(t); !ok {
+			t.Errorf("sFlow interface %s enabled: got %v, want true", p2Name, val)
+		}
 		if deviations.SflowEgressSamplingRateUnsupported(dut) {
-			gnmi.Watch(t, dut, gnmi.OC().Sampling().Sflow().IngressSamplingRate().State(), 30*time.Second, func(val *ygnmi.Value[uint32]) bool {
+			if val, ok := gnmi.Watch(t, dut, gnmi.OC().Sampling().Sflow().IngressSamplingRate().State(), 30*time.Second, func(val *ygnmi.Value[uint32]) bool {
 				v, present := val.Val()
 				return present && v == p.MinSamplingRate
-			}).Await(t)
+			}).Await(t); !ok {
+				t.Errorf("/sampling/sflow/state/ingress-sampling-rate: got %v, want %d", val, p.MinSamplingRate)
+			}
 		} else {
-			gnmi.Watch(t, dut, intfState.EgressSamplingRate().State(), 30*time.Second, func(val *ygnmi.Value[uint32]) bool {
+			if val, ok := gnmi.Watch(t, dut, intfState.EgressSamplingRate().State(), 30*time.Second, func(val *ygnmi.Value[uint32]) bool {
 				v, present := val.Val()
 				return present && v == p.MinSamplingRate
-			}).Await(t)
+			}).Await(t); !ok {
+				t.Errorf("sFlow interface %s egress-sampling-rate: got %v, want %d", p2Name, val, p.MinSamplingRate)
+			}
 		}
 
 		gotSamplingConfig := gnmi.Get(t, dut, gnmi.OC().Sampling().Sflow().Config())
@@ -502,16 +524,28 @@ func verifyNoSFlowPackets(t *testing.T, ate *ondatra.ATEDevice, config gosnappi.
 	}
 	defer handle.Close()
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-	sflowSamples := uint32(0)
+	flowSamples := 0
+	counterSamples := 0
+	counterSources := make(map[layers.SFlowSourceValue]int)
 	for packet := range packetSource.Packets() {
 		if sflowLayer := packet.Layer(layers.LayerTypeSFlow); sflowLayer != nil {
 			sflow := sflowLayer.(*layers.SFlowDatagram)
-			sflowSamples += sflow.SampleCount
+			for _, sample := range sflow.FlowSamples {
+				flowSamples++
+				if flowSamples <= 10 {
+					t.Logf("Unexpected sFlow flow sample %d after teardown: sourceIDClass=%d sourceIDIndex=%d inputIf=%d outputIf=%d samplingRate=%d samplePool=%d",
+						flowSamples, sample.SourceIDClass, sample.SourceIDIndex, sample.InputInterface, sample.OutputInterface, sample.SamplingRate, sample.SamplePool)
+				}
+			}
+			for _, cs := range sflow.CounterSamples {
+				counterSamples++
+				counterSources[cs.SourceIDIndex]++
+			}
 		}
 	}
-	t.Logf("After disabling egress sFlow: captured %d sFlow samples", sflowSamples)
-	if sflowSamples != 0 {
-		t.Errorf("After disabling egress sFlow, got %d samples, want 0", sflowSamples)
+	t.Logf("After disabling egress sFlow: captured %d flow samples, %d counter samples (counterSources=%v)", flowSamples, counterSamples, counterSources)
+	if flowSamples != 0 {
+		t.Errorf("After disabling egress sFlow, got %d flow samples, want 0", flowSamples)
 	}
 }
 
@@ -614,6 +648,12 @@ func validateEgressPackets(t *testing.T, filename string, ip IPType, fc flowConf
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
 	packetCount := 0
 	sflowSamples := uint32(0)
+	sflowDatagrams := 0
+	counterSamples := 0
+	loggedSample := false
+	seenRates := make(map[uint32]int)
+	seenSources := make(map[layers.SFlowSourceValue]int)
+	seenOutputs := make(map[uint32]int)
 	if fc.minSamplingRate == 0 {
 		t.Fatal("minSamplingRate cannot be zero")
 	}
@@ -633,6 +673,7 @@ func validateEgressPackets(t *testing.T, filename string, ip IPType, fc flowConf
 			}
 		}
 		if sflowLayer := packet.Layer(layers.LayerTypeSFlow); sflowLayer != nil {
+			sflowDatagrams++
 			sflow := sflowLayer.(*layers.SFlowDatagram)
 			if sflow.DatagramVersion != 5 {
 				t.Errorf("SFlow DatagramVersion got %d, want 5", sflow.DatagramVersion)
@@ -640,23 +681,47 @@ func validateEgressPackets(t *testing.T, filename string, ip IPType, fc flowConf
 			if !sflow.AgentAddress.Equal(agentIP) {
 				t.Errorf("SFlow AgentAddress got %v, want %v", sflow.AgentAddress, agentIP)
 			}
-			if len(sflow.FlowSamples) == 0 {
-				sflowSamples += sflow.SampleCount
-			}
+			counterSamples += len(sflow.CounterSamples)
 			for _, sample := range sflow.FlowSamples {
+				seenRates[sample.SamplingRate]++
+				seenSources[sample.SourceIDIndex]++
+				seenOutputs[sample.OutputInterface]++
+				if !loggedSample {
+					t.Logf("First sFlow v5 flow sample: datagramSampleCount=%d flowSamples=%d counterSamples=%d sourceIDClass=%d sourceIDIndex=%d samplingRate=%d inputIf=%d outputIf=%d samplePool=%d",
+						sflow.SampleCount, len(sflow.FlowSamples), len(sflow.CounterSamples), sample.SourceIDClass, sample.SourceIDIndex, sample.SamplingRate, sample.InputInterface, sample.OutputInterface, sample.SamplePool)
+					loggedSample = true
+				}
 				if sample.OutputInterface == 0 {
 					t.Errorf("Egress sFlow sample OutputInterface got 0, want non-zero egress interface index")
 					continue
 				}
-				if port2IfIndex != 0 && sample.OutputInterface != port2IfIndex {
-					t.Logf("Skipping sFlow sample with OutputInterface %d (want port2 ifIndex %d)", sample.OutputInterface, port2IfIndex)
+				if sample.OutputInterface != port2IfIndex {
+					continue
+				}
+				if sample.SourceIDIndex != layers.SFlowSourceValue(port2IfIndex) {
 					continue
 				}
 				sflowSamples++
 			}
 		}
 	}
-	t.Logf("Egress SFlow Packet count: %v - SampleCount: %v", packetCount, sflowSamples)
+	t.Logf("Egress SFlow Packet count: %v - Datagrams: %d - FlowSamples(port2): %v - CounterSamples: %d - SamplingRatesSeen: %v - SourceIDsSeen: %v - OutputIfsSeen: %v",
+		packetCount, sflowDatagrams, sflowSamples, counterSamples, seenRates, seenSources, seenOutputs)
+	for rate, count := range seenRates {
+		if rate != fc.minSamplingRate {
+			t.Errorf("Egress SFlow sampling rate got %d (%d samples), want %d", rate, count, fc.minSamplingRate)
+		}
+	}
+	for src, count := range seenSources {
+		if src != layers.SFlowSourceValue(port2IfIndex) {
+			t.Errorf("Egress SFlow sample SourceIDIndex got %d (%d samples), want %d (port2 ifIndex)", src, count, port2IfIndex)
+		}
+	}
+	for outIf, count := range seenOutputs {
+		if outIf != 0 && outIf != port2IfIndex {
+			t.Errorf("Egress SFlow sample OutputInterface got %d (%d samples), want %d (port2 ifIndex)", outIf, count, port2IfIndex)
+		}
+	}
 	if float64(sflowSamples) < minAllowedSamples || float64(sflowSamples) > maxAllowedSamples {
 		t.Errorf("Egress SFlow sample count %d, want between %.0f and %.0f (expected %.0f with %.0f%% tolerance)",
 			sflowSamples, minAllowedSamples, maxAllowedSamples, expectedSampleCount, sampleTolerance*100)
