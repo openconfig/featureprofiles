@@ -14,3 +14,11 @@ platform_exceptions: {
     qos_queue_requires_id: true
   }
 }
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    qos_get_state_path_unsupported: true
+  }
+}

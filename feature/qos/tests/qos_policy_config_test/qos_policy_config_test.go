@@ -36,8 +36,13 @@ type Testcase struct {
 	fn   func(t *testing.T)
 }
 
+type QoSConfigTestcase struct {
+	name string
+	fn   func(t *testing.T, q *oc.Qos)
+}
+
 var (
-	QoSConfigTestcases = []Testcase{
+	QoSConfigTestcases = []QoSConfigTestcase{
 		{
 			name: "testQoSForwadingGroupsConfig",
 			fn:   testQoSForwadingGroupsConfig,
@@ -123,9 +128,10 @@ func TestQosConfigTests(t *testing.T) {
 			})
 		}
 	default:
+		q := (&oc.Root{}).GetOrCreateQos()
 		for _, tt := range QoSConfigTestcases {
 			t.Run(tt.name, func(t *testing.T) {
-				tt.fn(t)
+				tt.fn(t, q)
 			})
 		}
 	}
@@ -182,10 +188,8 @@ func TestQosConfigTests(t *testing.T) {
 //     - https://github.com/karimra/gnmic/blob/main/README.md
 //
 
-func testQoSForwadingGroupsConfig(t *testing.T) {
+func testQoSForwadingGroupsConfig(t *testing.T, q *oc.Qos) {
 	dut := ondatra.DUT(t, "dut")
-	d := &oc.Root{}
-	q := d.GetOrCreateQos()
 	queues := netutil.CommonTrafficQueues(t, dut)
 
 	cases := []struct {
@@ -226,26 +230,17 @@ func testQoSForwadingGroupsConfig(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
 			qoscfg.SetForwardingGroup(t, dut, q, tc.targetGroup, tc.queueName)
+
+			// Verify the ForwardingGroup is applied by checking the telemetry path state values.
+			forwardingGroup := gnmi.OC().Qos().ForwardingGroup(tc.targetGroup)
+			qoscfg.VerifyLeaf(t, dut, forwardingGroup.Name().State(), forwardingGroup.Name().Config(), tc.targetGroup, 10*time.Second)
+			qoscfg.VerifyLeaf(t, dut, forwardingGroup.OutputQueue().State(), forwardingGroup.OutputQueue().Config(), tc.queueName, 10*time.Second)
 		})
-
-		// TODO: Remove the following t.Skipf() after the config verification code has been tested.
-		t.Skipf("Skip the QoS config verification until it is tested against a DUT.")
-
-		// Verify the ForwardingGroup is applied by checking the telemetry path state values.
-		forwardingGroup := gnmi.OC().Qos().ForwardingGroup(tc.targetGroup)
-		if got, want := gnmi.Get(t, dut, forwardingGroup.Name().State()), tc.targetGroup; got != want {
-			t.Errorf("forwardingGroup.Name().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, forwardingGroup.OutputQueue().State()), tc.queueName; got != want {
-			t.Errorf("forwardingGroup.OutputQueue().State(): got %v, want %v", got, want)
-		}
 	}
 }
 
-func testQoSClassifierConfig(t *testing.T) {
+func testQoSClassifierConfig(t *testing.T, q *oc.Qos) {
 	dut := ondatra.DUT(t, "dut")
-	d := &oc.Root{}
-	q := d.GetOrCreateQos()
 
 	cases := []struct {
 		desc        string
@@ -255,18 +250,18 @@ func testQoSClassifierConfig(t *testing.T) {
 		targetGroup string
 		dscpSet     []uint8
 	}{{
-		desc:        "classifier_ipv4_be1",
-		name:        "dscp_based_classifier_ipv4",
-		classType:   oc.Qos_Classifier_Type_IPV4,
-		termID:      "0",
-		targetGroup: "target-group-BE1",
-		dscpSet:     []uint8{0, 1, 2, 3},
-	}, {
 		desc:        "classifier_ipv4_be0",
 		name:        "dscp_based_classifier_ipv4",
 		classType:   oc.Qos_Classifier_Type_IPV4,
-		termID:      "1",
+		termID:      "0",
 		targetGroup: "target-group-BE0",
+		dscpSet:     []uint8{0, 1, 2, 3},
+	}, {
+		desc:        "classifier_ipv4_be1",
+		name:        "dscp_based_classifier_ipv4",
+		classType:   oc.Qos_Classifier_Type_IPV4,
+		termID:      "1",
+		targetGroup: "target-group-BE1",
 		dscpSet:     []uint8{4, 5, 6, 7},
 	}, {
 		desc:        "classifier_ipv4_af1",
@@ -304,18 +299,18 @@ func testQoSClassifierConfig(t *testing.T) {
 		targetGroup: "target-group-NC1",
 		dscpSet:     []uint8{48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59},
 	}, {
-		desc:        "classifier_ipv6_be1",
-		name:        "dscp_based_classifier_ipv6",
-		classType:   oc.Qos_Classifier_Type_IPV6,
-		termID:      "0",
-		targetGroup: "target-group-BE1",
-		dscpSet:     []uint8{0, 1, 2, 3},
-	}, {
 		desc:        "classifier_ipv6_be0",
 		name:        "dscp_based_classifier_ipv6",
 		classType:   oc.Qos_Classifier_Type_IPV6,
-		termID:      "1",
+		termID:      "0",
 		targetGroup: "target-group-BE0",
+		dscpSet:     []uint8{0, 1, 2, 3},
+	}, {
+		desc:        "classifier_ipv6_be1",
+		name:        "dscp_based_classifier_ipv6",
+		classType:   oc.Qos_Classifier_Type_IPV6,
+		termID:      "1",
+		targetGroup: "target-group-BE1",
 		dscpSet:     []uint8{4, 5, 6, 7},
 	}, {
 		desc:        "classifier_ipv6_af1",
@@ -375,53 +370,49 @@ func testQoSClassifierConfig(t *testing.T) {
 				condition.GetOrCreateIpv6().SetDscpSet(tc.dscpSet)
 			}
 			gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), q)
-		})
 
-		// TODO: Remove the following t.Skipf() after the config verification code has been tested.
-		t.Skipf("Skip the QoS config verification until it is tested against a DUT.")
+			// Verify the Classifier is applied by checking the telemetry path state values.
+			classifierPath := gnmi.OC().Qos().Classifier(tc.name)
+			termPath := classifierPath.Term(tc.termID)
+			actionPath := termPath.Actions()
+			conditionPath := termPath.Conditions()
 
-		// Verify the Classifier is applied by checking the telemetry path state values.
-		classifier := gnmi.OC().Qos().Classifier(tc.name)
-		term := classifier.Term(tc.termID)
-		action := term.Actions()
-		condition := term.Conditions()
-
-		cmp.Equal([]uint8{1, 2, 3}, []uint8{1, 2, 3})
-		cmp.Equal([]uint8{1, 2, 3}, []uint8{1, 3, 2})
-
-		if got, want := gnmi.Get(t, dut, classifier.Name().State()), tc.name; got != want {
-			t.Errorf("classifier.Name().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, classifier.Type().State()), tc.classType; got != want {
-			t.Errorf("classifier.Name().Type(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, term.Id().State()), tc.termID; got != want {
-			t.Errorf("term.Id().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, action.TargetGroup().State()), tc.targetGroup; got != want {
-			t.Errorf("action.TargetGroup().State(): got %v, want %v", got, want)
-		}
-
-		// This Transformer sorts a []uint8.
-		trans := cmp.Transformer("Sort", func(in []uint8) []uint8 {
-			out := append([]uint8(nil), in...)
-			sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-			return out
-		})
-
-		if tc.name == "dscp_based_classifier_ipv4" {
-			if equal := cmp.Equal(condition.Ipv4().DscpSet().State(), tc.dscpSet, trans); !equal {
-				t.Errorf("condition.Ipv4().DscpSet().State(): got %v, want %v", condition.Ipv4().DscpSet().State(), tc.dscpSet)
+			if got, want := gnmi.Get(t, dut, classifierPath.Name().State()), tc.name; got != want {
+				t.Errorf("classifier.Name().State(): got %v, want %v", got, want)
 			}
-		} else if tc.name == "dscp_based_classifier_ipv6" {
-			if equal := cmp.Equal(condition.Ipv6().DscpSet().State(), tc.dscpSet, trans); !equal {
-				t.Errorf("condition.Ipv4().DscpSet().State(): got %v, want %v", condition.Ipv6().DscpSet().State(), tc.dscpSet)
+			if got, want := gnmi.Get(t, dut, classifierPath.Type().State()), tc.classType; got != want {
+				t.Errorf("classifier.Type().State(): got %v, want %v", got, want)
 			}
-		}
+			if got, want := gnmi.Get(t, dut, termPath.Id().State()), tc.termID; got != want {
+				t.Errorf("term.Id().State(): got %v, want %v", got, want)
+			}
+			if got, want := gnmi.Get(t, dut, actionPath.TargetGroup().State()), tc.targetGroup; got != want {
+				t.Errorf("action.TargetGroup().State(): got %v, want %v", got, want)
+			}
+
+			// This Transformer sorts a []uint8.
+			trans := cmp.Transformer("Sort", func(in []uint8) []uint8 {
+				out := append([]uint8(nil), in...)
+				sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+				return out
+			})
+
+			if tc.name == "dscp_based_classifier_ipv4" {
+				got := gnmi.Get(t, dut, conditionPath.Ipv4().DscpSet().State())
+				if !cmp.Equal(got, tc.dscpSet, trans) {
+					t.Errorf("condition.Ipv4().DscpSet().State(): got %v, want %v", got, tc.dscpSet)
+				}
+			} else if tc.name == "dscp_based_classifier_ipv6" {
+				got := gnmi.Get(t, dut, conditionPath.Ipv6().DscpSet().State())
+				if !cmp.Equal(got, tc.dscpSet, trans) {
+					t.Errorf("condition.Ipv6().DscpSet().State(): got %v, want %v", got, tc.dscpSet)
+				}
+			}
+		})
 	}
 }
 
-func testQoSInputIntfClassifierConfig(t *testing.T) {
+func testQoSInputIntfClassifierConfig(t *testing.T, q *oc.Qos) {
 	dut := ondatra.DUT(t, "dut")
 	dp := dut.Port(t, "port1")
 
@@ -439,33 +430,26 @@ func testQoSInputIntfClassifierConfig(t *testing.T) {
 		classifier:          "dscp_based_classifier_ipv6",
 	}}
 
-	d := &oc.Root{}
-	q := d.GetOrCreateQos()
-
 	t.Logf("qos input classifier config cases: %v", cases)
+	qosIntfID := qoscfg.QosClassifierInterfaceID(dut, dp.Name())
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
 			qoscfg.SetInputClassifier(t, dut, q, dp.Name(), tc.inputClassifierType, tc.classifier)
+
+			// Verify the Classifier is applied on interface by checking the telemetry path state values.
+			classifier := gnmi.OC().Qos().Interface(qosIntfID).Input().Classifier(tc.inputClassifierType)
+			if got, want := gnmi.Get(t, dut, classifier.Name().State()), tc.classifier; got != want {
+				t.Errorf("classifier.Name().State(): got %v, want %v", got, want)
+			}
+			if got, want := gnmi.Get(t, dut, classifier.Type().State()), tc.inputClassifierType; got != want {
+				t.Errorf("classifier.Type().State(): got %v, want %v", got, want)
+			}
 		})
-
-		// TODO: Remove the following t.Skipf() after the config verification code has been tested.
-		t.Skipf("Skip the QoS config verification until it is tested against a DUT.")
-
-		// Verify the Classifier is applied on interface by checking the telemetry path state values.
-		classifier := gnmi.OC().Qos().Interface(dp.Name()).Input().Classifier(tc.inputClassifierType)
-		if got, want := gnmi.Get(t, dut, classifier.Name().State()), tc.classifier; got != want {
-			t.Errorf("classifier.Name().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, classifier.Type().State()), tc.inputClassifierType; got != want {
-			t.Errorf("classifier.Name().State(): got %v, want %v", got, want)
-		}
 	}
 }
 
-func testSchedulerPoliciesConfig(t *testing.T) {
+func testSchedulerPoliciesConfig(t *testing.T, q *oc.Qos) {
 	dut := ondatra.DUT(t, "dut")
-	d := &oc.Root{}
-	q := d.GetOrCreateQos()
 	queues := netutil.CommonTrafficQueues(t, dut)
 
 	cases := []struct {
@@ -556,40 +540,37 @@ func testSchedulerPoliciesConfig(t *testing.T) {
 			input.SetQueue(tc.queueName)
 			input.SetWeight(tc.weight)
 			gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), q)
+
+			// Verify the SchedulerPolicy is applied by checking the telemetry path state values.
+			scheduler := gnmi.OC().Qos().SchedulerPolicy("scheduler").Scheduler(tc.sequence)
+			inputPath := scheduler.Input(tc.inputID)
+
+			if got, want := gnmi.Get(t, dut, scheduler.Sequence().State()), tc.sequence; got != want {
+				t.Errorf("scheduler.Sequence().State(): got %v, want %v", got, want)
+			}
+			if tc.priority != oc.Scheduler_Priority_UNSET {
+				if got, want := gnmi.Get(t, dut, scheduler.Priority().State()), tc.priority; got != want {
+					t.Errorf("scheduler.Priority().State(): got %v, want %v", got, want)
+				}
+			}
+			if got, want := gnmi.Get(t, dut, inputPath.Id().State()), tc.inputID; got != want {
+				t.Errorf("input.Id().State(): got %v, want %v", got, want)
+			}
+			if got, want := gnmi.Get(t, dut, inputPath.InputType().State()), tc.inputType; got != want {
+				t.Errorf("input.InputType().State(): got %v, want %v", got, want)
+			}
+			if got, want := gnmi.Get(t, dut, inputPath.Weight().State()), tc.weight; got != want {
+				t.Errorf("input.Weight().State(): got %v, want %v", got, want)
+			}
+			if got, want := gnmi.Get(t, dut, inputPath.Queue().State()), tc.queueName; got != want {
+				t.Errorf("input.Queue().State(): got %v, want %v", got, want)
+			}
 		})
-
-		// TODO: Remove the following t.Skipf() after the config verification code has been tested.
-		t.Skipf("Skip the QoS config verification until it is tested against a DUT.")
-
-		// Verify the SchedulerPolicy is applied by checking the telemetry path state values.
-		scheduler := gnmi.OC().Qos().SchedulerPolicy("scheduler").Scheduler(tc.sequence)
-		input := scheduler.Input(tc.inputID)
-
-		if got, want := gnmi.Get(t, dut, scheduler.Sequence().State()), tc.sequence; got != want {
-			t.Errorf("scheduler.Sequence().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, scheduler.Priority().State()), tc.priority; got != want {
-			t.Errorf("scheduler.Priority().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, input.Id().State()), tc.inputID; got != want {
-			t.Errorf("input.Id().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, input.InputType().State()), tc.inputType; got != want {
-			t.Errorf("input.InputType().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, input.Weight().State()), tc.weight; got != want {
-			t.Errorf("input.Weight().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, input.Queue().State()), tc.queueName; got != want {
-			t.Errorf("input.Queue().State(): got %v, want %v", got, want)
-		}
 	}
 }
 
-func testECNConfig(t *testing.T) {
+func testECNConfig(t *testing.T, q *oc.Qos) {
 	dut := ondatra.DUT(t, "dut")
-	d := &oc.Root{}
-	q := d.GetOrCreateQos()
 
 	ecnConfig := struct {
 		ecnEnabled                bool
@@ -643,7 +624,7 @@ func testECNConfig(t *testing.T) {
 	}
 }
 
-func testQoSOutputIntfConfig(t *testing.T) {
+func testQoSOutputIntfConfig(t *testing.T, q *oc.Qos) {
 	dut := ondatra.DUT(t, "dut")
 	dp := dut.Port(t, "port2")
 	queues := netutil.CommonTrafficQueues(t, dut)
@@ -690,10 +671,9 @@ func testQoSOutputIntfConfig(t *testing.T) {
 		scheduler:  "scheduler",
 	}}
 
-	d := &oc.Root{}
-	q := d.GetOrCreateQos()
-	i := q.GetOrCreateInterface(dp.Name())
-	i.SetInterfaceId(dp.Name())
+	qosIntfID := qoscfg.QosInterfaceID(dut, dp.Name())
+	i := q.GetOrCreateInterface(qosIntfID)
+	i.SetInterfaceId(qosIntfID)
 
 	t.Logf("qos output interface config cases: %v", cases)
 	for _, tc := range cases {
@@ -705,23 +685,20 @@ func testQoSOutputIntfConfig(t *testing.T) {
 			queue.SetQueueManagementProfile(tc.ecnProfile)
 			queue.SetName(tc.queueName)
 			gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), q)
+
+			// Verify the policy is applied by checking the telemetry path state values.
+			policy := gnmi.OC().Qos().Interface(qosIntfID).Output().SchedulerPolicy()
+			outQueue := gnmi.OC().Qos().Interface(qosIntfID).Output().Queue(tc.queueName)
+			if got, ok := gnmi.Await(t, dut, policy.Name().State(), 10*time.Second, tc.scheduler).Val(); !ok {
+				t.Errorf("policy.Name().State(): got %v, want %v", got, tc.scheduler)
+			}
+			if got, ok := gnmi.Await(t, dut, outQueue.Name().State(), 10*time.Second, tc.queueName).Val(); !ok {
+				t.Errorf("outQueue.Name().State(): got %v, want %v", got, tc.queueName)
+			}
+			if got, ok := gnmi.Await(t, dut, outQueue.QueueManagementProfile().State(), 10*time.Second, tc.ecnProfile).Val(); !ok {
+				t.Errorf("outQueue.QueueManagementProfile().State(): got %v, want %v", got, tc.ecnProfile)
+			}
 		})
-
-		// TODO: Remove the following t.Skipf() after the config verification code has been tested.
-		t.Skipf("Skip the QoS config verification until it is tested against a DUT.")
-
-		// Verify the policy is applied by checking the telemetry path state values.
-		policy := gnmi.OC().Qos().Interface(dp.Name()).Output().SchedulerPolicy()
-		outQueue := gnmi.OC().Qos().Interface(dp.Name()).Output().Queue(tc.queueName)
-		if got, want := gnmi.Get(t, dut, policy.Name().State()), tc.scheduler; got != want {
-			t.Errorf("policy.Name().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, outQueue.Name().State()), tc.queueName; got != want {
-			t.Errorf("outQueue.Name().State(): got %v, want %v", got, want)
-		}
-		if got, want := gnmi.Get(t, dut, outQueue.QueueManagementProfile().State()), tc.ecnProfile; got != want {
-			t.Errorf("outQueue.QueueManagementProfile().State(): got %v, want %v", got, want)
-		}
 	}
 }
 func testQoSCiscoClassifierConfig(t *testing.T) {
