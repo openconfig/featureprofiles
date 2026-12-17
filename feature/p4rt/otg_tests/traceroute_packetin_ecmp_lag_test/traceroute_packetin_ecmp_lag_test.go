@@ -205,6 +205,9 @@ const (
 	minPacketInWait       = 100 * time.Millisecond
 	gribiTimeout          = 2 * time.Minute
 	counterTimeout        = time.Minute
+	// counterSampleInterval is the sample interval of the counter
+	// subscriptions.
+	counterSampleInterval = 10 * time.Second
 	flowTimeout           = 2 * time.Minute
 	flowStatsTimeout      = 30 * time.Second
 )
@@ -1221,14 +1224,14 @@ func (e *testEnv) verifyReadiness(t *testing.T, nodeIDs map[string]uint64) {
 
 // awaitDUTLACPMember waits until the DUT LACP member portID of lag is active
 // (collecting, distributing and IN_SYNC) or, if active is false, until it is
-// no longer collecting or distributing. Only the three leaves are streamed
-// (ON_CHANGE), not the member counters.
+// no longer collecting or distributing. Only the member state leaves of README
+// setup step 4 are streamed (ON_CHANGE), not the member counters.
 func (e *testEnv) awaitDUTLACPMember(t *testing.T, lag, portID string, active bool) {
 	t.Helper()
 	member := e.dutPortNames[portID]
 	path := gnmi.OC().Lacp().Interface(lag).Member(member)
 	batch := gnmi.OCBatch()
-	batch.AddPaths(path.Collecting(), path.Distributing(), path.Synchronization())
+	batch.AddPaths(path.Interface(), path.Collecting(), path.Distributing(), path.Synchronization())
 	_, ok := gnmi.Watch(t, e.onChange(), batch.State(), lacpTimeout, func(v *ygnmi.Value[*oc.Root]) bool {
 		root, present := v.Val()
 		m := root.GetLacp().GetInterface(lag).GetMember(member)
@@ -2020,7 +2023,7 @@ func flowPortCounts(t *testing.T, ate *ondatra.ATEDevice, ports []string, flowKe
 }
 
 // readInPkts returns the in-pkts counter of the DUT port portID, read from a
-// TARGET_DEFINED streaming subscription (PacketIn validation rules: DUT
+// SAMPLE streaming subscription (PacketIn validation rules: DUT
 // ingress counters).
 func (e *testEnv) readInPkts(t *testing.T, portID string) uint64 {
 	t.Helper()
@@ -2042,10 +2045,14 @@ func readCounter[T any](t *testing.T, opts *gnmi.Opts, q ygnmi.SingletonQuery[T]
 	return val
 }
 
-// counterOpts returns the gNMI options used to stream interface counters. The
-// counters are streamed with a TARGET_DEFINED subscription, not ON_CHANGE.
+// counterOpts returns the gNMI options used to stream interface counters: a
+// SAMPLE subscription every counterSampleInterval, not ON_CHANGE (PacketIn
+// validation rules: DUT ingress counters).
 func (e *testEnv) counterOpts() *gnmi.Opts {
-	return e.dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_TARGET_DEFINED))
+	return e.dut.GNMIOpts().WithYGNMIOpts(
+		ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE),
+		ygnmi.WithSampleInterval(counterSampleInterval),
+	)
 }
 
 // onChange returns the gNMI options used to stream DUT state that changes on
@@ -2284,7 +2291,7 @@ func (e *testEnv) outPktsQuery(portIDs []string) ygnmi.SingletonQuery[*oc.Root] 
 }
 
 // outPkts returns the out-pkts counters of the DUT ports portIDs, read from a
-// TARGET_DEFINED streaming subscription.
+// SAMPLE streaming subscription.
 func (e *testEnv) outPkts(t *testing.T, portIDs []string) map[string]uint64 {
 	t.Helper()
 	root := readCounter(t, e.counterOpts(), e.outPktsQuery(portIDs), fmt.Sprintf("out-pkts of DUT ports %v", portIDs))
