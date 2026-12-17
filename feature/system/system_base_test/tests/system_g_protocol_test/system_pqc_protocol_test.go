@@ -21,7 +21,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"testing"
-
+	"time"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/binding/introspect"
