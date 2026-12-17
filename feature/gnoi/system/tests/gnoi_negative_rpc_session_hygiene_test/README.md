@@ -444,6 +444,12 @@ stream was opened.
     | Z4 | `containerz.Containerz.Deploy` | bidirectional-streaming | `INVALID_ARGUMENT`, or `OK` with a `DeployResponse` whose `image_transfer_error.code` is `3` (`INVALID_ARGUMENT`); `UNIMPLEMENTED` only if Containerz is not supported. Per `gnoi/containerz/containerz.proto`, `InvalidArgument` is returned if no image file is associated with the transfer. | `OK` without `image_transfer_error` |
     | Z5 | `bootconfig.BootConfig.SetBootConfigVerified` | bidirectional-streaming | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ABORTED`, `UNIMPLEMENTED`; no `set`, `rollback`, or `finalize` request was sent. | `OK` |
 
+    `bootconfig.BootConfig.SetBootConfigVerified` is the streaming RPC defined
+    in `gnoi/bootconfig/bootconfig.proto` (added after gNOI release `v0.8.0`;
+    it is distinct from the unary `SetBootConfig`). A DUT whose gNOI version
+    predates it returns `UNIMPLEMENTED`, which is accepted, and must still
+    release the session.
+
 *   **Step 2 - Out-of-order first message**: on its own channel, send the
     listed message, half-close, and read until the DUT ends the RPC:
 
