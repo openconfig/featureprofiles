@@ -113,7 +113,6 @@ func startAndMeasureTraffic(t *testing.T, ate *ondatra.ATEDevice, duration time.
 	ate.OTG().StartTraffic(t)
 	time.Sleep(duration)
 	// Measure only while traffic is running
-	gnmi.OTG().Port(ate.Port(t, "port1").ID()).Counters()
 	txRate := gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(ate.Port(t, "port1").ID()).OutRate().State())
 	rxRate := gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(ate.Port(t, "port1").ID()).InRate().State())
 	// Stop traffic *after* measurement
@@ -207,22 +206,26 @@ func configureDUTTrafficPolicy(t *testing.T, dut *ondatra.DUTDevice, portName st
 
 		scheduler := schedPolicy.GetOrCreateScheduler(0)
 		scheduler.SetSequence(0)
+		scheduler.SetType(oc.QosTypes_QOS_SCHEDULER_TYPE_ONE_RATE_TWO_COLOR)
 		scheduler.SetPriority(oc.Scheduler_Priority_UNSET)
 
 		input := scheduler.GetOrCreateInput(groupName)
 		input.SetId(groupName)
 
 		or2c := scheduler.GetOrCreateOneRateTwoColor()
-		or2c.SetCir(cir)
-		or2c.SetBc(burstCount)
+		or2c.SetCir(cir * 1000)
+		or2c.SetBc(burstCount * 1000)
 		or2c.GetOrCreateExceedAction().SetDrop(true)
 
 		// Apply to interface
 		qosIntf := qos.GetOrCreateInterface(dp)
 		qosIntf.SetInterfaceId(dp)
-		if deviations.InterfaceRefConfigUnsupported(dut) {
+		if !deviations.InterfaceRefConfigUnsupported(dut) {
 			qosIntf.GetOrCreateInterfaceRef().SetInterface(dp)
 		}
+		inputCfg := qosIntf.GetOrCreateInput()
+		inputCfg.GetOrCreateClassifier(oc.Input_Classifier_Type_IPV4).SetName(classifierName)
+		inputCfg.GetOrCreateSchedulerPolicy().SetName(SchedulerName)
 		// Push full config
 		gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), qos)
 	}
@@ -277,10 +280,7 @@ func verifyPortsUp(t *testing.T, dev *ondatra.Device) {
 	t.Helper()
 	t.Log("Verifying port status")
 	for _, p := range dev.Ports() {
-		status := gnmi.Get(t, dev, gnmi.OC().Interface(p.Name()).OperStatus().State())
-		if status != oc.Interface_OperStatus_UP {
-			t.Fatalf("[%s]: Interface %s status: got %v, expected UP", "verifyPortsUp", p.Name(), status)
-		}
+		gnmi.Await(t, dev, gnmi.OC().Interface(p.Name()).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
 	}
 }
 
