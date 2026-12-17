@@ -619,6 +619,11 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/traceroute_packetin_with_vrf_selection_test/packetin_test.go"
 }
 test: {
+  id: "P4RT-5.4"
+  description: "Traceroute: PacketIn Egress Port Validation over ECMP and LAG"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/traceroute_packetin_ecmp_lag_test/README.md"
+}
+test: {
   id: "P4RT-6.1"
   description: "Required Packet I/O rate: Performance"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/performance_test/README.md"
@@ -2372,6 +2377,12 @@ test: {
   description: "Packet-based Link Qualification on 800G links"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_800g_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_800g_test/packet_link_qualification_800g_test.go"
+}
+test: {
+  id: "gNOI-2.4"
+  description: "Concurrent Packet-based Link Qualification on two 100G links"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_test/packet_link_qualification_test.go"
 }
 test: {
   id: "gNOI-3.1"
