@@ -19,7 +19,6 @@ platform_exceptions: {
     vendor: ARISTA
   }
   deviations: {
-    default_network_instance: "default"
     interface_enabled: true
   }
 }

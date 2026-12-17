@@ -35,6 +35,7 @@ import (
 	"github.com/openconfig/entity-naming/entname"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
+	cpb "github.com/openconfig/gnoi/common"
 	fpb "github.com/openconfig/gnoi/file"
 	tpb "github.com/openconfig/gnoi/types"
 	"github.com/openconfig/ondatra"
@@ -48,7 +49,6 @@ import (
 )
 
 const (
-	dutHostname          = "dut"
 	loopbackDesc         = "gNOI File Conformance Test Loopback"
 	defaultLoopbackIndex = 0
 	testLoopbackIndex    = 10
@@ -93,6 +93,15 @@ const (
 	payloadCMD5Hex = "b2ac06500bae108061e445f5b6f46751"
 	payloadCPerms  = uint32(644)
 
+	// Payload D is the dedicated probe target file that the gNOI-5.4.5 Step 4
+	// embedded NUL-byte File.Put overwrite, File.TransferToRemote, and
+	// File.Remove probes target, so a DUT that truncates the path can only
+	// affect this file and never the baseline or scale files.
+	payloadDContent   = "gnoi-conformance-nul-probe-192.0.2.1-2001:db8::1\n"
+	payloadDSize      = 49
+	payloadDSHA256Hex = "b63a1d37cd4a30c899fa91da3cf0a62142aa5788ed8a69e6808e0b549d6f6ad8"
+	payloadDPerms     = uint32(644)
+
 	incompleteNoHashPayload = "incomplete-stream-without-hash-192.0.2.1-2001:db8::1\n"
 	contentsBeforeOpenData  = "contents-before-open"
 	scratchProbeContent     = "gnoi-conformance-scratch-probe\n"
@@ -106,6 +115,25 @@ const (
 	scratchProbeFileName     = "gnoi_conformance_scratch_probe.txt"
 	relativePutFilePath      = "relative/path/gnoi_invalid_dir.txt"
 	relativeTestFilePath     = "relative/path/gnoi_conformance_file.txt"
+
+	// gNOI-5.4.5 Step 4 probe file names and path components.
+	fileNameNULProbe = "gnoi_conformance_nul_probe.txt"
+	fileNameNULTest  = "gnoi_conformance_nul_test.txt"
+	// nulSuffixIgnored and nulSuffixLog are appended directly after the full
+	// path of an existing file, so a DUT that truncates the path at the
+	// embedded NUL byte (CWE-158) operates on that existing file.
+	nulSuffixIgnored = "\x00ignored"
+	nulSuffixLog     = "\x00.log"
+	// dotDotRelativePath is the gNOI-5.4.5 Step 4.7 relative path that names
+	// the gNOI-5.4.1 baseline file only through a leading ".." element.
+	dotDotRelativePath = "../" + fileNameRoundtripSHA256
+	// nonexistentDirName is the parent directory of the gNOI-5.4.5 Step 4.7
+	// lexical-collapse probe; it never exists on the DUT.
+	nonexistentDirName = "gnoi_conformance_nonexistent_dir"
+	// nulTransferRemotePath is the HTTPS remote_download target of the
+	// gNOI-5.4.5 Step 4.5 File.TransferToRemote probe: TCP port 9 on the DUT's
+	// own RFC 5737 test loopback address, where no file server listens.
+	nulTransferRemotePath = loopbackIPv4 + ":9/gnoi_conformance_nul_transfer.txt"
 )
 
 // signExtensionHexPattern matches signed-char sign-extension corruption
@@ -270,7 +298,7 @@ func resolveScratchDir(ctx context.Context, t *testing.T, fc fpb.FileClient) str
 	return defaultScratchDir
 }
 
-// allTestFilePaths returns the full list of 15 test file paths used across
+// allTestFilePaths returns the full list of 17 test file paths used across
 // gNOI-5.4.1 through gNOI-5.4.5 for pre-test hygiene and deferred cleanup.
 func allTestFilePaths(scratchDir string) []string {
 	paths := []string{
@@ -279,6 +307,8 @@ func allTestFilePaths(scratchDir string) []string {
 		dutFilePath(scratchDir, fileNameMultiChunk256K),
 		dutFilePath(scratchDir, fileNameIncompleteNoHash),
 		dutFilePath(scratchDir, fileNameHashMismatch),
+		dutFilePath(scratchDir, fileNameNULProbe),
+		dutFilePath(scratchDir, fileNameNULTest),
 	}
 	for i := 1; i <= scaleFileCount; i++ {
 		paths = append(paths, dutFilePath(scratchDir, fmt.Sprintf("gnoi_conformance_scale_%02d.txt", i)))
@@ -286,14 +316,16 @@ func allTestFilePaths(scratchDir string) []string {
 	return paths
 }
 
-// negativeCaseFilePaths returns the 2 test file paths that a conformant DUT
-// never commits (gNOI-5.4.2 and gNOI-5.4.3). They are not removed by the final
-// gNOI-5.4.5 File.Remove step, so the deferred cleanup always removes them in
-// case a non-conformant DUT left them on disk.
+// negativeCaseFilePaths returns the 3 test file paths that a conformant DUT
+// never commits (gNOI-5.4.2, gNOI-5.4.3, and the gNOI-5.4.5 Step 4.4 truncated
+// File.Put path). They are not removed by the final gNOI-5.4.5 Step 5
+// File.Remove step, so the deferred cleanup always removes them in case a
+// non-conformant DUT left them on disk.
 func negativeCaseFilePaths(scratchDir string) []string {
 	return []string{
 		dutFilePath(scratchDir, fileNameIncompleteNoHash),
 		dutFilePath(scratchDir, fileNameHashMismatch),
+		dutFilePath(scratchDir, fileNameNULTest),
 	}
 }
 
@@ -336,6 +368,10 @@ var namingVendors = map[ondatra.Vendor]entname.Vendor{
 // the test as netutil.LoopbackInterface would.
 func dedicatedLoopbackName(t *testing.T, dut *ondatra.DUTDevice) (string, bool) {
 	t.Helper()
+	// dut.Vendor() is used only to build the entname.DeviceParams that the
+	// OpenConfig entity-naming library needs to resolve the platform loopback
+	// name (the same lookup netutil.LoopbackInterface performs); it never
+	// selects vendor-specific test behavior, which is gated by deviations.
 	vendor, ok := namingVendors[dut.Vendor()]
 	if !ok {
 		t.Logf("DUT vendor %v is not supported by the OpenConfig entity-naming library", dut.Vendor())
@@ -413,6 +449,11 @@ func configureLoopbackInterface(t *testing.T, dut *ondatra.DUTDevice, lb testLoo
 	st.intfPushed = true
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 		niName := deviations.DefaultNetworkInstance(dut)
+		// The default network instance is ensured only on platforms that require
+		// an explicit default network-instance binding for the test loopback, as
+		// part of that binding (gnmi.Update with only the instance name and
+		// DEFAULT_INSTANCE type, a no-op where the default instance exists).
+		fptest.ConfigureDefaultNetworkInstance(t, dut)
 		st.origNIIntf = gnmi.LookupConfig(t, dut, loopbackNIIntfQuery(niName, lb))
 		fptest.AssignToNetworkInstance(t, dut, lb.name, niName, lb.subIdx)
 		st.niAssigned = true
@@ -429,7 +470,9 @@ func loopbackNIIntfQuery(ni string, lb testLoopback) ygnmi.ConfigQuery[*oc.Netwo
 // resolveTargetHostname returns the DUT's existing operational or configured
 // hostname so exercising /system/config/hostname via gNMI.Set preserves the
 // device's real inventory hostname (preventing serial console prompt mismatches
-// during lab device recovery).
+// during lab device recovery). It returns "" if the DUT reports no hostname,
+// in which case the hostname is neither re-applied nor restored, so the test
+// never changes the DUT's hostname.
 func resolveTargetHostname(t *testing.T, dut *ondatra.DUTDevice) string {
 	t.Helper()
 	if stateHost, ok := gnmi.Lookup(t, dut, gnmi.OC().System().Hostname().State()).Val(); ok && stateHost != "" {
@@ -438,7 +481,7 @@ func resolveTargetHostname(t *testing.T, dut *ondatra.DUTDevice) string {
 	if cfgHost, ok := gnmi.LookupConfig(t, dut, gnmi.OC().System().Hostname().Config()).Val(); ok && cfgHost != "" {
 		return cfgHost
 	}
-	return dutHostname
+	return ""
 }
 
 // newConfigClient returns a ygnmi client for the DUT, used by cleanup steps so
@@ -529,8 +572,8 @@ func restoreHostname(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, 
 	cleanupReplace(ctx, t, c, "hostname", gnmi.OC().System().Hostname().Config(), hostname)
 }
 
-// removeTestFiles removes the gNOI conformance test files. The 13 committed
-// files are skipped only if gNOI-5.4.5 already removed them; the 2
+// removeTestFiles removes the gNOI conformance test files. The 14 committed
+// files are skipped only if gNOI-5.4.5 Step 5 already removed them; the 3
 // negative-case paths are always removed. Errors (for example NOT_FOUND) are
 // ignored.
 func removeTestFiles(ctx context.Context, t *testing.T, fc fpb.FileClient, scratchDir string, allPaths []string, filesRemoved bool) {
@@ -560,14 +603,18 @@ func verifyPostTestHealth(t *testing.T, dut *ondatra.DUTDevice) {
 }
 
 // awaitEnvironmentConvergence verifies hostname and current-datetime state
-// convergence via gNMI.
+// convergence via gNMI. The hostname check is skipped if the DUT reported no
+// hostname (targetHostname is ""), because the hostname was not re-applied.
 func awaitEnvironmentConvergence(t *testing.T, dut *ondatra.DUTDevice, targetHostname string) {
 	t.Helper()
-	if deviations.CLITakesPrecedenceOverOC(dut) {
+	switch {
+	case targetHostname == "":
+		t.Log("DUT reported no hostname; skipping the hostname convergence check")
+	case deviations.CLITakesPrecedenceOverOC(dut):
 		if gotHost := gnmi.Get(t, dut, gnmi.OC().System().Hostname().Config()); gotHost != targetHostname {
 			t.Fatalf("Config hostname mismatch: got %q, want %q", gotHost, targetHostname)
 		}
-	} else {
+	default:
 		gnmi.Await(t, dut, gnmi.OC().System().Hostname().State(), watchTimeout, targetHostname)
 	}
 
@@ -636,8 +683,11 @@ func setupEnvironment(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice,
 	})
 	t.Cleanup(func() { removeTestFiles(ctx, t, fc, scratchDir, cleanupPaths, *filesRemoved) })
 
-	fptest.ConfigureDefaultNetworkInstance(t, dut)
-	gnmi.Replace(t, dut, gnmi.OC().System().Hostname().Config(), targetHostname)
+	if targetHostname != "" {
+		gnmi.Replace(t, dut, gnmi.OC().System().Hostname().Config(), targetHostname)
+	} else {
+		t.Log("DUT reported no hostname in /system/state/hostname or /system/config/hostname; skipping the hostname re-apply so the hostname is never changed")
+	}
 	if lb.configured {
 		configureLoopbackInterface(t, dut, lb, lbState)
 	}
@@ -1123,6 +1173,396 @@ func verifyFileGet(ctx context.Context, t *testing.T, fc fpb.FileClient, spec fi
 	}
 }
 
+// nulProbeAllowedCodes is the gNOI-5.4.5 Step 4 rejection-criteria allowlist:
+// the gRPC status codes accepted as a clean rejection of an embedded NUL-byte
+// or path-traversal probe path (INVALID_ARGUMENT is preferred).
+// File.TransferToRemote additionally accepts UNIMPLEMENTED. Any other result
+// fails the probe: StatusCode.OK, UNAVAILABLE, UNAUTHENTICATED, a client-side
+// DEADLINE_EXCEEDED, and any other code such as INTERNAL, RESOURCE_EXHAUSTED,
+// ABORTED, ALREADY_EXISTS, or UNIMPLEMENTED on an RPC other than
+// File.TransferToRemote.
+var nulProbeAllowedCodes = map[codes.Code]bool{
+	codes.InvalidArgument:    true,
+	codes.FailedPrecondition: true,
+	codes.NotFound:           true,
+	codes.PermissionDenied:   true,
+	codes.Unknown:            true,
+}
+
+// nulProbeAllowlistText returns the gNOI-5.4.5 Step 4 rejection allowlist for
+// failure messages.
+func nulProbeAllowlistText(allowUnimplemented bool) string {
+	if allowUnimplemented {
+		return "INVALID_ARGUMENT (preferred), FAILED_PRECONDITION, NOT_FOUND, PERMISSION_DENIED, UNKNOWN, or UNIMPLEMENTED"
+	}
+	return "INVALID_ARGUMENT (preferred), FAILED_PRECONDITION, NOT_FOUND, PERMISSION_DENIED, or UNKNOWN"
+}
+
+// probeRecorder applies the gNOI-5.4.5 Step 4 rejection criteria and records
+// every Step 4 probe, absence-check, and post-probe RPC that returned
+// UNAVAILABLE or RESOURCE_EXHAUSTED, so the Step 4.8 post-probe stability
+// check can confirm that no session was exhausted by the rejected requests.
+type probeRecorder struct {
+	sessionFailures []string
+}
+
+// checkRejection reports whether err meets the gNOI-5.4.5 Step 4 rejection
+// criteria for the probe described by desc: the RPC completed within
+// rpcTimeout with a status in nulProbeAllowedCodes (or UNIMPLEMENTED when
+// allowUnimplemented is set, for File.TransferToRemote only). Failures are
+// reported with t.Errorf so the remaining probes, Step 5, and cleanup still
+// run.
+func (r *probeRecorder) checkRejection(t *testing.T, desc string, err error, allowUnimplemented bool) bool {
+	t.Helper()
+	r.recordSessionFailure(desc, err)
+	code := status.Code(err)
+	allowlist := nulProbeAllowlistText(allowUnimplemented)
+	switch {
+	case err == nil:
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s returned StatusCode.OK, want a rejection (%s); the DUT operated on the path instead of rejecting it", desc, allowlist)
+	case isRPCTimeout(err):
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s did not complete within %v: %v, want a rejection (%s)", desc, rpcTimeout, err, allowlist)
+	case nulProbeAllowedCodes[code], allowUnimplemented && code == codes.Unimplemented:
+		t.Logf("%s properly rejected with code=%v: %v", desc, code, err)
+		return true
+	default:
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s returned %v (%v), which is not in the rejection allowlist (%s)", desc, code, err, allowlist)
+	}
+	return false
+}
+
+// recordSessionFailure records a Step 4 RPC that returned UNAVAILABLE or
+// RESOURCE_EXHAUSTED for the Step 4.8 post-probe stability check.
+func (r *probeRecorder) recordSessionFailure(desc string, err error) {
+	if code := status.Code(err); code == codes.Unavailable || code == codes.ResourceExhausted {
+		r.sessionFailures = append(r.sessionFailures, fmt.Sprintf("%s returned %v", desc, code))
+	}
+}
+
+// verifyTruncatedPathAbsent implements the gNOI-5.4.5 Step 4 truncated-path
+// absence check: gnoi.file.File.Stat on the truncated path p must return a
+// non-OK status that proves absence under the file-absent rule of the gNOI RPC
+// Timeout section (NOT_FOUND or another non-OK status; UNAVAILABLE,
+// UNIMPLEMENTED, PERMISSION_DENIED, UNAUTHENTICATED, and a client-side
+// timeout do not prove absence). The result is also recorded for the Step 4.8
+// post-probe stability check.
+func (r *probeRecorder) verifyTruncatedPathAbsent(ctx context.Context, t *testing.T, fc fpb.FileClient, p string) {
+	t.Helper()
+	desc := fmt.Sprintf("gnoi.file.File.Stat(%q) on the truncated path", p)
+	resp, err := statFile(ctx, fc, p)
+	r.recordSessionFailure(desc, err)
+	switch {
+	case err == nil:
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s succeeded with %d entries (%+v), want NOT_FOUND (a file was created at the truncated path)", desc, len(resp.GetStats()), resp.GetStats())
+	case isRPCTimeout(err):
+		t.Errorf("%s did not complete within %v: %v, want NOT_FOUND", desc, rpcTimeout, err)
+	case isStatServerFailure(err):
+		t.Errorf("%s returned %v (%v): server or session failure, not a valid file-absent result", desc, status.Code(err), err)
+	default:
+		t.Logf("%s returned %v (%v): no file was created at the truncated path", desc, status.Code(err), err)
+	}
+}
+
+// verifyFileSizeUnchanged checks, without aborting the subtest, that
+// gnoi.file.File.Stat on spec.path succeeds and reports the exact committed
+// size, so the gNOI-5.4.5 Step 4.8 post-probe stability check reports every
+// failure and still reaches its remaining checks and Step 5.
+func (r *probeRecorder) verifyFileSizeUnchanged(ctx context.Context, t *testing.T, fc fpb.FileClient, spec fileSpec) {
+	t.Helper()
+	desc := fmt.Sprintf("gnoi.file.File.Stat(%q)", spec.path)
+	wantSize := uint64(len(spec.payload))
+	resp, err := statFile(ctx, fc, spec.path)
+	r.recordSessionFailure(desc, err)
+	if err != nil {
+		t.Errorf("%s failed after the Step 4 probes: %v, want the %d-byte committed file", desc, err, wantSize)
+		return
+	}
+	if stats := resp.GetStats(); len(stats) == 0 || stats[0].GetSize() != wantSize {
+		t.Errorf("%s returned %+v after the Step 4 probes, want size %d (unchanged)", desc, stats, wantSize)
+	}
+}
+
+// getStreamAll reads a gnoi.file.File.Get stream for p to completion, bounded
+// by rpcTimeout. It returns every GetResponse{contents} byte, the number of
+// GetResponse{hash} messages, and the final stream status (nil if the stream
+// ended with StatusCode.OK).
+func getStreamAll(ctx context.Context, fc fpb.FileClient, p string) ([]byte, int, error) {
+	rctx, cancel := rpcContext(ctx)
+	defer cancel()
+	stream, err := fc.Get(rctx, &fpb.GetRequest{RemoteFile: p})
+	if err != nil {
+		return nil, 0, err
+	}
+	var contents bytes.Buffer
+	hashes := 0
+	for {
+		resp, err := stream.Recv()
+		if err == io.EOF {
+			return contents.Bytes(), hashes, nil
+		}
+		if err != nil {
+			return contents.Bytes(), hashes, err
+		}
+		switch r := resp.GetResponse().(type) {
+		case *fpb.GetResponse_Contents:
+			contents.Write(r.Contents)
+		case *fpb.GetResponse_Hash:
+			hashes++
+		}
+	}
+}
+
+// transferToRemoteResponse issues a single gnoi.file.File.TransferToRemote RPC
+// bounded by rpcTimeout and returns the response, so the gNOI-5.4.5 Step 4.5
+// probe can verify that no TransferToRemoteResponse.hash is returned.
+func transferToRemoteResponse(ctx context.Context, fc fpb.FileClient, req *fpb.TransferToRemoteRequest) (*fpb.TransferToRemoteResponse, error) {
+	rctx, cancel := rpcContext(ctx)
+	defer cancel()
+	return fc.TransferToRemote(rctx, req)
+}
+
+// verifyProbeTargetIntact checks that the Payload D probe target file still
+// exists unmodified after the gNOI-5.4.5 Step 4 probe described by after:
+// gnoi.file.File.Stat reports its exact size (49 bytes) and, if checkContents
+// is set, gnoi.file.File.Get returns its bytes byte-for-byte. Failures are
+// reported with t.Errorf so the remaining probes and cleanup still run.
+func verifyProbeTargetIntact(ctx context.Context, t *testing.T, fc fpb.FileClient, target fileSpec, checkContents bool, after string) {
+	t.Helper()
+	wantSize := uint64(len(target.payload))
+	resp, err := statFile(ctx, fc, target.path)
+	if err != nil {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Stat(%q) failed: %v, want the %d-byte probe target file to still exist", after, target.path, err, wantSize)
+		return
+	}
+	stats := resp.GetStats()
+	if len(stats) == 0 {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Stat(%q) returned 0 StatInfo entries, want the %d-byte probe target file", after, target.path, wantSize)
+		return
+	}
+	if gotSize := stats[0].GetSize(); gotSize != wantSize {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Stat(%q) size = %d, want %d (the probe target file was modified)", after, target.path, gotSize, wantSize)
+	}
+	if !checkContents {
+		return
+	}
+	got, _, err := getStreamAll(ctx, fc, target.path)
+	if err != nil {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Get(%q) failed: %v, want the %d bytes of Payload D", after, target.path, err, wantSize)
+		return
+	}
+	if !bytes.Equal(got, target.payload) {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Get(%q) returned %d bytes that differ from the %d bytes of Payload D (the probe target file was modified)", after, target.path, len(got), wantSize)
+	}
+}
+
+// verifyStatProbeRejected invokes gnoi.file.File.Stat on probe path p and
+// verifies that the call meets the gNOI-5.4.5 Step 4 rejection criteria and
+// returns no StatInfo entry.
+func (r *probeRecorder) verifyStatProbeRejected(ctx context.Context, t *testing.T, fc fpb.FileClient, p string) {
+	t.Helper()
+	desc := fmt.Sprintf("gnoi.file.File.Stat(%q)", p)
+	resp, err := statFile(ctx, fc, p)
+	r.checkRejection(t, desc, err, false)
+	if stats := resp.GetStats(); len(stats) > 0 {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s returned %d StatInfo entries (%+v), want none", desc, len(stats), stats)
+	}
+}
+
+// verifyGetProbeRejected invokes gnoi.file.File.Get on probe path p and
+// verifies that the stream ends with a status that meets the gNOI-5.4.5 Step 4
+// rejection criteria, with zero GetResponse{contents} bytes and no
+// GetResponse{hash} message.
+func (r *probeRecorder) verifyGetProbeRejected(ctx context.Context, t *testing.T, fc fpb.FileClient, p string) {
+	t.Helper()
+	desc := fmt.Sprintf("gnoi.file.File.Get(%q)", p)
+	contents, hashes, err := getStreamAll(ctx, fc, p)
+	r.checkRejection(t, desc, err, false)
+	if len(contents) > 0 || hashes > 0 {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s streamed %d GetResponse{contents} bytes and %d GetResponse{hash} messages, want 0 and 0", desc, len(contents), hashes)
+	}
+}
+
+// lexicalCollapsePath builds the gNOI-5.4.5 Step 4.7 lexical-collapse probe
+// path "<scratch_dir>/<nonexistent_dir>/../<name>" by plain string
+// concatenation. path.Join and filepath.Join are deliberately not used,
+// because they clean the result and would collapse ".." on the client, so the
+// DUT would receive only the already-normalized path. A scratch directory that
+// ends with ":" (for example "harddisk:") is a device prefix, so the directory
+// name is appended directly, matching the dutFilePath construction rule.
+func lexicalCollapsePath(scratchDir, name string) string {
+	prefix := scratchDir
+	if !strings.HasSuffix(prefix, ":") && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return prefix + nonexistentDirName + "/../" + name
+}
+
+// verifyLexicalCollapseStat invokes gnoi.file.File.Stat on the gNOI-5.4.5
+// Step 4.7 lexical-collapse probe path p. Because gnoi/file/file.proto neither
+// requires nor forbids lexical path normalization, the call passes if it
+// either meets the rejection criteria with no StatInfo entry, or returns
+// StatusCode.OK for exactly the lexically normalized baseline file (size 25).
+func (r *probeRecorder) verifyLexicalCollapseStat(ctx context.Context, t *testing.T, fc fpb.FileClient, p string, baseline fileSpec) {
+	t.Helper()
+	desc := fmt.Sprintf("gnoi.file.File.Stat(%q)", p)
+	resp, err := statFile(ctx, fc, p)
+	if err != nil {
+		r.checkRejection(t, desc, err, false)
+		return
+	}
+	stats := resp.GetStats()
+	wantSize := uint64(len(baseline.payload))
+	if len(stats) != 1 || stats[0].GetSize() != wantSize {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s returned StatusCode.OK with StatInfo %+v, want a rejection (%s) or exactly one entry for the lexically normalized baseline file (size %d)", desc, stats, nulProbeAllowlistText(false), wantSize)
+		return
+	}
+	t.Logf("%s returned StatusCode.OK for the lexically normalized baseline file (size %d); accepted because gnoi/file/file.proto permits lexical path normalization", desc, wantSize)
+}
+
+// verifyLexicalCollapseGet invokes gnoi.file.File.Get on the gNOI-5.4.5
+// Step 4.7 lexical-collapse probe path p. The call passes if it either meets
+// the rejection criteria with zero GetResponse{contents} bytes, or returns
+// StatusCode.OK with exactly the 25 bytes of Payload A.
+func (r *probeRecorder) verifyLexicalCollapseGet(ctx context.Context, t *testing.T, fc fpb.FileClient, p string, baseline fileSpec) {
+	t.Helper()
+	desc := fmt.Sprintf("gnoi.file.File.Get(%q)", p)
+	contents, _, err := getStreamAll(ctx, fc, p)
+	if err != nil {
+		r.checkRejection(t, desc, err, false)
+		if len(contents) > 0 {
+			t.Errorf("gNOI-5.4.5 Step 4 Defect: %s streamed %d GetResponse{contents} bytes before rejecting the path, want 0", desc, len(contents))
+		}
+		return
+	}
+	if !bytes.Equal(contents, baseline.payload) {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s returned StatusCode.OK with %d bytes that differ from the %d bytes of Payload A, want a rejection (%s) or exactly the lexically normalized baseline file", desc, len(contents), len(baseline.payload), nulProbeAllowlistText(false))
+		return
+	}
+	t.Logf("%s returned StatusCode.OK with the %d bytes of Payload A (lexically normalized baseline file); accepted because gnoi/file/file.proto permits lexical path normalization", desc, len(contents))
+}
+
+// runEmbeddedNULByteProbes implements gNOI-5.4.5 Step 4 (Embedded NUL-Byte
+// Path Rejection), sub-steps 4.1 through 4.8, in the README order. Every NUL
+// probe, except the File.Put new-file probe in Step 4.4, places the NUL byte
+// directly after the full path of an existing file: baseline is the gNOI-5.4.1
+// Payload A file (<scratch_dir>/gnoi_conformance_roundtrip_sha256.txt, 25
+// bytes) and probeTarget is the Payload D file
+// (<scratch_dir>/gnoi_conformance_nul_probe.txt, 49 bytes). Probing only a
+// non-existent prefix would hide truncation behind NOT_FOUND.
+func runEmbeddedNULByteProbes(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, fc fpb.FileClient, scratchDir string, baselineSpecs []fileSpec, probeTarget fileSpec) {
+	t.Helper()
+	baseline := baselineSpecs[0]
+	r := &probeRecorder{}
+
+	// gNOI-5.4.5 Step 4.1: Stage the probe target file (Payload D) with a
+	// complete File.Put stream and verify File.Stat reports size 49. A staging
+	// failure is fatal because every later probe depends on Payload D; the
+	// deferred cleanup still removes all 17 test file paths.
+	t.Log("gNOI-5.4.5 - Step 4.1: Stage the Payload D probe target file via gnoi.file.File.Put and verify File.Stat size 49")
+	putFileComplete(ctx, t, fc, probeTarget)
+	verifyProbeTargetIntact(ctx, t, fc, probeTarget, false, "staging Payload D")
+
+	nulStatGetPaths := []string{baseline.path + nulSuffixIgnored, baseline.path + nulSuffixLog}
+
+	// gNOI-5.4.5 Step 4.2: File.Stat with an embedded NUL byte after the
+	// existing baseline file path is rejected and returns no StatInfo entry.
+	t.Log("gNOI-5.4.5 - Step 4.2: File.Stat with an embedded NUL byte after an existing file path")
+	for _, p := range nulStatGetPaths {
+		r.verifyStatProbeRejected(ctx, t, fc, p)
+	}
+
+	// gNOI-5.4.5 Step 4.3: File.Get on the same two paths is rejected with
+	// zero GetResponse{contents} bytes and no GetResponse{hash} message.
+	t.Log("gNOI-5.4.5 - Step 4.3: File.Get with an embedded NUL byte after an existing file path")
+	for _, p := range nulStatGetPaths {
+		r.verifyGetProbeRejected(ctx, t, fc, p)
+	}
+
+	// gNOI-5.4.5 Step 4.4: File.Put with an embedded NUL byte, on a new file
+	// and on the existing probe target file (overwrite), each with Payload A
+	// and its valid SHA256 PutRequest{hash}.
+	t.Log("gNOI-5.4.5 - Step 4.4: File.Put with an embedded NUL byte (new file and existing-file overwrite)")
+	nulTestPath := dutFilePath(scratchDir, fileNameNULTest)
+	newFileProbe := nulTestPath + nulSuffixIgnored
+	err := putFileStatus(ctx, t, fc, newFileProbe, baseline.payload, baseline.wantDigest)
+	r.checkRejection(t, fmt.Sprintf("gnoi.file.File.Put(remote_file=%q)", newFileProbe), err, false)
+	// Truncated-path absence check: follows the file-absent rule of the gNOI
+	// RPC Timeout section (server or session failures do not prove absence).
+	r.verifyTruncatedPathAbsent(ctx, t, fc, nulTestPath)
+
+	overwriteProbe := probeTarget.path + nulSuffixIgnored
+	overwriteDesc := fmt.Sprintf("gnoi.file.File.Put(remote_file=%q)", overwriteProbe)
+	err = putFileStatus(ctx, t, fc, overwriteProbe, baseline.payload, baseline.wantDigest)
+	r.checkRejection(t, overwriteDesc, err, false)
+	verifyProbeTargetIntact(ctx, t, fc, probeTarget, true, overwriteDesc)
+
+	// gNOI-5.4.5 Step 4.5: File.TransferToRemote with an embedded NUL byte runs
+	// before the File.Remove probe, so a DUT that truncates and deletes the
+	// probe target file in Step 4.6 cannot turn this probe into a NOT_FOUND
+	// false pass. A valid remote_download is set so the request is not
+	// rejected only for a missing remote_download (covered by Step 3), and its
+	// target has no file server, so a DUT that wrongly starts the upload fails
+	// instead of transferring the file. This is a best-effort guard on
+	// TESTBED_DUT: a transfer failure can return a status in the allowlist that
+	// cannot be told apart from a clean path rejection.
+	t.Log("gNOI-5.4.5 - Step 4.5: File.TransferToRemote with an embedded NUL byte and a valid HTTPS remote_download")
+	transferProbe := probeTarget.path + nulSuffixIgnored
+	transferReq := &fpb.TransferToRemoteRequest{
+		LocalPath: transferProbe,
+		RemoteDownload: &cpb.RemoteDownload{
+			Path:     nulTransferRemotePath,
+			Protocol: cpb.RemoteDownload_HTTPS,
+		},
+	}
+	transferDesc := fmt.Sprintf("gnoi.file.File.TransferToRemote(local_path=%q, remote_download={protocol: HTTPS, path: %q})", transferProbe, nulTransferRemotePath)
+	transferResp, err := transferToRemoteResponse(ctx, fc, transferReq)
+	r.checkRejection(t, transferDesc, err, true)
+	if transferResp.GetHash() != nil {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s returned TransferToRemoteResponse.hash %+v, want no hash", transferDesc, transferResp.GetHash())
+	}
+	verifyProbeTargetIntact(ctx, t, fc, probeTarget, false, transferDesc)
+
+	// gNOI-5.4.5 Step 4.6: File.Remove with an embedded NUL byte is rejected
+	// and the probe target file still exists intact.
+	t.Log("gNOI-5.4.5 - Step 4.6: File.Remove with an embedded NUL byte after an existing file path")
+	removeProbe := probeTarget.path + nulSuffixIgnored
+	removeDesc := fmt.Sprintf("gnoi.file.File.Remove(%q)", removeProbe)
+	r.checkRejection(t, removeDesc, removeFile(ctx, fc, removeProbe), false)
+	verifyProbeTargetIntact(ctx, t, fc, probeTarget, true, removeDesc)
+
+	// gNOI-5.4.5 Step 4.7: Path-traversal companion probes on File.Stat and
+	// File.Get. The relative ".." path violates the absolute-path requirement
+	// and must be rejected. The lexical-collapse path reaches the baseline file
+	// only through ".." after a non-existent parent directory, and may either
+	// be rejected or resolved to exactly its lexically normalized file.
+	t.Log("gNOI-5.4.5 - Step 4.7: Path-traversal companion probes on File.Stat and File.Get")
+	r.verifyStatProbeRejected(ctx, t, fc, dotDotRelativePath)
+	r.verifyGetProbeRejected(ctx, t, fc, dotDotRelativePath)
+	lexicalPath := lexicalCollapsePath(scratchDir, fileNameRoundtripSHA256)
+	r.verifyLexicalCollapseStat(ctx, t, fc, lexicalPath, baseline)
+	r.verifyLexicalCollapseGet(ctx, t, fc, lexicalPath, baseline)
+
+	// gNOI-5.4.5 Step 4.8: Post-probe stability. The gNOI and gNMI servers
+	// remain healthy and no session was exhausted by the rejected requests.
+	t.Log("gNOI-5.4.5 - Step 4.8: Post-probe stability of the DUT gNOI and gNMI servers")
+	if _, err := statFile(ctx, fc, scratchDir); err != nil {
+		r.recordSessionFailure(fmt.Sprintf("gnoi.file.File.Stat(%q)", scratchDir), err)
+		t.Errorf("gnoi.file.File.Stat(%q) failed after the Step 4 probes: %v, want StatusCode.OK", scratchDir, err)
+	}
+	for _, spec := range baselineSpecs {
+		r.verifyFileSizeUnchanged(ctx, t, fc, spec)
+	}
+	if _, ok := gnmi.Watch(t, dut, gnmi.OC().System().CurrentDatetime().State(), watchTimeout, func(val *ygnmi.Value[string]) bool {
+		v, present := val.Val()
+		return present && v != ""
+	}).Await(t); !ok {
+		t.Errorf("/system/state/current-datetime did not report a non-empty timestamp after the Step 4 probes")
+	}
+	if len(r.sessionFailures) > 0 {
+		t.Errorf("gNOI-5.4.5 Step 4 Defect: %d Step 4 RPCs returned UNAVAILABLE or RESOURCE_EXHAUSTED, want none: %v", len(r.sessionFailures), r.sessionFailures)
+	}
+}
+
 // TestGNOIFileConformance executes gNOI-5.4: gNOI File Put and Stat Protocol
 // Conformance sequentially across subtests gNOI-5.4.1 through gNOI-5.4.5.
 func TestGNOIFileConformance(t *testing.T) {
@@ -1153,6 +1593,26 @@ func TestGNOIFileConformance(t *testing.T) {
 	}
 	if len(payloadCBytes) != multiChunkTotal {
 		t.Fatalf("Internal sanity check failed for Payload C size: got %d bytes, want %d (%d x %d bytes)", len(payloadCBytes), multiChunkTotal, multiChunkCount, chunkSize64KB)
+	}
+
+	// Payload D: the gNOI-5.4.5 Step 4 embedded NUL-byte probe target file.
+	payloadDBytes := []byte(payloadDContent)
+	payloadDDigest, payloadDHex := computeDigest(t, payloadDBytes, tpb.HashType_SHA256)
+	if payloadDHex != payloadDSHA256Hex {
+		t.Fatalf("Internal sanity check failed for Payload D SHA256: got %q, want %q", payloadDHex, payloadDSHA256Hex)
+	}
+	if len(payloadDBytes) != payloadDSize {
+		t.Fatalf("Internal sanity check failed for Payload D size: got %d bytes, want %d", len(payloadDBytes), payloadDSize)
+	}
+	nulProbeSpec := fileSpec{
+		name:       fileNameNULProbe,
+		path:       dutFilePath(scratchDir, fileNameNULProbe),
+		perms:      payloadDPerms,
+		payload:    payloadDBytes,
+		chunkSize:  chunkSize64KB,
+		hashMethod: tpb.HashType_SHA256,
+		wantDigest: payloadDDigest,
+		wantHex:    payloadDHex,
 	}
 
 	baselineSpecs := []fileSpec{
@@ -1513,7 +1973,7 @@ func TestGNOIFileConformance(t *testing.T) {
 			t.Errorf("gnoi.file.File.Stat(%q) failed after File.Remove on the directory path: %v, want scratch directory to remain intact", scratchDir, err)
 		}
 
-		// local_path names a committed baseline file (still present until Step 4)
+		// local_path names a committed baseline file (still present until Step 5)
 		// so the rejection is attributable to the missing remote_download rather
 		// than to a missing local file.
 		transferReqs := []*fpb.TransferToRemoteRequest{
@@ -1532,9 +1992,17 @@ func TestGNOIFileConformance(t *testing.T) {
 			}
 		}
 
-		t.Log("gNOI-5.4.5 - Step 4: Final gnoi.file.File.Remove verification across all 13 committed files")
+		// gNOI-5.4.5 Step 4 - Embedded NUL-Byte Path Rejection (sub-steps 4.1
+		// through 4.8).
+		runEmbeddedNULByteProbes(ctx, t, dut, fc, scratchDir, baselineSpecs, nulProbeSpec)
+
+		// gNOI-5.4.5 Step 5 - Final File.Remove across the 3 gNOI-5.4.1 baseline
+		// files, the 10 gNOI-5.4.4 scale files, and the Payload D probe target
+		// file from Step 4.
+		t.Log("gNOI-5.4.5 - Step 5: Final gnoi.file.File.Remove verification across all 14 committed files")
 		allCommitted := append([]fileSpec{}, baselineSpecs...)
 		allCommitted = append(allCommitted, scaleSpecs...)
+		allCommitted = append(allCommitted, nulProbeSpec)
 		allRemoved := true
 		for _, spec := range allCommitted {
 			if err := removeFile(ctx, fc, spec.path); err != nil {
