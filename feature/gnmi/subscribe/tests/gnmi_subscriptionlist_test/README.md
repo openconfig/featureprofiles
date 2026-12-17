@@ -59,16 +59,29 @@ The subtests refer to these parameters by name.
 *   gNMI client: the test client connects to the DUT gNMI server with the
     address, port, TLS settings and credentials of the testbed.
 *   Path `origin`: `openconfig` on every subscribed path.
-*   `SubscriptionList.prefix`: not set.
+*   `SubscriptionList.prefix`: only `target` is set, to the same target value
+    that the test framework uses for its own gNMI requests to the DUT.
 *   `SubscriptionList.encoding`: `PROTO` if it is listed in
     `CapabilityResponse.supported_encodings`, otherwise `JSON_IETF`. The test
-    fails if neither encoding is listed.
+    fails if neither encoding is listed. If the `gNMI.Capabilities` RPC returns
+    gRPC status `UNIMPLEMENTED`, `PROTO` is used.
 *   `SubscriptionList.updates_only`: `false`.
 *   List keys in subscribed paths: the wildcard `*` for every key, for example
     `/interfaces/interface[name=*]/state/oper-status`.
 *   `SYNC_LIMIT`: 300 seconds. The maximum time from sending a
     `SubscriptionList` to receiving its `sync_response` in gNMI-2.1 and
     gNMI-2.2.
+*   `CONTROL_LIMIT`: 30 seconds. The client deadline of every
+    `gNMI.Capabilities` RPC, every `ONCE` read of a single leaf and every
+    `gNMI.Set` RPC in the setup, the shared check procedures and the cleanup.
+    The test fails at the current step if one of these RPCs does not complete
+    within this limit.
+*   `WILDCARD_READ_LIMIT`: 60 seconds. The client deadline of every `ONCE`
+    read over all interfaces or all components in setup step 2. The size of
+    these responses grows with the number of interfaces and components of the
+    DUT, so a modular form factor DUT needs more time than a single leaf read.
+    The test fails at the current step if one of these reads does not complete
+    within this limit.
 *   `RPC_DEADLINE`: 20 seconds. The client deadline of every RPC opened by the
     shared check procedures, gNMI-2.3, gNMI-2.4 and gNMI-2.5, counted from
     opening the RPC.
@@ -84,13 +97,15 @@ The subtests refer to these parameters by name.
     does not affect other RPCs, while keeping the number of extra concurrent
     streams small.
 *   `motd-banner` values: when the test sets the banner, it adds any delimiter
-    characters that the DUT requires around the text. Values are compared
-    without these characters.
+    characters that the DUT requires around the text. The text of the values
+    set by the test does not contain these delimiter characters. Values are
+    compared after removing these delimiter characters and any leading and
+    trailing whitespace.
 *   Deprecated `SubscribeResponse.error` field: a `SubscribeResponse` that
     carries only this field is not counted as a received message. Only the
     gRPC status of the RPC is evaluated.
 *   Total test duration limit: 60 minutes. The test fails if it runs longer.
-    If every RPC runs into its limit, the test takes about 43 minutes.
+    If every RPC runs into its limit, the test takes about 45 minutes.
 
 The client never waits with a fixed sleep. Every wait ends on a specific gNMI
 response, on RPC termination, or on one of the limits above.
@@ -98,10 +113,10 @@ response, on RPC termination, or on one of the limits above.
 #### Setup steps
 
 1.  Send a `gNMI.Capabilities` request and select the encoding.
-2.  Read the following baseline values. Single leaves are read with
-    `gNMI.Get`. Reads over all interfaces or components use a `ONCE`
-    subscription, because a target may answer a wildcard `gNMI.Get` with one
-    JSON value at the parent path.
+2.  Read the following baseline values, each with a `ONCE` subscription.
+    `gNMI.Get` is not used, because not every gNMI server implements it, and
+    because a target may answer a wildcard `gNMI.Get` with one JSON value at
+    the parent path.
     *   `/system/state/hostname`. The value must be a non-empty string. Record
         it as `HOSTNAME`.
     *   `/system/config/motd-banner`. Record the value as `ORIGINAL_MOTD`, or
@@ -109,9 +124,14 @@ response, on RPC termination, or on one of the limits above.
     *   `/interfaces/interface[name=*]/state/name`. Record the list of names as
         `INTF_LIST` and its length as `N_INTF`. `N_INTF` must be at least 1.
     *   `/interfaces/interface[name=*]/state/counters/in-octets` in one
-        request. Record the first interface name in lexicographic order that
-        returns a value as `INTF_A`. The test fails if no interface returns a
-        value.
+        request. If no interface returns a value, read
+        `/interfaces/interface[name=*]/state/counters` in one request instead
+        and use the `in-octets` leaves of the result, because some targets
+        only report the counters for a subscription to the `counters`
+        container. Record the path that returned values as `IN_OCTETS_SUB`.
+        Record the first interface name in lexicographic order that returns
+        an `in-octets` value as `INTF_A`. The test fails if no interface
+        returns a value with either path.
     *   `/components/component[name=*]/state/type`. If at least 2 components
         have the type `CONTROLLER_CARD`
         (`openconfig-platform-types:CONTROLLER_CARD`, with or without the
@@ -119,13 +139,16 @@ response, on RPC termination, or on one of the limits above.
         FFF or vRX. The threshold is 2 because a fixed form factor DUT can
         report one `CONTROLLER_CARD` component.
 3.  Use `gNMI.Set` with `replace` to set `/system/config/motd-banner` to
-    `gNMI-2 baseline`. Wait with a gNMI watch until `/system/state/motd-banner`
-    reports `gNMI-2 baseline`, with a limit of 10 seconds.
+    `gNMI-2 baseline`. Run the motd-banner state check with value
+    `gNMI-2 baseline`.
 4.  Open 4 `Subscribe` RPCs named `SENTINEL-1` to `SENTINEL-4`, without a
     client deadline. Each RPC sends one `SubscriptionList` with `mode` set to
     `STREAM` and these two `Subscription` messages:
-    *   `/system/state/current-datetime` with `mode` set to `SAMPLE` and
-        `sample_interval` set to `SAMPLE_INTERVAL`.
+    *   `/system/state/boot-time` with `mode` set to `SAMPLE` and
+        `sample_interval` set to `SAMPLE_INTERVAL`. The value of this leaf
+        does not change during the test, but a `SAMPLE` subscription reports
+        it every `SAMPLE_INTERVAL`, so its updates show that the sentinel is
+        still served.
     *   `/system/state/motd-banner` with `mode` set to `ON_CHANGE`.
 
     Each sentinel must send an `update` for both paths and then
@@ -133,6 +156,17 @@ response, on RPC termination, or on one of the limits above.
 
 #### Shared check procedures
 
+*   **motd-banner state check with value `<V>`**: After the response of the
+    preceding `gNMI.Set` is received, start a gNMI watch on
+    `/system/state/motd-banner` with a limit of 10 seconds. The watch ends when
+    the DUT reports the value `<V>`. If `<V>` is "not present", the watch ends
+    when the DUT sends a `delete` notification for the leaf, or when it sends
+    the `sync_response` of the watch without an `update` for the leaf. If the
+    limit expires first, read the leaf once with a `ONCE` subscription. A
+    target may remove the leaf without sending a `delete` notification on an
+    open subscription, and this read still detects the removal. The check
+    passes if the watch ends, or if the `ONCE` read returns `<V>` (or no
+    value for "not present").
 *   **Probe check**: Open a new `Subscribe` RPC and send one `SubscriptionList`
     with `mode` set to `ONCE` and one `Subscription` for
     `/system/state/hostname`. The check passes if, within `RESPONSE_LIMIT`, the
@@ -156,11 +190,15 @@ response, on RPC termination, or on one of the limits above.
     `T_SET`. The check passes if all of the following are true:
     *   Each of the 4 sentinels receives an `update` for
         `/system/state/motd-banner` with the value `<V>` after `T_REQ` and no
-        later than 10 seconds after `T_SET`. Record the time the last of these
-        4 updates is received as `T_END`.
-    *   Each of the 4 sentinels received at least one `update` for
-        `/system/state/current-datetime` between `T_END` minus 20 seconds and
-        `T_END`.
+        later than 10 seconds after `T_SET`.
+    *   Each of the 4 sentinels receives at least one `update` for
+        `/system/state/boot-time` with a client receive time after `T_REQ`
+        and no later than `SAMPLE_INTERVAL` plus 3 seconds after `T_SET`. The
+        client receive time is used instead of `Notification.timestamp`. An
+        update received after `T_REQ` shows that the sentinel is still served
+        after all requests of the preceding subtest steps. The window ends
+        relative to `T_SET`, so that a `gNMI.Set` that takes several seconds
+        to commit does not shorten it.
     *   None of the 4 sentinel RPCs has terminated.
 
 ### gNMI-2.1 - Subscribe to many paths with a SubscriptionMode per path
@@ -178,6 +216,10 @@ components of the DUT.
         coverage section, with `mode` set to `TARGET_DEFINED`.
     *   Only on MFF DUTs, every path under the `MFF only` comments of the
         coverage section, with the mode that the comment states.
+
+    *   Only if `IN_OCTETS_SUB` is `/interfaces/interface/state/counters`, one
+        more `Subscription` for `/interfaces/interface[name=*]/state/counters`
+        with `mode` set to `TARGET_DEFINED`.
 
     Component paths are subscribed with `component[name=*]`. The
     `platform_type` in the coverage section names the component type that each
@@ -212,11 +254,14 @@ modes, to verify that the DUT honors the mode of each `Subscription` message.
         `sample_interval` set to `SAMPLE_INTERVAL`.
 2.  Open a new `Subscribe` RPC, send `SUBLIST-B`, and apply the checks of
     gNMI-2.1 step 3.
-3.  On the same RPC, record the client receive time of each of the next 3
-    `SubscribeResponse` messages after the `sync_response` that contain an
-    `update` for `/interfaces/interface/state/counters/in-octets` of `INTF_A`,
-    with a limit of 4.5 times `SAMPLE_INTERVAL` after the `sync_response`. The
-    client receive time is used instead of `Notification.timestamp`, because
+3.  On the same RPC, wait for the `SubscribeResponse` messages after the
+    `sync_response` that contain an `update` for
+    `/interfaces/interface/state/counters/in-octets` of `INTF_A`. Discard the
+    first of these messages, because a target may send the first sample after
+    the `sync_response` at any time within the first `SAMPLE_INTERVAL`. Record
+    the client receive time of each of the next 3 messages, with a limit of
+    5.5 times `SAMPLE_INTERVAL` after the `sync_response`. The client receive
+    time is used instead of `Notification.timestamp`, because
     some DUTs set the timestamp to the time the value last changed, which does
     not move while the counter value is constant. Cancel the RPC from the
     client.
@@ -225,7 +270,8 @@ modes, to verify that the DUT honors the mode of each `Subscription` message.
     Apply the checks of gNMI-2.1 step 3, then cancel the RPC from the client.
 
 *   **Pass**: Steps 2 and 4 meet the gNMI-2.1 pass criteria. In step 3, the 3
-    updates arrive within 4.5 times `SAMPLE_INTERVAL`, and both differences
+    recorded updates arrive within 5.5 times `SAMPLE_INTERVAL`, and both
+    differences
     between consecutive receive times are between `SAMPLE_INTERVAL` minus 3
     seconds and `SAMPLE_INTERVAL` plus 3 seconds.
 *   **Fail**: Any pass condition is not met.
@@ -266,8 +312,8 @@ terminates the RPC when it receives a `Poll` message.
 
 1.  For each of these `STREAM` variants, repeat the following `REPEAT` times:
     *   Variant A: `/system/state/hostname` with `mode` set to `ON_CHANGE`.
-    *   Variant B: `/system/state/current-datetime` with `mode` set to
-        `SAMPLE` and `sample_interval` set to `SAMPLE_INTERVAL`.
+    *   Variant B: `/system/state/boot-time` with `mode` set to `SAMPLE` and
+        `sample_interval` set to `SAMPLE_INTERVAL`.
     *   Variant C: `/system/state/hostname` with `mode` set to
         `TARGET_DEFINED`.
 
@@ -338,10 +384,10 @@ whenever setup step 3 was attempted.
     was recorded, `replace` the leaf with `ORIGINAL_MOTD` exactly as read in
     setup step 2, without adding delimiter characters. If the leaf was not
     present, `delete` it.
-3.  Wait with a gNMI watch until `/system/state/motd-banner` reports
-    `ORIGINAL_MOTD`, or until it is not present if it was not present at setup,
-    with a limit of 10 seconds. The test fails if the leaf does not return to
-    its baseline within this limit.
+3.  Run the motd-banner state check with value `ORIGINAL_MOTD`, or with
+    value "not present" if the leaf was not present at setup. The test fails
+    if the leaf does not return to its baseline within the limit of the
+    check.
 
 ## Canonical OC
 
@@ -416,7 +462,7 @@ paths:
 
   ## Paths used by the setup, the shared checks and gNMI-2.3 to gNMI-2.5 ##
   /system/state/hostname:
-  /system/state/current-datetime:
+  /system/state/boot-time:
   /system/config/motd-banner:
   /system/state/motd-banner:
   /interfaces/interface/state/name:
@@ -426,7 +472,6 @@ paths:
 rpcs:
   gnmi:
     gNMI.Capabilities:
-    gNMI.Get:
     gNMI.Set:
       replace: true
       delete: true
