@@ -357,6 +357,9 @@ queue binding.
 *   Step 1 - Detach `ECN_VALID_PROFILE` from `Ethernet1` output queue `0` using
     gNMI `Set` (`Delete`) on
     `/qos/interfaces/interface[interface-id=Ethernet1]/output/queues/queue[name=0]/config/queue-management-profile`.
+    On Juniper, output queues use the physical interface. Detach the profile
+    by deleting the physical QoS interface entry, leaving the logical interface
+    input classifiers in place until Step 5.
 *   Step 2 - Verify via gNMI `Subscribe` (`Watch`) on
     `/qos/interfaces/interface[interface-id=Ethernet1]/output/queues/queue[name=0]/state/queue-management-profile`
     that `ECN_VALID_PROFILE` is no longer attached.
