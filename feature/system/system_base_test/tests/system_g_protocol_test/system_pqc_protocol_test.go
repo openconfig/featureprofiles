@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/binding/introspect"
@@ -87,8 +88,9 @@ func TestPQCGNMIClient(t *testing.T) {
 	} else {
 		req = &gpb.GetRequest{Encoding: gpb.Encoding_JSON_IETF, Path: []*gpb.Path{{Elem: []*gpb.PathElem{}}}}
 	}
-
-	if _, err := c.Get(context.Background(), req); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if _, err := c.Get(ctx, req); err != nil {
 		t.Fatalf("gnmi.Get failed: %v", err)
 	}
 }
@@ -99,7 +101,9 @@ func TestPQCGNOIClient(t *testing.T) {
 	conn := dialPQCConn(t, dut, introspect.GNOI, 9339, deviations.NonStandardGRPCPort(dut))
 	defer conn.Close()
 	c := spb.NewSystemClient(conn)
-	if _, err := c.Ping(context.Background(), &spb.PingRequest{}); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if _, err := c.Ping(ctx, &spb.PingRequest{}); err != nil {
 		t.Fatalf("gnoi.system.Ping failed: %v", err)
 	}
 }
@@ -110,7 +114,9 @@ func TestPQCGNSIClient(t *testing.T) {
 	conn := dialPQCConn(t, dut, introspect.GNSI, 9339, deviations.NonStandardGRPCPort(dut))
 	defer conn.Close()
 	c := authzpb.NewAuthzClient(conn)
-	rsp, err := c.Get(context.Background(), &authzpb.GetRequest{})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	_, err := c.Get(ctx, &authzpb.GetRequest{})
 	if err != nil {
 		statusError, _ := status.FromError(err)
 		if statusError.Code() == codes.FailedPrecondition {
@@ -119,7 +125,6 @@ func TestPQCGNSIClient(t *testing.T) {
 		}
 		t.Fatalf("Unexpected error during authz Get Request: %v", err)
 	}
-	t.Logf("gNSI authz get response is %s", rsp)
 }
 
 // TestPQCGRIBIClient validates that the DUT listens on standard gRIBI Port and supports PQC.
@@ -128,7 +133,9 @@ func TestPQCGRIBIClient(t *testing.T) {
 	conn := dialPQCConn(t, dut, introspect.GRIBI, 9340, deviations.NonStandardGRPCPort(dut))
 	defer conn.Close()
 	c := gribipb.NewGRIBIClient(conn)
-	if _, err := c.Get(context.Background(), &gribipb.GetRequest{}); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if _, err := c.Get(ctx, &gribipb.GetRequest{}); err != nil {
 		t.Fatalf("gribi.Get failed: %v", err)
 	}
 }
@@ -139,8 +146,10 @@ func TestPQCP4RTClient(t *testing.T) {
 	conn := dialPQCConn(t, dut, introspect.P4RT, 9559, deviations.NonStandardGRPCPort(dut))
 	defer conn.Close()
 	c := p4rtpb.NewP4RuntimeClient(conn)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	if deviations.P4RTCapabilitiesUnsupported(dut) {
-		if _, err := c.Read(context.Background(), &p4rtpb.ReadRequest{
+		if _, err := c.Read(ctx, &p4rtpb.ReadRequest{
 			DeviceId: 1,
 			Entities: []*p4rtpb.Entity{
 				{
@@ -151,7 +160,7 @@ func TestPQCP4RTClient(t *testing.T) {
 			t.Fatalf("p4rt.Read failed: %v", err)
 		}
 	} else {
-		if _, err := c.Capabilities(context.Background(), &p4rtpb.CapabilitiesRequest{}); err != nil {
+		if _, err := c.Capabilities(ctx, &p4rtpb.CapabilitiesRequest{}); err != nil {
 			t.Fatalf("p4rt.Capabilites failed: %v", err)
 		}
 	}
