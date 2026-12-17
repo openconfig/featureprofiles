@@ -259,16 +259,21 @@ requested or rejects the request, and never silently changes the encoding.
     *   **Outcome B - JSON rejected**: the DUT terminates the RPC with gRPC
         status `UNIMPLEMENTED` or `INVALID_ARGUMENT` within `RPC_DEADLINE`,
         without sending any `SubscribeResponse` that carries an `update`.
-4.  If Outcome A applies, run the path wire-field check on all received
-    notifications.
+4.  Run the path wire-field check on every notification received in step 2,
+    whatever the outcome of step 3. A run that fails step 3 then still reports
+    any leaked `gnmi.Path` or `gnmi.PathElem` fields. With Outcome B the DUT
+    sends no notification, so the check passes trivially.
 
-*   **Pass**: Outcome A applies and the path wire-field check passes, or
-    Outcome B applies.
+*   **Pass**: Outcome A or Outcome B applies, and the path wire-field check
+    passes.
 *   **Fail**: Neither outcome applies, or the path wire-field check fails. This
     includes:
     *   An RPC that ends with gRPC status `OK` and has at least one
         `Update.val` in a scalar field of `TypedValue`, which is a silent
         fallback to `PROTO`, or in `json_ietf_val`.
+    *   A notification whose `gnmi.Path` or `gnmi.PathElem` carries a field
+        number outside the ranges of the path wire-field check, for example
+        `Path` field 5 or `PathElem` fields 3 and 4.
     *   An RPC that ends with gRPC status `OK` without an `update` for one of
         the subscriptions, although gNMI-1.32.1 returned it.
     *   A missing `sync_response`.
