@@ -427,6 +427,9 @@ func ConfigureQoS(t *testing.T, dut *ondatra.DUTDevice) {
 
 	t.Logf("qos Classifiers config: %v", classifiers)
 	for _, tc := range classifiers {
+		if deviations.MplsExpIngressClassifierOcUnsupported(dut) && tc.classType == oc.Qos_Classifier_Type_MPLS {
+			continue
+		}
 		classifier := q.GetOrCreateClassifier(tc.name)
 		classifier.SetName(tc.name)
 		classifier.SetType(tc.classType)
@@ -466,16 +469,24 @@ func ConfigureQoS(t *testing.T, dut *ondatra.DUTDevice) {
 		inputClassifierType: oc.Input_Classifier_Type_IPV4,
 		classifier:          "dscp_based_classifier_ipv4",
 	}, {
-		desc:                "Input Classifier Type MPLS",
+		desc:                "Input Classifier Type IPV6",
 		intf:                dp1.Name(),
-		inputClassifierType: oc.Input_Classifier_Type_MPLS,
-		classifier:          "exp_based_classifier_mpls",
-		// }, {
-		// 	desc:                "Input Classifier Type MPLS",
-		// 	intf:                dp1.Name(),
-		// 	inputClassifierType: oc.Input_Classifier_Type_MPLS,
-		// 	classifier:          "exp_based_classifier_mpls",
+		inputClassifierType: oc.Input_Classifier_Type_IPV6,
+		classifier:          "dscp_based_classifier_ipv6",
 	}}
+	if !deviations.MplsExpIngressClassifierOcUnsupported(dut) {
+		classifierIntfs = append(classifierIntfs, struct {
+			desc                string
+			intf                string
+			inputClassifierType oc.E_Input_Classifier_Type
+			classifier          string
+		}{
+			desc:                "Input Classifier Type MPLS",
+			intf:                dp1.Name(),
+			inputClassifierType: oc.Input_Classifier_Type_MPLS,
+			classifier:          "exp_based_classifier_mpls",
+		})
+	}
 	t.Logf("qos input classifier config: %v", classifierIntfs)
 	for _, tc := range classifierIntfs {
 		qoscfg.SetInputClassifier(t, dut, q, tc.intf, tc.inputClassifierType, tc.classifier)
@@ -516,10 +527,10 @@ func configureRemarkIpv6(t *testing.T, dut *ondatra.DUTDevice) {
       set dscp 0
    class __yang_[dscp_based_classifier_ipv6]_[inet6-1]
       set dscp 8
-   class __yang_[dscp_based_classifier_ipv6]_[inet6-3]
-   set dscp 16
    class __yang_[dscp_based_classifier_ipv6]_[inet6-2]
-   set dscp 24
+      set dscp 16
+   class __yang_[dscp_based_classifier_ipv6]_[inet6-3]
+      set dscp 24
    class __yang_[dscp_based_classifier_ipv6]_[inet6-4]
    set dscp 32
    class __yang_[dscp_based_classifier_ipv6]_[inet6-6]
@@ -560,7 +571,7 @@ func rewriteIpv6PktsWithDscp(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.
 	var trafficIds []string
 
 	const max = maxIpv6Tos
-	for value := 0; value < max; value++ {
+	for value := 0; value <= max; value++ {
 		trafficID := fmt.Sprintf("ipv6-traffic-tos%v", value)
 		trafficIds = append(trafficIds, trafficID)
 		t.Logf("Configuring flow %s", trafficID)
@@ -573,7 +584,7 @@ func rewriteIpv6PktsWithDscp(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.
 		ipHeader := flow.Packet().Add().Ipv6()
 		ipHeader.Src().SetValue(atePort1.IPv6)
 		ipHeader.Dst().SetValue(atePort2.IPv6)
-		ipHeader.TrafficClass().SetValue(uint32(value))
+		ipHeader.TrafficClass().SetValue(uint32(value << 2))
 		flow.Size().SetFixed(uint32(frameSize))
 		flow.Rate().SetPps(packetPerSecond)
 		flow.Duration().FixedPackets().SetPackets(packetPerSecond)
@@ -592,7 +603,7 @@ func rewriteIpv6PktsWithDscp(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.
 	}
 
 	initialPackets, initialOctets := make(map[string]uint64), make(map[string]uint64)
-	for _, id := range []string{"0", "1", "2", "3", "4", "5", "6"} {
+	for _, id := range []string{"0", "1", "2", "3", "4", "6"} {
 		p, o := verify_classifier_packets(t, dut, oc.Input_Classifier_Type_IPV6, id)
 		initialPackets[id], initialOctets[id] = p, o
 	}
@@ -1102,11 +1113,13 @@ func verifyIpv4DscpCapture(t *testing.T, ate *ondatra.ATEDevice, port string) {
 		t.Fatal(err)
 	}
 	defer handle.Close()
+	matchedPackets := 0
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
 	for packet := range packetSource.Packets() {
 		if ipLayer := packet.Layer(layers.LayerTypeIPv4); ipLayer != nil {
 			ip, _ := ipLayer.(*layers.IPv4)
 			if ip.SrcIP.Equal(net.ParseIP(atePort1.IPv4)) {
+				matchedPackets++
 				dscpValue := ip.TOS >> 2
 				switch dscpValue {
 				case 5:
@@ -1116,6 +1129,18 @@ func verifyIpv4DscpCapture(t *testing.T, ate *ondatra.ATEDevice, port string) {
 				}
 			}
 		}
+	}
+	if matchedPackets == 0 {
+		t.Errorf("No IPv4 packets from %s captured on %s", atePort1.IPv4, port)
+	}
+}
+
+func isAllowedRemarkedIPv6DSCP(dscp uint8) bool {
+	switch dscp {
+	case 0, 8, 16, 24, 32, 48:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1127,48 +1152,48 @@ func verifyIpv6DscpCapture(t *testing.T, ate *ondatra.ATEDevice, port string) {
 	}
 	defer handle.Close()
 
+	matchedPackets := 0
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-	var dscpValuesToConvert []int
-	for i := 1; i <= maxIpv6Tos; i++ {
-		if i%8 != 0 {
-			dscpValuesToConvert = append(dscpValuesToConvert, i)
-		}
-	}
-
 	for packet := range packetSource.Packets() {
 		if ipLayer := packet.Layer(layers.LayerTypeIPv6); ipLayer != nil {
 			ip, _ := ipLayer.(*layers.IPv6)
 			if ip.SrcIP.Equal(net.ParseIP(atePort1.IPv6)) {
+				matchedPackets++
 				dscpValue := ip.TrafficClass >> 2
-				if contains(dscpValuesToConvert, int(dscpValue)) {
+				if !isAllowedRemarkedIPv6DSCP(dscpValue) {
 					t.Fatalf("Error: DSCP value %v should be converted by ingress DUT but not converted", dscpValue)
 				}
 			}
 		}
 	}
-}
-
-func contains(arr []int, target int) bool {
-	for _, element := range arr {
-		if element == target {
-			return true
-		}
+	if matchedPackets == 0 {
+		t.Errorf("No IPv6 packets from %s captured on %s", atePort1.IPv6, port)
 	}
-	return false
 }
 
 func verify_classifier_packets(t *testing.T, dut *ondatra.DUTDevice, classifier oc.E_Input_Classifier_Type, termId string) (uint64, uint64) {
 	dp1 := dut.Port(t, "port1")
 	opts := fptest.GetOptsForFunctionalTranslator(t, deviations.QosFt(dut))
+	stateTermID := termId
+	if deviations.QosFt(dut) == "" {
+		switch classifier {
+		case oc.Input_Classifier_Type_IPV4:
+			stateTermID = "inet-" + termId
+		case oc.Input_Classifier_Type_IPV6:
+			stateTermID = "inet6-" + termId
+		case oc.Input_Classifier_Type_MPLS:
+			stateTermID = "exp-" + termId
+		}
+	}
 	const timeout = 10 * time.Second
 	isPresent := func(val *ygnmi.Value[uint64]) bool { return val.IsPresent() }
 
-	_, ok := gnmi.WatchAll(t, dut.GNMIOpts().WithYGNMIOpts(opts...), gnmi.OC().Qos().Interface(dp1.Name()).Input().ClassifierAny().Term(termId).MatchedPackets().State(), timeout, isPresent).Await(t)
+	_, ok := gnmi.WatchAll(t, dut.GNMIOpts().WithYGNMIOpts(opts...), gnmi.OC().Qos().Interface(dp1.Name()).Input().ClassifierAny().Term(stateTermID).MatchedPackets().State(), timeout, isPresent).Await(t)
 	if !ok {
-		t.Errorf("Unable to find matched packets")
+		t.Errorf("Unable to find matched packets for classifier %v term %s", classifier, stateTermID)
 	}
-	matchpackets := gnmi.Get(t, dut.GNMIOpts().WithYGNMIOpts(opts...), gnmi.OC().Qos().Interface(dp1.Name()).Input().Classifier(classifier).Term(termId).MatchedPackets().State())
-	matchOctets := gnmi.Get(t, dut.GNMIOpts().WithYGNMIOpts(opts...), gnmi.OC().Qos().Interface(dp1.Name()).Input().Classifier(classifier).Term(termId).MatchedOctets().State())
+	matchpackets := gnmi.Get(t, dut.GNMIOpts().WithYGNMIOpts(opts...), gnmi.OC().Qos().Interface(dp1.Name()).Input().Classifier(classifier).Term(stateTermID).MatchedPackets().State())
+	matchOctets := gnmi.Get(t, dut.GNMIOpts().WithYGNMIOpts(opts...), gnmi.OC().Qos().Interface(dp1.Name()).Input().Classifier(classifier).Term(stateTermID).MatchedOctets().State())
 	return matchpackets, matchOctets
 }
 
@@ -1313,13 +1338,15 @@ func configureLoopbackInterface(t *testing.T, dut *ondatra.DUTDevice) {
 		loop1.Type = oc.IETFInterfaces_InterfaceType_softwareLoopback
 		gnmi.Update(t, dut, dc.Interface(loopbackIntfName).Config(), loop1)
 	} else {
-		v4, ok := ipv4Addrs[0].Val()
-		if ok {
-			dutlo0Attrs.IPv4 = v4.GetIp()
+		if len(ipv4Addrs) > 0 {
+			if v4, ok := ipv4Addrs[0].Val(); ok {
+				dutlo0Attrs.IPv4 = v4.GetIp()
+			}
 		}
-		v6, ok := ipv6Addrs[0].Val()
-		if ok {
-			dutlo0Attrs.IPv6 = v6.GetIp()
+		if len(ipv6Addrs) > 0 {
+			if v6, ok := ipv6Addrs[0].Val(); ok {
+				dutlo0Attrs.IPv6 = v6.GetIp()
+			}
 		}
 		t.Logf("Got DUT IPv4 loopback address: %v", dutlo0Attrs.IPv4)
 		t.Logf("Got DUT IPv6 loopback address: %v", dutlo0Attrs.IPv6)
@@ -1367,6 +1394,7 @@ func checkGreCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType s
 		t.Fatal(err)
 	}
 	defer handle.Close()
+	matchedPackets := 0
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
 	for packet := range packetSource.Packets() {
 		ipLayer := packet.Layer(layers.LayerTypeIPv4)
@@ -1402,6 +1430,7 @@ func checkGreCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType s
 				t.Errorf("Inner layer of type %s not found", innerLayerType.String())
 				return
 			}
+			matchedPackets++
 			innerPacketTOS = ipInnerPacket.TOS
 			dscp = innerPacketTOS >> 2
 			switch dscp {
@@ -1411,23 +1440,21 @@ func checkGreCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType s
 				t.Fatalf("Error: DSCP value 7 should be converted to 6 by ingress DUT")
 			}
 		case "ipv6":
-			var dscpValuesToConvert []int
-			for i := 1; i <= maxIpv6Tos; i++ {
-				if i%8 != 0 {
-					dscpValuesToConvert = append(dscpValuesToConvert, i)
-				}
-			}
 			ipInnerPacket, ok := ipInnerLayer.(*layers.IPv6)
 			if !ok || ipInnerPacket == nil {
 				t.Errorf("Inner layer of type %s not found", innerLayerType.String())
 				return
 			}
+			matchedPackets++
 			innerPacketTOS = ipInnerPacket.TrafficClass
-			dscp = innerPacketTOS
-			if contains(dscpValuesToConvert, int(dscp)) {
+			dscp = innerPacketTOS >> 2
+			if !isAllowedRemarkedIPv6DSCP(dscp) {
 				t.Fatalf("Error: DSCP value %v should be converted by ingress DUT but not converted", dscp)
 			}
 		}
+	}
+	if matchedPackets == 0 {
+		t.Errorf("No GRE-encapsulated %s packets captured on %s", ipType, port)
 	}
 }
 
@@ -1438,6 +1465,7 @@ func checkGueCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType s
 		t.Fatal(err)
 	}
 	defer handle.Close()
+	matchedPackets := 0
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
 	for packet := range packetSource.Packets() {
 		ipLayer := packet.Layer(layers.LayerTypeIPv4)
@@ -1471,6 +1499,7 @@ func checkGueCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType s
 					return
 				}
 				ip, _ := ipLayer.(*layers.IPv4)
+				matchedPackets++
 				innerPacketTOS = ip.TOS
 				dscp := innerPacketTOS >> 2
 				switch dscp {
@@ -1481,12 +1510,6 @@ func checkGueCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType s
 				}
 
 			case "ipv6":
-				var dscpValuesToConvert []int
-				for i := 1; i <= maxIpv6Tos; i++ {
-					if i%8 != 0 {
-						dscpValuesToConvert = append(dscpValuesToConvert, i)
-					}
-				}
 				innerPacket := gopacket.NewPacket(udp.Payload, layers.LayerTypeIPv6, gopacket.Default)
 				ipLayer := innerPacket.Layer(layers.LayerTypeIPv6)
 				if ipLayer == nil {
@@ -1494,15 +1517,17 @@ func checkGueCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType s
 					return
 				}
 				ip, _ := ipLayer.(*layers.IPv6)
-
+				matchedPackets++
 				innerPacketTOS = ip.TrafficClass
-				dscp = innerPacketTOS
-				println(dscp)
-				if contains(dscpValuesToConvert, int(dscp)) {
+				dscp = innerPacketTOS >> 2
+				if !isAllowedRemarkedIPv6DSCP(dscp) {
 					t.Fatalf("Error: DSCP value %v should be converted by ingress DUT but not converted. ISSUE ID #434618050 raised ", dscp)
 				}
 			}
 		}
+	}
+	if matchedPackets == 0 {
+		t.Errorf("No GUE-encapsulated %s packets captured on %s", ipType, port)
 	}
 }
 
