@@ -1744,10 +1744,12 @@ type Metadata_Deviations struct {
 	GnoiRebootInvalidSubcomponentInternalError bool `protobuf:"varint,498,opt,name=gnoi_reboot_invalid_subcomponent_internal_error,json=gnoiRebootInvalidSubcomponentInternalError,proto3" json:"gnoi_reboot_invalid_subcomponent_internal_error,omitempty"`
 	// ATE cannot capture packets on ports that are members of a LAG. Tests
 	// determine the egress port of a flow from DUT interface counters instead.
+	// Tracking: https://issuetracker.google.com/issues/598145047
 	AteLagMemberCaptureUnsupported bool `protobuf:"varint,499,opt,name=ate_lag_member_capture_unsupported,json=ateLagMemberCaptureUnsupported,proto3" json:"ate_lag_member_capture_unsupported,omitempty"`
 	// ATE cannot transmit port-level (raw) flows on a port that is an active
 	// member of a LAG. Tests transmit LAG-level flows instead and force the
 	// member by disabling the other members on the DUT.
+	// Tracking: https://issuetracker.google.com/issues/598145047
 	AteLagMemberPortFlowsUnsupported bool `protobuf:"varint,500,opt,name=ate_lag_member_port_flows_unsupported,json=ateLagMemberPortFlowsUnsupported,proto3" json:"ate_lag_member_port_flows_unsupported,omitempty"`
 	unknownFields                    protoimpl.UnknownFields
 	sizeCache                        protoimpl.SizeCache
