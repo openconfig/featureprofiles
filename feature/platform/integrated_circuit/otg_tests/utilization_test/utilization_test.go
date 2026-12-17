@@ -175,10 +175,16 @@ func TestResourceUtilization(t *testing.T) {
 	verifyBgpTelemetry(t, dut)
 
 	resName := getFibResource(t, dut)
+	resConfigPath := gnmi.OC().System().Utilization().Resource(resName).Config()
+	resConf, present := gnmi.Lookup(t, dut, resConfigPath).Val()
 	t.Cleanup(func() {
-		gnmi.Delete(t, dut, gnmi.OC().System().Utilization().Resource(resName).Config())
+		if present {
+			gnmi.Replace(t, dut, resConfigPath, resConf)
+		} else {
+			gnmi.Delete(t, dut, resConfigPath)
+		}
 	})
-	gnmi.Replace(t, dut, gnmi.OC().System().Utilization().Resource(resName).Config(), &oc.System_Utilization_Resource{
+	gnmi.Replace(t, dut, resConfigPath, &oc.System_Utilization_Resource{
 		Name:                    ygot.String(resName),
 		UsedThresholdUpper:      ygot.Uint8(usedThresholdUpper),
 		UsedThresholdUpperClear: ygot.Uint8(usedThresholdUpperClear),
