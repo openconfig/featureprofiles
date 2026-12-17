@@ -29,6 +29,8 @@ func TestMain(m *testing.M) {
 
 const (
 	trafficDuration          = 30 * time.Second
+	bgpHoldTime              = 30
+	bgpKeepaliveInterval     = 10
 	triggerGrTimer           = 280
 	grRestartTime            = 220
 	grStaleRouteTime         = 250
@@ -473,7 +475,7 @@ func configureRoutePolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	setMEDstmtCommunitySet := importEBGPstmt10.GetOrCreateConditions().GetOrCreateBgpConditions().GetOrCreateMatchCommunitySet()
 	setMEDstmtCommunitySet.SetCommunitySet("TEST-EBGP")
 	importEBGPstmt10.GetOrCreateActions().GetOrCreateBgpActions().SetSetMed(oc.UnionUint32(med50))
-	if deviations.BGPSetMedActionUnsupported(dut) {
+	if !deviations.BGPSetMedActionUnsupported(dut) {
 		importEBGPstmt10.GetOrCreateActions().GetOrCreateBgpActions().SetSetMedAction(oc.BgpPolicy_BgpSetMedAction_SET)
 	}
 
@@ -629,6 +631,8 @@ func ebgpWithNbr(params cfgplugins.BGPGracefulRestartConfig, nbrs []*bgpNeighbor
 			nv4.SetPeerGroup(epeerv4GrpName)
 			nv4.SetPeerAs(nbr.as)
 			nv4.SetEnabled(true)
+			nv4.GetOrCreateTimers().SetHoldTime(bgpHoldTime)
+			nv4.GetOrCreateTimers().SetKeepaliveInterval(bgpKeepaliveInterval)
 			nv4.SetSendCommunityType([]oc.E_Bgp_CommunityType{oc.Bgp_CommunityType_STANDARD, oc.Bgp_CommunityType_EXTENDED})
 			af4 := nv4.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST)
 			af4.SetEnabled(true)
@@ -639,6 +643,8 @@ func ebgpWithNbr(params cfgplugins.BGPGracefulRestartConfig, nbrs []*bgpNeighbor
 			nv6.SetPeerGroup(epeerv6GrpName)
 			nv6.SetPeerAs(nbr.as)
 			nv6.SetEnabled(true)
+			nv6.GetOrCreateTimers().SetHoldTime(bgpHoldTime)
+			nv6.GetOrCreateTimers().SetKeepaliveInterval(bgpKeepaliveInterval)
 			nv6.SetSendCommunityType([]oc.E_Bgp_CommunityType{oc.Bgp_CommunityType_STANDARD, oc.Bgp_CommunityType_EXTENDED})
 			af6 := nv6.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST)
 			af6.SetEnabled(true)
@@ -698,6 +704,8 @@ func ibgpWithNbr(params cfgplugins.BGPGracefulRestartConfig, nbrs []*bgpNeighbor
 			nv4.SetPeerGroup(ipeerv4GrpName)
 			nv4.SetPeerAs(nbr.as)
 			nv4.SetEnabled(true)
+			nv4.GetOrCreateTimers().SetHoldTime(bgpHoldTime)
+			nv4.GetOrCreateTimers().SetKeepaliveInterval(bgpKeepaliveInterval)
 			nv4.SetSendCommunityType([]oc.E_Bgp_CommunityType{oc.Bgp_CommunityType_STANDARD, oc.Bgp_CommunityType_EXTENDED})
 			af4 := nv4.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST)
 			af4.SetEnabled(true)
@@ -708,6 +716,8 @@ func ibgpWithNbr(params cfgplugins.BGPGracefulRestartConfig, nbrs []*bgpNeighbor
 			nv6.SetPeerGroup(ipeerv6GrpName)
 			nv6.SetPeerAs(nbr.as)
 			nv6.SetEnabled(true)
+			nv6.GetOrCreateTimers().SetHoldTime(bgpHoldTime)
+			nv6.GetOrCreateTimers().SetKeepaliveInterval(bgpKeepaliveInterval)
 			nv6.SetSendCommunityType([]oc.E_Bgp_CommunityType{oc.Bgp_CommunityType_STANDARD, oc.Bgp_CommunityType_EXTENDED})
 			af6 := nv6.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST)
 			af6.SetEnabled(true)
@@ -907,20 +917,24 @@ func configureATE(t *testing.T, ate *ondatra.ATEDevice, params cfgplugins.BGPGra
 	iBGP := iBGPDev.Bgp().SetRouterId(iBGPIPv4.Address())
 	iBGP4Peer := iBGP.Ipv4Interfaces().Add().SetIpv4Name(iBGPIPv4.Name()).Peers().Add().SetName(ateIBGP.Name + ".BGP4.peer")
 	iBGP4Peer.GracefulRestart().SetEnableGr(true).SetRestartTime(uint32(params.GracefulRestartTime))
+	iBGP4Peer.Advanced().SetKeepAliveInterval(bgpKeepaliveInterval).SetHoldTimeInterval(bgpHoldTime)
 	iBGP4Peer.SetPeerAddress(iBGPIPv4.Gateway()).SetAsNumber(dutAS).SetAsType(gosnappi.BgpV4PeerAsType.IBGP)
 	iBGP4Peer.LearnedInformationFilter().SetUnicastIpv4Prefix(true).SetUnicastIpv6Prefix(true)
 	iBGP6Peer := iBGP.Ipv6Interfaces().Add().SetIpv6Name(iBGPIPv6.Name()).Peers().Add().SetName(ateIBGP.Name + ".BGP6.peer")
 	iBGP6Peer.GracefulRestart().SetEnableGr(true).SetRestartTime(uint32(params.GracefulRestartTime))
+	iBGP6Peer.Advanced().SetKeepAliveInterval(bgpKeepaliveInterval).SetHoldTimeInterval(bgpHoldTime)
 	iBGP6Peer.SetPeerAddress(iBGPIPv6.Gateway()).SetAsNumber(dutAS).SetAsType(gosnappi.BgpV6PeerAsType.IBGP)
 	iBGP6Peer.LearnedInformationFilter().SetUnicastIpv4Prefix(true).SetUnicastIpv6Prefix(true)
 
 	eBGP := eBGPDev.Bgp().SetRouterId(eBGPIPv4.Address())
 	eBGP4Peer := eBGP.Ipv4Interfaces().Add().SetIpv4Name(eBGPIPv4.Name()).Peers().Add().SetName(ateEBGP.Name + ".BGP4.peer")
 	eBGP4Peer.GracefulRestart().SetEnableGr(true).SetRestartTime(uint32(params.GracefulRestartTime))
+	eBGP4Peer.Advanced().SetKeepAliveInterval(bgpKeepaliveInterval).SetHoldTimeInterval(bgpHoldTime)
 	eBGP4Peer.SetPeerAddress(eBGPIPv4.Gateway()).SetAsNumber(ateAS).SetAsType(gosnappi.BgpV4PeerAsType.EBGP)
 	eBGP4Peer.LearnedInformationFilter().SetUnicastIpv4Prefix(true).SetUnicastIpv6Prefix(true)
 	eBGP6Peer := eBGP.Ipv6Interfaces().Add().SetIpv6Name(eBGPIPv6.Name()).Peers().Add().SetName(ateEBGP.Name + ".BGP6.peer")
 	eBGP6Peer.GracefulRestart().SetEnableGr(true).SetRestartTime(uint32(params.GracefulRestartTime))
+	eBGP6Peer.Advanced().SetKeepAliveInterval(bgpKeepaliveInterval).SetHoldTimeInterval(bgpHoldTime)
 	eBGP6Peer.SetPeerAddress(eBGPIPv6.Gateway()).SetAsNumber(ateAS).SetAsType(gosnappi.BgpV6PeerAsType.EBGP)
 	eBGP6Peer.LearnedInformationFilter().SetUnicastIpv4Prefix(true).SetUnicastIpv6Prefix(true)
 
@@ -1388,7 +1402,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 	flowsWithNoERR := []string{fmt.Sprintf("%s-%s-Ipv4", ipv4Prefix1, ipv4Prefix4),
 		fmt.Sprintf("%s-%s-Ipv4", ipv4Prefix4, ipv4Prefix1),
 		fmt.Sprintf("%s-%s-Ipv6", ipv6Prefix1, ipv6Prefix4),
-		fmt.Sprintf("%s-%s-Ipv6", ipv6Prefix1, ipv6Prefix4)}
+		fmt.Sprintf("%s-%s-Ipv6", ipv6Prefix4, ipv6Prefix1)}
 
 	flowsWithNoLoss := []string{fmt.Sprintf("%s-%s-Ipv4", ipv4Prefix2, ipv4Prefix5),
 		fmt.Sprintf("%s-%s-Ipv4", ipv4Prefix5, ipv4Prefix2),
@@ -1485,28 +1499,29 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 			name: "4_Administrative_Reset_Notification_Sent_By_DUT_Graceful",
 			fn: func(t *testing.T) {
 
-				if !deviations.GnoiBgpGracefulRestartUnsupported(dut) {
-					b := new(gnmi.SetBatch)
-					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
-					b.Set(t, dut)
-
-					ate.OTG().StartTraffic(t)
-
-					gnoiClient := dut.RawAPIs().GNOI(t)
-					bgpReq := &bpb.ClearBGPNeighborRequest{
-						Mode: bpb.ClearBGPNeighborRequest_GRACEFUL_RESET,
-					}
-
-					if _, err := gnoiClient.BGP().ClearBGPNeighbor(context.Background(), bgpReq); err != nil {
-						t.Fatalf("Failed to clear BGP neighbor: %v", err)
-					}
-
-					validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
-
-					mustCheckBgpStatus(t, dut, routeCount)
-
-					mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				if deviations.GnoiBgpGracefulRestartUnsupported(dut) {
+					t.Skip("Skipping test case: gNOI BGP graceful restart is unsupported on this device")
 				}
+				b := new(gnmi.SetBatch)
+				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
+				b.Set(t, dut)
+
+				ate.OTG().StartTraffic(t)
+
+				gnoiClient := dut.RawAPIs().GNOI(t)
+				bgpReq := &bpb.ClearBGPNeighborRequest{
+					Mode: bpb.ClearBGPNeighborRequest_GRACEFUL_RESET,
+				}
+
+				if _, err := gnoiClient.BGP().ClearBGPNeighbor(context.Background(), bgpReq); err != nil {
+					t.Fatalf("Failed to clear BGP neighbor: %v", err)
+				}
+
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+
+				mustCheckBgpStatus(t, dut, routeCount)
+
+				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
 			},
 		},
 		{
@@ -1533,34 +1548,35 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 			name: "6_Administrative_Reset_Notification_Sent_By_DUT_Hard_Reset",
 			fn: func(t *testing.T) {
 
-				if !deviations.GnoiBgpGracefulRestartUnsupported(dut) {
-					b := new(gnmi.SetBatch)
-					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
-					b.Set(t, dut)
-
-					cs := otgutils.StartCapture(t, ate.OTG())
-					defer otgutils.StopCapture(t, ate.OTG(), cs)
-
-					ate.OTG().StartTraffic(t)
-
-					gnoiClient := dut.RawAPIs().GNOI(t)
-					bgpReq := &bpb.ClearBGPNeighborRequest{
-						Mode: bpb.ClearBGPNeighborRequest_HARD_RESET,
-					}
-
-					if _, err := gnoiClient.BGP().ClearBGPNeighbor(context.Background(), bgpReq); err != nil {
-						t.Fatalf("Failed to clear BGP neighbor: %v", err)
-					}
-
-					otgutils.StopCapture(t, ate.OTG(), cs)
-					mustValidateGracefulRestartHardResetCode6Subcode9(t, ate)
-
-					validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams)
-
-					mustCheckBgpStatus(t, dut, routeCount)
-
-					mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				if deviations.GnoiBgpGracefulRestartUnsupported(dut) {
+					t.Skip("Skipping test case: gNOI BGP graceful restart is unsupported on this device")
 				}
+				b := new(gnmi.SetBatch)
+				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
+				b.Set(t, dut)
+
+				cs := otgutils.StartCapture(t, ate.OTG())
+				defer otgutils.StopCapture(t, ate.OTG(), cs)
+
+				ate.OTG().StartTraffic(t)
+
+				gnoiClient := dut.RawAPIs().GNOI(t)
+				bgpReq := &bpb.ClearBGPNeighborRequest{
+					Mode: bpb.ClearBGPNeighborRequest_HARD_RESET,
+				}
+
+				if _, err := gnoiClient.BGP().ClearBGPNeighbor(context.Background(), bgpReq); err != nil {
+					t.Fatalf("Failed to clear BGP neighbor: %v", err)
+				}
+
+				otgutils.StopCapture(t, ate.OTG(), cs)
+				mustValidateGracefulRestartHardResetCode6Subcode9(t, ate)
+
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams)
+
+				mustCheckBgpStatus(t, dut, routeCount)
+
+				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
 			},
 		},
 		{
@@ -1599,7 +1615,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				importIBGPstmtCommunitySet.SetCommunitySet("TEST-IBGP")
 				importIBGPstmt10.GetOrCreateActions().GetOrCreateBgpActions().SetSetLocalPref(200)
 				importIBGPstmt10.GetOrCreateActions().GetOrCreateBgpActions().SetSetMed(oc.UnionUint32(med150))
-				if deviations.BGPSetMedActionUnsupported(dut) {
+				if !deviations.BGPSetMedActionUnsupported(dut) {
 					importIBGPstmt10.GetOrCreateActions().GetOrCreateBgpActions().SetSetMedAction(oc.BgpPolicy_BgpSetMedAction_SET)
 				}
 
@@ -1730,7 +1746,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 	flowsWithNoERR := []string{fmt.Sprintf("%s-%s-Ipv4", ipv4Prefix1, ipv4Prefix4),
 		fmt.Sprintf("%s-%s-Ipv4", ipv4Prefix4, ipv4Prefix1),
 		fmt.Sprintf("%s-%s-Ipv6", ipv6Prefix1, ipv6Prefix4),
-		fmt.Sprintf("%s-%s-Ipv6", ipv6Prefix1, ipv6Prefix4)}
+		fmt.Sprintf("%s-%s-Ipv6", ipv6Prefix4, ipv6Prefix1)}
 
 	flowsWithNoLoss := []string{fmt.Sprintf("%s-%s-Ipv4", ipv4Prefix2, ipv4Prefix5),
 		fmt.Sprintf("%s-%s-Ipv4", ipv4Prefix5, ipv4Prefix2),
@@ -1827,28 +1843,29 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 			name: "3_11_4_Administrative_Reset_Notification_Sent_By_DUT_Graceful",
 			fn: func(t *testing.T) {
 
-				if !deviations.GnoiBgpGracefulRestartUnsupported(dut) {
-					b := new(gnmi.SetBatch)
-					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
-					b.Set(t, dut)
-
-					ate.OTG().StartTraffic(t)
-
-					gnoiClient := dut.RawAPIs().GNOI(t)
-					bgpReq := &bpb.ClearBGPNeighborRequest{
-						Mode: bpb.ClearBGPNeighborRequest_GRACEFUL_RESET,
-					}
-
-					if _, err := gnoiClient.BGP().ClearBGPNeighbor(context.Background(), bgpReq); err != nil {
-						t.Fatalf("Failed to clear BGP neighbor: %v", err)
-					}
-
-					validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
-
-					mustCheckBgpStatus(t, dut, routeCount)
-
-					mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				if deviations.GnoiBgpGracefulRestartUnsupported(dut) {
+					t.Skip("Skipping test case: gNOI BGP graceful restart is unsupported on this device")
 				}
+				b := new(gnmi.SetBatch)
+				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
+				b.Set(t, dut)
+
+				ate.OTG().StartTraffic(t)
+
+				gnoiClient := dut.RawAPIs().GNOI(t)
+				bgpReq := &bpb.ClearBGPNeighborRequest{
+					Mode: bpb.ClearBGPNeighborRequest_GRACEFUL_RESET,
+				}
+
+				if _, err := gnoiClient.BGP().ClearBGPNeighbor(context.Background(), bgpReq); err != nil {
+					t.Fatalf("Failed to clear BGP neighbor: %v", err)
+				}
+
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+
+				mustCheckBgpStatus(t, dut, routeCount)
+
+				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
 			},
 		},
 		{
@@ -1875,34 +1892,35 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 			name: "3_11_6_Administrative_Reset_Notification_Sent_By_DUT_Hard_Reset",
 			fn: func(t *testing.T) {
 
-				if !deviations.GnoiBgpGracefulRestartUnsupported(dut) {
-					b := new(gnmi.SetBatch)
-					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
-					b.Set(t, dut)
-
-					cs := otgutils.StartCapture(t, ate.OTG())
-					defer otgutils.StopCapture(t, ate.OTG(), cs)
-
-					ate.OTG().StartTraffic(t)
-
-					gnoiClient := dut.RawAPIs().GNOI(t)
-					bgpReq := &bpb.ClearBGPNeighborRequest{
-						Mode: bpb.ClearBGPNeighborRequest_HARD_RESET,
-					}
-
-					if _, err := gnoiClient.BGP().ClearBGPNeighbor(context.Background(), bgpReq); err != nil {
-						t.Fatalf("Failed to clear BGP neighbor: %v", err)
-					}
-
-					otgutils.StopCapture(t, ate.OTG(), cs)
-					mustValidateGracefulRestartHardResetCode6Subcode9(t, ate)
-
-					validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams)
-
-					mustCheckBgpStatus(t, dut, routeCount)
-
-					mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				if deviations.GnoiBgpGracefulRestartUnsupported(dut) {
+					t.Skip("Skipping test case: gNOI BGP graceful restart is unsupported on this device")
 				}
+				b := new(gnmi.SetBatch)
+				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
+				b.Set(t, dut)
+
+				cs := otgutils.StartCapture(t, ate.OTG())
+				defer otgutils.StopCapture(t, ate.OTG(), cs)
+
+				ate.OTG().StartTraffic(t)
+
+				gnoiClient := dut.RawAPIs().GNOI(t)
+				bgpReq := &bpb.ClearBGPNeighborRequest{
+					Mode: bpb.ClearBGPNeighborRequest_HARD_RESET,
+				}
+
+				if _, err := gnoiClient.BGP().ClearBGPNeighbor(context.Background(), bgpReq); err != nil {
+					t.Fatalf("Failed to clear BGP neighbor: %v", err)
+				}
+
+				otgutils.StopCapture(t, ate.OTG(), cs)
+				mustValidateGracefulRestartHardResetCode6Subcode9(t, ate)
+
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams)
+
+				mustCheckBgpStatus(t, dut, routeCount)
+
+				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
 			},
 		},
 		{
@@ -1941,7 +1959,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				importIBGPstmtCommunitySet.SetCommunitySet("TEST-IBGP")
 				importIBGPstmt10.GetOrCreateActions().GetOrCreateBgpActions().SetSetLocalPref(200)
 				importIBGPstmt10.GetOrCreateActions().GetOrCreateBgpActions().SetSetMed(oc.UnionUint32(med150))
-				if deviations.BGPSetMedActionUnsupported(dut) {
+				if !deviations.BGPSetMedActionUnsupported(dut) {
 					importIBGPstmt10.GetOrCreateActions().GetOrCreateBgpActions().SetSetMedAction(oc.BgpPolicy_BgpSetMedAction_SET)
 				}
 
