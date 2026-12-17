@@ -94,43 +94,39 @@ Verify that DUT supports QoS config and forward QoS traffic correctly.
 
 *   Verify that there is no traffic loss
 
-####   DP-1.14.1
+#### DP-1.14.1
 
-*   Run this subtest after the non-oversubscribed 80% and 98% traffic cases
-    above (which remain strictly non-oversubscribed with no traffic loss).
+*   Oversubscription traffic test case (120% of aggregated line rate, run one
+    traffic class at a time for ~3-5 seconds after the 80% and 98%
+    non-oversubscription test cases above)
 
-*   Generate non-zero egress queue drops across all 7 traffic classes (`NC1`,
-    `AF4`, `AF3`, `AF2`, `AF1`, `BE0`, and `BE1`):
+    Traffic class | Interface1(line rate %) | Interface2(line rate %) | Rx from interface1(%) | Rx from interface2(%)
+    ------------- | ----------------------- | ----------------------- | --------------------- | ---------------------
+    NC1           | 60                      | 60                      | < 100                 | < 100
+    AF4           | 60                      | 60                      | < 100                 | < 100
+    AF3           | 60                      | 60                      | < 100                 | < 100
+    AF2           | 60                      | 60                      | < 100                 | < 100
+    AF1           | 60                      | 60                      | < 100                 | < 100
+    BE0           | 60                      | 60                      | < 100                 | < 100
+    BE1           | 60                      | 60                      | < 100                 | < 100
 
-    *   For each queue individually, send a short oversubscribed burst from
-        both input interfaces toward the output interface (for example, 60%
-        line rate on port-1 and 60% line rate on port-2, totaling 120% toward
-        port-3, for ~3-5 seconds) so that every queue, including strict
-        priority queues, experiences congestion and drops packets.
+*   Verify that there is packet loss (`dropped-pkts > 0` and
+    `dropped-octets > 0`) on all 7 egress queues.
 
-    *   Verify that `dropped-pkts > 0` and `dropped-octets > 0` are reported on
-        all 7 egress queues.
+*   Counters should be verified using gNMI subscribe with `SAMPLE` mode
+    concurrently across the 7 unique egress queues:
 
-*   Verify periodic telemetry using gNMI `Subscribe` (`STREAM`, `SAMPLE` mode)
-    concurrently across the 7 unique egress queues (rather than sequentially
-    per flow):
+    *   Run twice with a 30-second collection window, once with a `SAMPLE`
+        interval of 10 seconds and once with a `SAMPLE` interval of 15 seconds,
+        for the below telemetry paths:
 
-    *   Run twice with a 30-second subscription window—once with a `SAMPLE`
-        interval of 10 seconds and once with a `SAMPLE` interval of 15 seconds—
-        for the following telemetry paths:
+        *   /qos/interfaces/interface/output/queues/queue/state/transmit-pkts
+        *   /qos/interfaces/interface/output/queues/queue/state/transmit-octets
+        *   /qos/interfaces/interface/output/queues/queue/state/dropped-pkts
+        *   /qos/interfaces/interface/output/queues/queue/state/dropped-octets
 
-        *   `/qos/interfaces/interface/output/queues/queue/state/transmit-pkts`
-        *   `/qos/interfaces/interface/output/queues/queue/state/transmit-octets`
-        *   `/qos/interfaces/interface/output/queues/queue/state/dropped-pkts`
-        *   `/qos/interfaces/interface/output/queues/queue/state/dropped-octets`
-
-    *   Ensure each queue counter streams periodic samples at the selected
-        `SAMPLE` interval (at least `(30s / interval) - 1` samples: `>= 2` for
-        the 10-second interval and `>= 1` for the 15-second interval).
-
-    *   *(Note: Generating non-zero drop counters verifies real drop-counter
-        streaming without requiring platforms to disable default zero
-        suppression or restart telemetry daemons mid-test.)*
+    *   Ensure each queue counter receives periodic samples at the selected
+        `SAMPLE` interval (`>= 2` samples for 10s, `>= 1` sample for 15s).
 
 ### Cleanup
 
