@@ -460,7 +460,7 @@ func TestQosEcnNegativeConfig(t *testing.T) {
 		// leaves and output queue state leaves.
 		t.Log("DP-1.20.4 Step 2: Confirming ECN_VALID_PROFILE and Ethernet1 output queue 0 binding are active via gNMI Subscribe (Watch)")
 		qoscfg.VerifyECNQueueManagementProfile(t, dut, validCfg, time.Minute)
-		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosInterfaceID(dut, dp1.Name())).Output().Queue(queueBE1)
+		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosOutputInterfaceID(dut, dp1.Name())).Output().Queue(queueBE1)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.Name().State(), outQueuePath.Name().Config(), queueBE1, time.Minute)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.QueueManagementProfile().State(), outQueuePath.QueueManagementProfile().Config(), validProfileName, time.Minute)
 
@@ -488,7 +488,7 @@ func TestQosEcnNegativeConfig(t *testing.T) {
 
 	// DP-1.20.5 - Teardown and Cleanup Verification
 	t.Run("DP-1.20.5 - Teardown and Cleanup Verification", func(t *testing.T) {
-		qosIntfID := qoscfg.QosInterfaceID(dut, dp1.Name())
+		qosIntfID := qoscfg.QosOutputInterfaceID(dut, dp1.Name())
 		outQueuePath := gnmi.OC().Qos().Interface(qosIntfID).Output().Queue(queueBE1)
 
 		// DP-1.20.5 Step 1 - Detach ECN_VALID_PROFILE from Ethernet1 output queue 0
