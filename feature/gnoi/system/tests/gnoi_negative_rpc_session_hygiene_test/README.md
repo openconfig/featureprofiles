@@ -79,7 +79,7 @@ family is the one provided by the testbed.
 | `<gnmi_timeout>` | `120` seconds per `gNMI.Get` of one `<config_subtrees>` path (snapshot and comparison), and `60` seconds for every other `gNMI.Get` |
 | `<config_subtrees>` | `/system/config`, `/system/grpc-servers`, and `/system/aaa`, each read with data type `CONFIG` |
 | `<unresponsive_limit>` | `3` gNOI RPCs in total (not only consecutive ones, counted across every concurrent channel) that do not end within `<rpc_timeout>`; reaching it trips the circuit breaker |
-| `<leak_stop_threshold>` | `16` leaked sessions or connections recorded in the ledger; reaching it trips the circuit breaker |
+| `<leak_stop_threshold>` | `16` leaked sessions or leaked connections recorded in the ledger (unattributed connections are not counted); reaching it trips the circuit breaker |
 | `<probe_budget>` | `300` x `<effective_interval>` (`25` minutes at a `5`-second interval), measured from Setup Step 1; reaching it trips the circuit breaker |
 | `<invariant_budget>` | `10` minutes: total time allowed for gNOI-5.5.3 Steps 5 to 8 |
 | `<cleanup_budget>` | `15` minutes: total time allowed for Cleanup |
@@ -89,20 +89,22 @@ family is the one provided by the testbed.
 | `<repeat_factor>` | `5` sequential passes in gNOI-5.5.3 |
 | `<burst_channels>` | `4` concurrent gRPC channels in gNOI-5.5.3 |
 | `<leak_budget>` | `0` leaked sessions and `0` leaked connections |
-| `<max_residual>` | `64`: upper bound of sessions a defective DUT can retain when the repetition steps of gNOI-5.5.3 are suppressed; it covers the at most `62` RPCs that each open their own channel before those steps (breakdown under `Residual state on failure`) |
+| `<max_residual>` | `72`: upper bound of sessions a defective DUT can retain when the repetition steps of gNOI-5.5.3 are suppressed; it covers the at most `69` RPCs that each open their own channel before those steps (breakdown under `Residual state on failure`) |
 | `<baseline_session_limit>` | `16` sessions for the test client identity at the start of the test (headroom guard) |
 | `<burst_total>` | `137` error-path RPCs issued by the repetition steps of gNOI-5.5.3 |
 | `<sentinel_gap>` | `3` x `<effective_interval>` (`15` seconds when the DUT honours the requested `5`-second interval): longest allowed gap between sentinel samples |
 | `<staging_tolerance>` | `10` MiB: largest allowed decrease of free space on the OS staging mount point |
-| `<scratch_dir>` | The first of `/tmp`, `/var/tmp`, `/mnt/flash`, and `harddisk:` for which `file.File.Stat` returns `OK` |
+| `<scratch_dir>` | The first of `/tmp`, `/var/tmp`, `/mnt/flash`, `harddisk:`, and `harddisk:/` for which `file.File.Stat` returns `OK` and `<probe_file>` can be written with `file.File.Put` and removed with `file.File.Remove` (Setup Step 6) |
+| `<probe_file>` | `<scratch_dir>/gnoi_conformance_scratch_probe.txt` with contents `"scratch-probe"` |
 | `<bert_op_id>` | `"gnoi-conformance-nonexistent-bert-op"` |
 | `<nonexistent_file>` | `<scratch_dir>/gnoi_conformance_nonexistent_file.txt` |
 | `<cancel_file>` | `<scratch_dir>/gnoi_conformance_cancel_after_open.txt` |
 | `<nonexistent_version>` | `"0.0.0-gnoi-conformance-nonexistent"` |
 
-When `<scratch_dir>` ends with `":"` (for example `"harddisk:"`), file paths
-are formed as `<scratch_dir><filename>` with no extra `/`; otherwise
-`<scratch_dir>` and `<filename>` are joined with a single `/`.
+When `<scratch_dir>` ends with `":"` or `"/"` (for example `"harddisk:"` or
+`"harddisk:/"`), file paths are formed as `<scratch_dir><filename>` with no
+extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
+`/`.
 
 #### Execution rules
 
@@ -183,7 +185,13 @@ The same oracle is used after every probe.
 
 *   **State reader**: all state reads use a single long-lived gNMI client that
     is created before any baseline is recorded and is never re-dialed during
-    the test.
+    the test. Every oracle snapshot is a sample of one long-lived
+    `gNMI.Subscribe` `STREAM` subscription in `SAMPLE` mode at
+    `<sample_interval>` on the connection list and the session set. It is
+    opened on that client at the start of Setup Step 4, before the baseline is
+    recorded, and kept open until gNOI-5.5.3 Step 8, so its own session and
+    connection are part of the baseline and are never counted as leaked. The
+    oracle never opens a new subscription per probe.
 *   **Connection set**: the entries under
     `/system/grpc-servers/grpc-server/connections/connection` for the selected
     gNOI `grpc-server`, keyed by `state/address` and `state/port`. When
@@ -192,7 +200,12 @@ The same oracle is used after every probe.
     opened by other management clients of the DUT are never counted. A
     **leaked connection** is any considered entry that was **not** present in
     the pre-probe snapshot and is present in `2` consecutive snapshots taken
-    at least `<effective_interval>` apart after `<settle_timeout>`. The test
+    at least `<effective_interval>` apart after `<settle_timeout>`. When
+    connection attribution is unavailable, such an entry is recorded and
+    logged as an `unattributed connection` instead of a leaked connection and
+    does not fail the test, because another management client behind the same
+    address (for example, a shared proxy) could have opened it; the session
+    set remains the primary oracle. The test
     learns `<client_address>` from the DUT instead of assuming its own local
     address, because the DUT may see a proxy or translated address.
     Convergence is detected with
@@ -212,8 +225,8 @@ The same oracle is used after every probe.
     `OpenConfig Path and RPC Coverage`). The session set is therefore read
     from the native-schema gNMI path named by the deviation
     `grpc_aaa_session_state_native_path` (the origin and path of a list that
-    reports a session ID and a username for each active session), using the
-    same `gNMI.Subscribe` `SAMPLE` watches as the connection set. When the
+    reports a session ID and a username for each active session), sampled by
+    the same long-lived oracle subscription as the connection set. When the
     deviation is empty (the default), no session source is available: the
     test logs `session-table check NOT RUN: no session source`, reports every
     session check as not run (never as passed), and still runs every other
@@ -224,8 +237,9 @@ The same oracle is used after every probe.
     absent from the pre-probe snapshot, (b) is present in `2` consecutive
     snapshots taken at least `<effective_interval>` apart after
     `<settle_timeout>`, and (c) belongs to the test client identity. Sessions
-    created transiently by the snapshot reads themselves change ID on every
-    read and are therefore excluded. Session IDs are compared as sets, never
+    created by unary `gNMI.Get` reads (for example the configuration
+    snapshots) last only for the read and are excluded by condition (b).
+    Session IDs are compared as sets, never
     as counts or maximum values, because IDs may wrap.
 *   **Ledger**: the test keeps a cumulative ledger of every probe, including
     the gNOI RPCs issued during setup, its result, and any leaked connection
@@ -295,6 +309,9 @@ baseline.
         failure. This instance name is referred to as `<gnoi_server>`.
 *   **Step 4 - Learn the client address, record the session and connection
     baseline, initialize the ledger, and apply the headroom guard**:
+    *   Open the oracle subscription described under `State reader` and wait
+        for its first sample. All connection and session sets below are taken
+        from its samples.
     *   **Client address**: record the connection set for `<gnoi_server>`,
         open a new gNOI channel, complete `gnoi.system.System.Time`, and
         record the connection set again while the channel is still open. The
@@ -306,8 +323,9 @@ baseline.
         appears, the connection list is not populated and the connection
         checks are not run (see the oracle above). If new entries appear but
         no single address results, connection attribution is unavailable: the
-        test logs `connection attribution unavailable` and considers every
-        entry of the connection set.
+        test logs `connection attribution unavailable`, considers every entry
+        of the connection set, and records new entries as unattributed
+        connections (see the oracle above).
     *   Record the connection set for `<gnoi_server>` and the session set for
         the test client identity, as defined in the oracle above, before any
         further gNOI RPC is sent.
@@ -316,18 +334,26 @@ baseline.
         OpenConfig does not model a gRPC session limit, so the test bounds its
         starting point instead. If the baseline session set for the test
         client identity holds more than `<baseline_session_limit>` sessions,
-        skip the entire test with the logged reason
-        `baseline session count above limit`, so a DUT that already holds many
-        sessions (for example, from an earlier leak) is never driven further
-        toward lockout.
+        the test fails with the reason `baseline session count above limit`
+        (possibly residual sessions from an earlier failing run), logs the
+        baseline session IDs, and sends no probe. A DUT that already
+        holds many sessions is therefore never driven further toward lockout,
+        and sessions left by an earlier failing run are reported rather than
+        hidden by a skipped test.
 *   **Step 5 - Confirm gNOI reachability and authorization for
     `system.System`**:
     *   Invoke `gnoi.system.System.Time` with `TimeRequest{}`.
     *   **Validation**: the RPC returns `OK` with a non-zero `time` (nanoseconds
         since the Unix epoch).
 *   **Step 6 - Discover `<scratch_dir>` and clean up stale test files**:
-    *   Invoke `file.File.Stat` on `/tmp`, `/var/tmp`, `/mnt/flash`, and
-        `harddisk:` in that order and select the first that returns `OK`.
+    *   For each candidate `/tmp`, `/var/tmp`, `/mnt/flash`, `harddisk:`, and
+        `harddisk:/` in that order, invoke `file.File.Stat`; if it returns
+        `OK`, write `<probe_file>` with `file.File.Put` (open, contents, and
+        its SHA-256 `hash` message) and remove it with `file.File.Remove`.
+        Select the first candidate for which all three succeed. Some
+        platforms accept `file.File.Stat` on a directory that they reject as
+        a `file.File.Put` destination, and N2 writes into `<scratch_dir>`. If
+        no candidate qualifies, the test stops with a setup failure.
     *   Invoke `file.File.Remove` on `<cancel_file>`, ignoring `NOT_FOUND`, and
         verify that `file.File.Stat` on `<cancel_file>` returns `NOT_FOUND`.
         This removes any file left by an earlier interrupted run, so that the
@@ -431,6 +457,11 @@ the client cancels the RPC after a valid first message. In every case the DUT
 must end the RPC with an error rather than report success, must not change DUT
 state recorded in Setup Step 7, and must release the session allocated when the
 stream was opened.
+
+Z1, N1a, and N2 repeat `file.File.Put` cases of gNOI-5.4 (a stream without
+the trailing hash, and data before the open message). gNOI-5.4 owns their
+status and file semantics; they are repeated here only to apply the session
+and connection oracle to these exit paths.
 
 *   **Step 1 - Zero-message half-close**: open each streaming RPC on its own
     channel, half-close immediately with zero request messages, then read until
@@ -638,8 +669,8 @@ the invariant steps always run, even when the repetition steps are skipped.
         `dynamic_vendor_config` and `dynamic_oc_config` cleared) and verifies
         that `GetBootConfig` then matches `<bootconfig_snapshot>`. The test
         still fails in this case.
-    3.  Invokes `file.File.Remove` on `<cancel_file>`, ignoring `NOT_FOUND`, so
-        no partial file remains on the DUT.
+    3.  Invokes `file.File.Remove` on `<cancel_file>` and `<probe_file>`,
+        ignoring `NOT_FOUND`, so no partial or probe file remains on the DUT.
     4.  If any `os.OS.Install` probe was sent and an install lock release
         check (gNOI-5.5.2 Step 4 or gNOI-5.5.3 Step 7) did not pass, repeats
         that check once so that the test reports whether the DUT's install
@@ -652,8 +683,8 @@ the invariant steps always run, even when the repetition steps are skipped.
         and reverting it could remove configuration that the test did not
         create. Every differing path is logged with its baseline and current
         value so that the lab operator can review it, and the test fails.
-    6.  Closes the sentinel subscription and every gRPC channel opened by the
-        test.
+    6.  Closes the sentinel and oracle subscriptions and every gRPC channel
+        opened by the test.
     7.  Confirms through `gNMI.Get` that `/system/state/current-datetime` is
         still served and that `/system/state/boot-time` equals the value
         recorded in Setup Step 1, so the DUT remains healthy and available to
@@ -669,7 +700,7 @@ The leak stop (`<leak_stop_threshold>`, see `Circuit breaker`) ends probing
 once `16` leaked entries are recorded, so normally at most `16` entries plus
 those found by the last oracle check remain. Independently of the leak stop,
 the escalation stop in gNOI-5.5.3 Step 1 bounds them to at most
-`<max_residual>` (`64`) entries before the repetition steps. Every leaked
+`<max_residual>` (`72`) entries before the repetition steps. Every leaked
 session ID is logged so that the lab operator can recover the DUT. On a DUT
 that passes, no residual state remains.
 
@@ -678,13 +709,13 @@ own channel:
 
 | Phase | RPCs | Count (at most) |
 | --- | --- | --- |
-| Setup | `System.Time` in Steps 3, 4 (up to `2`), and 5; `File.Stat` (up to `4`), `File.Remove`, and `File.Stat` in Step 6; `7` precondition RPCs in Step 7 | `17` |
+| Setup | `System.Time` in Steps 3, 4 (up to `2`), and 5; in Step 6 up to `5` `File.Stat`, up to `5` `File.Put`, and `1` `File.Remove` for the scratch probe, plus `File.Remove` and `File.Stat` on `<cancel_file>`; `7` precondition RPCs in Step 7 | `24` |
 | gNOI-5.5.1 | Step 1 subscription, P1 to P3, U1 to U8, up to `2` BERT safety stops | `15` |
 | gNOI-5.5.2 | Z1 to Z5, N1a to N1g, N2 plus up to `7` removal polls, N3, `3` install lock checks, `6` non-mutation reads | `30` |
-| **Total** | | **`62`** |
+| **Total** | | **`69`** |
 
-The oracle's own snapshot reads use the single long-lived gNMI client and are
-not included in this bound.
+The long-lived oracle subscription is part of the baseline and is not included
+in this bound.
 
 ## Canonical OC
 
