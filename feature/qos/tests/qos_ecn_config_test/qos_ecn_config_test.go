@@ -119,16 +119,7 @@ func TestQosEcnConfig(t *testing.T) {
 		d2 := &oc.Root{}
 		q2 := d2.GetOrCreateQos()
 		qosIntfID := qoscfg.QosClassifierInterfaceID(dut, dp1.Name())
-		intf := q2.GetOrCreateInterface(qosIntfID)
-		intf.SetInterfaceId(qosIntfID)
-		intf.GetOrCreateInterfaceRef().SetInterface(dp1.Name())
-		if !deviations.QosSchedulerConfigRequired(dut) {
-			intf.GetOrCreateInterfaceRef().SetSubinterface(0)
-		}
-		if deviations.InterfaceRefConfigUnsupported(dut) {
-			intf.InterfaceRef = nil
-		}
-		intf.GetOrCreateInput().GetOrCreateClassifier(oc.Input_Classifier_Type_IPV4).SetName(className)
+		qoscfg.BuildInputClassifierAttachment(dut, q2, dp1.Name(), oc.Input_Classifier_Type_IPV4, className)
 		gnmi.Update(t, dut, gnmi.OC().Qos().Config(), q2)
 
 		// DP-1.3 Test environment setup: Validate the classifier is applied to the input of DUT port-1.
@@ -187,7 +178,7 @@ func TestQosEcnConfig(t *testing.T) {
 		}
 
 		// DP-1.3.1 Step 4 - Validate ECN profile application
-		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
+		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosOutputInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.Name().State(), outQueuePath.Name().Config(), queueName, time.Minute)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.QueueManagementProfile().State(), outQueuePath.QueueManagementProfile().Config(), profileName, time.Minute)
 
@@ -288,7 +279,7 @@ func TestQosEcnConfig(t *testing.T) {
 		}
 
 		// DP-1.3.2 Step 4 - Validate ECN profile application
-		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
+		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosOutputInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.Name().State(), outQueuePath.Name().Config(), queueName, time.Minute)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.QueueManagementProfile().State(), outQueuePath.QueueManagementProfile().Config(), profileName, time.Minute)
 	})
@@ -334,14 +325,14 @@ func TestQosEcnConfig(t *testing.T) {
 		}
 
 		// DP-1.3.3 Step 4 - Validate ECN profile application
-		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
+		outQueuePath := gnmi.OC().Qos().Interface(qoscfg.QosOutputInterfaceID(dut, dp1.Name())).Output().Queue(queueName)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.Name().State(), outQueuePath.Name().Config(), queueName, time.Minute)
 		qoscfg.VerifyLeaf(t, dut, outQueuePath.QueueManagementProfile().State(), outQueuePath.QueueManagementProfile().Config(), profileName, time.Minute)
 	})
 
 	t.Run("DP-1.3.4 - Teardown and Cleanup Verification", func(t *testing.T) {
 		// DP-1.3.4 Step 1: Detach profile from interface
-		qosIntfID := qoscfg.QosInterfaceID(dut, dp1.Name())
+		qosIntfID := qoscfg.QosOutputInterfaceID(dut, dp1.Name())
 		qoscfg.DetachOutputQueueManagementProfile(t, dut, dp1.Name(), queueName)
 
 		// DP-1.3.4 Step 2: Validate profile is detached
