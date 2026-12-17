@@ -569,14 +569,14 @@ func matchesPMTUResponse(packet gopacket.Packet, protocol string, srcIP net.IP) 
 			return false
 		}
 		icmp, ok := packet.Layer(layers.LayerTypeICMPv4).(*layers.ICMPv4)
-		return ok && icmp.TypeCode.Type() == layers.ICMPv4TypeDestinationUnreachable && icmp.TypeCode.Code() == layers.ICMPv4CodeFragmentationNeeded
+		return ok && icmp.TypeCode == layers.CreateICMPv4TypeCode(layers.ICMPv4TypeDestinationUnreachable, layers.ICMPv4CodeFragmentationNeeded)
 	case "IPv6":
 		ip, ok := packet.Layer(layers.LayerTypeIPv6).(*layers.IPv6)
 		if !ok || !ip.DstIP.Equal(srcIP) {
 			return false
 		}
 		icmp, ok := packet.Layer(layers.LayerTypeICMPv6).(*layers.ICMPv6)
-		return ok && icmp.TypeCode.Type() == layers.ICMPv6TypePacketTooBig && icmp.TypeCode.Code() == 0
+		return ok && icmp.TypeCode == layers.CreateICMPv6TypeCode(layers.ICMPv6TypePacketTooBig, 0)
 	}
 	return false
 }
