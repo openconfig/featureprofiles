@@ -2,7 +2,7 @@
 
 ## Summary
 
-Validate that the software-driven/external gRIBI `BACKUP_ACTIVATE` AFT operation triggers immediate dataplane failover to the configured `backup_next_hop_group` (configured as a fallback to `REPAIR_VRF` with decapsulation and re-encapsulation into `TRANSIT_VRF`), and verify that the `FIB_PROGRAMMED` status in `ModifyResponse` correlates with hardware ASIC path switching within the expected convergence threshold ($\le 1\text{ s}$) during failover and recovery. In addition, validate telemetry on operational state leaves (`backup-active`), query feedback via the gRIBI `Get` RPC, graceful restoration upon deletion (`op: DELETE`), dual-stack (IPv4 and IPv6) forwarding behaviors, hierarchical tunnel group activation across multiple egress trunks, and robust exception handling. This includes rejecting operations on non-existent groups, groups lacking a backup path, deletion of active groups, reverse deletion of inactive triggers, AFT state and identifier reclamation, local gRIBI process restart resilience, Non-Stop Routing (NSR) supervisor switchover synchronization, asynchronous late-binding of backup next-hop groups, and transit prefix-scale failover convergence validation.
+Validate that the software-driven/external gRIBI `BACKUP_ACTIVATE` AFT operation triggers immediate dataplane failover to the configured `backup_next_hop_group` (configured as a fallback to `REPAIR_VRF` with decapsulation and re-encapsulation into `TRANSIT_VRF`), and verify that the `FIB_PROGRAMMED` status in `ModifyResponse` correlates with hardware ASIC path switching within the expected convergence threshold ($\le 1\text{ s}$) during failover and recovery. In addition, validate telemetry on operational state leaves (`backup-active`), query feedback via the gRIBI `Get` RPC, graceful restoration upon deletion (`op: DELETE`), dual-stack (IPv4 and IPv6) forwarding behaviors, hierarchical tunnel group activation across multiple egress trunks, and robust exception handling. This includes rejecting operations on non-existent groups, groups lacking a backup path, deletion of active groups, reverse deletion of inactive triggers, AFT state and identifier reclamation, local gRIBI process restart resilience, Non-Stop Routing (NSR) supervisor switchover synchronization, asynchronous late-binding of backup next-hop groups, and transit and encap prefix-scale failover convergence validation.
 
 ## Feature Interactions & Architectural Dependencies
 
@@ -52,11 +52,13 @@ Configure the following IP addresses on interfaces:
 * Destination prefixes:
   * IPv4 data destination: `192.0.2.0/24` (target host: `192.0.2.1`)
   * IPv6 data destination: `2001:db8:feed::/64` (target host: `2001:db8:feed::1`)
-  * Transit tunnel destination IPs: `198.18.193.1/32`, `198.18.193.2/32`, and `198.19.0.0/16` (scaled transit `/32` pool for TE-11.4.8)
+  * Transit tunnel destination IPs: `198.18.193.1/32`, `198.18.193.2/32`, `198.19.0.0/16` (scaled transit `/32` pool for TE-11.4.8), and `198.18.194.0/24` (per-encap-NHG tunnel destination `/32` pool for TE-11.4.9)
+  * Scaled encap prefix pools (TE-11.4.9): `100.64.0.0/10` (IPv4 `/24` prefixes) and `2001:db8:a000::/48` (IPv6 `/64` prefixes)
 * Network instances / VRFs:
   * `DEFAULT` (all gRIBI `NextHop` and `NextHopGroup` entries are programmed in `DEFAULT`)
   * `TRANSIT_VRF` (non-default L3 VRF for primary and backup transit tunnel route resolution)
   * `REPAIR_VRF` (non-default L3 VRF for backup NHG fallback and `decap + re-encap` resolution)
+  * `ENCAP_TE_VRF` (non-default L3 VRF holding the scaled encap prefixes of TE-11.4.9; created only for that subtest, with DSCP `10` traffic from DUT port-1 steered into it by a VRF selection policy)
 
 ## Testbed Type
 
@@ -189,7 +191,7 @@ Validate `BACKUP_ACTIVATE` functional correctness and failover/restoration conve
 
 For each scale point `(N, P0, Prest)`:
 
-1. **Setup scaled transit forwarding hierarchy:** Reusing the `DEFAULT`, `TRANSIT_VRF`, and `REPAIR_VRF` forwarding model from TE-11.4.1 (`NextHop#1` via DUT port-2, `NextHop#2` via DUT port-3, `NextHopGroup#20` falling back to `REPAIR_VRF`, `NextHopGroup#30` performing `decap + re-encap` to `198.18.193.2/32`, and `NextHopGroup#50` egressing via DUT port-3):
+1. **Setup scaled transit forwarding hierarchy:** Record the `used` and `free` values of every `INTEGRATED_CIRCUIT` resource at `/components/component/integrated-circuit/utilization/resources/resource/state/` as the pre-programming baseline. Then, reusing the `DEFAULT`, `TRANSIT_VRF`, and `REPAIR_VRF` forwarding model from TE-11.4.1 (`NextHop#1` via DUT port-2, `NextHop#2` via DUT port-3, `NextHopGroup#20` falling back to `REPAIR_VRF`, `NextHopGroup#30` performing `decap + re-encap` to `198.18.193.2/32`, and `NextHopGroup#50` egressing via DUT port-3):
    * In `DEFAULT`, program `N` primary transit NHGs (`NextHopGroup#800` through `NextHopGroup#(800 + N - 1)`), each containing `NextHop#1` (weight 1) and `backup_next_hop_group: 20`.
    * In `TRANSIT_VRF` and `REPAIR_VRF`, program `/32` IPv4 prefixes from `198.19.0.0/16` (avoiding `198.18.193.0/24`) in gRIBI batches of up to `500` operations with `ack_type: RIB_AND_FIB_ACK`:
      * For `NextHopGroup#800`: program `P0` sequential `/32` prefixes starting at `198.19.0.0/32` (`198.19.0.0/32`–`198.19.7.207/32` for Point 1; `198.19.0.0/32`–`198.19.17.47/32` for Point 2) in `TRANSIT_VRF` pointing to `NextHopGroup#800`, and the matching `P0` `/32` prefixes in `REPAIR_VRF` pointing to `NextHopGroup#30`.
@@ -199,13 +201,111 @@ For each scale point `(N, P0, Prest)`:
 2. **Establish baseline traffic:** Start continuous IPv4 and IPv6 traffic flows from ATE port-1 at `1,000 pps` per flow targeting all sampled prefixes for the active scale point. Verify 100% egresses via ATE port-2 with zero packet loss.
 3. **Trigger failover (`op: ADD`) and verify `< 5 s` convergence:** Send a single gRIBI `ModifyRequest` containing `N` `op: ADD` `backup_activate` operations for `NextHopGroup#800` through `NextHopGroup#(800 + N - 1)` (`network_instance: "DEFAULT"`, `ack_type: RIB_AND_FIB_ACK`). Record RPC latency to first and last `FIB_PROGRAMMED` responses. Verify all `N` operations return `FIB_PROGRAMMED`, gNMI `backup-active: true` for all `N` NHGs, and 100% traffic failover to ATE port-3 across all monitored flows (traffic on ATE port-2 ceases). Estimate and log dataplane failover convergence time per flow (`Convergence Time (ms) = ((Tx Packets - Rx Packets) / Packet Rate (pps)) * 1000`), and verify worst-case (maximum across all monitored prefixes) convergence time is `< 5 s` (`< 5,000` dropped packets per flow at `1,000 pps`).
 4. **Restore primary path (`op: DELETE`) and verify `< 5 s` convergence:** Send a single gRIBI `ModifyRequest` containing `N` `op: DELETE` `backup_activate` operations for `NextHopGroup#800` through `NextHopGroup#(800 + N - 1)` (`network_instance: "DEFAULT"`, `ack_type: RIB_AND_FIB_ACK`). Verify all `N` operations return `FIB_PROGRAMMED`, gNMI `backup-active: false` for all `N` NHGs, 100% traffic restoration to ATE port-2 across all monitored flows, and worst-case restoration convergence time `< 5 s` (`< 5,000` dropped packets per flow at `1,000 pps`).
-5. **Flush between scale points:** Stop traffic and flush `DEFAULT`, `TRANSIT_VRF`, and `REPAIR_VRF` before advancing to the next scale point. Verify no process crashes, core dumps, or stale AFT entries. Log per-flow and worst-case convergence times for both scale points so scaling behavior between Point 1 and Point 2 (and progress toward prefix-independent hardware switchover) is directly observable.
+5. **Flush between scale points:** Stop traffic and flush `DEFAULT`, `TRANSIT_VRF`, and `REPAIR_VRF` before advancing to the next scale point. Verify no process crashes, core dumps, or stale AFT entries, and that the `INTEGRATED_CIRCUIT` resource `used` / `free` values return to the pre-programming baseline (no leaked FIB or next-hop-group resources). Log per-flow and worst-case convergence times for both scale points so scaling behavior between Point 1 and Point 2 (and progress toward prefix-independent hardware switchover) is directly observable.
+
+### TE-11.4.9: Encap prefix-scale BACKUP_ACTIVATE failover convergence (ENCAP_TE_VRF fallback to DEFAULT)
+
+Validate `BACKUP_ACTIVATE` functional correctness and failover/restoration convergence at the ingress encapsulation stage, complementing the transit-stage coverage of TE-11.4.8. In the encapsulation VRF (`ENCAP_TE_VRF`), many dual-stack cluster prefixes reference a single tunnel-group NHG whose next-hop performs IP-in-IP encapsulation into `TRANSIT_VRF`. The backup of such an encap NHG is a plain VRF fallback to `DEFAULT` (no decapsulation is required because the packet has not been encapsulated yet), so once the backup is activated the affected prefixes must be forwarded natively according to the `DEFAULT` routing table. Because every prefix referencing the activated NHG is affected, this subtest exercises the prefix-dependent reprogramming latency at the encap stage and bounds it. Execute the generalized procedure below across two scale points, enforcing `< 5 s` worst-case failover and restoration convergence at both points:
+
+| Scale Point | Encap NHGs Triggered (`N`) | Prefixes on `NextHopGroup#900` (`P0`, IPv4 `/24` + IPv6 `/64`) | Prefixes per Additional NHG `NextHopGroup#901`–`#(900+N-1)` (`Prest`, IPv4 `/24` + IPv6 `/64`) | Total `ENCAP_TE_VRF` Prefixes | Convergence Bound (Failover & Restoration) |
+| --- | --- | --- | --- | --- | --- |
+| Point 1 (Baseline scale) | `1` (`NextHopGroup#900`) | `320` (`160` + `160`) | `0` | `320` | `< 5 s` (`< 5,000` dropped packets/flow at `1,000 pps`) |
+| Point 2 (Worst-case scale) | `100` (`NextHopGroup#900`–`#999`) | `1,300` (`650` + `650`) | `160` (`80` + `80`) | `17,140` | `< 5 s` (`< 5,000` dropped packets/flow at `1,000 pps`) |
+
+Subtest setup (performed once, before the first scale point):
+
+1. **Create the encap VRF and the native fallback routes (gNMI):** Create the `ENCAP_TE_VRF` network instance (`L3VRF`, no interfaces). In `DEFAULT`, configure static routes `100.64.0.0/10` via `198.51.100.14` and `2001:db8:a000::/48` via `2001:db8:4::2` (ATE port-4); they stand in for the BGP / IS-IS routes that carry the traffic natively once an encap NHG has fallen back to `DEFAULT`.
+2. **Steer ingress traffic into the encap VRF (gNMI):** In `DEFAULT`, configure the VRF selection policy `vrf_selection_policy_encap` (`type: VRF_SELECTION_POLICY`) with rule `1` matching IPv4 `dscp-set: [10]` and rule `2` matching IPv6 `dscp-set: [10]`, both with `action/network-instance: ENCAP_TE_VRF`, followed by rule `3` with no match condition and `action/network-instance: DEFAULT`; apply it to DUT port-1 via `apply-vrf-selection-policy`. While `ENCAP_TE_VRF` is still empty, send a short IPv4 probe flow to `100.64.0.1` and a short IPv6 probe flow to `2001:db8:a000::1` from ATE port-1 with DSCP `0` (not matched by rules `1`–`2`) and verify both egress natively via ATE port-4, confirming the `DEFAULT` fallback routes before any encap state is programmed.
+3. **Record the hardware resource baseline (gNMI):** Record the `used` and `free` values of every `INTEGRATED_CIRCUIT` resource at `/components/component/integrated-circuit/utilization/resources/resource/state/` to compare against after each flush.
+
+For each scale point `(N, P0, Prest)`:
+
+1. **Program the scaled encap hierarchy (gRIBI):** Program all `NextHop` and `NextHopGroup` entries in `DEFAULT`, sending every operation with `ack_type: RIB_AND_FIB_ACK` in gRIBI batches of up to `500` operations:
+   * `NextHop#1000`: VRF fallback with `network_instance: "DEFAULT"`. `NextHopGroup#1000` (autoback fallback NHG): `NextHop#1000` with weight 1.
+   * `NextHop#1` (egress interface DUT port-2, next-hop IP `198.51.100.6`, as in TE-11.4.1) and `NextHopGroup#1010` (transit NHG): `NextHop#1` with weight 1. The transit endpoints are deliberately kept on a single primary path without a backup so that the encap-stage trigger is the only failover mechanism exercised.
+   * For `i = 0..N-1`: `NextHop#(900 + i)`: IP-in-IP encap with `encapsulate_header: OPENCONFIGAFTTYPESENCAPSULATIONHEADERTYPE_IPV4`, `ip_in_ip { src_ip: 198.51.100.1, dst_ip: 198.18.194.(1 + i) }`, and `network_instance: "TRANSIT_VRF"`. `NextHopGroup#(900 + i)` (encap tunnel-group NHG): `NextHop#(900 + i)` with weight 1 and `backup_next_hop_group: 1000`. A distinct tunnel destination per NHG prevents the implementation from collapsing the `N` groups into one shared forwarding object.
+   * In `TRANSIT_VRF`: IPv4 entries `198.18.194.(1 + i)/32` for `i = 0..N-1`, each pointing to `NextHopGroup#1010`.
+   * In `ENCAP_TE_VRF` (all entries with `next_hop_group_network_instance: "DEFAULT"`): allocate IPv4 `/24` prefixes sequentially from `100.64.0.0/24` and IPv6 `/64` prefixes sequentially from `2001:db8:a000::/64`. The first `P0 / 2` prefixes of each family point to `NextHopGroup#900` (`100.64.0.0/24`–`100.64.159.0/24` and `2001:db8:a000::/64`–`2001:db8:a000:9f::/64` for Point 1; `100.64.0.0/24`–`100.66.137.0/24` and `2001:db8:a000::/64`–`2001:db8:a000:289::/64` for Point 2). When `N > 1`, each additional `NextHopGroup#(900 + i)` (`i = 1..N-1`) receives the next `Prest / 2` prefixes of each family, so Point 2 ends at `100.97.121.0/24` and `2001:db8:a000:2179::/64`.
+   * Verify every operation returns `FIB_PROGRAMMED`. Via gRIBI `Get` (`network_instance: "ENCAP_TE_VRF"`) and gNMI AFT telemetry (`.../afts/ipv4-unicast/ipv4-entry/state/next-hop-group` and `.../afts/ipv6-unicast/ipv6-entry/state/next-hop-group`), verify that the number of installed entries per family equals `(P0 + (N - 1) * Prest) / 2` and that the sampled prefixes used in step 2 reference the expected NHG. Subscribe via gNMI to `.../afts/next-hop-groups/next-hop-group[id=900..(900+N-1)]/state/backup-active` and confirm the initial value `false`.
+2. **Establish baseline traffic:** Start continuous IPv4 and IPv6 flows from ATE port-1 at `1,000 pps` per flow, each marked with DSCP `10` so that `vrf_selection_policy_encap` steers it into `ENCAP_TE_VRF`, targeting host `.1` / `::1` of representative sampled prefixes: the first, middle, and last prefix of each family installed for `NextHopGroup#900` and, when `N > 1`, the first and last prefix of each family installed for `NextHopGroup#(900 + N - 1)` (`6` flows for Point 1, `10` flows for Point 2). Verify 100% of every flow egresses via ATE port-2 IP-in-IP encapsulated with outer source `198.51.100.1` and the outer destination `198.18.194.(1 + i)` of the NHG that the sampled prefix references, with zero packet loss and no traffic on ATE port-4.
+3. **Trigger failover (`op: ADD`) and verify `< 5 s` convergence:** Send a single gRIBI `ModifyRequest` containing `N` `op: ADD` `backup_activate` operations for `NextHopGroup#900` through `NextHopGroup#(900 + N - 1)` (`network_instance: "DEFAULT"`, `ack_type: RIB_AND_FIB_ACK`). Record the RPC latency to the first and last `FIB_PROGRAMMED` responses. Verify all `N` operations return `FIB_PROGRAMMED`, gNMI `backup-active: true` for all `N` NHGs, and that 100% of every monitored flow now egresses via ATE port-4 as native (unencapsulated) IPv4 / IPv6 with DSCP `10` preserved, following the `DEFAULT` static routes, while traffic on ATE port-2 ceases. Estimate and log the dataplane failover convergence time per flow (`Convergence Time (ms) = ((Tx Packets - Rx Packets) / Packet Rate (pps)) * 1000`), and verify that the worst case across all monitored prefixes is `< 5 s` (`< 5,000` dropped packets per flow at `1,000 pps`).
+4. **Restore primary path (`op: DELETE`) and verify `< 5 s` convergence:** Send a single gRIBI `ModifyRequest` containing `N` `op: DELETE` `backup_activate` operations for the same NHGs (`network_instance: "DEFAULT"`, `ack_type: RIB_AND_FIB_ACK`). Verify all `N` operations return `FIB_PROGRAMMED`, gNMI `backup-active: false` for all `N` NHGs, that 100% of every monitored flow is again IP-in-IP encapsulated via ATE port-2 with the expected outer destination, and that the worst-case restoration convergence time is `< 5 s` (`< 5,000` dropped packets per flow at `1,000 pps`).
+5. **Flush between scale points:** Stop traffic and flush `DEFAULT`, `TRANSIT_VRF`, and `ENCAP_TE_VRF` before advancing to the next scale point. Verify via gRIBI `Get` that no AFT entries remain in `ENCAP_TE_VRF`, that there are no process crashes or core dumps, and that the `INTEGRATED_CIRCUIT` resource `used` / `free` values return to the baseline recorded during subtest setup (no leaked FIB or next-hop-group resources). Log per-flow and worst-case convergence times for both scale points so scaling behavior between Point 1 and Point 2, and relative to the transit-stage results of TE-11.4.8, is directly observable.
+
+Subtest teardown (after the last scale point): remove the `vrf_selection_policy_encap` binding from DUT port-1, delete the policy, delete the two static routes from `DEFAULT`, and delete `ENCAP_TE_VRF`, restoring the shared baseline used by the other subtests.
+
+#### Canonical OC
+
+```json
+{
+  "interfaces": {
+    "interface": [
+      {
+        "name": "Ethernet1/1",
+        "config": {"name": "Ethernet1/1", "enabled": true, "type": "iana-if-type:ethernetCsmacd"},
+        "subinterfaces": {"subinterface": [{"index": 0, "config": {"index": 0, "enabled": true}}]}
+      }
+    ]
+  },
+  "network-instances": {
+    "network-instance": [
+      {
+        "name": "DEFAULT",
+        "config": {"name": "DEFAULT", "type": "openconfig-network-instance-types:DEFAULT_INSTANCE"},
+        "policy-forwarding": {
+          "interfaces": {
+            "interface": [
+              {
+                "interface-id": "Ethernet1/1.0",
+                "config": {"interface-id": "Ethernet1/1.0", "apply-vrf-selection-policy": "vrf_selection_policy_encap"},
+                "interface-ref": {"config": {"interface": "Ethernet1/1", "subinterface": 0}}
+              }
+            ]
+          },
+          "policies": {
+            "policy": [
+              {
+                "policy-id": "vrf_selection_policy_encap",
+                "config": {"policy-id": "vrf_selection_policy_encap", "type": "openconfig-policy-forwarding:VRF_SELECTION_POLICY"},
+                "rules": {
+                  "rule": [
+                    {"sequence-id": 1, "config": {"sequence-id": 1}, "ipv4": {"config": {"dscp-set": [10]}}, "action": {"config": {"network-instance": "ENCAP_TE_VRF"}}},
+                    {"sequence-id": 2, "config": {"sequence-id": 2}, "ipv6": {"config": {"dscp-set": [10]}}, "action": {"config": {"network-instance": "ENCAP_TE_VRF"}}},
+                    {"sequence-id": 3, "config": {"sequence-id": 3}, "action": {"config": {"network-instance": "DEFAULT"}}}
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "protocols": {
+          "protocol": [
+            {
+              "identifier": "openconfig-policy-types:STATIC",
+              "name": "DEFAULT",
+              "config": {"identifier": "openconfig-policy-types:STATIC", "name": "DEFAULT"},
+              "static-routes": {
+                "static": [
+                  {"prefix": "100.64.0.0/10", "config": {"prefix": "100.64.0.0/10"}, "next-hops": {"next-hop": [{"index": "0", "config": {"index": "0", "next-hop": "198.51.100.14"}}]}},
+                  {"prefix": "2001:db8:a000::/48", "config": {"prefix": "2001:db8:a000::/48"}, "next-hops": {"next-hop": [{"index": "0", "config": {"index": "0", "next-hop": "2001:db8:4::2"}}]}}
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {"name": "ENCAP_TE_VRF", "config": {"name": "ENCAP_TE_VRF", "type": "openconfig-network-instance-types:L3VRF"}}
+    ]
+  }
+}
+```
 
 ### Cleanup
 
 1. Stop all OTG traffic flows.
-2. Delete any active `backup_activate` entries and send a gRIBI `Flush` RPC targeting `DEFAULT`, `TRANSIT_VRF`, and `REPAIR_VRF` to remove all programmed AFT entries.
-3. Revert interface IP configurations and remove non-default network instances (`TRANSIT_VRF`, `REPAIR_VRF`) so the DUT returns to its baseline operational state.
+2. Delete any active `backup_activate` entries and send a gRIBI `Flush` RPC targeting `DEFAULT`, `TRANSIT_VRF`, `REPAIR_VRF`, and (if still present) `ENCAP_TE_VRF` to remove all programmed AFT entries.
+3. Remove the `vrf_selection_policy_encap` binding from DUT port-1, delete the policy, and delete the static routes added to `DEFAULT` by TE-11.4.9 if the subtest teardown did not complete.
+4. Revert interface IP configurations and remove non-default network instances (`TRANSIT_VRF`, `REPAIR_VRF`, `ENCAP_TE_VRF`) so the DUT returns to its baseline operational state.
 
 ## Canonical OC
 
@@ -294,12 +394,28 @@ paths:
   /network-instances/network-instance/afts/next-hops/next-hop/state/encapsulate-header:
   /network-instances/network-instance/afts/next-hops/next-hop/ip-in-ip/state/src-ip:
   /network-instances/network-instance/afts/next-hops/next-hop/ip-in-ip/state/dst-ip:
+  /network-instances/network-instance/policy-forwarding/interfaces/interface/config/interface-id:
+  /network-instances/network-instance/policy-forwarding/interfaces/interface/config/apply-vrf-selection-policy:
+  /network-instances/network-instance/policy-forwarding/policies/policy/config/policy-id:
+  /network-instances/network-instance/policy-forwarding/policies/policy/config/type:
+  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/config/sequence-id:
+  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv4/config/dscp-set:
+  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv6/config/dscp-set:
+  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/action/config/network-instance:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/config/prefix:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/index:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/next-hop:
   /components/component/state/redundant-role:
     platform_type: ["CONTROLLER_CARD"]
-  # TODO: Proposed OpenConfig paths for backup activation state and structural list.
-  # See https://github.com/openconfig/public/pull/1541
-  # /network-instances/network-instance/afts/next-hop-groups/next-hop-group/state/backup-active
-  # /network-instances/network-instance/afts/backup-activate/backup-activate/state/next-hop-group
+  /components/component/integrated-circuit/utilization/resources/resource/state/name:
+    platform_type: ["INTEGRATED_CIRCUIT"]
+  /components/component/integrated-circuit/utilization/resources/resource/state/used:
+    platform_type: ["INTEGRATED_CIRCUIT"]
+  /components/component/integrated-circuit/utilization/resources/resource/state/free:
+    platform_type: ["INTEGRATED_CIRCUIT"]
+  # Backup activation state and structural list, see https://github.com/openconfig/public/pull/1541
+  /network-instances/network-instance/afts/next-hop-groups/next-hop-group/state/backup-active:
+  /network-instances/network-instance/afts/backup-activations/backup-activation/state/next-hop-group:
 rpcs:
   gnmi:
     gNMI.Set:
