@@ -2591,6 +2591,19 @@ func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
 }
 
+// SkipOrigin returns true if the device rejects the "openconfig" origin in the
+// gnoi.types.Path passed to gNOI Healthz RPCs, so the origin must be left empty.
+func SkipOrigin(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSkipOrigin()
+}
+
+// HealthzRPCCooldownSecs returns the minimum interval, in seconds, that the
+// device enforces between consecutive gNOI Healthz RPC rounds. 0 means no
+// cooldown.
+func HealthzRPCCooldownSecs(dut *ondatra.DUTDevice) uint32 {
+	return lookupDUTDeviations(dut).GetHealthzRpcCooldownSecs()
+}
+
 // BgpGrHelperHoldTimerExpiryRequiresStalePolicy returns true if the device requires
 // explicit GR helper stale-route policy configuration for hold-timer-expiry to trigger
 // GR helper mode (RFC 8538 Section 4).
