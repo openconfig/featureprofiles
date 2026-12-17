@@ -16,27 +16,22 @@ package recordsubscribenongrpc_test
 
 import (
 	"context"
-	"flag"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	"google.golang.org/protobuf/testing/protocmp"
-	"google.golang.org/protobuf/types/known/timestamppb"
+	"flag"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/security/acctz"
 	acctzpb "github.com/openconfig/gnsi/acctz"
 	"github.com/openconfig/ondatra"
+	"google.golang.org/protobuf/testing/protocmp"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
-
-type recordRequestResult struct {
-	record *acctzpb.RecordResponse
-	err    error
-}
 
 func TestMain(m *testing.M) {
 	fptest.RunTests(m)
@@ -49,190 +44,212 @@ var (
 func TestAccountzRecordSubscribeNonGRPC(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 
-	setupVendorSpecificAcctzConfig(t, dut)
+	t.Run("ACCTZ-3.1_record_subscribe_non_grpc", func(t *testing.T) {
+		const (
+			boundaryPause       = 2 * time.Second
+			sshLogoutFlushPause = 3 * time.Second
+			drainIdleTimeout    = 10 * time.Second
+			drainMaxWait        = 60 * time.Second
+		)
 
-	acctz.SetupUsers(t, dut, true)
-	var records []*acctzpb.RecordResponse
+		// Provision permitted and restricted local test users with ephemeral Ed25519
+		// SSH public keys, local deny-command role, and pre-test AAA baseline cleanup
+		// (no SSH password login or TACACS+).
+		acctz.SetupNonGRPCUsers(t, dut)
+		var wantRecords []*acctzpb.RecordResponse
 
-	// Get the current time from the router via gNMI to avoid clock skew issues.
-	startTime := helpers.GetRouterTime(t, dut)
+		// Record DUT router time T0 from /system/state/current-datetime.
+		startTime := helpers.GetRouterTime(t, dut)
+		// Pause briefly so executed SSH command timestamps are strictly > T0.
+		time.Sleep(boundaryPause)
 
-	newRecords := acctz.SendSuccessCliCommand(t, dut, *staticBinding)
-	records = append(records, newRecords...)
-	if !deviations.AcctzRecordFailCommandUnsupported(dut) {
-		newRecords = acctz.SendFailCliCommand(t, dut, *staticBinding)
-		records = append(records, newRecords...)
-	}
-	if !deviations.AcctzShellCmdAccountingUnsupported(dut) {
-		newRecords = acctz.SendShellCommand(t, dut, *staticBinding)
-		records = append(records, newRecords...)
-	}
-
-	// Quick sleep to ensure all the records have been processed/ready for us.
-	time.Sleep(5 * time.Second)
-
-	// Get gNSI record subscribe client.
-	requestTimestamp := &timestamppb.Timestamp{
-		Seconds: startTime.Unix(),
-		Nanos:   0,
-	}
-	request := &acctzpb.RecordRequest{Timestamp: requestTimestamp}
-	acctzClient := dut.RawAPIs().GNSI(t).AcctzStream()
-	t.Logf("Sending acctz record subscribe request: %s", acctz.PrettyPrint(request))
-	acctzSubClient, err := acctzClient.RecordSubscribe(context.Background(), request)
-	if err != nil {
-		t.Fatalf("Failed sending accountz record request, error: %s", err)
-	}
-	defer acctzSubClient.CloseSend()
-
-	var recordIdx int
-	var lastTimestampUnixMillis int64
-	r := make(chan recordRequestResult)
-
-	// Ignore proto fields which are set internally by the DUT (cannot be matched exactly)
-	// and compare them manually later.
-	popts := []cmp.Option{protocmp.Transform(),
-		protocmp.IgnoreFields(&acctzpb.RecordResponse{}, "timestamp", "task_ids", "component_name"),
-		protocmp.IgnoreFields(&acctzpb.AuthzDetail{}, "detail"),
-		protocmp.IgnoreFields(&acctzpb.AuthnDetail{}, "type", "cause"),
-		protocmp.IgnoreFields(&acctzpb.UserDetail{}, "role"),
-		protocmp.IgnoreFields(&acctzpb.CommandService{}, "cmd", "cmd_args"),
-		protocmp.IgnoreFields(&acctzpb.SessionInfo{}, "channel_id", "tty", "local_address", "local_port", "remote_address", "remote_port"),
-	}
-	for {
-		if recordIdx >= len(records) {
-			t.Log("Out of records to process...")
-			break
+		// TODO(openconfig/featureprofiles): Add abbreviated CLI command expansion check
+		// (e.g., "sh ver" -> "show version") and denied CMD_SERVICE_TYPE_SHELL command
+		// check once cross-vendor CLI abbreviation and shell-authorization behaviors
+		// are standardized.
+		wantRecords = append(wantRecords, acctz.SendSuccessCliCommand(t, dut, *staticBinding)...)
+		if !deviations.AcctzRecordFailCommandUnsupported(dut) {
+			wantRecords = append(wantRecords, acctz.SendFailCliCommand(t, dut, *staticBinding)...)
+		}
+		if !deviations.AcctzShellCmdAccountingUnsupported(dut) {
+			wantRecords = append(wantRecords, acctz.SendShellCommand(t, dut, *staticBinding)...)
+		}
+		if len(wantRecords) == 0 {
+			t.Fatal("No non-gRPC accounting commands were executed; expected at least 1 command record")
 		}
 
-		// Read single acctz record from stream into channel.
-		go func(r chan recordRequestResult) {
-			var response *acctzpb.RecordResponse
-			response, err = acctzSubClient.Recv()
-			r <- recordRequestResult{
-				record: response,
-				err:    err,
+		// Pause briefly so trailing SSH LOGOUT records flush after session teardown.
+		time.Sleep(sshLogoutFlushPause)
+
+		requestTimestamp := timestamppb.New(startTime)
+		request := &acctzpb.RecordRequest{Timestamp: requestTimestamp}
+		acctzClient := dut.RawAPIs().GNSI(t).AcctzStream()
+		t.Logf("Sending acctz record subscribe request (T0=%v): %s", requestTimestamp.AsTime(), acctz.PrettyPrint(request))
+		subCtx, cancelSub := context.WithCancel(t.Context())
+		defer cancelSub()
+		acctzSubClient, err := acctzClient.RecordSubscribe(subCtx, request)
+		if err != nil {
+			t.Fatalf("AcctzStream.RecordSubscribe(T0=%v) failed: %v", requestTimestamp.AsTime(), err)
+		}
+
+		allRecs, err := acctz.DrainAcctzRecords(subCtx, acctzSubClient, drainIdleTimeout, drainMaxWait)
+		cancelSub()
+		if err != nil {
+			t.Fatalf("DrainAcctzRecords() failed: %v", err)
+		}
+		t.Logf("Received %d total post-T0 accounting record(s)", len(allRecs))
+
+		testUsers := make(map[string]bool)
+		for _, w := range wantRecords {
+			testUsers[w.GetSessionInfo().GetUser().GetIdentity()] = true
+		}
+
+		// Strictly verify history_istruncated=false and timestamp > T0 on EVERY
+		// returned record (no silent skipping of pre-T0 records).
+		var testUserRecs []*acctzpb.RecordResponse
+		for i, rec := range allRecs {
+			if rec.GetHistoryIstruncated() {
+				t.Errorf("returned record[%d].history_istruncated = true, want false; record: %s", i, acctz.PrettyPrint(rec))
 			}
-		}(r)
+			if rec.GetTimestamp() == nil {
+				t.Errorf("returned record[%d].timestamp is nil; record: %s", i, acctz.PrettyPrint(rec))
+				continue
+			}
+			if ts := rec.GetTimestamp().AsTime(); !ts.After(requestTimestamp.AsTime()) {
+				t.Errorf("returned record[%d] timestamp = %v, want strictly > T0 (%v); pre-boundary record leaked: %s", i, ts, requestTimestamp.AsTime(), acctz.PrettyPrint(rec))
+			}
 
-		var done bool
-		var resp recordRequestResult
-
-		// Read acctz record from channel for evaluation.
-		// Timeout and exit if no records received on the channel for some time.
-		select {
-		case rr := <-r:
-			resp = rr
-		case <-time.After(10 * time.Second):
-			done = true
-		}
-		if done {
-			t.Log("Done receiving records (timeout or manual break)...")
-			break
-		}
-		t.Logf("Received record: %s", acctz.PrettyPrint(resp.record))
-
-		if resp.err != nil {
-			t.Fatalf("Failed receiving record response, error: %s", resp.err)
+			// Ignore unrelated gRPC records (e.g. background/setup gNMI/gNSI RPCs).
+			if rec.GetGrpcService() != nil {
+				continue
+			}
+			userID := rec.GetSessionInfo().GetUser().GetIdentity()
+			if !testUsers[userID] {
+				continue
+			}
+			testUserRecs = append(testUserRecs, rec)
 		}
 
-		cmdServiceRecord := resp.record.GetCmdService()
-		// Skip records which are non CMD type (e.g. gNMI, gNSI, etc).
-		if cmdServiceRecord.GetServiceType() != acctzpb.CommandService_CMD_SERVICE_TYPE_CLI &&
-			cmdServiceRecord.GetServiceType() != acctzpb.CommandService_CMD_SERVICE_TYPE_SHELL {
-			t.Logf("Skipping record: not CLI type (got %v)", cmdServiceRecord.GetServiceType())
-			continue
+		channelIDUnsupported := deviations.AcctzRecordSessionChannelIdUnsupported(dut)
+
+		// Validate LOGIN/LOGOUT start/stop bracketing when the DUT emits session
+		// lifecycle records for our test SSH sessions.
+		if err := acctz.ValidateNonGRPCBracketing(testUserRecs, channelIDUnsupported); err != nil {
+			t.Errorf("Non-gRPC SSH session LOGIN/LOGOUT bracketing validation failed: %v", err)
 		}
 
-		if !resp.record.Timestamp.AsTime().After(startTime) {
-			t.Logf("Skipping record: timestamp %v not after start time %v", resp.record.Timestamp.AsTime(), startTime)
-			continue
+		// Ignore proto fields populated dynamically by the DUT and validate them explicitly below.
+		popts := []cmp.Option{
+			protocmp.Transform(),
+			protocmp.IgnoreFields(&acctzpb.RecordResponse{}, "timestamp", "task_ids", "component_name"),
+			protocmp.IgnoreFields(&acctzpb.AuthzDetail{}, "detail"),
+			protocmp.IgnoreFields(&acctzpb.UserDetail{}, "role"),
+			protocmp.IgnoreFields(&acctzpb.CommandService{}, "cmd", "cmd_args"),
+			protocmp.IgnoreFields(&acctzpb.SessionInfo{}, "authn", "channel_id", "tty", "local_address", "local_port", "remote_address", "remote_port"),
 		}
 
-		// Skip start/stop accounting records if present.
-		sessionStatus := resp.record.GetSessionInfo().GetStatus()
-		if sessionStatus == acctzpb.SessionInfo_SESSION_STATUS_LOGIN || sessionStatus == acctzpb.SessionInfo_SESSION_STATUS_LOGOUT {
-			t.Logf("Skipping record: login/logout status (%v)", sessionStatus)
-			continue
+		var recordIdx int
+		seenTimestampMillis := make(map[int64]int)
+		sawAuthnForUser := make(map[string]bool)
+		for _, rec := range testUserRecs {
+			t.Logf("Inspecting test-user record: %s", acctz.PrettyPrint(rec))
+			userID := rec.GetSessionInfo().GetUser().GetIdentity()
+			requireSSHKey := userID == acctz.SuccessUsername || userID == acctz.FailAuthorizeUsername
+			sessionStatus := rec.GetSessionInfo().GetStatus()
+
+			if rec.GetSessionInfo().GetAuthn() != nil {
+				sawAuthnForUser[userID] = true
+			}
+
+			if sessionStatus == acctzpb.SessionInfo_SESSION_STATUS_LOGIN || sessionStatus == acctzpb.SessionInfo_SESSION_STATUS_LOGOUT {
+				if err := acctz.ValidateNonGRPCSessionInfo(rec.GetSessionInfo(), nil, requireSSHKey, channelIDUnsupported); err != nil {
+					t.Errorf("test-user %v record session_info validation failed: %v; record: %s", sessionStatus, err, acctz.PrettyPrint(rec))
+				}
+				continue
+			}
+
+			cmdServiceRecord := rec.GetCmdService()
+			if cmdServiceRecord.GetServiceType() == acctzpb.CommandService_CMD_SERVICE_TYPE_UNSPECIFIED {
+				t.Errorf("test-user %q OPERATION record reported CMD_SERVICE_TYPE_UNSPECIFIED; want CMD_SERVICE_TYPE_CLI or CMD_SERVICE_TYPE_SHELL; record: %s", userID, acctz.PrettyPrint(rec))
+				continue
+			}
+			if cmdServiceRecord.GetServiceType() != acctzpb.CommandService_CMD_SERVICE_TYPE_CLI &&
+				cmdServiceRecord.GetServiceType() != acctzpb.CommandService_CMD_SERVICE_TYPE_SHELL {
+				t.Logf("Skipping non-CLI/SHELL record for test user %q (service_type=%v)", userID, cmdServiceRecord.GetServiceType())
+				continue
+			}
+
+			gotCmd := strings.TrimSpace(cmdServiceRecord.GetCmd() + " " + strings.Join(cmdServiceRecord.GetCmdArgs(), " "))
+			// On Nokia SR Linux, SendShellCommand enters bash from sr_cli as acctztestuser
+			// before executing uname -a, which may emit a CLI accounting record for "bash".
+			// Validate that record strictly without shifting expected command alignment.
+			if dut.Vendor() == ondatra.NOKIA &&
+				userID == acctz.SuccessUsername &&
+				cmdServiceRecord.GetServiceType() == acctzpb.CommandService_CMD_SERVICE_TYPE_CLI &&
+				gotCmd == "bash" {
+				if err := acctz.ValidateNonGRPCSessionInfo(rec.GetSessionInfo(), nil, requireSSHKey, channelIDUnsupported); err != nil {
+					t.Errorf("Nokia shell-entry bash record session_info validation failed: %v; record: %s", err, acctz.PrettyPrint(rec))
+				}
+				if cmdServiceRecord.GetAuthz().GetStatus() != acctzpb.AuthzDetail_AUTHZ_STATUS_PERMIT {
+					t.Errorf("Nokia shell-entry bash record authz.status = %v, want AUTHZ_STATUS_PERMIT", cmdServiceRecord.GetAuthz().GetStatus())
+				}
+				continue
+			}
+
+			if recordIdx >= len(wantRecords) {
+				t.Errorf("Received unexpected extra test-user command record (%q): %s", gotCmd, acctz.PrettyPrint(rec))
+				continue
+			}
+			want := wantRecords[recordIdx]
+
+			timestamp := rec.GetTimestamp().AsTime()
+			tsMillis := timestamp.UnixMilli()
+			if prevIdx, dup := seenTimestampMillis[tsMillis]; dup {
+				t.Errorf("record[%d] timestamp (%v) duplicates record[%d] timestamp; want distinct timestamps", recordIdx, timestamp, prevIdx)
+			} else {
+				seenTimestampMillis[tsMillis] = recordIdx
+			}
+
+			if diff := cmp.Diff(want, rec, popts...); diff != "" {
+				t.Errorf("record[%d] mismatch (-want +got):\n%s", recordIdx, diff)
+			}
+
+			if strings.TrimSpace(cmdServiceRecord.GetCmd()) == "" {
+				t.Errorf("record[%d].cmd_service.cmd is empty; want non-empty command name", recordIdx)
+			}
+			wantCmd := strings.TrimSpace(want.GetCmdService().GetCmd() + " " + strings.Join(want.GetCmdService().GetCmdArgs(), " "))
+			if gotCmd != wantCmd {
+				t.Errorf("record[%d] command = %q, want %q", recordIdx, gotCmd, wantCmd)
+			}
+			if cmdServiceRecord.GetCmdIstruncated() {
+				t.Errorf("record[%d].cmd_service.cmd_istruncated = true, want false for short command %q", recordIdx, gotCmd)
+			}
+			if cmdServiceRecord.GetCmdArgsIstruncated() {
+				t.Errorf("record[%d].cmd_service.cmd_args_istruncated = true, want false for short command %q", recordIdx, gotCmd)
+			}
+
+			if err := acctz.ValidateNonGRPCSessionInfo(rec.GetSessionInfo(), want.GetSessionInfo(), requireSSHKey, channelIDUnsupported); err != nil {
+				t.Errorf("record[%d] session_info validation failed: %v; record: %s", recordIdx, err, acctz.PrettyPrint(rec))
+			}
+
+			authzInfo := cmdServiceRecord.GetAuthz()
+			if (authzInfo.GetStatus() == acctzpb.AuthzDetail_AUTHZ_STATUS_DENY || authzInfo.GetStatus() == acctzpb.AuthzDetail_AUTHZ_STATUS_ERROR) && strings.TrimSpace(authzInfo.GetDetail()) == "" {
+				t.Errorf("record[%d].cmd_service.authz.detail = %q, want non-empty for status %v", recordIdx, authzInfo.GetDetail(), authzInfo.GetStatus())
+			}
+
+			t.Logf("Processed Record[%d]: %s", recordIdx, acctz.PrettyPrint(rec))
+			recordIdx++
 		}
 
-		// Skip records from unknown users (e.g. gnetch-ro)
-		foundUser := false
-		userIdentity := resp.record.GetSessionInfo().GetUser().GetIdentity()
-		for _, r := range records {
-			if r.GetSessionInfo().GetUser().GetIdentity() == userIdentity {
-				foundUser = true
-				break
+		for userID := range testUsers {
+			if !sawAuthnForUser[userID] {
+				t.Errorf("No accounting record for SSH test user %q populated session_info.authn (want AUTHN_TYPE_SSHKEY + AUTHN_STATUS_SUCCESS on LOGIN or OPERATION)", userID)
 			}
 		}
-		if !foundUser {
-			t.Logf("Skipping record from unknown user: %s", userIdentity)
-			continue
+
+		t.Logf("recordIdx: %d, len(wantRecords): %d", recordIdx, len(wantRecords))
+		if recordIdx != len(wantRecords) {
+			t.Fatalf("processed %d accounting records, want %d", recordIdx, len(wantRecords))
 		}
-
-		timestamp := resp.record.Timestamp.AsTime()
-		if timestamp.UnixMilli() == lastTimestampUnixMillis {
-			// This ensures that timestamps are actually changing for each record.
-			t.Errorf("Timestamp is the same as the previous timestamp, this shouldn't be possible!, Record Details: %s", acctz.PrettyPrint(resp.record))
-		}
-		lastTimestampUnixMillis = timestamp.UnixMilli()
-
-		// Verify acctz proto bits.
-		if diff := cmp.Diff(resp.record, records[recordIdx], popts...); diff != "" {
-			t.Errorf("got diff in got/want: %s", diff)
-		}
-
-		// Verify command matches even if split between cmd and cmd_args.
-		gotCmd := strings.TrimSpace(resp.record.GetCmdService().GetCmd() + " " + strings.Join(resp.record.GetCmdService().GetCmdArgs(), " "))
-		wantCmd := strings.TrimSpace(records[recordIdx].GetCmdService().GetCmd() + " " + strings.Join(records[recordIdx].GetCmdService().GetCmdArgs(), " "))
-		if gotCmd != wantCmd {
-			t.Errorf("Command mismatch: got %q, want %q", gotCmd, wantCmd)
-		}
-
-		// Verify record timestamp is after request timestamp.
-		if !timestamp.After(requestTimestamp.AsTime()) {
-			t.Errorf("Record timestamp is before record request timestamp %v, Record Details: %v", requestTimestamp.AsTime(), acctz.PrettyPrint(resp.record))
-		}
-
-		// This channel check maybe should just go away entirely -- see:
-		// https://github.com/openconfig/gnsi/issues/98
-		// In case of Nokia this is being set to the aaa session id just to have some hopefully
-		// useful info in this field to identify a "session" (even if it isn't necessarily ssh/grpc
-		// directly).
-		if resp.record.GetSessionInfo().GetChannelId() == "" && !deviations.AcctzRecordSessionChannelIdUnsupported(dut) {
-			t.Errorf("Channel Id is not populated for record: %v", acctz.PrettyPrint(resp.record))
-		}
-
-		// Tty only set for ssh records.
-		if resp.record.GetSessionInfo().GetTty() == "" {
-			t.Errorf("Should have tty allocated but not set, Record Details: %s", acctz.PrettyPrint(resp.record))
-		}
-
-		// Verify authz detail is populated for denied cmds.
-		authzInfo := resp.record.GetCmdService().GetAuthz()
-		if authzInfo.Status == acctzpb.AuthzDetail_AUTHZ_STATUS_DENY && authzInfo.GetDetail() == "" {
-			t.Errorf("Authorization detail is not populated for record: %v", acctz.PrettyPrint(resp.record))
-		}
-
-		t.Logf("Processed Record: %s", acctz.PrettyPrint(resp.record))
-		recordIdx++
-	}
-	t.Logf("recordIdx: %d, len(records): %d", recordIdx, len(records))
-	if recordIdx != len(records) {
-		t.Fatal("Did not process all records.")
-	}
-}
-
-// setupVendorSpecificAcctzConfig applies vendor-specific accounting configuration needed
-// before running acctz tests.
-func setupVendorSpecificAcctzConfig(t *testing.T, dut *ondatra.DUTDevice) {
-	t.Helper()
-	switch dut.Vendor() {
-	case ondatra.CISCO:
-		// Enable CLI command accounting to ensure records are generated for CLI commands.
-		helpers.GnmiCLIConfig(t, dut, "aaa accounting commands default start-stop local\naaa authorization commands default none\n")
-		// Increase gRPC accounting queue size to avoid record loss
-		// during longer test executions with background activity.
-		helpers.GnmiCLIConfig(t, dut, "grpc\n aaa accounting queue-size 512\n")
-	}
+	})
 }
