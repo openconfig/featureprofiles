@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"math/rand"
 	"os"
 	"strings"
 	"testing"
@@ -71,7 +70,7 @@ const (
 	// Test flow configuration
 	dscpEncapA1 = 26
 
-	tolerance = 10
+	tolerance = 3
 
 	// OTG capture limitation: Cannot start capture on more than one port belonging to the
 	// same resource group or on more than one port behind the same front panel port
@@ -79,6 +78,7 @@ const (
 
 	frameSize       = 512
 	packetPerSecond = 2000
+	totalPackets    = 20000
 )
 
 // testArgs holds the objects needed by a test case
@@ -139,6 +139,7 @@ type packetResult struct {
 	// udpSrcPort uint16
 	udpDstPort uint16
 	ipTTL      uint8
+	dscp       uint8
 	srcIP      string
 	dstIP      string
 }
@@ -212,17 +213,17 @@ func TestMPLSOverUDPTunnelHashing(t *testing.T) {
 		wantAddResults := []*client.OpResult{
 			fluent.OperationResult().
 				WithNextHopOperation(mplsNHID).
-				WithProgrammingResult(fluent.InstalledInRIB).
+				WithProgrammingResult(fluent.InstalledInFIB).
 				WithOperationType(constants.Add).
 				AsResult(),
 			fluent.OperationResult().
 				WithNextHopGroupOperation(mplsNHGID).
-				WithProgrammingResult(fluent.InstalledInRIB).
+				WithProgrammingResult(fluent.InstalledInFIB).
 				WithOperationType(constants.Add).
 				AsResult(),
 			fluent.OperationResult().
 				WithIPv6Operation(innerIPv6Prefix).
-				WithProgrammingResult(fluent.InstalledInRIB).
+				WithProgrammingResult(fluent.InstalledInFIB).
 				WithOperationType(constants.Add).
 				AsResult(),
 		}
@@ -236,6 +237,7 @@ func TestMPLSOverUDPTunnelHashing(t *testing.T) {
 			mplsLabel:  uint64(mplsLabel),
 			udpDstPort: outerDstUDPPort,
 			ipTTL:      outerIPTTL,
+			dscp:       outerDscp,
 			srcIP:      outerIPv6Src,
 			dstIP:      outerIPv6Dst,
 		}
@@ -455,7 +457,7 @@ func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client) 
 		case deviations.GRIBIMACOverrideWithStaticARP(dut):
 			nh, op := gribi.NHEntry(
 				nhIDs[i], "MACwithIp", deviations.DefaultNetworkInstance(dut),
-				fluent.InstalledInRIB,
+				fluent.InstalledInFIB,
 				&gribi.NHOptions{Dest: []string{otgPort2DummyIP.IPv4, otgPort3DummyIP.IPv4, otgPort4DummyIP.IPv4}[i], Mac: magicMac},
 			)
 			nhEntries = append(nhEntries, nh)
@@ -464,7 +466,7 @@ func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client) 
 		case deviations.GRIBIMACOverrideStaticARPStaticRoute(dut):
 			nh, op := gribi.NHEntry(
 				nhIDs[i], "MACwithInterface", deviations.DefaultNetworkInstance(dut),
-				fluent.InstalledInRIB,
+				fluent.InstalledInFIB,
 				&gribi.NHOptions{Interface: port.Name(), Mac: magicMac, Dest: magicIP},
 			)
 			nhEntries = append(nhEntries, nh)
@@ -473,7 +475,7 @@ func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client) 
 		default:
 			nh, op := gribi.NHEntry(
 				nhIDs[i], "MACwithInterface", deviations.DefaultNetworkInstance(dut),
-				fluent.InstalledInRIB,
+				fluent.InstalledInFIB,
 				&gribi.NHOptions{Interface: port.Name(), Mac: magicMac},
 			)
 			nhEntries = append(nhEntries, nh)
@@ -487,7 +489,7 @@ func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client) 
 		nhIDs[1]: 1, // weight 1
 		nhIDs[2]: 1, // weight 1
 	}
-	nhg, nhgOp := gribi.NHGEntry(nhgID, nhMap, deviations.DefaultNetworkInstance(dut), fluent.InstalledInRIB)
+	nhg, nhgOp := gribi.NHGEntry(nhgID, nhMap, deviations.DefaultNetworkInstance(dut), fluent.InstalledInFIB)
 	nhEntries = append(nhEntries, nhg)
 	nhOps = append(nhOps, nhgOp)
 
@@ -498,7 +500,7 @@ func programBasicEntries(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client) 
 	c.AddIPv6(t, outerIPv6Dst+"/128", nhgID,
 		deviations.DefaultNetworkInstance(dut),
 		deviations.DefaultNetworkInstance(dut),
-		fluent.InstalledInRIB)
+		fluent.InstalledInFIB)
 
 	t.Logf("Installed ECMP route %s/128 via ports 2, 3 and 4", outerIPv6Dst)
 }
@@ -522,25 +524,16 @@ func (fa *flowAttr) getFlow(flowType string, name string, dscp uint32) gosnappi.
 		v6.TrafficClass().SetValue(dscp << 2)
 	}
 
-	// Add UDP payload to generate traffic
+	// Add UDP payload to generate entropy across ECMP paths
 	udp := flow.Packet().Add().Udp()
-	udp.SrcPort().SetValues(randRange(30001, 10000))
-	udp.DstPort().SetValues(randRange(30001, 10000))
+	udp.SrcPort().Increment().SetStart(10000).SetStep(1).SetCount(20001)
+	udp.DstPort().Increment().SetStart(10000).SetStep(1).SetCount(20001)
 
 	flow.Size().SetFixed(uint32(frameSize))
 	flow.Rate().SetPps(packetPerSecond)
-	flow.Duration().FixedPackets().SetPackets(packetPerSecond)
+	flow.Duration().FixedPackets().SetPackets(totalPackets)
 
 	return flow
-}
-
-func randRange(max int, count int) []uint32 {
-	rand.New(rand.NewSource(time.Now().UnixNano()))
-	var result []uint32
-	for len(result) < count {
-		result = append(result, uint32(rand.Intn(max)))
-	}
-	return result
 }
 
 // enableCapture enables packet capture on specified OTG ports
@@ -593,6 +586,7 @@ func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName
 	if err != nil {
 		t.Fatalf("Could not create temporary pcap file: %v", err)
 	}
+	defer os.Remove(f.Name())
 	if _, err := f.Write(packetBytes); err != nil {
 		t.Fatalf("Could not write packetBytes to pcap file: %v", err)
 	}
@@ -622,12 +616,19 @@ func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName
 			continue
 		}
 
+		// Filter out link-local and multicast UDP-IPv6 control packets (e.g., DHCPv6/mDNS).
+		// Note: UDP destination port is not asserted here because some platforms
+		// emit DstPort 0 in the outer MPLS-in-UDP header (matching TE-18.1).
+		v6Packet := ipv6Layer.(*layers.IPv6)
+		if v6Packet.DstIP.IsLinkLocalUnicast() || v6Packet.DstIP.IsMulticast() || v6Packet.SrcIP.IsLinkLocalUnicast() {
+			continue
+		}
+
 		mplsPacketCount++
 		t.Logf("Packet %d: Found UDP-IPv6 packet for validation", packetCount)
 		packetValid := true
 
 		// Validate IPv6 outer header
-		v6Packet := ipv6Layer.(*layers.IPv6)
 		t.Logf("Packet %d: IPv6 src=%s, dst=%s, hopLimit=%d", packetCount,
 			v6Packet.SrcIP.String(), v6Packet.DstIP.String(), v6Packet.HopLimit)
 
@@ -641,6 +642,10 @@ func validateMPLSPacketCapture(t *testing.T, ate *ondatra.ATEDevice, otgPortName
 		}
 		if v6Packet.HopLimit != pr.ipTTL {
 			t.Errorf("Packet %d: Got outer hop limit %d, want %d", packetCount, v6Packet.HopLimit, pr.ipTTL)
+			packetValid = false
+		}
+		if gotDSCP := v6Packet.TrafficClass >> 2; gotDSCP != pr.dscp {
+			t.Errorf("Packet %d: Got outer DSCP %d, want %d", packetCount, gotDSCP, pr.dscp)
 			packetValid = false
 		}
 
@@ -715,6 +720,9 @@ func validateTrafficFlows(t *testing.T, ate *ondatra.ATEDevice, ateConfig gosnap
 	t.Logf("=== TRAFFIC FLOW VALIDATION START (expecting match=%v) ===", match)
 
 	otg := args.ate.OTG()
+	rxPorts := []string{ateConfig.Ports().Items()[1].Name(), ateConfig.Ports().Items()[2].Name(), ateConfig.Ports().Items()[3].Name()}
+	beforeRx := getPortInFrames(t, ate, rxPorts)
+
 	sendTraffic(t, args, flows, capture)
 
 	otgutils.LogPortMetrics(t, otg, args.topo)
@@ -727,12 +735,11 @@ func validateTrafficFlows(t *testing.T, ate *ondatra.ATEDevice, ateConfig gosnap
 			otgutils.ExpectedTrafficLoss(t, otg, flow.Name(), 100, 100)
 		}
 		if match {
-			rxPorts := []string{ateConfig.Ports().Items()[1].Name(), ateConfig.Ports().Items()[2].Name(), ateConfig.Ports().Items()[3].Name()}
-			weights := testLoadBalance(t, ate, rxPorts)
+			weights := testLoadBalance(t, ate, rxPorts, beforeRx)
 			loadBalVal := true
 			for idx, weight := range portsTrafficDistribution {
 				if got, want := weights[idx], weight; got < (want-tolerance) || got > (want+tolerance) {
-					t.Errorf("ECMP Percentage for Aggregate Index: %d: got %d, want %d", idx+1, got, want)
+					t.Errorf("ECMP Percentage for Aggregate Index: %d: got %d, want %d (tolerance ±%d%%)", idx+1, got, want, tolerance)
 					loadBalVal = false
 				}
 			}
@@ -774,17 +781,31 @@ func formatMPLSHeader(data []byte) string {
 	return fmt.Sprintf("MPLS Label: %d, EXP: %d, BoS: %t, TTL: %d", label, exp, s == 1, ttl)
 }
 
-// testLoadBalance to ensure 50:50 Load Balancing
-func testLoadBalance(t *testing.T, ate *ondatra.ATEDevice, portNames []string) []uint64 {
+func getPortInFrames(t *testing.T, ate *ondatra.ATEDevice, portNames []string) []uint64 {
 	t.Helper()
-	var rxs []uint64
-	for _, aggName := range portNames {
-		metrics := gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(aggName).State())
-		rxs = append(rxs, (metrics.GetCounters().GetInFrames()))
+	rxs := make([]uint64, len(portNames))
+	for i, name := range portNames {
+		metrics := gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(name).State())
+		rxs[i] = metrics.GetCounters().GetInFrames()
 	}
+	return rxs
+}
+
+// testLoadBalance calculates per-port RX percentage deltas across egress ports.
+func testLoadBalance(t *testing.T, ate *ondatra.ATEDevice, portNames []string, before []uint64) []uint64 {
+	t.Helper()
+	after := getPortInFrames(t, ate, portNames)
+	rxs := make([]uint64, len(portNames))
 	var total uint64
-	for _, rx := range rxs {
-		total += rx
+	for i := range portNames {
+		if after[i] >= before[i] {
+			rxs[i] = after[i] - before[i]
+		}
+		total += rxs[i]
+	}
+	if total == 0 {
+		t.Errorf("No frames received across egress ports %v", portNames)
+		return rxs
 	}
 	for idx, rx := range rxs {
 		rxs[idx] = (rx * 100) / total
