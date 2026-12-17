@@ -1,4 +1,4 @@
-# IPSEC-2.1: IPsec Tunnel Mode — Provider and Tenant VRF Separation Requirements
+# IPSEC-2.1: IPsec Tunnel Mode — Multi-Tenant VRF Separation and LSP Stitching
 
 ## Summary
 
@@ -26,9 +26,9 @@ The test profile builds on top of:
         plain IPv6 inside ESP Tunnel Mode).
 
 It validates three forwarding scenarios, with an intermediate edge-interface
-reconfiguration (IPSEC-2.1.0) before the LSP tests:
+reconfiguration (IPSEC-2.2.1) before the LSP tests:
 
-1.  **IPSEC-2.1.1** — Multi-Tenant IPsec Tunnel Mode for IP Traffic Forwarding
+1.  **IPSEC-2.1.1** — Tenant VRF Separation (IPv6 over IPsec Tunnel Mode)
 
     *   **Ingress Traffic**: ATE port1 sends plain IPv6 traffic.
 
@@ -43,7 +43,7 @@ reconfiguration (IPSEC-2.1.0) before the LSP tests:
     *   **Cleanup**: Clean up IPSEC-2.1.1 routes before transitioning to the
         LSP tests.
 
-2.  **IPSEC-2.1.0** — Reconfigure DUT2 Edge Interface from VRF EGRESS to DEFAULT
+2.  **IPSEC-2.2.1** — Reconfigure DUT2 Edge Interface from VRF EGRESS to DEFAULT
 
     *   **LSP Interface Requirement**: LSPs are utilized to transport packets
         in a shared tenant network. When stitching between the IPsec tunnel and
@@ -54,12 +54,12 @@ reconfiguration (IPSEC-2.1.0) before the LSP tests:
     *   **Interface Rebinding**: After IPSEC-2.1.1 cleanup, DUT2 moves its edge
         interface (port5.100) from VRF EGRESS to DEFAULT VRF and reprovisions
         routing on DEFAULT so MPLSoUDP packets can be forwarded between DUT2
-        and ATE for IPSEC-2.1.2 and IPSEC-2.1.3.
+        and ATE for IPSEC-2.3.1 and IPSEC-2.3.2.
 
-3.  **IPSEC-2.1.2** — Multi-Tenant with IPsec Tunnel Mode to steer from a secure path to an LSP path
+3.  **IPSEC-2.3.1** — Secure Path to LSP Path Steering (IPsec Tunnel Mode to MPLSoUDP)
 
     *   **LSP Forwarding Context**: LSP paths are utilized (with DUT2 edge
-        interface in DEFAULT VRF per IPSEC-2.1.0).
+        interface in DEFAULT VRF per IPSEC-2.2.1).
 
     *   **Ingress Traffic**: ATE port1 sends plain IPv6 traffic.
 
@@ -73,7 +73,7 @@ reconfiguration (IPSEC-2.1.0) before the LSP tests:
     *   **Egress Verification**: ATE port2 receives label traffic (MPLSoUDP
         with MPLS label 10000).
 
-4.  **IPSEC-2.1.3** — Multi-Tenant with IPsec Tunnel Mode from an LSP path to a secure path
+4.  **IPSEC-2.3.2** — LSP Path to Secure Path Steering (MPLSoUDP to IPsec Tunnel Mode)
 
     *   **Ingress Label Traffic**: ATE port2 sends label traffic (MPLSoUDP with
         MPLS label 20000) destined to DUT2.
@@ -107,8 +107,8 @@ following conceptual network requirements:
     instances so multiple private tenant networks can share the same underlay
     network without leaking tenant routes into DEFAULT.
 
-*   **LSP Edge Interface Placement**: For IPsec-to-LSP stitching (IPSEC-2.1.0,
-    IPSEC-2.1.2, and IPSEC-2.1.3), the gateway MUST support rebinding the
+*   **LSP Edge Interface Placement**: For IPsec-to-LSP stitching (IPSEC-2.2.1,
+    IPSEC-2.3.1, and IPSEC-2.3.2), the gateway MUST support rebinding the
     LSP-facing edge interface (DUT2 port5.100) from tenant VRF EGRESS into
     DEFAULT and reprovisioning DEFAULT routing so MPLSoUDP traffic is
     switched/forwarded on the LSP path in DEFAULT.
@@ -140,7 +140,7 @@ following conceptual network requirements:
 
 *   **Egress MPLSoUDP Encapsulation**: After decrypting ESP Tunnel Mode on the
     DEFAULT tunnel interface (with the LSP-facing edge interface in DEFAULT per
-    IPSEC-2.1.0), the egress gateway MUST support steering decrypted plain
+    IPSEC-2.2.1), the egress gateway MUST support steering decrypted plain
     inner IPv6 traffic in DEFAULT via a static next-hop group that imposes an
     MPLS service label (10000) and an outer UDPv6 header (MPLSoUDP) resolved
     recursively in DEFAULT.
@@ -206,7 +206,7 @@ IPv6 forwarding across Tunnel1:
 
 ### Topology 2 — IPsec-to-LSP Stitching with DUT2 Edge in DEFAULT
 
-*   **DUT2 Interface Rebinding**: IPSEC-2.1.0 moves DUT2:port5.100 from tenant
+*   **DUT2 Interface Rebinding**: IPSEC-2.2.1 moves DUT2:port5.100 from tenant
     VRF EGRESS to DEFAULT, so MPLSoUDP traffic on the LSP-facing interface is
     switched/forwarded via LSP paths in DEFAULT.
 
@@ -238,7 +238,7 @@ IPsec **Tunnel Mode** encrypts the entire inner IPv6 packet directly inside ESP
 three subtests, the inter-DUT tunnel carries plain IPv6 inside ESP Tunnel Mode
 without outer UDP encapsulation:
 
-*   **IPSEC-2.1.1 (Multi-Tenant Cross-VRF IPv6)**: DUT1 steers plain IPv6 from
+*   **IPSEC-2.1.1 (Tenant VRF Separation)**: DUT1 steers plain IPv6 from
     VRF INGRESS cross-VRF directly into the IPsec tunnel in DEFAULT. ESP Tunnel
     Mode encrypts the inner IPv6 packet and prepends outer IPv6
     (2001:1:1:1::1 -> 2001:2:2:2::2, Next Header 50). On DUT2, the tunnel
@@ -246,7 +246,7 @@ without outer UDP encapsulation:
     cross-VRF lookup into VRF EGRESS forwards plain IPv6 out DUT2 port5.100 to
     ATE port2.
 
-*   **IPSEC-2.1.2 (Multi-Tenant Forward)**: After IPSEC-2.1.0 moves DUT2
+*   **IPSEC-2.3.1 (Secure Path to LSP Path Steering)**: After IPSEC-2.2.1 moves DUT2
     port5.100 to DEFAULT, DUT1 encrypts plain IPv6 across the IPsec Tunnel Mode
     interface. On DUT2, after ESP decryption exposes the inner IPv6 packet in
     DEFAULT, the static route for 2001:CAFE::A/128 points to an encapsulating
@@ -255,8 +255,8 @@ without outer UDP encapsulation:
     recursively via 2001:3::100/128 -> 2001:3::10 out DUT2 port5.100 (DEFAULT)
     to ATE port2.
 
-*   **IPSEC-2.1.3 (Multi-Tenant Reverse)**: With DUT2 port5.100 in DEFAULT per
-    IPSEC-2.1.0, DUT2 strips the outer IPv6 + UDP headers of the incoming
+*   **IPSEC-2.3.2 (LSP Path to Secure Path Steering)**: With DUT2 port5.100 in DEFAULT per
+    IPSEC-2.2.1, DUT2 strips the outer IPv6 + UDP headers of the incoming
     ATE-side MPLSoUDP packet (MPLS label 20000) via its DEFAULT-level global
     decapsulation policy, matches a static egress LSP in DEFAULT to pop MPLS
     label 20000 into DEFAULT, and routes the exposed inner IPv6 packet
@@ -265,7 +265,7 @@ without outer UDP encapsulation:
     cross-VRF lookup into VRF INGRESS delivers plain IPv6 out DUT1 port5.100 to
     ATE port1.
 
-#### IPSEC-2.1.1 — Multi-Tenant Cross-VRF IPv6
+#### IPSEC-2.1.1 — Tenant VRF Separation (IPv6 over IPsec Tunnel Mode)
 
 ```text
 1. ATE:port1 (Tx) ---> DUT1:port5.100 (Rx, VRF: INGRESS) — Plain IPv6
@@ -294,9 +294,9 @@ without outer UDP encapsulation:
    +-------------------+----------+--------------------------+---------+
 ```
 
-#### IPSEC-2.1.2 — Multi-Tenant Cross-VRF Forward
+#### IPSEC-2.3.1 — Secure Path to LSP Path Steering (IPsec Tunnel Mode to MPLSoUDP)
 
-Unidirectional path (after IPSEC-2.1.0 moves DUT2 port5.100 to DEFAULT): ATE
+Unidirectional path (after IPSEC-2.2.1 moves DUT2 port5.100 to DEFAULT): ATE
 port1 sends plain IPv6 into DUT1 VRF INGRESS, DUT1 encrypts plain IPv6 across
 the IPsec Tunnel Mode interface, and DUT2 decrypts ESP in DEFAULT, imposes MPLS
 label 10000 with outer UDPv6 in DEFAULT, and forwards out DUT2 port5.100 to ATE
@@ -330,9 +330,9 @@ port2.
    +-------------------+----------+----------------------------------+----------+--------------+----------------------------+---------+
 ```
 
-#### IPSEC-2.1.3 — Multi-Tenant Cross-VRF Reverse
+#### IPSEC-2.3.2 — LSP Path to Secure Path Steering (MPLSoUDP to IPsec Tunnel Mode)
 
-Unidirectional return path (with DUT2 port5.100 in DEFAULT per IPSEC-2.1.0):
+Unidirectional return path (with DUT2 port5.100 in DEFAULT per IPSEC-2.2.1):
 ATE port2 sends pre-encapsulated MPLSoUDP (label 20000) into DUT2 DEFAULT, DUT2
 decapsulates the outer IPv6 + UDP headers, pops MPLS label 20000 in DEFAULT,
 and encrypts the inner IPv6 packet across the IPsec Tunnel Mode interface to
@@ -368,7 +368,7 @@ to deliver plain IPv6 to ATE port1.
 
 ## Procedure
 
-### Test Flow (IPSEC-2.1.1, IPSEC-2.1.0, IPSEC-2.1.2, and IPSEC-2.1.3)
+### Test Flow (IPSEC-2.1.1, IPSEC-2.2.1, IPSEC-2.3.1, and IPSEC-2.3.2)
 
 *   **Baseline Setup (IPSEC-1.1 + Tenant VRFs + IPSEC-1.2 + IPSEC-2.0.1)**:
 
@@ -387,7 +387,23 @@ to deliver plain IPv6 to ATE port1.
         reaches ESTABLISHED and the tunnel interface is operationally UP using
         IPsec Tunnel Mode on both DUTs.
 
-*   **IPSEC-2.1.1 — Multi-Tenant IPsec Tunnel Mode for IP Traffic**:
+*   **IPSEC-2.1.1 — Tenant VRF Separation (IPv6 over IPsec Tunnel Mode)**:
+
+    > [!IMPORTANT]
+    > **Goal**: Isolate tenant edge traffic (`INGRESS`/`EGRESS`) from provider
+    > underlay routing (`DEFAULT`) while validating IPsec Tunnel Mode
+    > establishment and cross-VRF lookup. Because the tunnel interface terminates
+    > in `DEFAULT`, tenant prefixes are shared in `DEFAULT` and overlapping
+    > tenant IP address space is not supported here; overlapping IP space using
+    > MPLS labels is covered separately in
+    > [IPSEC-3.3.1 / IPSEC-3.3.2](../transport_mode/README.md).
+
+    > [!TIP]
+    > Overlapping tenant IP space can also be supported in Tunnel Mode without
+    > MPLS labels by placing the logical tunnel interface directly inside a
+    > dedicated tenant `network-instance` and resolving its outer tunnel
+    > endpoints in the provider underlay via
+    > `/interfaces/interface/tunnel/config/underlay-network-instance`.
 
     *   **DUT1 Ingress Steering**: On DUT1 in VRF INGRESS, configure default
         static routes (0.0.0.0/0 and ::/0) pointing cross-VRF directly into the
@@ -402,14 +418,14 @@ to deliver plain IPv6 to ATE port1.
     *   **Route Cleanup**: Clean up the IPSEC-2.1.1 static routes before
         transitioning to the LSP tests.
 
-*   **IPSEC-2.1.0 — Reconfigure DUT2 Edge Interface from EGRESS to DEFAULT**:
+*   **IPSEC-2.2.1 — Reconfigure DUT2 Edge Interface from VRF EGRESS to DEFAULT**:
 
     *   **Interface Move and Routing Reprovisioning**: Remove DUT2 port5.100
         from tenant VRF EGRESS, rebind port5.100 (2001:3::2/64) to DEFAULT, and
         reprovision routing on DEFAULT so LSP and MPLSoUDP forwarding for
-        IPSEC-2.1.2 and IPSEC-2.1.3 operates in DEFAULT.
+        IPSEC-2.3.1 and IPSEC-2.3.2 operates in DEFAULT.
 
-*   **IPSEC-2.1.2 — Multi-Tenant Steering from Secure Path to LSP Path**:
+*   **IPSEC-2.3.1 — Secure Path to LSP Path Steering (IPsec Tunnel Mode to MPLSoUDP)**:
 
     *   **DUT2 MPLSoUDP Encapsulation**: Retaining DUT1's VRF INGRESS cross-VRF
         default routes into the IPsec tunnel in DEFAULT, install on DUT2 in
@@ -429,7 +445,7 @@ to deliver plain IPv6 to ATE port1.
 
         *   **Inner Payload**: Inner IPv6 (2001:1::10 -> 2001:CAFE::A).
 
-*   **IPSEC-2.1.3 — Multi-Tenant Steering from LSP Path to Secure Path**:
+*   **IPSEC-2.3.2 — LSP Path to Secure Path Steering (MPLSoUDP to IPsec Tunnel Mode)**:
 
     *   **DUT2 Decap, LSP Pop, and Tunnel Routing**: Retaining DUT2 port5.100
         in DEFAULT, configure on DUT2 a DEFAULT-level global MPLSoUDP
@@ -870,7 +886,7 @@ to deliver plain IPv6 to ATE port1.
 }
 ```
 
-### Canonical OC — IPSEC-2.1.2 and IPSEC-2.1.3 Merged (Topology 2)
+### Canonical OC — IPSEC-2.3.1 and IPSEC-2.3.2 Merged (Topology 2)
 
 #### DUT1
 

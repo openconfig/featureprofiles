@@ -1,4 +1,4 @@
-# IPSEC-2.0: IPsec Base Forwarding Requirements (Tunnel Mode and Transport Mode)
+# IPSEC-2.0: IPsec Base Forwarding (DEFAULT VRF)
 
 ## Summary
 
@@ -21,12 +21,12 @@ network-instance DEFAULT (global-VRF).
 It validates two IPsec encapsulation models for transporting IPv6 user traffic
 over the same underlay:
 
-1.  **IPSEC-2.0.1 — IPsec Tunnel Mode (TUNNEL)**
+1.  **IPSEC-2.0.1 — IPsec Tunnel Mode (Native VTI)**
 
     *   **Native IPsec VTI**: Native IPsec VTI where ESP encapsulates and
         protects the entire inner packet directly.
 
-2.  **IPSEC-2.0.2 — IPsec Transport Mode (TRANSPORT)**
+2.  **IPSEC-2.0.2 — IPsec Transport Mode over UDP Encapsulation**
 
     *   **Tunnel-over-Transport**: Tunnel-over-Transport where the logical
         tunnel interface applies an independent outer UDP encapsulation before
@@ -85,7 +85,7 @@ independent:
     /interfaces/interface/ipsec/config/ipsec-profile to the logical tunnel
     interface, profile binding, and operational status in state telemetry.
 
-### 3. IPsec Tunnel Mode (IPSEC-2.0.1)
+### 3. IPsec Tunnel Mode (Native VTI) (IPSEC-2.0.1)
 
 *   **ESP Tunnel Mode**: The gateway MUST support IPsec ESP Tunnel Mode on a
     native route-based IPsec VTI with tunnel-intf-mode omitted.
@@ -104,7 +104,7 @@ independent:
     when traffic-selector-policy is omitted — so all routed IP traffic
     entering the tunnel is protected.
 
-### 4. IPsec Transport Mode over Tunnel Encapsulation (IPSEC-2.0.2)
+### 4. IPsec Transport Mode over UDP Encapsulation (IPSEC-2.0.2)
 
 *   **ESP Transport Mode**: The gateway MUST support IPsec ESP Transport Mode
     as defined in [RFC 7296](https://datatracker.ietf.org/doc/html/rfc7296)
@@ -189,7 +189,7 @@ eBGPv6):
 
 ### Packet Frames per Segment
 
-#### IPSEC-2.0.1 — IPsec Tunnel Mode (TUNNEL)
+#### IPSEC-2.0.1 — IPsec Tunnel Mode (Native VTI)
 
 ```text
 1. ATE:port1 ---> DUT1:port5.100 (VRF: DEFAULT) — Plain IPv6
@@ -218,7 +218,7 @@ eBGPv6):
    +-------------------+----------+--------------------------+---------+
 ```
 
-#### IPSEC-2.0.2 — IPsec Transport Mode (TRANSPORT) using UDP encapsulation
+#### IPSEC-2.0.2 — IPsec Transport Mode over UDP Encapsulation
 
 ```text
 1. ATE:port1 ---> DUT1:port5.100 (VRF: DEFAULT) — Plain IPv6
@@ -269,7 +269,7 @@ eBGPv6):
 
 ## Procedure
 
-### IPSEC-2.0.1 - IPsec Tunnel Mode (TUNNEL)
+### IPSEC-2.0.1 - IPsec Tunnel Mode (Native VTI)
 
 *   **Step 1 - Establish baseline underlay**:
 
@@ -306,45 +306,6 @@ eBGPv6):
         1000 received).
 
 *   **Step 5 - Revert cryptographic artifacts**:
-
-    *   **Profile Detachment**: Remove crypto profile from tunnel interface.
-
-### IPSEC-2.0.2 - IPsec Transport Mode (TRANSPORT) using UDP encapsulation
-
-*   **Step 6 - Reconfigure tunnel and policy for Transport Mode**:
-
-    *   **Underlay Retention**: Retaining previous configuration from the
-        IPSEC-1.1 underlay.
-
-    *   **Transport Mode Artifacts**: Apply IPSEC-1.2 for cryptographic
-        artifacts in TRANSPORT mode.
-
-    *   **UDP Tunnel Configuration**: Configure Tunnel1 with UDP outer
-        encapsulation and UDP destination port 6080.
-
-    *   **Scoped Traffic Selectors**: Configure TS-POLICY to be different
-        from Any-to-Any, scoped to the IPAM encap/decap aggregates on both
-        DUTs.
-
-*   **Step 7 - Validate control-plane and tunnel state**:
-
-    *   **eBGP Stability**: Verify inter-DUT eBGPv6 remains established.
-
-    *   **Initial Tunnel State**: Verify tunnel interface state.
-
-    *   **Profile Attachment**: Apply the crypto profile.
-
-    *   **Protected Tunnel State**: Verify tunnel interface state.
-
-*   **Step 8 - Validate end-to-end encrypted forwarding**:
-
-    *   **Traffic Generation**: Transmit the baseline IPv6 OTG flow
-        (ate_port1_to_port2_v6).
-
-    *   **Loss Verification**: Verify 0% packet loss (1000 transmitted,
-        1000 received).
-
-*   **Step 9 - Revert cryptographic artifacts**:
 
     *   **Profile Detachment**: Remove crypto profile from tunnel interface.
 
@@ -546,7 +507,7 @@ eBGPv6):
 }
 ```
 
-### IPSEC-2.0.2 - IPsec Transport Mode (TRANSPORT)
+### IPSEC-2.0.2 - IPsec Transport Mode over UDP Encapsulation
 
 *   **Step 1 - Reconfigure tunnel and policy for Transport Mode**: Retaining
     the IPSEC-1.1 underlay and DUT1 static route 2001:3::/64 -> Tunnel1
@@ -565,6 +526,9 @@ eBGPv6):
     IPv6 OTG flow (ate_port1_to_port2_v6, 1000 fixed packets) from
     ATE:port1 to ATE:port2 and verify 0% packet loss (1000 transmitted,
     1000 received).
+
+*   **Step 4 - Revert cryptographic artifacts**: Remove the crypto profile from
+    the tunnel interface.
 
 #### DUT1
 

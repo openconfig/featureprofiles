@@ -7,7 +7,7 @@ requirements for IPsec cryptographic configuration artifacts on a single DUT
 (TESTBED_DUT), decoupled from underlay routing ([IPSEC-1.1](../staging/README.md)),
 tunnel establishment, and data-plane forwarding
 ([IPSEC-2.0](../base/README.md), [IPSEC-2.1](../tunnel_mode/README.md),
-[IPSEC-2.2](../transport_mode/README.md)).
+[IPSEC-3.0](../transport_mode/README.md)).
 
 ## Network Requirements
 
@@ -82,7 +82,7 @@ MUST satisfy the following conceptual configuration and telemetry requirements:
 *   **Composable IPsec Profile**: The gateway MUST expose a top-level **IPsec
     Profile** composing an IKEv2 policy and a Child SA policy into a single
     reusable construct that can be attached to tunnel interfaces in downstream
-    forwarding tests (IPSEC-2.x).
+    forwarding tests (IPSEC-2.x and IPSEC-3.x).
 
 ### 6. Standalone Provisioning and State Telemetry Fidelity
 
@@ -137,7 +137,7 @@ MUST satisfy the following conceptual configuration and telemetry requirements:
 
 ## Procedure
 
-### IPSEC-1.2.1 - IPsec Cryptographic Artifact Configuration and Validation
+### IPSEC-1.2.1 - Cryptographic Artifact Provisioning and Telemetry Validation
 
 *   **Step 1 - Provision and validate keychain**:
 

@@ -14,14 +14,17 @@ IPsec suite structure:
 *   **IPSEC-1.2.x**: IPsec cryptographic artifacts (keychains, IKEv2/ESP
     proposals, policies, traffic selectors, and profiles).
 
-*   **IPSEC-2.0.x**: IPsec base forwarding (Tunnel Mode and Transport Mode in
-    DEFAULT) for IP traffic.
+*   **IPSEC-2.0.x**: IPsec base forwarding in DEFAULT (Tunnel Mode and
+    Transport Mode) for IP traffic.
 
-*   **IPSEC-2.1.x**: IPsec Tunnel Mode with VRF separation for IP and MPLS
-    traffic.
+*   **IPSEC-2.1 / IPSEC-2.2 / IPSEC-2.3**: IPsec Tunnel Mode with multi-tenant
+    VRF separation (`IPSEC-2.1.1`), edge interface rebinding (`IPSEC-2.2.1`),
+    and IPsec-to-MPLSoUDP LSP stitching (`IPSEC-2.3.1`, `IPSEC-2.3.2`).
 
-*   **IPSEC-2.2.x**: IPsec Transport Mode with VRF separation for IP and MPLS
-    traffic.
+*   **IPSEC-3.0 (IPSEC-3.1 / IPSEC-3.2 / IPSEC-3.3)**: IPsec Transport Mode
+    with multi-tenant VRF separation (`IPSEC-3.1.1`), edge interface rebinding
+    (`IPSEC-3.2.1`), and IPsec-to-MPLSoUDP LSP stitching (`IPSEC-3.3.1`,
+    `IPSEC-3.3.2`).
 
 ## Network Requirements
 
@@ -36,7 +39,7 @@ IPsec gateway (DUT) MUST satisfy the following conceptual network requirements:
 
 *   **Deferred VRF Separation**: No tenant VRF separation is configured in
     staging; VRF isolation is layered on top of this underlay in later profiles
-    (IPSEC-2.1, IPSEC-2.2).
+    (IPSEC-2.1, IPSEC-3.0).
 
 ### 2. Edge Attachment
 
@@ -95,7 +98,7 @@ IPsec gateway (DUT) MUST satisfy the following conceptual network requirements:
     remote gateway's /64 encap/decap aggregate, /128 decap endpoints, and
     remote edge subnet(s) over eBGP.
 
-*   **Forward-looking tunnel cutover behavior (validated in IPSEC-2.x)**:
+*   **Forward-looking tunnel cutover behavior (validated in IPSEC-2.x and IPSEC-3.x)**:
     Decap endpoints are learned dynamically over eBGP in the underlay; when a
     decap point is subsequently selected for IPsec encryption, forwarding for
     protected traffic transitions (swaps) from native underlay routing to be
