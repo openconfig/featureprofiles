@@ -281,6 +281,7 @@ type testState struct {
 	vrf1Created   bool                    // VRF-1 was configured
 	gribiStarted  bool                    // gRIBI programming started
 	puntWritten   bool                    // P4RT punt entries were written at least once
+	port3Toggled  bool                    // P4RT-1.4.2 set enabled on DUT port-3
 	validations   int                     // number of control flow sets used by the PacketIn validation procedure
 	dataSeg       map[string]flowCounters // data plane counters at the start of the current counter segment
 	dataAcc       map[string]flowCounters // data plane counters accumulated before counter resets
@@ -663,6 +664,9 @@ func configureATE(t *testing.T, s *testState) {
 	s.top = top
 	ate.OTG().PushConfig(t, top)
 	ate.OTG().StartProtocols(t)
+	// Stop the ATE protocols on every exit path, also if the setup fails
+	// after this point.
+	t.Cleanup(func() { ate.OTG().StopProtocols(t) })
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
 
@@ -912,7 +916,9 @@ func sendFixedFlows(t *testing.T, s *testState, flows map[string]uint64) map[str
 // stalled flow). This reduces, but cannot fully exclude, the use of a sample
 // taken before since. If no such notification arrives within
 // freshCounterTimeout, the last value read is returned and the condition is
-// logged.
+// logged. If no counter value was received at all, prev is returned, so that a
+// missing sample is not read as counters of 0 (which would be detected as a
+// counter reset).
 func freshDataPlaneCounters(t *testing.T, s *testState, prev map[string]flowCounters, since time.Time) map[string]flowCounters {
 	t.Helper()
 	got := map[string]flowCounters{}
@@ -921,9 +927,18 @@ func freshDataPlaneCounters(t *testing.T, s *testState, prev map[string]flowCoun
 			c, present := v.Val()
 			return present && v.RecvTimestamp.After(since) && c.GetOutPkts() != prev[f].tx
 		}).Await(t)
-		c, _ := v.Val()
 		if !ok {
 			t.Logf("Data plane flow %s out-pkts did not change from %d after %v within %v (stale telemetry or stalled flow)", f, prev[f].tx, since.Format(time.RFC3339), freshCounterTimeout)
+		}
+		var c *otgtelemetry.Flow_Counters
+		present := false
+		if v != nil {
+			c, present = v.Val()
+		}
+		if !present || c == nil {
+			t.Logf("Data plane flow %s counters were not received within %v; keeping the previous value (%d tx / %d rx)", f, freshCounterTimeout, prev[f].tx, prev[f].rx)
+			got[f] = prev[f]
+			continue
 		}
 		got[f] = flowCounters{tx: c.GetOutPkts(), rx: c.GetInPkts()}
 	}
@@ -1047,10 +1062,12 @@ func newGRIBIState(nis ...string) *gribiState {
 }
 
 // gribiSession is a gRIBI client session of the test: a PRESERVE /
-// SINGLE_PRIMARY / FIB_ACK fluent client and the election ID it holds.
+// SINGLE_PRIMARY / FIB_ACK fluent client, the election ID it holds and the
+// cancel function of the context of its Modify stream.
 type gribiSession struct {
-	fc  *fluent.GRIBIClient
-	eid gribi.Uint128
+	fc     *fluent.GRIBIClient
+	eid    gribi.Uint128
+	cancel context.CancelFunc
 }
 
 // Fluent returns the fluent client of the session.
@@ -1059,9 +1076,16 @@ func (g *gribiSession) Fluent(testing.TB) *fluent.GRIBIClient { return g.fc }
 // ElectionID returns the election ID held by the session.
 func (g *gribiSession) ElectionID() gribi.Uint128 { return g.eid }
 
-// Close stops the fluent client of the session.
+// Close cancels the context of the session and stops its fluent client. The
+// context is canceled first: the fluent client is connected with WithStub, so
+// Stop does not close the gRPC connection and only waits for the Modify stream
+// goroutines, which a Modify stream stalled by a switchover would never end.
 func (g *gribiSession) Close(t testing.TB) {
 	t.Helper()
+	if g.cancel != nil {
+		g.cancel()
+		g.cancel = nil
+	}
 	if g.fc != nil {
 		g.fc.Stop(t)
 		g.fc = nil
@@ -1116,15 +1140,18 @@ func serverElectionID(t testing.TB, fc *fluent.GRIBIClient, from int) (gribi.Uin
 // every wait within an attempt is bounded by awaitAttemptTimeout, so that a
 // gRIBI disconnect while the new primary controller card converges is retried
 // within timeout. Leadership is verified from the election ID returned in the
-// ModifyResponse.
+// ModifyResponse. Each attempt has its own cancelable context, which is
+// canceled before the client is stopped (see gribiSession.Close).
 func startGRIBIClient(t *testing.T, s *testState, timeout time.Duration) *gribiSession {
 	t.Helper()
 	var g *gribiSession
 	retryUntil(t, timeout, "gRIBI client connection", func(tb testing.TB) {
 		fc := fluent.NewClient()
+		ctx, cancel := context.WithCancel(context.Background())
 		ok := false
 		defer func() {
 			if !ok {
+				cancel()
 				fc.Stop(tb)
 			}
 		}()
@@ -1133,7 +1160,6 @@ func startGRIBIClient(t *testing.T, s *testState, timeout time.Duration) *gribiS
 			WithInitialElectionID(1, 0).
 			WithPersistence().
 			WithFIBACK()
-		ctx := context.Background()
 		fc.Start(ctx, tb)
 		fc.StartSending(ctx, tb)
 		gribiAwait(tb, fc, "session start")
@@ -1161,7 +1187,7 @@ func startGRIBIClient(t *testing.T, s *testState, timeout time.Duration) *gribiS
 		if !found || got != eid {
 			tb.Fatalf("gRIBI ModifyResponse election_id = %+v (present: %v), want %+v; the client is not the leader", got, found, eid)
 		}
-		g, ok = &gribiSession{fc: fc, eid: eid}, true
+		g, ok = &gribiSession{fc: fc, eid: eid, cancel: cancel}, true
 	})
 	s.gribiMaxEID = g.eid
 	t.Logf("gRIBI client is leader with election ID {high: %d, low: %d}, confirmed by the ModifyResponse", g.eid.High, g.eid.Low)
@@ -1857,8 +1883,25 @@ func collectPacketIns(c *p4rt_client.P4RTClient, role string, nodes []p4rtNode, 
 			streamErr = fmt.Errorf("P4RT stream %s on node %s: %w", streamName(role, n.deviceID), n.name, err)
 		}
 	}
+	// drainTermErrs marks the streams that terminated (StreamTermErr) as dead.
+	drainTermErrs := func() {
+		for c.StreamTermErr != nil {
+			select {
+			case e := <-c.StreamTermErr:
+				for _, n := range nodes {
+					if e != nil && e.StreamParams != nil && e.StreamParams.Name == streamName(role, n.deviceID) && !dead[n.deviceID] {
+						markDead(n, fmt.Errorf("stream terminated: %v", e.StreamErr))
+					}
+				}
+			default:
+				return
+			}
+		}
+	}
 	deadline := time.Now().Add(timeout)
 	for {
+		// Streams that terminated since the last poll are not polled again.
+		drainTermErrs()
 		for _, n := range nodes {
 			if dead[n.deviceID] {
 				continue
@@ -1881,20 +1924,9 @@ func collectPacketIns(c *p4rt_client.P4RTClient, role string, nodes []p4rtNode, 
 				}
 			}
 		}
-		// Streams that terminated since the last poll.
-		for term := true; term && c.StreamTermErr != nil; {
-			select {
-			case e := <-c.StreamTermErr:
-				for _, n := range nodes {
-					if e != nil && e.StreamParams != nil && e.StreamParams.Name == streamName(role, n.deviceID) && !dead[n.deviceID] {
-						markDead(n, fmt.Errorf("stream terminated: %v", e.StreamErr))
-					}
-				}
-			default:
-				term = false
-			}
-		}
 		if (want > 0 && len(got) >= want) || len(dead) == len(nodes) || !time.Now().Before(deadline) {
+			// Report a stream that terminated during the last poll.
+			drainTermErrs()
 			return got, streamErr
 		}
 		time.Sleep(min(pollInterval, time.Until(deadline)))
@@ -2468,9 +2500,14 @@ func staleGRIBICheck(t *testing.T, s *testState) {
 		WithRedundancyMode(fluent.ElectedPrimaryClient).
 		WithPersistence().WithFIBACK().
 		WithInitialElectionID(s.gribiAEID.Low, s.gribiAEID.High)
-	ctx := context.Background()
+	// The context is canceled before the client is stopped, so that a stalled
+	// Modify stream cannot block Stop (see gribiSession.Close).
+	ctx, cancelSession := context.WithCancel(context.Background())
+	defer func() {
+		cancelSession()
+		c.Stop(t)
+	}()
 	c.Start(ctx, t)
-	defer c.Stop(t)
 	c.StartSending(ctx, t)
 	c.Modify().AddEntry(t, fluent.IPv4Entry().WithPrefix(stalePrefixV4).WithNetworkInstance(s.defaultNI).WithNextHopGroup(nhgIDV4))
 	subctx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -2625,15 +2662,15 @@ func registerCleanup(t *testing.T, s *testState) {
 				// leaves the test configured instead of deleting the whole physical
 				// interface. Subinterface 0 is configured only on DUT port-1 and DUT
 				// port-4 (the LAG members carry no subinterface), and enabled is
-				// configured with deviation interface_enabled and always on DUT
-				// port-3 (P4RT-1.4.2 disables and re-enables it).
+				// configured with deviation interface_enabled, and on DUT port-3
+				// only if P4RT-1.4.2 disabled it (and re-enabled it).
 				b := &gnmi.SetBatch{}
 				gnmi.BatchDelete(b, d.Interface(name).Id().Config())
 				gnmi.BatchDelete(b, d.Interface(name).Description().Config())
 				if name == dut.Port(t, "port1").Name() || name == dut.Port(t, "port4").Name() {
 					gnmi.BatchDelete(b, d.Interface(name).Subinterface(0).Config())
 				}
-				if deviations.InterfaceEnabled(dut) || name == dut.Port(t, "port3").Name() {
+				if deviations.InterfaceEnabled(dut) || (name == dut.Port(t, "port3").Name() && s.port3Toggled) {
 					gnmi.BatchDelete(b, d.Interface(name).Enabled().Config())
 				}
 				b.Set(tb, dut)
@@ -2804,7 +2841,6 @@ func TestP4RTSupervisorSwitchover(t *testing.T) {
 	configureNodeIDs(t, s)
 	t.Log("Setup: configuring ATE ports, ATE LAG, control packet flows, data plane flows and capture")
 	configureATE(t, s)
-	t.Cleanup(func() { ate.OTG().StopProtocols(t) })
 	verifyInterfaceIDs(t, s)
 	t.Log("Setup: link and LAG check")
 	linkAndLAGCheck(t, s)
@@ -2879,6 +2915,7 @@ func TestP4RTSupervisorSwitchover(t *testing.T) {
 
 		// Step 1 - Prepare and trigger the reverse switchover.
 		t.Log("P4RT-1.4.2 Step 1: disabling DUT port-3 and triggering the reverse switchover")
+		s.port3Toggled = true
 		gnmi.Replace(t, dut, gnmi.OC().Interface(port3).Enabled().Config(), false)
 		// Re-enable DUT port-3 if this subtest ends before Step 2 re-enables it,
 		// retrying while gNMI may be unavailable during a switchover.
