@@ -26,6 +26,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/system"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	spb "github.com/openconfig/gnoi/system"
+	tpb "github.com/openconfig/gnoi/types"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
@@ -114,36 +115,67 @@ func KillProcess(t *testing.T, dut *ondatra.DUTDevice, daemon Daemon, signal spb
 	_, err = gnoiClient.System().KillProcess(context.Background(), killProcessRequest)
 	if err != nil {
 		t.Logf("Error: %v in executing the kill process %v", err.Error(), daemonName)
-		if signal == SigTerm {
-			t.Logf("Retrying with SIGNAL_KILL (cold restart)...")
-			currentPid := system.FindProcessIDByName(t, dut, daemonName)
-			if currentPid != 0 {
-				killProcessRequest.Pid = uint32(currentPid)
+		if daemon == OCAGENT && waitForRestart {
+			t.Logf("Tolerating expected disconnect/error during %s self-restart; waiting for agent to restart", daemonName)
+		} else {
+			if signal == SigTerm {
+				t.Logf("Retrying with SIGNAL_KILL (cold restart)...")
+				currentPid := system.FindProcessIDByName(t, dut, daemonName)
+				if currentPid != 0 {
+					killProcessRequest.Pid = uint32(currentPid)
+				}
+				killProcessRequest.Signal = SigKill
+				_, err = gnoiClient.System().KillProcess(context.Background(), killProcessRequest)
 			}
-			killProcessRequest.Signal = SigKill
-			_, err = gnoiClient.System().KillProcess(context.Background(), killProcessRequest)
-		}
-		if err != nil {
-			t.Fatalf("Failed to kill process %v: %v", daemonName, err)
+			if err != nil {
+				t.Fatalf("Failed to kill process %v: %v", daemonName, err)
+			}
 		}
 	}
 
 	if waitForRestart {
-		_, ok := gnmi.WatchAll(
-			t,
-			dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE)),
-			gnmi.OC().System().ProcessAny().State(),
-			time.Minute,
-			func(p *ygnmi.Value[*oc.System_Process]) bool {
-				val, ok := p.Val()
-				if !ok {
-					return false
+		// Retry gNMI WatchAll on transient stream/connection errors while the
+		// daemon is restarting and rebinding its gRPC port (mirrors
+		// AwaitSwitchoverReady). Besides OCAGENT, some vendors serve gNMI from
+		// the same process as other daemons, so the stream can drop for any
+		// daemon.
+		const retryBackoff = 5 * time.Second
+		deadline := time.Now().Add(2 * time.Minute)
+		for {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				t.Fatalf("Timed out waiting for process %s to restart with a new PID", daemonName)
+			}
+			var restarted bool
+			errMsg := testt.CaptureFatal(t, func(t testing.TB) {
+				_, restarted = gnmi.WatchAll(
+					t,
+					dut.GNMIOpts().WithYGNMIOpts(
+						ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE),
+						ygnmi.WithSampleInterval(10*time.Second),
+					),
+					gnmi.OC().System().ProcessAny().State(),
+					remaining,
+					func(p *ygnmi.Value[*oc.System_Process]) bool {
+						val, ok := p.Val()
+						if !ok {
+							return false
+						}
+						return val.GetName() == daemonName && val.GetPid() != pid
+					},
+				).Await(t)
+			})
+			if errMsg == nil {
+				if restarted {
+					break
 				}
-				return val.GetName() == daemonName && val.GetPid() != pid
-			},
-		).Await(t)
-		if !ok {
-			t.Fatalf("Timed out waiting for process %s to restart with a new PID", daemonName)
+				t.Fatalf("Timed out waiting for process %s to restart with a new PID", daemonName)
+			}
+			if time.Until(deadline) <= retryBackoff {
+				t.Fatalf("Error waiting for process %s to restart with a new PID: %s", daemonName, *errMsg)
+			}
+			t.Logf("Waiting for process %s to restart interrupted, retrying: %s", daemonName, *errMsg)
+			time.Sleep(retryBackoff)
 		}
 	}
 }
@@ -220,4 +252,47 @@ func AwaitSwitchoverReady(t *testing.T, dut *ondatra.DUTDevice, component string
 		t.Logf("Waiting for %s switchover-ready interrupted, retrying: %s", component, *errMsg)
 		time.Sleep(switchoverRetryBackoff)
 	}
+}
+
+// RebootSubcomponentRequest returns a gNOI System.Reboot request with method
+// COLD, no delay and the given message, targeting the single subcomponent
+// name. useNameOnly is the value of deviations.GNOISubcomponentPath(dut).
+func RebootSubcomponentRequest(name, message string, useNameOnly bool) *spb.RebootRequest {
+	return &spb.RebootRequest{
+		Method:        spb.RebootMethod_COLD,
+		Delay:         0,
+		Message:       message,
+		Subcomponents: []*tpb.Path{components.GetSubcomponentPath(name, useNameOnly)},
+		Force:         false,
+	}
+}
+
+// RebootSubcomponent sends the request built by RebootSubcomponentRequest
+// using sys and returns the RPC error, so that callers can either require
+// success or assert on a specific error code.
+func RebootSubcomponent(ctx context.Context, sys spb.SystemClient, name, message string, useNameOnly bool) error {
+	_, err := sys.Reboot(ctx, RebootSubcomponentRequest(name, message, useNameOnly))
+	return err
+}
+
+// RebootChassisRequest returns a gNOI System.Reboot request with method COLD,
+// no delay, no subcomponents (the whole chassis), force set, and the given
+// message. Force is set because some devices reject a COLD chassis reboot over
+// gNOI without it; the gNOI-3.1 complete chassis reboot test does the same.
+func RebootChassisRequest(message string) *spb.RebootRequest {
+	return &spb.RebootRequest{
+		Method:  spb.RebootMethod_COLD,
+		Delay:   0,
+		Message: message,
+		Force:   true,
+	}
+}
+
+// RebootChassis sends the request built by RebootChassisRequest using sys and
+// returns the RPC error. The device may reset the connection before it
+// replies, so callers typically tolerate codes.Unavailable and
+// codes.DeadlineExceeded and verify the reboot from /system/state/boot-time.
+func RebootChassis(ctx context.Context, sys spb.SystemClient, message string) error {
+	_, err := sys.Reboot(ctx, RebootChassisRequest(message))
+	return err
 }
