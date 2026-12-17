@@ -53,8 +53,10 @@ not the absence of `JSON` support.
 *   [`featureprofiles/topologies/dut.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dut.testbed)
 
 The test only uses the gNMI service of one DUT. No ATE and no DUT ports are
-required, and no traffic is sent. The only configuration change is an optional
-loopback interface or loopback addresses, which the cleanup removes.
+required, and no traffic is sent. The only configuration changes are optional:
+a loopback interface with its addresses and its assignment to the default
+network instance, or enabling an existing disabled loopback interface. The
+cleanup reverts every change.
 
 ## Procedure
 
@@ -70,6 +72,9 @@ The subtests refer to these parameters by name.
     example `Loopback0` or `lo0`, depending on the interface naming of the DUT.
     Index `0` is used because it is the only loopback index that every target
     supports.
+*   `DEFAULT_NI`: the default network instance of the DUT, the network
+    instance of type `DEFAULT_INSTANCE`, named `DEFAULT`. A subinterface that
+    the test creates is explicitly assigned to this network instance.
 *   `LOOPBACK_IPV4`: the IPv4 address of subinterface `0` of `LOOPBACK_INTF`,
     and `LOOPBACK_IPV4_LEN` its prefix length. Either an address that already
     exists on the DUT, or `192.0.2.132` with prefix length `32`, which the test
@@ -97,11 +102,14 @@ response, on RPC termination, or on one of the limits above.
 1.  Send a `gNMI.Capabilities` request and select `CONTROL_ENCODING`. Record
     whether `JSON` is listed in `supported_encodings`, for the test log only.
     This value does not change the pass criteria.
-2.  Prepare `LOOPBACK_INTF` so that it has exactly known IPv4 and IPv6 address
-    entries, without changing any configuration that already exists on the
-    DUT:
-    1.  Read `/interfaces/interface[name=LOOPBACK_INTF]/state/name` and the
-        `ip` and `prefix-length` leaves of
+2.  Prepare `LOOPBACK_INTF` so that it is administratively enabled and has
+    exactly known IPv4 and IPv6 address entries. Existing configuration is
+    kept, and every change that the test makes is recorded so that the cleanup
+    reverts it:
+    1.  Read `/interfaces/interface[name=LOOPBACK_INTF]/state/name`,
+        `/interfaces/interface[name=LOOPBACK_INTF]/state/enabled`,
+        `/interfaces/interface[name=LOOPBACK_INTF]/subinterfaces/subinterface[index=0]/state/index`,
+        and the `ip` and `prefix-length` leaves of
         `/interfaces/interface[name=LOOPBACK_INTF]/subinterfaces/subinterface[index=0]/ipv4/addresses/address[ip=*]/state`
         and of the corresponding `ipv6` path, each with a `ONCE` subscription
         that uses `CONTROL_ENCODING`. A read that returns no `update`, or that
@@ -113,17 +121,30 @@ response, on RPC termination, or on one of the limits above.
         `192.0.2.132` and `LOOPBACK_IPV4_LEN` to `32`, and record that the test
         adds this address. Apply the same rule to IPv6 with `2001:db8::132` and
         prefix length `128`.
-    3.  If any entry has to be added, send one `gNMI.Set` request with
-        `update` operations for the missing entries. If `LOOPBACK_INTF` does
-        not exist, the same request creates it with
-        `/interfaces/interface/config/name` set to `LOOPBACK_INTF`,
-        `/interfaces/interface/config/type` set to `softwareLoopback` and
-        `/interfaces/interface/config/enabled` set to `true`, and creates
-        subinterface `0`. Record which of the interface, subinterface `0` and
-        the address entries the test created. `update` is used instead of
-        `replace` so that any configuration that already exists on the
-        interface is kept. The Canonical OC section below shows the
-        configuration for a DUT on which nothing exists yet.
+    3.  If any entry has to be added, or if `LOOPBACK_INTF` exists with
+        `state/enabled` set to `false`, send one `gNMI.Set` request with
+        `update` operations. `update` is used instead of `replace` so that any
+        configuration that already exists on the interface is kept. The
+        request contains only the parts that apply:
+        *   If `LOOPBACK_INTF` does not exist: the interface, with
+            `/interfaces/interface/config/name` set to `LOOPBACK_INTF`,
+            `/interfaces/interface/config/type` set to `softwareLoopback` and
+            `/interfaces/interface/config/enabled` set to `true`.
+        *   If `LOOPBACK_INTF` exists and is disabled:
+            `/interfaces/interface[name=LOOPBACK_INTF]/config/enabled` set to
+            `true`. Without this change, the interface cannot reach the
+            operational status `UP` that setup step 3 waits for.
+        *   If subinterface `0` does not exist: subinterface `0`, and its
+            explicit assignment to `DEFAULT_NI` with
+            `/network-instances/network-instance[name=DEFAULT_NI]/interfaces/interface[id=LOOPBACK_INTF.0]/config/id`
+            set to `LOOPBACK_INTF.0`, `config/interface` set to
+            `LOOPBACK_INTF` and `config/subinterface` set to `0`. The
+            network-instance assignment of an existing subinterface `0` is not
+            changed.
+        *   The IPv4 and IPv6 address entries that do not exist yet.
+
+        Record each of these changes for the cleanup. The Canonical OC section
+        below shows the configuration for a DUT on which nothing exists yet.
 3.  Start a gNMI watch with a limit of `STATE_LIMIT`. The watch ends when the
     DUT reports `/interfaces/interface[name=LOOPBACK_INTF]/state/oper-status`
     as `UP`, and reports `LOOPBACK_IPV4` with `LOOPBACK_IPV4_LEN` and
@@ -261,26 +282,39 @@ Cleanup runs even if setup or a subtest fails, so that the DUT always returns to
 its baseline state.
 
 1.  Cancel every `Subscribe` RPC of the test that is still open.
-2.  Revert the configuration that setup step 2 added, in one `gNMI.Set`
-    request. Skip this step if setup step 2 did not add anything.
-    *   If the test created `LOOPBACK_INTF`, `delete`
-        `/interfaces/interface[name=LOOPBACK_INTF]`.
-    *   Otherwise, `delete` only the address entries that the test added, for
+2.  Revert every configuration change that setup step 2 made, in one
+    `gNMI.Set` request. Skip this step if setup step 2 did not change
+    anything. The request contains only the operations that apply, in this
+    order:
+    1.  If the test assigned subinterface `0` to `DEFAULT_NI`, `delete`
+        `/network-instances/network-instance[name=DEFAULT_NI]/interfaces/interface[id=LOOPBACK_INTF.0]`.
+        This assignment is removed first, because a target can reject the
+        deletion of an interface that a network instance still references.
+    2.  If the test created `LOOPBACK_INTF`, `delete`
+        `/interfaces/interface[name=LOOPBACK_INTF]`. This also removes its
+        subinterface and its address entries.
+    3.  Otherwise, `delete` only the address entries that the test added, for
         example
         `/interfaces/interface[name=LOOPBACK_INTF]/subinterfaces/subinterface[index=0]/ipv4/addresses/address[ip=192.0.2.132]`
         and the corresponding `ipv6` entry for `2001:db8::132`, and `delete`
-        subinterface `0` if the test created it.
+        subinterface `0` if the test created it. If the test enabled
+        `LOOPBACK_INTF`, also `update`
+        `/interfaces/interface[name=LOOPBACK_INTF]/config/enabled` to `false`.
 3.  Start a gNMI watch with a limit of `STATE_LIMIT`. The watch ends when every
-    entry that was deleted in step 2 is absent from the state paths of the DUT.
+    entry that was deleted in step 2 is absent from the state paths of the DUT
+    and, if the test enabled `LOOPBACK_INTF`,
+    `/interfaces/interface[name=LOOPBACK_INTF]/state/enabled` is `false` again.
     The test fails if the limit expires first.
 
 ## Canonical OC
 
-This configuration is applied only when `LOOPBACK_INTF` and its addresses do not
-exist on the DUT. It is shown here with `Loopback0` as the name of
-`LOOPBACK_INTF`. When the DUT already has a loopback address of an address
-family, the test uses that address and does not apply the corresponding part of
-this configuration.
+This configuration is applied only when `LOOPBACK_INTF`, its subinterface `0`
+and its addresses do not exist on the DUT. It is shown here with `Loopback0` as
+the name of `LOOPBACK_INTF` and `DEFAULT` as the name of `DEFAULT_NI`. When the
+DUT already has a loopback address of an address family, the test uses that
+address and does not apply the corresponding part of this configuration. When
+subinterface `0` already exists, the test does not change its network-instance
+assignment.
 
 ```json
 {
@@ -331,6 +365,28 @@ this configuration.
         }
       }
     ]
+  },
+  "network-instances": {
+    "network-instance": [
+      {
+        "config": {
+          "name": "DEFAULT"
+        },
+        "interfaces": {
+          "interface": [
+            {
+              "config": {
+                "id": "Loopback0.0",
+                "interface": "Loopback0",
+                "subinterface": 0
+              },
+              "id": "Loopback0.0"
+            }
+          ]
+        },
+        "name": "DEFAULT"
+      }
+    ]
   }
 }
 ```
@@ -350,7 +406,9 @@ paths:
   /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/state/ip:
   /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/state/prefix-length:
 
-  ## Config paths used by the setup and the cleanup ##
+  ## Paths used by the setup and the cleanup ##
+  /interfaces/interface/state/enabled:
+  /interfaces/interface/subinterfaces/subinterface/state/index:
   /interfaces/interface/config/name:
   /interfaces/interface/config/type:
   /interfaces/interface/config/enabled:
@@ -359,6 +417,9 @@ paths:
   /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/prefix-length:
   /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/ip:
   /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/prefix-length:
+  /network-instances/network-instance/interfaces/interface/config/id:
+  /network-instances/network-instance/interfaces/interface/config/interface:
+  /network-instances/network-instance/interfaces/interface/config/subinterface:
 
 rpcs:
   gnmi:
