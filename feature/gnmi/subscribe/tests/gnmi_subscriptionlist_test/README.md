@@ -47,6 +47,8 @@ The DUT must meet these requirements, which the topology file does not express:
 *   The gNMI server must accept at least 5 concurrent `Subscribe` RPCs from the
     test client: the 4 sentinels plus the RPC under test.
 *   The test credentials must allow `gNMI.Set` on `/system/config/motd-banner`.
+*   The DUT must send `ON_CHANGE` updates for `/system/state/motd-banner`.
+    Setup step 5 verifies this before any subtest runs.
 
 ## Procedure
 
@@ -83,8 +85,11 @@ The subtests refer to these parameters by name.
     The test fails at the current step if one of these reads does not complete
     within this limit.
 *   `RPC_DEADLINE`: 20 seconds. The client deadline of every RPC opened by the
-    shared check procedures, gNMI-2.3, gNMI-2.4 and gNMI-2.5, counted from
-    opening the RPC.
+    shared check procedures and gNMI-2.4, counted from opening the RPC.
+*   `REJECT_DEADLINE`: 10 seconds. The client deadline of every RPC in
+    gNMI-2.3 step 2 and gNMI-2.5 step 1, counted from opening the RPC. A
+    compliant DUT terminates these RPCs within `RESPONSE_LIMIT`, so 10 seconds
+    leaves twice that margin before the RPC is treated as hanging.
 *   `RESPONSE_LIMIT`: 5 seconds. The maximum time for the DUT to send the
     `sync_response` of a valid request in the shared check procedures and
     gNMI-2.4, and to terminate an RPC after an invalid message is sent.
@@ -105,7 +110,7 @@ The subtests refer to these parameters by name.
     carries only this field is not counted as a received message. Only the
     gRPC status of the RPC is evaluated.
 *   Total test duration limit: 60 minutes. The test fails if it runs longer.
-    If every RPC runs into its limit, the test takes about 45 minutes.
+    If every RPC runs into its limit, the test takes about 38 minutes.
 
 The client never waits with a fixed sleep. Every wait ends on a specific gNMI
 response, on RPC termination, or on one of the limits above.
@@ -123,15 +128,21 @@ response, on RPC termination, or on one of the limits above.
         record that the leaf is not present.
     *   `/interfaces/interface[name=*]/state/name`. Record the list of names as
         `INTF_LIST` and its length as `N_INTF`. `N_INTF` must be at least 1.
+    *   `/interfaces/interface[name=*]/state/type` in one request.
     *   `/interfaces/interface[name=*]/state/counters/in-octets` in one
         request. If no interface returns a value, read
         `/interfaces/interface[name=*]/state/counters` in one request instead
         and use the `in-octets` leaves of the result, because some targets
         only report the counters for a subscription to the `counters`
         container. Record the path that returned values as `IN_OCTETS_SUB`.
-        Record the first interface name in lexicographic order that returns
-        an `in-octets` value as `INTF_A`. The test fails if no interface
-        returns a value with either path.
+        Record as `INTF_A` the first interface name in lexicographic order
+        that returns an `in-octets` value and has the type `ethernetCsmacd`
+        (`iana-if-type:ethernetCsmacd`, with or without the module prefix), so
+        that gNMI-2.2 measures a physical Ethernet interface rather than a
+        loopback, aggregate or other logical interface. If no such interface
+        exists, use the first interface name in lexicographic order that
+        returns an `in-octets` value. The test fails if no interface returns a
+        value with either path.
     *   `/components/component[name=*]/state/type`. If at least 2 components
         have the type `CONTROLLER_CARD`
         (`openconfig-platform-types:CONTROLLER_CARD`, with or without the
@@ -154,19 +165,31 @@ response, on RPC termination, or on one of the limits above.
     Each sentinel must send an `update` for both paths and then
     `sync_response` set to `true` within 30 seconds.
 
+    The 4 sentinels are open concurrently with each other and with every RPC
+    of the subtests. They have no client deadline because they must stay open
+    for the whole test, and cleanup step 1 cancels them.
+5.  Run the sentinel liveness check with value `gNMI-2 setup liveness`. This
+    verifies that each sentinel receives `ON_CHANGE` updates for
+    `/system/state/motd-banner` and `SAMPLE` updates for
+    `/system/state/boot-time` before any invalid request is sent, so that a
+    later liveness failure can be attributed to the subtest. If this check
+    fails, the test reports the failure and continues with the subtests, so
+    that their other checks are still evaluated.
+
 #### Shared check procedures
 
 *   **motd-banner state check with value `<V>`**: After the response of the
     preceding `gNMI.Set` is received, start a gNMI watch on
     `/system/state/motd-banner` with a limit of 10 seconds. The watch ends when
     the DUT reports the value `<V>`. If `<V>` is "not present", the watch ends
-    when the DUT sends a `delete` notification for the leaf, or when it sends
-    the `sync_response` of the watch without an `update` for the leaf. If the
-    limit expires first, read the leaf once with a `ONCE` subscription. A
-    target may remove the leaf without sending a `delete` notification on an
-    open subscription, and this read still detects the removal. The check
-    passes if the watch ends, or if the `ONCE` read returns `<V>` (or no
-    value for "not present").
+    when the DUT sends a `delete` notification for the leaf, when it reports
+    the value `""` after the normalization of `motd-banner` values, or when it
+    sends the `sync_response` of the watch without an `update` for the leaf.
+    If the limit expires first, read the leaf once with a `ONCE`
+    subscription. A target may remove the leaf without sending a `delete`
+    notification on an open subscription, and this read still detects the
+    removal. The check passes if the watch ends, or if the `ONCE` read
+    returns `<V>` (or no value or `""` for "not present").
 *   **Probe check**: Open a new `Subscribe` RPC and send one `SubscriptionList`
     with `mode` set to `ONCE` and one `Subscription` for
     `/system/state/hostname`. The check passes if, within `RESPONSE_LIMIT`, the
@@ -290,9 +313,9 @@ This subtest verifies that the DUT validates the content of the
     2.  Send one `SubscribeRequest` with `subscribe` set to a
         `SubscriptionList` with that `mode` and an empty `subscription` list.
         Do not close the client side of the RPC.
-    3.  Receive until the RPC terminates or `RPC_DEADLINE` expires. Record the
-        gRPC status, the number of `SubscribeResponse` messages received, and
-        the time from sending the request to termination.
+    3.  Receive until the RPC terminates or `REJECT_DEADLINE` expires. Record
+        the gRPC status, the number of `SubscribeResponse` messages received,
+        and the time from sending the request to termination.
 3.  Run the sentinel liveness check with value `gNMI-2.3 liveness`.
 4.  Run the probe check.
 
@@ -361,9 +384,9 @@ message.
 
     1.  Open a new `Subscribe` RPC and send the message. Do not close the
         client side of the RPC.
-    2.  Receive until the RPC terminates or `RPC_DEADLINE` expires. Record the
-        gRPC status, the number of `SubscribeResponse` messages received, and
-        the time from sending the message to termination.
+    2.  Receive until the RPC terminates or `REJECT_DEADLINE` expires. Record
+        the gRPC status, the number of `SubscribeResponse` messages received,
+        and the time from sending the message to termination.
 2.  Run the sentinel liveness check with value `gNMI-2.5 liveness`.
 3.  Run the probe check.
 
@@ -376,7 +399,9 @@ message.
 
 Cleanup runs even if setup or a subtest fails, so that the DUT always returns
 to its baseline state. Step 1 cancels whatever RPCs are open. Steps 2 and 3 run
-whenever setup step 3 was attempted.
+whenever setup step 3 was attempted. Each cleanup step is bounded by
+`CONTROL_LIMIT` and runs even if a previous cleanup step fails, so that a stuck
+RPC cannot prevent the DUT from returning to its baseline state.
 
 1.  Cancel `SENTINEL-1` to `SENTINEL-4` and every other `Subscribe` RPC that is
     still open, so that no subscription of this test stays active on the DUT.
@@ -466,6 +491,7 @@ paths:
   /system/config/motd-banner:
   /system/state/motd-banner:
   /interfaces/interface/state/name:
+  /interfaces/interface/state/type:
   /components/component/state/type:
     platform_type: [ "CONTROLLER_CARD" ]
 
