@@ -2106,7 +2106,7 @@ func AcctzRecordFailCommandUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAcctzRecordFailCommandUnsupported()
 }
 
-// AcctzRecordFailGrpcUnsupported returns true if the device does not support Acctz record for fail user
+// AcctzRecordFailGrpcUnsupported returns true if the device does not support Acctz record for fail user.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/500627000
 func AcctzRecordFailGrpcUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAcctzRecordFailGrpcUnsupported()
@@ -2647,6 +2647,15 @@ func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
 }
 
+// GNOIRebootInvalidSubcomponentInternalError returns true if the device
+// rejects a gNOI System.Reboot request for a non-existent subcomponent with
+// gRPC status INTERNAL instead of INVALID_ARGUMENT or NOT_FOUND. The device
+// still reboots nothing; only the status code differs.
+// Cisco: https://issuetracker.google.com/issues/595888007
+func GNOIRebootInvalidSubcomponentInternalError(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGnoiRebootInvalidSubcomponentInternalError()
+}
+
 // AFTOriginProtocolStaleOnSharedNHPrefChange returns true if the device leaves
 // AFT origin-protocol as BGP instead of updating it to STATIC when a floating
 // static route sharing the exact same next-hops as an eBGP route becomes
@@ -2654,12 +2663,4 @@ func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
 // Juniper: https://issuetracker.google.com/issues/596908291
 func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
-}
-
-// BgpGlobalAfiSafiMultipathEnabledUnsupported returns true if the device does
-// not support configuring
-// /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/config/enabled.
-// Arista, Nokia: https://github.com/openconfig/featureprofiles/issues/4233
-func BgpGlobalAfiSafiMultipathEnabledUnsupported(dut *ondatra.DUTDevice) bool {
-	return lookupDUTDeviations(dut).GetBgpGlobalAfiSafiMultipathEnabledUnsupported()
 }

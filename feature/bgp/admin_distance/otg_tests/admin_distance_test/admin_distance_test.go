@@ -117,27 +117,33 @@ func TestMain(m *testing.M) {
 // isis on port1 and eBGP on port2
 func TestAdminDistance(t *testing.T) {
 	ts := isissession.MustNew(t).WithISIS()
+	otgStarted := false
 	t.Cleanup(func() {
-		ts.ATE.OTG().StopProtocols(t)
-		dutClient, err := ygnmi.NewClient(ts.DUT.RawAPIs().GNMI(t), ygnmi.WithTarget(ts.DUT.ID()))
-		if err != nil {
-			t.Logf("TestAdminDistance cleanup: unable to create gNMI client: %v", err)
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), snhGNMITimeout)
-		defer cancel()
-		ni := deviations.DefaultNetworkInstance(ts.DUT)
-		if _, err := ygnmi.Delete(ctx, dutClient, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(ts.DUT)).Config()); err != nil {
-			t.Logf("TestAdminDistance cleanup: deleting BGP protocol returned: %v", err)
-		}
-		if _, err := ygnmi.Delete(ctx, dutClient, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isissession.ISISName).Config()); err != nil {
-			t.Logf("TestAdminDistance cleanup: deleting ISIS protocol returned: %v", err)
+		defer func() {
+			dutClient, err := ygnmi.NewClient(ts.DUT.RawAPIs().GNMI(t), ygnmi.WithTarget(ts.DUT.ID()))
+			if err != nil {
+				t.Logf("TestAdminDistance cleanup: unable to create gNMI client: %v", err)
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), snhGNMITimeout)
+			defer cancel()
+			ni := deviations.DefaultNetworkInstance(ts.DUT)
+			if _, err := ygnmi.Delete(ctx, dutClient, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpInstanceName(ts.DUT)).Config()); err != nil {
+				t.Logf("TestAdminDistance cleanup: deleting BGP protocol returned: %v", err)
+			}
+			if _, err := ygnmi.Delete(ctx, dutClient, gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isissession.ISISName).Config()); err != nil {
+				t.Logf("TestAdminDistance cleanup: deleting ISIS protocol returned: %v", err)
+			}
+		}()
+		if otgStarted {
+			ts.ATE.OTG().StopProtocols(t)
 		}
 	})
 	configurePort3(t, ts)
 	advertisePrefixFromISISPort(ts)
 	t.Run("ISIS Setup", func(t *testing.T) {
 		ts.PushAndStart(t)
+		otgStarted = true
 		ts.MustAdjacency(t)
 	})
 
@@ -1756,10 +1762,6 @@ func (env *snhEnv) configureDualEBGPSharedNH(t *testing.T) {
 		bgp.GetOrCreatePeerGroup(snhPeerGrpV4).GetOrCreateUseMultiplePaths().SetEnabled(true)
 		bgp.GetOrCreatePeerGroup(snhPeerGrpV6).GetOrCreateUseMultiplePaths().SetEnabled(true)
 	} else {
-		if !deviations.BgpGlobalAfiSafiMultipathEnabledUnsupported(env.dut) {
-			af4.GetOrCreateUseMultiplePaths().SetEnabled(true)
-			af6.GetOrCreateUseMultiplePaths().SetEnabled(true)
-		}
 		af4.GetOrCreateUseMultiplePaths().GetOrCreateEbgp().SetMaximumPaths(2)
 		af6.GetOrCreateUseMultiplePaths().GetOrCreateEbgp().SetMaximumPaths(2)
 		if !deviations.BgpMultipathPathsUnderPeerGroupUnsupported(env.dut) {
@@ -2035,13 +2037,19 @@ func snhAwaitStaticRoutesState(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, v6P
 	if lastRoot != nil && lastRoot.GetNetworkInstance(ni) != nil {
 		proto = lastRoot.GetNetworkInstance(ni).GetProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, staticName)
 	}
+	reported := false
 	reportGroup := func(pfxs []snhPrefix, wantNHs []string) {
 		for _, p := range pfxs {
 			if proto == nil || proto.GetStatic(p.cidr()) == nil {
 				t.Errorf("static route %s missing in state; want next-hops=%v preference=%d", p.cidr(), wantNHs, wantPref)
+				reported = true
 				continue
 			}
 			st := proto.GetStatic(p.cidr())
+			if st.GetPrefix() != p.cidr() {
+				t.Errorf("static route %s prefix state mismatch: got %q, want %q", p.cidr(), st.GetPrefix(), p.cidr())
+				reported = true
+			}
 			if !staticMatches(st, wantNHs) {
 				got := make(map[string]string, len(st.NextHop))
 				for idx, nh := range st.NextHop {
@@ -2050,11 +2058,15 @@ func snhAwaitStaticRoutesState(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, v6P
 					}
 				}
 				t.Errorf("static route %s next-hops mismatch: got %v, want next-hops=%v pref=%d", p.cidr(), got, wantNHs, wantPref)
+				reported = true
 			}
 		}
 	}
 	reportGroup(v4Pfxs, v4NHs)
 	reportGroup(v6Pfxs, v6NHs)
+	if !reported {
+		t.Errorf("timed out after %v waiting for static routes state (preference=%d)", snhGNMITimeout, wantPref)
+	}
 }
 
 func snhAwaitBGPSessionState(t *testing.T, client *ygnmi.Client, dut *ondatra.DUTDevice, neighbors []string, wantEstablished bool) {
@@ -2435,16 +2447,22 @@ func (env *snhEnv) runFlowsBurst(t *testing.T, flowNames []string) (map[string]u
 
 	leadFlow := flowNames[0]
 	beforeLeadTx := beforeFlow[leadFlow].tx
-	seenLeadReset := false
+	for _, fn := range flowNames[1:] {
+		if beforeFlow[fn].tx > beforeLeadTx {
+			leadFlow = fn
+			beforeLeadTx = beforeFlow[fn].tx
+		}
+	}
+	seenFlowReset := false
 	_, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow(leadFlow).Counters().OutPkts().State(), snhTrafficTimeout, func(val *ygnmi.Value[uint64]) bool {
 		cur, present := val.Val()
 		if !present {
 			return false
 		}
 		if cur < beforeLeadTx {
-			seenLeadReset = true
+			seenFlowReset = true
 		}
-		if seenLeadReset {
+		if seenFlowReset {
 			return cur >= snhMinTxPkts
 		}
 		return cur >= beforeLeadTx+snhMinTxPkts
@@ -2495,16 +2513,44 @@ func (env *snhEnv) runFlowsBurst(t *testing.T, flowNames []string) (map[string]u
 	otgutils.LogFlowMetrics(t, otg, env.ateTop)
 	otgutils.LogPortMetrics(t, otg, env.ateTop)
 
+	afterFlow := env.snapshotFlowCounts(t, flowNames)
+	flowReset := seenFlowReset
+	if !flowReset {
+		for _, flowName := range flowNames {
+			af := afterFlow[flowName]
+			bf := beforeFlow[flowName]
+			if af.tx < bf.tx || af.rx < bf.rx {
+				flowReset = true
+				break
+			}
+		}
+	}
+	flowDelta := make(map[string]snhFlowCount, len(flowNames))
+	var sumFlowTx uint64
+	for _, flowName := range flowNames {
+		af := afterFlow[flowName]
+		bf := beforeFlow[flowName]
+		if flowReset || af.tx < bf.tx || af.rx < bf.rx {
+			flowDelta[flowName] = af
+		} else {
+			flowDelta[flowName] = snhFlowCount{tx: af.tx - bf.tx, rx: af.rx - bf.rx}
+		}
+		sumFlowTx += flowDelta[flowName].tx
+	}
+
 	afterPort := snhSnapshotPortCounts(t, env.ate)
-	// On the first FlowTransmit(START) after PushConfig, OTG may clear port counters
-	// (including pre-traffic ARP/ND/BGP frames). Detect any counter reset directly from
-	// port counters so pre-reset control-plane frames are not subtracted from post-reset RX.
+	// On FlowTransmit(START), some OTG engines reset port counters (including pre-traffic
+	// ARP/ND/BGP frames or prior bursts). Detect any counter reset from decreased port
+	// counters or from port3 out-frames failing to grow by at least half the burst's TX.
 	portReset := false
 	for p, after := range afterPort {
 		if after.in < beforePort[p].in || after.out < beforePort[p].out {
 			portReset = true
 			break
 		}
+	}
+	if !portReset && afterPort["port3"].out < beforePort["port3"].out+sumFlowTx/2 {
+		portReset = true
 	}
 	portDelta := make(map[string]uint64, 3)
 	for _, p := range []string{"port1", "port2", "port4"} {
@@ -2513,18 +2559,6 @@ func (env *snhEnv) runFlowsBurst(t *testing.T, flowNames []string) (map[string]u
 			portDelta[p] = after
 		} else {
 			portDelta[p] = after - beforePort[p].in
-		}
-	}
-
-	afterFlow := env.snapshotFlowCounts(t, flowNames)
-	flowDelta := make(map[string]snhFlowCount, len(flowNames))
-	for _, flowName := range flowNames {
-		af := afterFlow[flowName]
-		bf := beforeFlow[flowName]
-		if af.tx < bf.tx || af.rx < bf.rx {
-			flowDelta[flowName] = af
-		} else {
-			flowDelta[flowName] = snhFlowCount{tx: af.tx - bf.tx, rx: af.rx - bf.rx}
 		}
 	}
 	return portDelta, flowDelta
