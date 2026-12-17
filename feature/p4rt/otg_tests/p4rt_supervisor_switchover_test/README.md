@@ -496,7 +496,7 @@ returns the DUT to `SUP-A` as primary.
     * Run the PacketIn and PacketOut validation procedure on DUT port-1, DUT
       port-2 and DUT port-3, and verify that it passes. In particular, the
       PacketIn count for LLDP and GDP packets sent from ATE port-3 must equal
-      the number of packets sent, with `ingress_port` set to `3`.
+      the number of packets sent, with `ingress_port` set to `1003`.
 
 * Step 4 - Reconnect gRIBI and validate Get
     * Connect a new gRIBI client (referred to as `gRIBI-C`) as in P4RT-1.4.1
