@@ -15,30 +15,19 @@
 package hostcertificates_test
 
 import (
-	"fmt"
 	"os"
-	"strings"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
 	"github.com/openconfig/featureprofiles/internal/args"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/security/credz"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
+	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"golang.org/x/crypto/ssh"
-)
-
-const (
-	username = "testuser"
-)
-
-var (
-	passwordVersion          = credz.GenerateVersion()
-	hostCertificateVersion   = credz.GenerateVersion()
-	hostCertificateCreatedOn = uint64(time.Now().Unix())
-	passwordCreatedOn        = uint64(time.Now().Unix())
 )
 
 func TestMain(m *testing.M) {
@@ -48,71 +37,123 @@ func TestMain(m *testing.M) {
 func TestCredentialz(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 
-	// Create temporary directory for storing ssh keys/certificates.
+	// Create temporary directory for storing ephemeral CA and signed host certificate.
 	dir := t.TempDir()
 
-	// Setup test user and password.
-	credz.SetupUser(t, dut, username)
-	password := credz.GeneratePassword()
-
-	t.Logf("Rotating user password on DUT")
-	credz.RotateUserPassword(t, dut, username, password, passwordVersion, uint64(passwordCreatedOn))
-
-	// Create ssh keys/certificates for CA & host.
+	// Create ephemeral SSH CA keypair for signing the DUT's existing host public key.
 	credz.CreateSSHKeyPair(t, dir, "ca")
-	credz.CreateSSHKeyPair(t, dir, dut.ID())
-	t.Cleanup(func() {
-		credz.RotateAuthenticationArtifacts(t, dut, dir, "", credz.GenerateVersion(), uint64(time.Now().Unix()))
-	})
-	credz.RotateAuthenticationArtifacts(t, dut, dir, "", hostCertificateVersion, hostCertificateCreatedOn)
-	dutKey := credz.GetDutPublicKey(t, dut, "ssh-ed25519")
+	caPubBytes, err := os.ReadFile(filepath.Join(dir, "ca.pub"))
+	if err != nil {
+		t.Fatalf("os.ReadFile(ca.pub) failed: %v", err)
+	}
+	caPubKey, _, _, _, err := ssh.ParseAuthorizedKey(caPubBytes)
+	if err != nil {
+		t.Fatalf("ssh.ParseAuthorizedKey(ca.pub) failed: %v", err)
+	}
+
+	// Fetch the DUT's existing SSH host public keys via gNSI Credentialz GetPublicKeys
+	// and select a supported host public key (reusing the DUT's existing private host key).
+	supportedAlgos := []string{
+		ssh.KeyAlgoED25519,
+		ssh.KeyAlgoECDSA256,
+		ssh.KeyAlgoECDSA384,
+		ssh.KeyAlgoECDSA521,
+		ssh.KeyAlgoRSA,
+	}
+	selectedAlgo, dutKey := credz.SelectDUTHostPublicKey(t, dut, supportedAlgos...)
+
+	// Capture pre-test host certificate state across all supported algorithms
+	// before rotating so t.Cleanup unconditionally restores all pre-test certs.
+	var preTestVersion string
+	var preTestCreatedOn uint64
+	if preState, ok := gnmi.Lookup(t, dut, gnmi.OC().System().SshServer().State()).Val(); ok {
+		preTestVersion = preState.GetActiveHostCertificateVersion()
+		preTestCreatedOn = preState.GetActiveHostCertificateCreatedOn()
+		if preTestCreatedOn > 1e12 {
+			preTestCreatedOn /= 1e9
+		}
+	}
+	prober := credz.NewHostKeyProber(t, dut, *args.Fqdn)
+	preTestCerts, preTestProbed := prober.CapturePreTestHostCertificates(t.Context(), t, supportedAlgos)
+	if !preTestProbed {
+		t.Fatalf("CapturePreTestHostCertificates() failed to probe pre-test SSH host key/cert; refusing to mutate host certificate without baseline (OC version=%q)", preTestVersion)
+	}
+	if preTestVersion != "" && len(preTestCerts) == 0 {
+		t.Fatalf("OC reports active host certificate version %q, but SSH probe did not capture any host certificate; refusing to mutate without baseline", preTestVersion)
+	}
+
+	// Sign the selected DUT host public key with the ephemeral test CA before
+	// registering cleanup so a local ssh-keygen failure never touches the DUT.
 	credz.CreateHostCertificate(t, dut, dir, dutKey)
-	hostCertificateVersion = credz.GenerateVersion()
-	hostCertificateCreatedOn = uint64(time.Now().Unix())
+	t.Cleanup(func() {
+		if len(preTestCerts) > 0 {
+			if err := credz.RestoreHostCertificatesBytesErr(t, dut, preTestCerts, preTestVersion, preTestCreatedOn); err != nil {
+				t.Errorf("Failed restoring pre-test SSH host certificate(s) (version=%q): %v", preTestVersion, err)
+			}
+			return
+		}
+		// Per credentialz.proto, ServerKeysRequest replaces all server keys and
+		// has no certificate-only clear semantics (sending empty auth_artifacts
+		// can delete host keys on targets such as Nokia SR Linux).
+		t.Logf("Pre-test SSH handshake confirmed bare host key with no active host certificate; skipping destructive empty ServerKeysRequest (out-of-band teardown or re-rotation is required to remove the ephemeral test certificate)")
+	})
+
+	hostCertificateVersion := credz.GenerateVersion()
+	hostCertificateCreatedOn := uint64(time.Now().Unix())
 	credz.RotateAuthenticationArtifacts(t, dut, "", dir, hostCertificateVersion, hostCertificateCreatedOn)
 
-	t.Run("dut should return signed host certificate", func(t *testing.T) {
-		certificateContents, err := os.ReadFile(fmt.Sprintf("%s/%s-cert.pub", dir, dut.ID()))
+	// Case 1: Verify presented SSH host certificate (without SSH password auth)
+	// and OpenConfig active-host-certificate telemetry.
+	t.Run("case_1_host_certificate_handshake_and_telemetry", func(t *testing.T) {
+		certificateContents, err := os.ReadFile(filepath.Join(dir, dut.ID()+"-cert.pub"))
 		if err != nil {
-			t.Fatalf("Failed reading host signed certificate, error: %s", err)
+			t.Fatalf("os.ReadFile(%s-cert.pub) failed: %v", dut.ID(), err)
 		}
 		publicKey, _, _, _, err := ssh.ParseAuthorizedKey(certificateContents)
 		if err != nil {
-			t.Fatalf("Failed parsing host certificate authorized (cert)key: %s", err)
+			t.Fatalf("ssh.ParseAuthorizedKey(%s-cert.pub) failed: %v", dut.ID(), err)
 		}
-
-		cert, ok := publicKey.(*ssh.Certificate)
+		wantCert, ok := publicKey.(*ssh.Certificate)
 		if !ok {
-			t.Fatalf("Failed to get SSH certificate")
-		}
-		wantHostKey := strings.Trim(string(ssh.MarshalAuthorizedKey(cert.Key)), "\n")
-		gotHostKey := credz.GetConfiguredHostKey(t, dut, "ssh-ed25519", *args.Fqdn)
-
-		// Verify correct host certificate is returned by the dut.
-		if diff := cmp.Diff(gotHostKey, wantHostKey); diff != "" {
-			t.Errorf("Host presented key (cert) that does not match expected host certificate. +got, -want: %s", diff)
+			t.Fatalf("parsed host certificate type = %T, want *ssh.Certificate", publicKey)
 		}
 
-		// Verify host certificate telemetry values.
-		sshServer := gnmi.Get(t, dut, gnmi.OC().System().SshServer().State())
-		gotHostCertificateVersion := sshServer.GetActiveHostCertificateVersion()
-		if !cmp.Equal(gotHostCertificateVersion, hostCertificateVersion) {
-			t.Errorf(
-				"Telemetry reports host certificate version is not correct\n\tgot: %s\n\twant: %s",
-				gotHostCertificateVersion, hostCertificateVersion,
-			)
+		const (
+			handshakeTimeout       = 45 * time.Second
+			handshakeRetryInterval = 3 * time.Second
+			telemetryWatchTimeout  = 30 * time.Second
+		)
+		if err := prober.WaitForHostCertificate(
+			t.Context(),
+			t,
+			selectedAlgo,
+			wantCert,
+			caPubKey,
+			handshakeTimeout,
+			handshakeRetryInterval,
+		); err != nil {
+			t.Fatalf("WaitForHostCertificate(%q, %q) failed: %v", dut.Name(), selectedAlgo, err)
 		}
-		gotHostCertificateCreatedOn := sshServer.GetActiveHostCertificateCreatedOn()
-		wantHostCertificateCreatedOn := hostCertificateCreatedOn
-		switch dut.Vendor() {
-		case ondatra.NOKIA:
-			wantHostCertificateCreatedOn *= 1e9
+
+		// Verify OpenConfig host certificate telemetry values match RotateHostParameters metadata.
+		val, ok := gnmi.Watch(t, dut, gnmi.OC().System().SshServer().State(), telemetryWatchTimeout, func(v *ygnmi.Value[*oc.System_SshServer]) bool {
+			s, present := v.Val()
+			return present &&
+				s.GetActiveHostCertificateVersion() == hostCertificateVersion &&
+				credz.CreatedOnMatches(s.GetActiveHostCertificateCreatedOn(), hostCertificateCreatedOn)
+		}).Await(t)
+		var sshServer *oc.System_SshServer
+		if ok && val != nil {
+			sshServer, _ = val.Val()
 		}
-		if got, want := gotHostCertificateCreatedOn, wantHostCertificateCreatedOn; got != want {
-			t.Errorf(
-				"Telemetry reports host certificate created on is not correct\n\twant: %d\n\tgot: %d",
-				want, got,
-			)
+		if sshServer == nil {
+			sshServer = gnmi.Get(t, dut, gnmi.OC().System().SshServer().State())
+		}
+		if got, want := sshServer.GetActiveHostCertificateVersion(), hostCertificateVersion; got != want {
+			t.Errorf("OC active-host-certificate-version = %q, want %q", got, want)
+		}
+		if got := sshServer.GetActiveHostCertificateCreatedOn(); !credz.CreatedOnMatches(got, hostCertificateCreatedOn) {
+			t.Errorf("OC active-host-certificate-created-on = %d, want %d (seconds) or %d (nanoseconds)", got, hostCertificateCreatedOn, hostCertificateCreatedOn*1e9)
 		}
 	})
 }
