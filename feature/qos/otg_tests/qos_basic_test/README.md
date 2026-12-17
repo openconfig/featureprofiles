@@ -132,6 +132,30 @@ Verify that DUT supports QoS config and forward QoS traffic correctly.
         streaming without requiring platforms to disable default zero
         suppression or restart telemetry daemons mid-test.)*
 
+### Cleanup
+
+*   **ATE cleanup:** Stop all active OTG traffic flows on ATE port-1 and ATE
+    port-2, stop emulated protocols if started, and close all gNMI
+    subscriptions.
+
+*   **DUT configuration teardown:** Remove the configuration applied during the
+    test (registered via `t.Cleanup()` so cleanup runs even on failure) using
+    `gNMI.Set` with `delete` in dependency order so no object is deleted while
+    still referenced:
+
+    1.  Detach QoS interface bindings (`/qos/interfaces/interface`): input
+        classifiers on DUT port-1 and port-2, and output queues and
+        scheduler-policy on DUT port-3.
+    2.  Delete the test scheduler-policy, IPv4/IPv6 classifiers,
+        forwarding-groups, and queues (including any ECN/queue-management
+        profile configured for platform deviations).
+    3.  Remove only the IPv4 and IPv6 addresses configured on the test
+        subinterfaces of DUT port-1, port-2, and port-3. Do not delete the
+        physical interfaces.
+
+*   Verify that all modified interface and QoS state is reverted and the DUT is
+    restored to its pre-test baseline operational state.
+
 ## Config parameter coverage
 
 *   Classifiers
