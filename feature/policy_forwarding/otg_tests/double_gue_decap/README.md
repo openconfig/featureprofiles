@@ -54,7 +54,7 @@ Expected inner header at ATE Port 2 for Flow Type #1 and #2:
 
 | Field | Sent (inner) | Expected at ATE Port 2 | Fails if received |
 | :--- | :--- | :--- | :--- |
-| DSCP / traffic class | 20 | 20 | 32 (copied from middle) or 35 (copied from outer) |
+| DSCP (IPv4) / traffic class DSCP (IPv6) | 20 | 20 | 32 (copied from middle) or 35 (copied from outer) |
 | TTL / hop limit | 50 | 49 | 59 or 69 (derived from middle or outer), or any value other than 49 |
 
 ### Traffic Generation:
@@ -211,6 +211,7 @@ paths:
 /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv6/config/destination-address:
 /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/action/config/decapsulate-gue:
 /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/transport/config/destination-port:
+  # TODO: Add OpenConfig leaf to select pipe or uniform TTL/DSCP mode on GUE decapsulation (RFC 3270 section 2.6.2).
 
 rpcs:
   gnmi:
@@ -225,7 +226,7 @@ rpcs:
 * FFF 
 * MFF
 
-### Cleanup
+## Cleanup
 
 * Stop traffic on the ATE.
 * Delete the outer and middle decap policies and any network instance created
