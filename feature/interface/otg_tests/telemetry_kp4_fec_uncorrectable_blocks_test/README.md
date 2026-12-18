@@ -223,7 +223,6 @@ paths:
   /interfaces/interface/ethernet/state/fec-mode:
   /interfaces/interface/state/oper-status:
   /interfaces/interface/state/transceiver:
- /interfaces/interface/state/transceiver:
 rpcs:
   gnmi:
     gNMI.Get:
