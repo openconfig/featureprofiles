@@ -1580,6 +1580,7 @@ test: {
   id: "TE-1.23"
   description: "gRIBI Tunnel Programming over Active BGP"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gribi_tunnel_over_active_bgp_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gribi_tunnel_over_active_bgp_test/gribi_tunnel_over_active_bgp_test.go"
 }
 test: {
   id: "TE-1.24"
