@@ -159,7 +159,6 @@ func restoreConfigOnCleanup[T any](t *testing.T, dut *ondatra.DUTDevice, path yg
 }
 
 // configureDUT sets up the DUT with default network instance, loopback interface, and BGP neighbors.
-// Every change is reverted to the pre-test state on cleanup.
 func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
@@ -168,16 +167,26 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	for i, a := range dutPorts {
 		p := dut.Port(t, fmt.Sprintf("port%d", i+1))
 		intfPath := gnmi.OC().Interface(p.Name())
-		orig, existed := gnmi.Lookup(t, dut, intfPath.Config()).Val()
-		t.Cleanup(func() {
-			if existed {
-				gnmi.Replace(t, dut, intfPath.Config(), orig)
-			} else {
-				gnmi.Delete(t, dut, intfPath.Subinterface(0).Config())
-			}
-		})
-		gnmi.Replace(t, dut, intfPath.Config(), a.NewOCInterface(p.Name(), dut))
+		restoreConfigOnCleanup(t, dut, intfPath.Description().Config())
+		typePath := intfPath.Type().Config()
+		if originalType, present := gnmi.Lookup(t, dut, typePath).Val(); present {
+			t.Cleanup(func() { gnmi.Replace(t, dut, typePath, originalType) })
+		} else {
+			t.Logf("Interface %s has no configured type; leaving mandatory ethernet type in place on cleanup", p.Name())
+		}
+		restoreConfigOnCleanup(t, dut, intfPath.Enabled().Config())
+		restoreConfigOnCleanup(t, dut, intfPath.Subinterface(0).Config())
+		intf := a.NewOCInterface(p.Name(), dut)
+		intf.Enabled = ygot.Bool(true)
+		subintf := intf.GetSubinterface(0)
+		intf.Subinterface = nil
+		intf.Ethernet = nil
+		intfBatch := &gnmi.SetBatch{}
+		gnmi.BatchUpdate(intfBatch, intfPath.Config(), intf)
+		gnmi.BatchReplace(intfBatch, intfPath.Subinterface(0).Config(), subintf)
+		intfBatch.Set(t, dut)
 		if deviations.ExplicitPortSpeed(dut) {
+			restoreConfigOnCleanup(t, dut, intfPath.Ethernet().PortSpeed().Config())
 			fptest.SetPortSpeed(t, p)
 		}
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
@@ -203,7 +212,7 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	loopbackBatch.Set(t, dut)
 
 	// The policy cleanup is registered before the BGP cleanup so that it runs
-	// after the BGP config referencing the policy has been reverted.
+	// after the BGP config referencing the policy has been deleted.
 	policyPath := gnmi.OC().RoutingPolicy().PolicyDefinition(acceptAllPolicy).Config()
 	restoreConfigOnCleanup(t, dut, policyPath)
 	policy := &oc.RoutingPolicy_PolicyDefinition{Name: ygot.String(acceptAllPolicy)}
@@ -835,19 +844,32 @@ type bgpSessionWatcher struct {
 	watcher *gnmi.Watcher[oc.E_Bgp_Neighbor_SessionState]
 }
 
+func readBGPNeighbors(t *testing.T, dut *ondatra.DUTDevice) *oc.NetworkInstance_Protocol_Bgp {
+	t.Helper()
+	ni := deviations.DefaultNetworkInstance(dut)
+	name := deviations.DefaultBgpInstanceName(dut)
+	bgp := gnmi.OC().NetworkInstance(ni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, name).Bgp()
+	batch := gnmi.OCBatch()
+	for _, address := range bgpNeighborAddresses {
+		batch.AddPaths(bgp.Neighbor(address).EstablishedTransitions(), bgp.Neighbor(address).SessionState())
+	}
+	root := gnmi.Get(t, dut, batch.State())
+	return root.GetNetworkInstance(ni).GetProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, name).GetBgp()
+}
+
 // readStabilitySnapshot captures the current stability snapshot of the DUT.
 // It records the system boot time, BGP established transitions, component boot times, and monitored processes.
 // The processNames parameter specifies which processes to monitor; if nil, it uses the default list for the DUT vendor.
 func readStabilitySnapshot(t *testing.T, dut *ondatra.DUTDevice, processNames []string) stabilitySnapshot {
 	t.Helper()
-	ni := deviations.DefaultNetworkInstance(dut)
-	bgp := gnmi.OC().NetworkInstance(ni).Protocol(
-		oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP,
-		deviations.DefaultBgpInstanceName(dut),
-	).Bgp()
+	neighbors := readBGPNeighbors(t, dut)
 	transitions := make(map[string]uint64)
 	for _, address := range bgpNeighborAddresses {
-		transitions[address] = gnmi.Get(t, dut, bgp.Neighbor(address).EstablishedTransitions().State())
+		neighbor := neighbors.GetNeighbor(address)
+		if neighbor == nil || neighbor.EstablishedTransitions == nil {
+			t.Fatalf("BGP neighbor %s established transitions are missing from DUT telemetry", address)
+		}
+		transitions[address] = neighbor.GetEstablishedTransitions()
 	}
 
 	componentBootTimes := make(map[string]uint64)
@@ -929,7 +951,10 @@ func startBGPSessionWatchers(t *testing.T, dut *ondatra.DUTDevice) []*bgpSession
 			return !present || state != oc.Bgp_Neighbor_SessionState_ESTABLISHED
 		})
 		watchers = append(watchers, &bgpSessionWatcher{address: address, watcher: watcher})
-		if state := gnmi.Get(t, dut, statePath); state != oc.Bgp_Neighbor_SessionState_ESTABLISHED {
+	}
+	neighbors := readBGPNeighbors(t, dut)
+	for _, address := range bgpNeighborAddresses {
+		if state := neighbors.GetNeighbor(address).GetSessionState(); state != oc.Bgp_Neighbor_SessionState_ESTABLISHED {
 			t.Fatalf("BGP neighbor %s state is %v, want ESTABLISHED before stability monitoring", address, state)
 		}
 	}
@@ -1095,7 +1120,9 @@ func TestGRIBITunnelOverActiveBGP(t *testing.T) {
 					verifyLoss(t, steady[name], 0)
 					verifyEgress(t, steady[name], map[uint64]bool{3: true, 4: true})
 					port3 := steady[name].ports[3]
-					if share := float64(port3) / float64(steady[name].rx); steady[name].rx == 0 || share < ecmpShareMin || share > ecmpShareMax {
+					if steady[name].rx == 0 {
+						t.Errorf("%s received 0 packets, want ECMP share between %v and %v", name, ecmpShareMin, ecmpShareMax)
+					} else if share := float64(port3) / float64(steady[name].rx); share < ecmpShareMin || share > ecmpShareMax {
 						t.Errorf("%s port3 ECMP share got %d/%d, want %v..%v", name, port3, steady[name].rx, ecmpShareMin, ecmpShareMax)
 					}
 				}
