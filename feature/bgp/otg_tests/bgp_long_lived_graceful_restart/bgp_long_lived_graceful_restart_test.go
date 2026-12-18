@@ -116,6 +116,7 @@ var (
 	}
 	atePort1SubIntf2 = attrs.Attributes{
 		Name:    "ateSrcSubIntf2",
+		MAC:     "00:00:00:00:01:03",
 		IPv4:    "192.0.2.10",
 		IPv6:    "2001:db8::192:0:3:2",
 		IPv4Len: plenIPv4,
@@ -130,6 +131,7 @@ var (
 	}
 	atePort1SubIntf3 = attrs.Attributes{
 		Name:    "ateSrcSubIntf3",
+		MAC:     "00:00:00:00:01:04",
 		IPv4:    "192.0.2.14",
 		IPv6:    "2001:db8::192:0:4:2",
 		IPv4Len: plenIPv4,
@@ -144,6 +146,7 @@ var (
 	}
 	atePort1SubIntf4 = attrs.Attributes{
 		Name:    "ateSrcSubIntf4",
+		MAC:     "00:00:00:00:01:05",
 		IPv4:    "192.0.2.18",
 		IPv6:    "2001:db8::192:0:5:2",
 		IPv4Len: plenIPv4,
@@ -158,6 +161,7 @@ var (
 	}
 	atePort1SubIntf5 = attrs.Attributes{
 		Name:    "ateSrcSubIntf5",
+		MAC:     "00:00:00:00:01:06",
 		IPv4:    "192.0.2.22",
 		IPv6:    "2001:db8::192:0:6:2",
 		IPv4Len: plenIPv4,
@@ -172,6 +176,7 @@ var (
 	}
 	atePort1SubIntf6 = attrs.Attributes{
 		Name:    "ateSrcSubIntf6",
+		MAC:     "00:00:00:00:01:07",
 		IPv4:    "192.0.2.26",
 		IPv6:    "2001:db8::192:0:7:2",
 		IPv4Len: plenIPv4,
