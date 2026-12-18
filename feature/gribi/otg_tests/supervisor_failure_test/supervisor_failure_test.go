@@ -15,6 +15,7 @@
 package supervisor_failure_test
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"testing"
@@ -27,7 +28,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gribi"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
-	"github.com/openconfig/gnoigo/system"
+	spb "github.com/openconfig/gnoi/system"
 	"github.com/openconfig/gribigo/fluent"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/testt"
@@ -35,8 +36,9 @@ import (
 
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
-	"github.com/openconfig/ondatra/gnoi"
 	"github.com/openconfig/ygnmi/ygnmi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestMain(m *testing.M) {
@@ -426,6 +428,106 @@ func awaitSwitchoverReady(t *testing.T, dut *ondatra.DUTDevice, controller strin
 	gnmi.Await(t, dut, gnmi.OC().Component(controller).SwitchoverReady().State(), timeout, true)
 }
 
+// rebootRetryBackoff is the delay before retrying a telemetry watch or a gNOI call
+// that was interrupted while a supervisor restarts.
+const rebootRetryBackoff = 30 * time.Second
+
+// getLastRebootTime returns the controller's last-reboot-time, or 0 if it is not populated.
+func getLastRebootTime(t *testing.T, dut *ondatra.DUTDevice, controller string) uint64 {
+	t.Helper()
+	v, _ := gnmi.Lookup(t, dut, gnmi.OC().Component(controller).LastRebootTime().State()).Val()
+	return v
+}
+
+// awaitControllerRebooted waits until the controller's last-reboot-time is newer than
+// prevRebootTime, which shows that the controller has finished rebooting. Telemetry
+// watches are retried because the gNMI stream can reset while a supervisor restarts.
+func awaitControllerRebooted(t *testing.T, dut *ondatra.DUTDevice, controller string, prevRebootTime uint64, timeout time.Duration) {
+	t.Helper()
+	t.Logf("Waiting for controller %s to finish rebooting (last-reboot-time > %d, timeout: %v)...", controller, prevRebootTime, timeout)
+	path := gnmi.OC().Component(controller).LastRebootTime().State()
+	pred := func(v *ygnmi.Value[uint64]) bool {
+		rt, present := v.Val()
+		return present && rt > prevRebootTime
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		var (
+			val *ygnmi.Value[uint64]
+			ok  bool
+		)
+		errMsg := testt.CaptureFatal(t, func(t testing.TB) {
+			val, ok = gnmi.Watch(t, dut, path, time.Until(deadline), pred).Await(t)
+		})
+		if errMsg == nil && ok {
+			rt, _ := val.Val()
+			t.Logf("Controller %s finished rebooting, last-reboot-time: %v", controller, rt)
+			return
+		}
+		if time.Until(deadline) <= rebootRetryBackoff {
+			t.Fatalf("Controller %s did not finish rebooting within %v", controller, timeout)
+		}
+		if errMsg != nil {
+			t.Logf("Waiting for controller %s reboot interrupted, retrying: %s", controller, *errMsg)
+		}
+		time.Sleep(rebootRetryBackoff)
+	}
+}
+
+// switchControlProcessorTolerant triggers a supervisor switchover to controller.
+// The active supervisor drops its gNOI connection while it goes down, so an Unavailable
+// error can occur during a successful switchover. When that happens, the device is probed:
+// if it is unreachable, the switchover is in progress and the function returns; if it is
+// still reachable, the RPC is retried. Any other error fails the test. The caller must
+// still confirm the role change with validateSwitchover.
+func switchControlProcessorTolerant(t *testing.T, dut *ondatra.DUTDevice, controller string, timeout time.Duration) {
+	t.Helper()
+	req := &spb.SwitchControlProcessorRequest{
+		ControlProcessor: cmp.GetSubcomponentPath(controller, deviations.GNOISubcomponentPath(dut)),
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		// Use a fresh gNOI client: the cached one may point at the previous active supervisor.
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		clients, dialErr := dut.RawAPIs().BindingDUT().DialGNOI(dialCtx)
+		dialCancel()
+		if dialErr != nil {
+			// No RPC has been sent yet, so it is safe to retry the dial.
+			if time.Now().After(deadline) {
+				t.Fatalf("gNOI dial before SwitchControlProcessor to %s failed: %v", controller, dialErr)
+			}
+			t.Logf("gNOI dial before SwitchControlProcessor to %s failed, retrying: %v", controller, dialErr)
+			time.Sleep(5 * time.Second)
+			continue
+		}
+
+		rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, err := clients.System().SwitchControlProcessor(rpcCtx, req)
+		rpcCancel()
+		if err == nil {
+			t.Logf("SwitchControlProcessor to %s succeeded.", controller)
+			return
+		}
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("SwitchControlProcessor to %s failed: %v", controller, err)
+		}
+
+		t.Logf("SwitchControlProcessor to %s returned Unavailable: %v", controller, err)
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_, probeErr := dut.RawAPIs().BindingDUT().DialGNMI(probeCtx)
+		probeCancel()
+		if probeErr != nil {
+			t.Logf("Device unreachable after Unavailable, switchover is in progress; continuing to validate the role change.")
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SwitchControlProcessor to %s did not complete within %v", controller, timeout)
+		}
+		t.Logf("Device still reachable after Unavailable, retrying SwitchControlProcessor in %v...", rebootRetryBackoff)
+		time.Sleep(rebootRetryBackoff)
+	}
+}
+
 // validateSwitchover waits for the specified controller to become PRIMARY using gnmi.Watch with polling.
 func validateSwitchover(t *testing.T, dut *ondatra.DUTDevice, controller string, timeout time.Duration) {
 	t.Helper()
@@ -508,18 +610,20 @@ func cleanBothSupervisors(t *testing.T, dut *ondatra.DUTDevice, controllers []st
 	flushActiveSupervisor(t, dut, gribiTimeout)
 
 	awaitSwitchoverReady(t, dut, primary, 5*time.Minute+extraWait)
+	// Record the old primary's last-reboot-time so its reboot can be detected later.
+	prevRebootTime := getLastRebootTime(t, dut, primary)
 	t.Logf("Pre-test cleanup: switching over to %s to flush its gRIBI entries...", secondary)
-	resp := gnoi.Execute(t, dut, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(secondary, deviations.GNOISubcomponentPath(dut))))
-	t.Logf("Pre-test cleanup: SwitchControlProcessor() response: %v", resp)
+	switchControlProcessorTolerant(t, dut, secondary, 5*time.Minute+extraWait)
 	validateSwitchover(t, dut, secondary, 5*time.Minute+extraWait)
 
 	t.Logf("Pre-test cleanup: flushing gRIBI entries on active supervisor %s...", secondary)
 	flushActiveSupervisor(t, dut, gribiTimeout)
 
-	// The previously active supervisor restarts after the switchover; wait for it
-	// to rejoin as standby before starting the test. Some platforms need well over
-	// 15 minutes for the standby to become switchover-ready, so allow 30 minutes
-	// as other switchover tests do.
+	// The previously active supervisor (primary) restarts after the switchover. Wait for
+	// that reboot to finish, then for the new active to report switchover-ready, so the
+	// test does not start while the standby is still booting. Some platforms need well
+	// over 15 minutes, so allow 30 minutes as other switchover tests do.
+	awaitControllerRebooted(t, dut, primary, prevRebootTime, 30*time.Minute+extraWait)
 	awaitSwitchoverReady(t, dut, secondary, 30*time.Minute+extraWait)
 }
 
@@ -599,8 +703,7 @@ func TestSupFailure(t *testing.T) {
 	})
 
 	t.Logf("TE-8.2.1: Validate: Supervisor switchover is triggered using gNOI SwitchControlProcessor...")
-	switchoverResponse := gnoi.Execute(t, dut, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(secondaryBeforeSwitch, deviations.GNOISubcomponentPath(dut))))
-	t.Logf("gnoiClient.System().SwitchControlProcessor() response: %v", switchoverResponse)
+	switchControlProcessorTolerant(t, dut, secondaryBeforeSwitch, 5*time.Minute+extraWait)
 
 	validateSwitchover(t, dut, secondaryBeforeSwitch, 5*time.Minute+extraWait)
 
