@@ -153,6 +153,39 @@ func DefaultNetworkInstance(dut *ondatra.DUTDevice) string {
 	return "DEFAULT"
 }
 
+// GRIBIAFTUnsupported reports whether the DUT does not support the
+// OpenConfig AFT telemetry required by the test.
+func GRIBIAFTUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGribiAftUnsupported()
+}
+
+// InterfaceMTU1500MapsTo1514 reports whether the DUT requires
+// physical Ethernet MTU 1514 to represent the default 1500-byte IP MTU.
+func InterfaceMTU1500MapsTo1514(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetInterfaceMtu_1500MapsTo_1514()
+}
+
+// InterfaceOutPktsCounterIncludesUnsent reports whether the DUT's
+// out-pkts counter can include packets that were not actually transmitted.
+func InterfaceOutPktsCounterIncludesUnsent(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).
+		GetInterfaceOutPktsCounterIncludesUnsent()
+}
+
+// MTUExceededDropCountersUnsupported reports whether the DUT does not increment
+// any interface or IPv4 subinterface error or discard counter for packets
+// dropped because they exceed the interface MTU.
+// TODO: add the issue tracker URL.
+func MTUExceededDropCountersUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetMtuExceededDropCountersUnsupported()
+}
+
+// MTUChangeSettleSeconds returns how long forwarding lags an interface MTU change; 0 means none.
+// TODO: add the issue tracker URL.
+func MTUChangeSettleSeconds(dut *ondatra.DUTDevice) uint32 {
+	return lookupDUTDeviations(dut).GetMtuChangeSettleSeconds()
+}
+
 // ISISRestartSuppressUnsupported returns whether the device should skip isis restart-suppress check.
 func ISISRestartSuppressUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetIsisRestartSuppressUnsupported()
