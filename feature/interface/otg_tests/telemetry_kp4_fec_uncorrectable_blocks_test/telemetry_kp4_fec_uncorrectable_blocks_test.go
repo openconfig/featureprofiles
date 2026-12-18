@@ -112,18 +112,22 @@ func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, i
 		case s.notify <- struct{}{}:
 		default:
 		}
-		return nil
+		return ygnmi.Continue
 	}, ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(interval))
 	go func() {
 		_, watchErr := watcher.Await()
-		if watchErr != nil && !errors.Is(watchErr, context.Canceled) {
-			s.mu.Lock()
-			s.err = watchErr
-			s.mu.Unlock()
-			select {
-			case s.notify <- struct{}{}:
-			default:
-			}
+		if errors.Is(watchErr, context.Canceled) || ctx.Err() != nil {
+			return
+		}
+		if watchErr == nil {
+			watchErr = errors.New("ygnmi.Watch stopped unexpectedly")
+		}			
+		s.mu.Lock()
+		s.err = watchErr
+		s.mu.Unlock()
+		select {
+		case s.notify <- struct{}{}:
+		default:
 		}
 	}()
 	return s
