@@ -33,6 +33,7 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/testt"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
@@ -2057,4 +2058,23 @@ func VerifyInterfaceIPv6Address(t *testing.T, dut *ondatra.DUTDevice, portName s
 	if got, want := gnmi.Get(t, dut, v6Path.Enabled().State()), true; got != want {
 		t.Errorf("IPv6 subinterface status state mismatch for port: %s, got: %v, want: %v", portName, got, want)
 	}
+}
+
+// ConfiguredPortSpeed returns the port speed configured on interface intfName
+// (/interfaces/interface/ethernet/config/port-speed, read with gNMI Get), or
+// oc.IfEthernet_ETHERNET_SPEED_UNSET if no port speed is configured or it
+// cannot be read. Use it to keep an existing port speed (for example on
+// breakout ports) when replacing the interface configuration.
+func ConfiguredPortSpeed(t *testing.T, dut *ondatra.DUTDevice, intfName string) oc.E_IfEthernet_ETHERNET_SPEED {
+	t.Helper()
+	speed := oc.IfEthernet_ETHERNET_SPEED_UNSET
+	if msg := testt.CaptureFatal(t, func(t testing.TB) {
+		q := gnmi.OC().Interface(intfName).Ethernet().PortSpeed().Config()
+		if v, ok := gnmi.LookupConfig(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithUseGet()), q).Val(); ok {
+			speed = v
+		}
+	}); msg != nil {
+		t.Logf("Could not read the configured port-speed of %s: %s", intfName, *msg)
+	}
+	return speed
 }
