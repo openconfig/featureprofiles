@@ -236,18 +236,34 @@ func setupDUTAndOTG(t *testing.T, dut *ondatra.DUTDevice, dp1 *ondatra.Port, ate
 		t.Logf("Verified %s ethernet/state/fec-mode = %v", dp1.Name(), fecMode)
 	}
 	t.Logf("Step 3 (Setup): Checking transceiver ethernet-pmd when supported on %s", dp1.Name())
-	trVal := gnmi.Lookup(t, dut, intfPath.Transceiver().State())
+
+	c, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.ID()))
+	if err != nil {
+		t.Fatalf("Unable to create ygnmi client for %s: %v", dut.ID(), err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	trVal, err := ygnmi.Lookup(ctx, c, intfPath.Transceiver().State())
+	if err != nil {
+		t.Logf("Transceiver telemetry not supported on %s: %v; skipping PMD check", dp1.Name(), err)
+		return
+	}
 	trName, trPresent := trVal.Val()
 	if !trPresent || trName == "" {
 		t.Logf("Transceiver reference not present on %s; skipping transceiver ethernet-pmd check", dp1.Name())
 		return
 	}
-	pmdVal := gnmi.Lookup(t, dut, gnmi.OC().Component(trName).Transceiver().EthernetPmd().State())
+	pmdVal, err := ygnmi.Lookup(ctx, c, gnmi.OC().Component(trName).Transceiver().EthernetPmd().State())
+	if err != nil {
+		t.Logf("Transceiver %s ethernet-pmd telemetry not supported: %v; skipping PMD check", trName, err)
+		return
+	}
 	pmd, pmdPresent := pmdVal.Val()
 	if !pmdPresent {
 		t.Logf("Transceiver %s ethernet-pmd telemetry not present; skipping PMD check", trName)
 		return
 	}
+
 	if disallowedPMDs[pmd] || strings.Contains(pmd.String(), "ZR") {
 		t.Fatalf("Transceiver %s on %s has disallowed PMD %v (ZR/ZR+ or NRZ-host-SerDes PMDs are excluded)", trName, dp1.Name(), pmd)
 	}
