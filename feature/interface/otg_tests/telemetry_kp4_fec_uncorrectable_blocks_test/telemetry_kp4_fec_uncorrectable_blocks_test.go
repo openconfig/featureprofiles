@@ -22,8 +22,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"github.com/golang/grpc/codes/codes"
-	"github.com/golang/grpc/status/status"
 	"github.com/open_traffic_generator/gosnappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/deviations/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest/fptest"
