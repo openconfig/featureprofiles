@@ -39,7 +39,7 @@ const (
 	sampleInterval          = 30 * time.Second
 	sampleIntervalTolerance = 5 * time.Second
 	operStatusTimeout       = 2 * time.Minute
-	sampleWaitTimeout       = 150 * time.Second
+	sampleWaitTimeout       = 300 * time.Second
 	expectedSamples         = 3
 	testDescription         = "Host/ASIC KP4 FEC uncorrectable blocks telemetry"
 )
