@@ -303,17 +303,20 @@ func captureAndValidateICMPPacketsReceived(t *testing.T, td testData, packetVal 
 	td.otgConfig.Captures().Clear()
 	bytes := td.otg.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(packetVal.portName))
 	t.Logf("Captured PCAP size on %s: %d bytes (%.2f MiB)", packetVal.portName, len(bytes), float64(len(bytes))/(1024*1024))
+	if len(bytes) == 0 {
+		t.Fatalf("captureAndValidateICMPPacketsReceived(%s, %s): OTG returned an empty capture (0 bytes); no ICMP response received", packetVal.portName, td.flowProto)
+	}
 	f, err := os.CreateTemp("", "pcap")
 	if err != nil {
 		t.Fatalf("ERROR: Could not create temporary pcap file: %v\n", err)
 	}
 	defer os.Remove(f.Name())
+	defer f.Close()
 	if _, err := f.Write(bytes); err != nil {
 		t.Fatalf("ERROR: Could not write bytes to pcap file: %v\n", err)
 	}
-	f.Close()
-	if len(bytes) == 0 {
-		t.Fatalf("captureAndValidateICMPPacketsReceived(%s, %s): OTG returned an empty capture (0 bytes); no ICMP response received", packetVal.portName, td.flowProto)
+	if err := f.Close(); err != nil {
+		t.Fatalf("ERROR: Could not close pcap file %s: %v", f.Name(), err)
 	}
 	handle, err := pcap.OpenOffline(f.Name())
 	if err != nil {
