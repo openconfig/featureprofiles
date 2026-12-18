@@ -4,12 +4,46 @@
 uuid: "7b4c9615-3892-4298-be2f-82a79dcfce9b"
 plan_id: "gNOI-3.3"
 description: "Supervisor Switchover"
-testbed: TESTBED_DUT_2LINKS
+testbed: TESTBED_DUT_ATE_2LINKS
 platform_exceptions: {
   platform: {
     vendor: ARISTA
   }
   deviations: {
+    aggregate_atomic_update: true
+    default_network_instance: "default"
     gnoi_subcomponent_path: true
+    gnoi_switchover_reason_missing_user_initiated: true
+    interface_enabled: true
+    switchover_subscribe_unsupported: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
+  }
+  deviations: {
+    interface_enabled: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    interface_enabled: true
+    explicit_interface_in_default_vrf: true
+    skip_controller_card_power_admin: true
+    switchover_subscribe_unsupported: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    ipv4_missing_enabled: true
+    power_disable_enable_leaf_ref_validation: true
+    switchover_subscribe_unsupported: true
   }
 }
