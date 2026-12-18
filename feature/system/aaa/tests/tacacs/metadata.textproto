@@ -36,6 +36,11 @@ platform_exceptions: {
   }
   deviations: {
     ssh_server_counters_unsupported: true
+    set_native_user: true
+    aaa_multiple_tacacs_server_groups_unsupported: true
+    aaa_authentication_method_config_unsupported: true
+    aaa_authorization_unsupported: true
+    aaa_accounting_unsupported: true
   }
 }
 

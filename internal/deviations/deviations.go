@@ -2717,6 +2717,7 @@ func AAAAuthenticationMethodTacacsStateUnsupported(dut *ondatra.DUTDevice) bool 
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+// Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
 func AAAAuthorizationUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaAuthorizationUnsupported()
 }
@@ -2727,6 +2728,7 @@ func AAAAuthorizationUnsupported(dut *ondatra.DUTDevice) bool {
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+// Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
 func AAAAccountingUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaAccountingUnsupported()
 }
@@ -2740,8 +2742,19 @@ func AAATacacsSecretKeyPlaintextUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // AAAAuthenticationMethodConfigUnsupported returns true if the device does not
-// support configuring /system/aaa/authentication/config/authentication-method.
+// support configuring /system/aaa/authentication/config/authentication-method,
+// or rejects AAA_METHOD_TYPE identities such as TACACS_ALL and LOCAL in it and
+// accepts only server-group names.
 // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+// Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
 func AAAAuthenticationMethodConfigUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAaaAuthenticationMethodConfigUnsupported()
+}
+
+// AAAMultipleTacacsServerGroupsUnsupported returns true if the device allows
+// only one TACACS server group, so a test cannot add its own TACACS server
+// group next to one that is already configured.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
+func AAAMultipleTacacsServerGroupsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAaaMultipleTacacsServerGroupsUnsupported()
 }

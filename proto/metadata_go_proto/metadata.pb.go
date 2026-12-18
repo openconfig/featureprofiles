@@ -1777,12 +1777,14 @@ type Metadata_Deviations struct {
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 	// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 	// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
 	AaaAuthorizationUnsupported bool `protobuf:"varint,506,opt,name=aaa_authorization_unsupported,json=aaaAuthorizationUnsupported,proto3" json:"aaa_authorization_unsupported,omitempty"`
 	// Devices that do not support /system/aaa/accounting configuration,
 	// including accounting events and their record type.
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
 	// Arista: https://partnerissuetracker.corp.google.com/issues/595010773
 	// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
 	AaaAccountingUnsupported bool `protobuf:"varint,507,opt,name=aaa_accounting_unsupported,json=aaaAccountingUnsupported,proto3" json:"aaa_accounting_unsupported,omitempty"`
 	// Devices that reject a plaintext TACACS+ key in
 	// /system/aaa/server-groups/server-group/servers/server/tacacs/config/secret-key
@@ -1792,10 +1794,18 @@ type Metadata_Deviations struct {
 	AaaTacacsSecretKeyPlaintextUnsupported bool `protobuf:"varint,508,opt,name=aaa_tacacs_secret_key_plaintext_unsupported,json=aaaTacacsSecretKeyPlaintextUnsupported,proto3" json:"aaa_tacacs_secret_key_plaintext_unsupported,omitempty"`
 	// Devices that do not support configuring
 	// /system/aaa/authentication/config/authentication-method (gNMI Replace,
-	// Update and Delete fail). Tests that need the authentication method list
-	// are skipped.
+	// Update and Delete fail), or that reject AAA_METHOD_TYPE identities such
+	// as TACACS_ALL and LOCAL in it and accept only server-group names. Tests
+	// that need the authentication method list are skipped.
 	// Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
 	AaaAuthenticationMethodConfigUnsupported bool `protobuf:"varint,509,opt,name=aaa_authentication_method_config_unsupported,json=aaaAuthenticationMethodConfigUnsupported,proto3" json:"aaa_authentication_method_config_unsupported,omitempty"`
+	// Devices that allow only one TACACS server group, so a test cannot add its
+	// own TACACS server group next to one that is already configured (for
+	// example the device's management TACACS+ group). Tests that need their
+	// own TACACS server group are skipped.
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
+	AaaMultipleTacacsServerGroupsUnsupported bool `protobuf:"varint,510,opt,name=aaa_multiple_tacacs_server_groups_unsupported,json=aaaMultipleTacacsServerGroupsUnsupported,proto3" json:"aaa_multiple_tacacs_server_groups_unsupported,omitempty"`
 	unknownFields                            protoimpl.UnknownFields
 	sizeCache                                protoimpl.SizeCache
 }
@@ -5120,6 +5130,13 @@ func (x *Metadata_Deviations) GetAaaAuthenticationMethodConfigUnsupported() bool
 	return false
 }
 
+func (x *Metadata_Deviations) GetAaaMultipleTacacsServerGroupsUnsupported() bool {
+	if x != nil {
+		return x.AaaMultipleTacacsServerGroupsUnsupported
+	}
+	return false
+}
+
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5176,7 +5193,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xe3\xa3\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"Ť\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5188,7 +5205,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xbb\x97\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\x9d\x98\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5664,7 +5681,8 @@ const file_metadata_proto_rawDesc = "" +
 	"\x1daaa_authorization_unsupported\x18\xfa\x03 \x01(\bR\x1baaaAuthorizationUnsupported\x12=\n" +
 	"\x1aaaa_accounting_unsupported\x18\xfb\x03 \x01(\bR\x18aaaAccountingUnsupported\x12\\\n" +
 	"+aaa_tacacs_secret_key_plaintext_unsupported\x18\xfc\x03 \x01(\bR&aaaTacacsSecretKeyPlaintextUnsupported\x12_\n" +
-	",aaa_authentication_method_config_unsupported\x18\xfd\x03 \x01(\bR(aaaAuthenticationMethodConfigUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	",aaa_authentication_method_config_unsupported\x18\xfd\x03 \x01(\bR(aaaAuthenticationMethodConfigUnsupported\x12`\n" +
+	"-aaa_multiple_tacacs_server_groups_unsupported\x18\xfe\x03 \x01(\bR(aaaMultipleTacacsServerGroupsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +

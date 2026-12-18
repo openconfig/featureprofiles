@@ -1723,6 +1723,7 @@ message Metadata {
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
     // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
     bool aaa_authorization_unsupported = 506;
 
     // Devices that do not support /system/aaa/accounting configuration,
@@ -1730,6 +1731,7 @@ message Metadata {
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
     // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
     bool aaa_accounting_unsupported = 507;
 
     // Devices that reject a plaintext TACACS+ key in
@@ -1741,10 +1743,19 @@ message Metadata {
 
     // Devices that do not support configuring
     // /system/aaa/authentication/config/authentication-method (gNMI Replace,
-    // Update and Delete fail). Tests that need the authentication method list
-    // are skipped.
+    // Update and Delete fail), or that reject AAA_METHOD_TYPE identities such
+    // as TACACS_ALL and LOCAL in it and accept only server-group names. Tests
+    // that need the authentication method list are skipped.
     // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
     bool aaa_authentication_method_config_unsupported = 509;
+
+    // Devices that allow only one TACACS server group, so a test cannot add its
+    // own TACACS server group next to one that is already configured (for
+    // example the device's management TACACS+ group). Tests that need their
+    // own TACACS server group are skipped.
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/598440374
+    bool aaa_multiple_tacacs_server_groups_unsupported = 510;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;

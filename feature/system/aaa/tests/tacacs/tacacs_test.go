@@ -396,6 +396,9 @@ func isAdminRole(role oc.System_Aaa_Authentication_User_Role_Union) bool {
 // which use TACACS+ as a method; it is removed by removeServerGroup at the
 // start of SYS-3.1.6 and at the end of TestTacacs.
 func testTacacsServerConfiguration(t *testing.T, dut *ondatra.DUTDevice, _ string) {
+	if deviations.AAAMultipleTacacsServerGroupsUnsupported(dut) {
+		t.Skip("SYS-3.1.2: aaa_multiple_tacacs_server_groups_unsupported: the DUT allows only one TACACS server group, so the test server group cannot be added")
+	}
 	sgPath := gnmi.OC().System().Aaa().ServerGroup(serverGroupName)
 
 	// SYS-3.1.2: TACACS+ server (address, port 49, key, timeout 4) with the
