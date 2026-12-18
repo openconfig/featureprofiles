@@ -803,14 +803,6 @@ func checkAFTConsistency(t *testing.T, dut *ondatra.DUTDevice, ni string, getEnt
 			aftV6[canonicalPrefix(p)] = e
 		}
 	}
-	type prefixRef struct {
-		key      entryKey
-		nhg      uint64
-		nhgNI    string
-		aftNHG   uint64
-		aftNHGNI string
-	}
-	var prefixes []prefixRef
 	wantV4, wantV6 := map[string]bool{}, map[string]bool{}
 	referencedByPrefix := map[entryKey]bool{}
 	for _, e := range getEntries {
@@ -820,34 +812,22 @@ func checkAFTConsistency(t *testing.T, dut *ondatra.DUTDevice, ni string, getEnt
 			continue
 		}
 		var (
-			nhg      uint64
-			nhgNI    string
-			aftNHG   uint64
-			aftNHGNI string
-			inAFT    bool
+			nhg   uint64
+			nhgNI string
 		)
 		switch v := e.GetEntry().(type) {
 		case *spb.AFTEntry_Ipv4:
 			wantV4[k.key] = true
 			nhg, nhgNI = v.Ipv4.GetIpv4Entry().GetNextHopGroup().GetValue(), v.Ipv4.GetIpv4Entry().GetNextHopGroupNetworkInstance().GetValue()
-			if a, ok := aftV4[k.key]; ok {
-				aftNHG, aftNHGNI, inAFT = a.GetNextHopGroup(), a.GetNextHopGroupNetworkInstance(), true
-			}
 		case *spb.AFTEntry_Ipv6:
 			wantV6[k.key] = true
 			nhg, nhgNI = v.Ipv6.GetIpv6Entry().GetNextHopGroup().GetValue(), v.Ipv6.GetIpv6Entry().GetNextHopGroupNetworkInstance().GetValue()
-			if a, ok := aftV6[k.key]; ok {
-				aftNHG, aftNHGNI, inAFT = a.GetNextHopGroup(), a.GetNextHopGroupNetworkInstance(), true
-			}
 		default:
 			continue
 		}
 		// An unset next_hop_group_network_instance refers to the local network instance.
 		if nhgNI == "" {
 			nhgNI = ni
-		}
-		if inAFT {
-			prefixes = append(prefixes, prefixRef{k, nhg, nhgNI, aftNHG, aftNHGNI})
 		}
 		referencedByPrefix[entryKey{nhgNI, kindNHG, fmt.Sprint(nhg)}] = true
 	}
