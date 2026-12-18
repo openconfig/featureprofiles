@@ -4,7 +4,7 @@
 uuid: "5a5491b5-9900-4a05-b289-43feb1ceb915"
 plan_id: "P4RT-5.3"
 description: "Traceroute: PacketIn With VRF Selection"
-testbed: TESTBED_DUT_ATE_8LINKS
+testbed: TESTBED_DUT_ATE_4LINKS
 platform_exceptions: {
   platform: {
     vendor: ARISTA
