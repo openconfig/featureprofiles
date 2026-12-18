@@ -121,7 +121,7 @@ func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, i
 		}
 		if watchErr == nil {
 			watchErr = errors.New("ygnmi.Watch stopped unexpectedly")
-		}			
+		}
 		s.mu.Lock()
 		s.err = watchErr
 		s.mu.Unlock()
