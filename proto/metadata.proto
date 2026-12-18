@@ -54,6 +54,7 @@ message Metadata {
     TESTBED_DUT_1_LOOP_400G = 22;
     TESTBED_DUT_1_LOOP_800G = 23;
     TESTBED_DUT_DUT_2LINKS = 24;
+    TESTBED_DUT_2_LOOP_100G = 25;
   }
   // Testbed on which the test is intended to run.
   Testbed testbed = 4;
@@ -1274,7 +1275,7 @@ message Metadata {
     // Device is missing subinterface state packet counters.
     bool default_subinterface_packet_counters_missing = 409;
 
-    // Device Does not support session channel id
+    // Device does not support session channel id
     // Juniper: https://partnerissuetracker.corp.google.com/issues/494474526
     bool acctz_record_session_channel_id_unsupported = 410;
 
@@ -1658,10 +1659,12 @@ message Metadata {
     // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
     // multicast packets at the subinterface state level.
     // Nokia: b/513402739
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subintf_counters_inmulticastpkts_unsupported = 494;
 
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
 
     // Device maps BGP external/internal route-distance to its route preference
@@ -1674,52 +1677,74 @@ message Metadata {
     // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
     bool sflow_ipv4_collector_unsupported = 497;
 
+    // Devices that reject a gNOI System.Reboot request for a non-existent
+    // subcomponent with gRPC status INTERNAL instead of INVALID_ARGUMENT or
+    // NOT_FOUND. Nothing is rebooted; only the status code differs.
+    // Cisco: https://issuetracker.google.com/issues/595888007
+    bool gnoi_reboot_invalid_subcomponent_internal_error = 498;
+
+    // Device does not support subinterface counters InDiscards
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_in_discards_unsupported = 499;
+
+    // Device does not support subinterface counters InErrors
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_in_errors_unsupported = 500;
+
+    // Device does not support subinterface counters OutDiscards
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_out_discards_unsupported = 501;
+
+    // Device does not support subinterface counters OutErrors
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_out_errors_unsupported = 502;
+
     // Devices that report /system/aaa/authentication/users/user/state/role as
     // a native role name instead of the configured OpenConfig identity
     // (for example SYSTEM_ROLE_ADMIN).
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
     // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
-    bool aaa_user_role_state_oc_identity_unsupported = 498;
+    bool aaa_user_role_state_oc_identity_unsupported = 503;
 
     // Devices that do not support the TACACS+ server config/name and
     // tacacs/config/source-address leaves under
     // /system/aaa/server-groups/server-group/servers/server.
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
     // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
-    bool aaa_tacacs_server_name_source_address_unsupported = 499;
+    bool aaa_tacacs_server_name_source_address_unsupported = 504;
 
     // Devices that do not report a TACACS+ method in
     // /system/aaa/authentication/state/authentication-method after it is
     // configured.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
-    bool aaa_authentication_method_tacacs_state_unsupported = 500;
+    bool aaa_authentication_method_tacacs_state_unsupported = 505;
 
     // Devices that do not support /system/aaa/authorization configuration.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
     // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
-    bool aaa_authorization_unsupported = 501;
+    bool aaa_authorization_unsupported = 506;
 
     // Devices that do not support /system/aaa/accounting configuration,
     // including accounting events and their record type.
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595011111
     // Arista: https://partnerissuetracker.corp.google.com/issues/595010773
     // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
-    bool aaa_accounting_unsupported = 502;
+    bool aaa_accounting_unsupported = 507;
 
     // Devices that reject a plaintext TACACS+ key in
     // /system/aaa/server-groups/server-group/servers/server/tacacs/config/secret-key
     // and accept only the key in Cisco type-7 encrypted form. Tests then
     // configure the type-7 form of the key.
     // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
-    bool aaa_tacacs_secret_key_plaintext_unsupported = 503;
+    bool aaa_tacacs_secret_key_plaintext_unsupported = 508;
 
     // Devices that do not support configuring
     // /system/aaa/authentication/config/authentication-method (gNMI Replace,
     // Update and Delete fail). Tests that need the authentication method list
     // are skipped.
     // Cisco: https://partnerissuetracker.corp.google.com/issues/596276754
-    bool aaa_authentication_method_config_unsupported = 504;
+    bool aaa_authentication_method_config_unsupported = 509;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;

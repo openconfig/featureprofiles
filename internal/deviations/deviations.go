@@ -2106,7 +2106,7 @@ func AcctzRecordFailCommandUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAcctzRecordFailCommandUnsupported()
 }
 
-// AcctzRecordFailGrpcUnsupported returns true if the device does not support Acctz record for fail user
+// AcctzRecordFailGrpcUnsupported returns true if the device does not support Acctz record for fail user.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/500627000
 func AcctzRecordFailGrpcUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAcctzRecordFailGrpcUnsupported()
@@ -2581,12 +2581,14 @@ func MountPointStorageComponentUnsupported(dut *ondatra.DUTDevice) bool {
 // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
 // multicast packets at the subinterface state level.
 // Nokia: b/513402739
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 func SubintfCountersInMulticastPktsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubintfCountersInmulticastpktsUnsupported()
 }
 
 // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
 // in-fcs-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
 }
@@ -2645,6 +2647,43 @@ func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
 // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
 func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
+}
+
+// GNOIRebootInvalidSubcomponentInternalError returns true if the device
+// rejects a gNOI System.Reboot request for a non-existent subcomponent with
+// gRPC status INTERNAL instead of INVALID_ARGUMENT or NOT_FOUND. The device
+// still reboots nothing; only the status code differs.
+// Cisco: https://issuetracker.google.com/issues/595888007
+func GNOIRebootInvalidSubcomponentInternalError(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGnoiRebootInvalidSubcomponentInternalError()
+}
+
+// SubinterfaceCountersInDiscardsUnsupported returns true if the DUT does not support
+// in-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInDiscardsUnsupported()
+}
+
+// SubinterfaceCountersInErrorsUnsupported returns true if the DUT does not support
+// in-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInErrorsUnsupported()
+}
+
+// SubinterfaceCountersOutDiscardsUnsupported returns true if the DUT does not support
+// out-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutDiscardsUnsupported()
+}
+
+// SubinterfaceCountersOutErrorsUnsupported returns true if the DUT does not support
+// out-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
 }
 
 // AAAUserRoleStateOCIdentityUnsupported returns true if the device reports

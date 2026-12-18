@@ -18,6 +18,7 @@ package gnoi
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/system"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	spb "github.com/openconfig/gnoi/system"
+	tpb "github.com/openconfig/gnoi/types"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
@@ -62,6 +64,16 @@ var (
 			ROUTING: "sr_bgp_mgr",
 		},
 	}
+
+	// alternateDaemonProcessNames lists version-specific fallback process names
+	// checked by KillProcess when the primary name in daemonProcessNames is not
+	// running on the device.
+	alternateDaemonProcessNames = map[ondatra.Vendor]map[Daemon][]string{
+		ondatra.ARISTA: {
+			// Newer EOS releases renamed the OpenConfig/gNMI daemon from Octa to OpenConfig.
+			OCAGENT: {"OpenConfig"},
+		},
+	}
 )
 
 // Daemon is the type of the daemon on the device.
@@ -95,13 +107,21 @@ const (
 func KillProcess(t *testing.T, dut *ondatra.DUTDevice, daemon Daemon, signal spb.KillProcessRequest_Signal, restart bool, waitForRestart bool) {
 	t.Helper()
 
-	daemonName, err := FetchProcessName(dut, daemon)
+	candidates, err := daemonProcessCandidates(dut.Vendor(), daemon)
 	if err != nil {
 		t.Fatalf("Daemon %s not defined for vendor %s", daemon, dut.Vendor().String())
 	}
-	pid := system.FindProcessIDByName(t, dut, daemonName)
+	pList := gnmi.GetAll[*oc.System_Process](t, dut, gnmi.OC().System().ProcessAny().State())
+	daemonName, pid := resolveProcessCandidate(candidates, func(name string) uint64 {
+		for _, proc := range pList {
+			if proc.GetName() == name {
+				return proc.GetPid()
+			}
+		}
+		return 0
+	})
 	if pid == 0 {
-		t.Fatalf("process %s not found on device", daemonName)
+		t.Fatalf("process %s not found on device", strings.Join(candidates, " or "))
 	}
 
 	gnoiClient := dut.RawAPIs().GNOI(t)
@@ -179,7 +199,7 @@ func KillProcess(t *testing.T, dut *ondatra.DUTDevice, daemon Daemon, signal spb
 	}
 }
 
-// FetchProcessName returns the name of the daemon on the DUT based on the vendor.
+// FetchProcessName returns the primary name of the daemon on the DUT based on the vendor.
 func FetchProcessName(dut *ondatra.DUTDevice, daemon Daemon) (string, error) {
 	daemons, ok := daemonProcessNames[dut.Vendor()]
 	if !ok {
@@ -190,6 +210,35 @@ func FetchProcessName(dut *ondatra.DUTDevice, daemon Daemon) (string, error) {
 		return "", fmt.Errorf("daemon %s not defined for vendor %s", daemon, dut.Vendor().String())
 	}
 	return d, nil
+}
+
+// daemonProcessCandidates returns the primary process name followed by any
+// version-specific alternate names for daemon on vendor.
+func daemonProcessCandidates(vendor ondatra.Vendor, daemon Daemon) ([]string, error) {
+	daemons, ok := daemonProcessNames[vendor]
+	if !ok {
+		return nil, fmt.Errorf("unsupported vendor: %s", vendor.String())
+	}
+	primary, ok := daemons[daemon]
+	if !ok {
+		return nil, fmt.Errorf("daemon %s not defined for vendor %s", daemon, vendor.String())
+	}
+	candidates := []string{primary}
+	if alternates, ok := alternateDaemonProcessNames[vendor]; ok {
+		candidates = append(candidates, alternates[daemon]...)
+	}
+	return candidates, nil
+}
+
+// resolveProcessCandidate returns the first candidate name for which findPID
+// reports a non-zero PID, stopping immediately on the first match.
+func resolveProcessCandidate(candidates []string, findPID func(string) uint64) (string, uint64) {
+	for _, candidate := range candidates {
+		if pid := findPID(candidate); pid != 0 {
+			return candidate, pid
+		}
+	}
+	return "", 0
 }
 
 // RestartRoutingProcess restarts the routing daemon on the DUT via gNOI and waits for it to restart.
@@ -251,4 +300,47 @@ func AwaitSwitchoverReady(t *testing.T, dut *ondatra.DUTDevice, component string
 		t.Logf("Waiting for %s switchover-ready interrupted, retrying: %s", component, *errMsg)
 		time.Sleep(switchoverRetryBackoff)
 	}
+}
+
+// RebootSubcomponentRequest returns a gNOI System.Reboot request with method
+// COLD, no delay and the given message, targeting the single subcomponent
+// name. useNameOnly is the value of deviations.GNOISubcomponentPath(dut).
+func RebootSubcomponentRequest(name, message string, useNameOnly bool) *spb.RebootRequest {
+	return &spb.RebootRequest{
+		Method:        spb.RebootMethod_COLD,
+		Delay:         0,
+		Message:       message,
+		Subcomponents: []*tpb.Path{components.GetSubcomponentPath(name, useNameOnly)},
+		Force:         false,
+	}
+}
+
+// RebootSubcomponent sends the request built by RebootSubcomponentRequest
+// using sys and returns the RPC error, so that callers can either require
+// success or assert on a specific error code.
+func RebootSubcomponent(ctx context.Context, sys spb.SystemClient, name, message string, useNameOnly bool) error {
+	_, err := sys.Reboot(ctx, RebootSubcomponentRequest(name, message, useNameOnly))
+	return err
+}
+
+// RebootChassisRequest returns a gNOI System.Reboot request with method COLD,
+// no delay, no subcomponents (the whole chassis), force set, and the given
+// message. Force is set because some devices reject a COLD chassis reboot over
+// gNOI without it; the gNOI-3.1 complete chassis reboot test does the same.
+func RebootChassisRequest(message string) *spb.RebootRequest {
+	return &spb.RebootRequest{
+		Method:  spb.RebootMethod_COLD,
+		Delay:   0,
+		Message: message,
+		Force:   true,
+	}
+}
+
+// RebootChassis sends the request built by RebootChassisRequest using sys and
+// returns the RPC error. The device may reset the connection before it
+// replies, so callers typically tolerate codes.Unavailable and
+// codes.DeadlineExceeded and verify the reboot from /system/state/boot-time.
+func RebootChassis(ctx context.Context, sys spb.SystemClient, message string) error {
+	_, err := sys.Reboot(ctx, RebootChassisRequest(message))
+	return err
 }
