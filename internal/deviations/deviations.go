@@ -2223,6 +2223,7 @@ func PerFlowLoadBalancingUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // BgpMultipathPathsUnderPeerGroupUnsupported returns true if the device does not support BGP multipath paths under peer group
+// Nokia: https://issuetracker.google.com/issues/598388673
 func BgpMultipathPathsUnderPeerGroupUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpMultipathPathsUnderPeerGroupUnsupported()
 }

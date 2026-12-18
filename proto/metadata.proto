@@ -1326,6 +1326,7 @@ message Metadata {
 
     // Devices that do not support multipath under bgp peer-group
     // Cisco: https://partnerissuetracker.corp.google.com/issues/512818868
+    // Nokia: https://issuetracker.google.com/issues/598388673
     bool bgp_multipath_paths_under_peer_group_unsupported = 423;
 
     // Functional translator for Cisco XR vendor drop counters.

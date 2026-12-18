@@ -1349,7 +1349,8 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 
 		t.Log("Step 2: Configuring floating static routes (preference 13) sharing exact eBGP next-hops on ports 2 & 4")
 		snhConfigureStaticRoutesWithPreference(t, dut, snhAllStaticV4(), snhAllStaticV6(), v4SharedNHs, v6SharedNHs, 13)
-		snhAwaitStaticRoutesState(t, dut, snhAllStaticV4(), snhAllStaticV6(), v4SharedNHs, v6SharedNHs, 13)
+		snhAwaitStaticRoutesState(t, dut, snhStaticOnlyV4Prefixes, snhStaticOnlyV6Prefixes, v4SharedNHs, v6SharedNHs, 13, false)
+		snhAwaitStaticRoutesState(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 13, true)
 
 		t.Log("Step 3: Validating steady-state AFT ownership (Shared=BGP, eBGP-Only=BGP, Static-Only=STATIC) and 2-way ECMP")
 		snhAwaitBGPSessionState(t, dutClient, dut, allPeers, true)
@@ -1406,6 +1407,9 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 		if !env.setupComplete {
 			t.Skip("Skipping RT-1.34.8 because RT-1.34.7 setup did not complete")
 		}
+		if deviations.AFTOriginProtocolStaleOnSharedNHPrefChange(dut) {
+			t.Skip("Skipping RT-1.34.8 due to AFTOriginProtocolStaleOnSharedNHPrefChange deviation (AFT origin-protocol stays BGP on shared next-hops)")
+		}
 		restored := false
 		defer func() {
 			if !restored {
@@ -1415,16 +1419,12 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 
 		t.Log("Deleting explicit static preference leaf on Shared prefixes in a single SetBatch to revert to default static preference")
 		snhDeleteStaticPreferencesBatch(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, []string{"0", "1"})
-		if deviations.AFTOriginProtocolStaleOnSharedNHPrefChange(dut) {
-			t.Log("Skipping AFT origin-protocol == STATIC verification after deleting static preference due to AFTOriginProtocolStaleOnSharedNHPrefChange deviation")
-		} else {
-			snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
-		}
+		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
 
 		t.Log("Re-applying static preference = 13 without bouncing BGP and verifying immediate reversion to BGP")
 		snhConfigureStaticRoutesWithPreference(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 13)
 		restored = true
-		snhAwaitStaticRoutesState(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 13)
+		snhAwaitStaticRoutesState(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 13, true)
 		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, v4SharedNHs, v6SharedNHs)
 		env.runAndVerifyECMP(t, snhAllFlowNames(), "port2", "port4", "port1")
 	})
@@ -1433,6 +1433,9 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 	t.Run("RT-1.34.9_DynamicStaticPreferenceInversion", func(t *testing.T) {
 		if !env.setupComplete {
 			t.Skip("Skipping RT-1.34.9 because RT-1.34.7 setup did not complete")
+		}
+		if deviations.AFTOriginProtocolStaleOnSharedNHPrefChange(dut) {
+			t.Skip("Skipping RT-1.34.9 due to AFTOriginProtocolStaleOnSharedNHPrefChange deviation (AFT origin-protocol stays BGP on shared next-hops)")
 		}
 		restored := false
 		defer func() {
@@ -1443,18 +1446,14 @@ func TestAdminDistanceSharedNextHop(t *testing.T) {
 
 		t.Log("Updating Shared static preference from 13 to 5 and verifying AFT flips BGP -> STATIC")
 		snhConfigureStaticRoutesWithPreference(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 5)
-		snhAwaitStaticRoutesState(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 5)
-		if deviations.AFTOriginProtocolStaleOnSharedNHPrefChange(dut) {
-			t.Log("Skipping AFT origin-protocol == STATIC verification for static preference 5 due to AFTOriginProtocolStaleOnSharedNHPrefChange deviation")
-		} else {
-			snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
-		}
+		snhAwaitStaticRoutesState(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 5, false)
+		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, v4SharedNHs, v6SharedNHs)
 		env.runAndVerifyECMP(t, snhAllFlowNames(), "port2", "port4", "port1")
 
 		t.Log("Restoring Shared static preference from 5 to 13 and verifying AFT flips STATIC -> BGP")
 		snhConfigureStaticRoutesWithPreference(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 13)
 		restored = true
-		snhAwaitStaticRoutesState(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 13)
+		snhAwaitStaticRoutesState(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, v4SharedNHs, v6SharedNHs, 13, true)
 		snhAwaitAFTOriginAndNextHops(t, dut, snhSharedV4Prefixes, snhSharedV6Prefixes, oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, v4SharedNHs, v6SharedNHs)
 		env.runAndVerifyECMP(t, snhAllFlowNames(), "port2", "port4", "port1")
 	})
@@ -1961,9 +1960,9 @@ func snhDeleteStaticPreferencesBatch(t *testing.T, dut *ondatra.DUTDevice, v4Pfx
 	b.Set(t, dut)
 }
 
-func snhAwaitStaticRoutesState(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, v6Pfxs []snhPrefix, v4NHs, v6NHs []string, wantPref uint32) {
+func snhAwaitStaticRoutesState(t *testing.T, dut *ondatra.DUTDevice, v4Pfxs, v6Pfxs []snhPrefix, v4NHs, v6NHs []string, wantPref uint32, lowPriority bool) {
 	t.Helper()
-	if deviations.SetMetricAsPreference(dut) || deviations.TelemetryNotSupportedForLowPriorityNh(dut) {
+	if deviations.SetMetricAsPreference(dut) || (lowPriority && deviations.TelemetryNotSupportedForLowPriorityNh(dut)) {
 		return
 	}
 	ni := deviations.DefaultNetworkInstance(dut)

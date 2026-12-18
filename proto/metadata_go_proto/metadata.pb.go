@@ -1462,6 +1462,7 @@ type Metadata_Deviations struct {
 	PerFlowLoadBalancingUnsupported bool `protobuf:"varint,422,opt,name=per_flow_load_balancing_unsupported,json=perFlowLoadBalancingUnsupported,proto3" json:"per_flow_load_balancing_unsupported,omitempty"`
 	// Devices that do not support multipath under bgp peer-group
 	// Cisco: https://partnerissuetracker.corp.google.com/issues/512818868
+	// Nokia: https://issuetracker.google.com/issues/598388673
 	BgpMultipathPathsUnderPeerGroupUnsupported bool `protobuf:"varint,423,opt,name=bgp_multipath_paths_under_peer_group_unsupported,json=bgpMultipathPathsUnderPeerGroupUnsupported,proto3" json:"bgp_multipath_paths_under_peer_group_unsupported,omitempty"`
 	// Functional translator for Cisco XR vendor drop counters.
 	CiscoxrVendordropFt string `protobuf:"bytes,424,opt,name=ciscoxr_vendordrop_ft,json=ciscoxrVendordropFt,proto3" json:"ciscoxr_vendordrop_ft,omitempty"`
