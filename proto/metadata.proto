@@ -1681,6 +1681,16 @@ message Metadata {
     // Cisco: https://issuetracker.google.com/issues/595888007
     bool gnoi_reboot_invalid_subcomponent_internal_error = 498;
 
+    // GribiGetMplsAftUnsupported returns true if the device responds to a
+    // gRIBI Get with aft=MPLS with gRPC status UNIMPLEMENTED.
+    // Arista: https://partnerissuetracker.corp.google.com/issues/598040893
+    bool gribi_get_mpls_aft_unsupported = 499;
+
+    // GribiGetMacAftUnsupported returns true if the device responds to a
+    // gRIBI Get with aft=MAC with gRPC status UNIMPLEMENTED.
+    // Arista: https://partnerissuetracker.corp.google.com/issues/598040893
+    bool gribi_get_mac_aft_unsupported = 500;
+    
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }

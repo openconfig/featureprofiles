@@ -2655,3 +2655,17 @@ func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
 func GNOIRebootInvalidSubcomponentInternalError(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetGnoiRebootInvalidSubcomponentInternalError()
 }
+
+// GribiGetMPLSAFTUnsupported returns true if the device responds to a gRIBI
+// Get with aft=MPLS with gRPC status UNIMPLEMENTED.
+// Arista: https://partnerissuetracker.corp.google.com/issues/598040893
+func GribiGetMPLSAFTUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGribiGetMplsAftUnsupported()
+}
+
+// GribiGetMACAFTUnsupported returns true if the device responds to a gRIBI
+// Get with aft=MAC with gRPC status UNIMPLEMENTED.
+// Arista: https://partnerissuetracker.corp.google.com/issues/598040893
+func GribiGetMACAFTUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGribiGetMacAftUnsupported()
+}
