@@ -1585,6 +1585,7 @@ test: {
   id: "TE-1.24"
   description: "gNOI Operations During gRIBI and P4RT Programming"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gnoi_concurrency_during_gribi_p4rt_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gribi/otg_tests/gnoi_concurrency_during_gribi_p4rt_test/gnoi_concurrency_during_gribi_p4rt_test.go"
 }
 test: {
   id: "TE-1.25"

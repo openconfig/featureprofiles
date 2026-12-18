@@ -1680,6 +1680,14 @@ message Metadata {
     // NOT_FOUND. Nothing is rebooted; only the status code differs.
     // Cisco: https://issuetracker.google.com/issues/595888007
     bool gnoi_reboot_invalid_subcomponent_internal_error = 498;
+    
+    // Device rejects the "openconfig" origin in the gnoi.types.Path passed to
+    // gNOI Healthz RPCs; the path origin must be left empty.
+    bool skip_origin = 499;
+
+    // Minimum interval, in seconds, that the device enforces between
+    // consecutive gNOI Healthz RPC rounds. 0 means no cooldown is enforced.
+    uint32 healthz_rpc_cooldown_secs = 500;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;

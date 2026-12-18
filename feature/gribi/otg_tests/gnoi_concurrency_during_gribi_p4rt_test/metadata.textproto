@@ -5,3 +5,26 @@ uuid: "3b7f131b-d2a9-4c19-af3b-1d57c0f1bb85"
 plan_id: "TE-1.24"
 description: "gNOI Operations During gRIBI and P4RT Programming"
 testbed: TESTBED_DUT_ATE_4LINKS
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    ipv4_missing_enabled: true
+    chassis_get_rpc_unsupported: true
+    p4rt_modify_table_entry_unsupported: true
+    traceroute_l4_protocol_udp: true
+    skip_plq_interface_oper_status_check: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    interface_enabled: true
+    default_network_instance: "default"
+    skip_plq_interface_oper_status_check: true
+    link_qual_wait_after_delete_required: true
+  }
+}

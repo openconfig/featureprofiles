@@ -68,6 +68,7 @@ type ACLWbbIngressTableEntryInfo struct {
 	OuterVlanIDMask uint16 // lower 12 bits
 	Priority        uint32
 	Metadata        string
+	Action          string
 }
 
 // Filling up P4RT Structs is a bit cumbersome, wrap things to simplify
@@ -148,6 +149,11 @@ func aclWbbIngressTableEntryGet(info *ACLWbbIngressTableEntryInfo) *p4V1.Update 
 		})
 	}
 
+	action := info.Action
+	if action == "" {
+		action = "acl_wbb_ingress_trap"
+	}
+
 	update := &p4V1.Update{
 		Type: info.Type,
 		Entity: &p4V1.Entity{
@@ -158,7 +164,7 @@ func aclWbbIngressTableEntryGet(info *ACLWbbIngressTableEntryInfo) *p4V1.Update 
 					Action: &p4V1.TableAction{
 						Type: &p4V1.TableAction_Action{
 							Action: &p4V1.Action{
-								ActionId: WbbActionsMap["acl_wbb_ingress_trap"],
+								ActionId: WbbActionsMap[action],
 							},
 						},
 					},
