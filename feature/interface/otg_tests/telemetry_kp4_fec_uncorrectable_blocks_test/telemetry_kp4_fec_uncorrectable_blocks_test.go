@@ -27,21 +27,23 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
-    "github.com/openconfig/ondatra"
+	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
 const (
-	sampleInterval          = 30 * time.Second
+	sampleInterval			= 30 * time.Second
 	sampleIntervalTolerance = 5 * time.Second
-	operStatusTimeout       = 2 * time.Minute
-	sampleWaitTimeout       = 150 * time.Second
-	expectedSamples         = 3
-	testDescription         = "Host/ASIC KP4 FEC uncorrectable blocks telemetry test"
+	operStatusTimeout		= 2 * time.Minute
+	sampleWaitTimeout		= 150 * time.Second
+	expectedSamples			= 3
+	testDescription			= "Host/ASIC KP4 FEC uncorrectable blocks telemetry test"
 )
+
 var (
 	supportedSpeeds = map[ondatra.Speed]bool{
 		ondatra.Speed100Gb: true,
@@ -49,39 +51,43 @@ var (
 		ondatra.Speed800Gb: true,
 	}
 	allowedKP4FECModes = map[oc.E_IfEthernet_INTERFACE_FEC]bool{
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544:                   true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_LOW_LATENCY:       true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE:     true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_CL172: true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_ETC: true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544:						true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_LOW_LATENCY:			true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE:		true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_CL172:	true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_ETC:	true,
 	}
 	disallowedPMDs = map[oc.E_TransportTypes_ETHERNET_PMD_TYPE]bool{
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_400GBASE_ZR:   true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_800GBASE_ZR:   true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_DR:   true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_FR:   true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_LR4:  true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_SR4:  true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_CWDM4: true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_PSM4: true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_400GBASE_ZR:	true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_800GBASE_ZR:	true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_DR:	true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_FR:	true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_LR4:	true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_SR4:	true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_CWDM4:	true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_PSM4:	true,
 	}
 )
+
 func TestMain(m *testing.M) {
 	fptest.RunTests(m)
 }
+
 type fecSample struct {
-	val        *ygnmi.Value[uint64]
-	receivedAt time.Time
+	val			*ygnmi.Value[uint64]
+	receivedAt	time.Time
 }
+
 // fecSampleStream collects fresh gNMI SAMPLE updates via ygnmi.Watch without
 // static sleeps or returning stale cached values when an interval is missed.
 type fecSampleStream struct {
-	cancel context.CancelFunc
-	notify chan struct{}
-	mu      sync.Mutex
+	cancel	context.CancelFunc
+	notify	chan struct{}
+	mu		sync.Mutex
 	samples []fecSample
-	err     error
+	err		error
 }
+
 func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, interval time.Duration) *fecSampleStream {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -94,12 +100,13 @@ func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, i
 		cancel: cancel,
 		notify: make(chan struct{}, 1),
 	}
+	
 	q := gnmi.OC().Interface(intfName).Ethernet().Counters().FecUncorrectableBlocks().State()
 	watcher := ygnmi.Watch(ctx, c, q, func(v *ygnmi.Value[uint64]) error {
 		s.mu.Lock()
 		s.samples = append(s.samples, fecSample{
-			val:        v,
-			receivedAt: time.Now(),
+			val:		v,
+			receivedAt:	time.Now(),
 		})
 		s.mu.Unlock()
 		select {
@@ -122,14 +129,17 @@ func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, i
 	}()
 	return s
 }
+
 func (s *fecSampleStream) close() {
 	s.cancel()
 }
+
 func (s *fecSampleStream) streamErr() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.err
 }
+
 func (s *fecSampleStream) awaitFreshSamples(count int, afterTime time.Time, timeout time.Duration) ([]fecSample, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -157,12 +167,14 @@ func (s *fecSampleStream) awaitFreshSamples(count int, afterTime time.Time, time
 		}
 	}
 }
+
 func setOTGPortLinkState(t *testing.T, ate *ondatra.ATEDevice, port *ondatra.Port, state gosnappi.StatePortLinkStateEnum) {
 	t.Helper()
 	action := gosnappi.NewControlState()
 	action.Port().Link().SetPortNames([]string{port.ID()}).SetState(state)
 	ate.OTG().SetControlState(t, action)
 }
+
 func lookupOptionalFECMode(t *testing.T, dut *ondatra.DUTDevice, intfName string) (oc.E_IfEthernet_INTERFACE_FEC, bool) {
 	t.Helper()
 	c, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.ID()))
@@ -185,6 +197,7 @@ func lookupOptionalFECMode(t *testing.T, dut *ondatra.DUTDevice, intfName string
 	}
 	return val.Val()
 }
+
 func setupDUTAndOTG(t *testing.T, dut *ondatra.DUTDevice, dp1 *ondatra.Port, ate *ondatra.ATEDevice, ap1 *ondatra.Port) {
 	t.Helper()
 	// Step 1: Select dut:port1 <-> ate:port1 and validate port speed tier.
@@ -270,6 +283,7 @@ func setupDUTAndOTG(t *testing.T, dut *ondatra.DUTDevice, dp1 *ondatra.Port, ate
 	}
 	t.Logf("Verified transceiver %s on %s has allowed PMD %v", trName, dp1.Name(), pmd)
 }
+
 func validateSampleReports(t *testing.T, samples []fecSample, label string) []uint64 {
 	t.Helper()
 	if len(samples) != expectedSamples {
@@ -294,12 +308,14 @@ func validateSampleReports(t *testing.T, samples []fecSample, label string) []ui
 	}
 	return vals
 }
+
 func sampleDelta(prev, cur fecSample) time.Duration {
 	if !prev.val.Timestamp.IsZero() && !cur.val.Timestamp.IsZero() && cur.val.Timestamp.After(prev.val.Timestamp) {
 		return cur.val.Timestamp.Sub(prev.val.Timestamp)
 	}
 	return cur.receivedAt.Sub(prev.receivedAt)
 }
+
 // TestKP4FECUncorrectableBlocks validates presence, 30s SAMPLE streaming,
 // clean-link stability, and post-flap monotonicity/stability of the host/ASIC
 // Ethernet KP4 FEC uncorrectable block counter (gNMI-1.31).
@@ -310,9 +326,9 @@ func TestKP4FECUncorrectableBlocks(t *testing.T) {
 	ap1 := ate.Port(t, "port1")
 	setupDUTAndOTG(t, dut, dp1, ate, ap1)
 	var (
-		stream     *fecSampleStream
-		baseline   uint64
-		baselineOK bool
+		stream		*fecSampleStream
+		baseline 	uint64
+		baselineOK	bool
 	)
 	t.Cleanup(func() {
 		if stream != nil {
