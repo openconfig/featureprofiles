@@ -36,12 +36,12 @@ import (
 )
 
 const (
-	sampleInterval			= 30 * time.Second
+	sampleInterval          = 30 * time.Second
 	sampleIntervalTolerance = 5 * time.Second
-	operStatusTimeout		= 2 * time.Minute
-	sampleWaitTimeout		= 150 * time.Second
-	expectedSamples			= 3
-	testDescription			= "Host/ASIC KP4 FEC uncorrectable blocks telemetry test"
+	operStatusTimeout       = 2 * time.Minute
+	sampleWaitTimeout       = 150 * time.Second
+	expectedSamples         = 3
+	testDescription	        = "Host/ASIC KP4 FEC uncorrectable blocks telemetry test"
 )
 
 var (
@@ -51,11 +51,11 @@ var (
 		ondatra.Speed800Gb: true,
 	}
 	allowedKP4FECModes = map[oc.E_IfEthernet_INTERFACE_FEC]bool{
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544:						true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_LOW_LATENCY:			true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE:		true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_CL172:	true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_ETC:	true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544:					   true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_LOW_LATENCY:		   true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE:	   true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_CL172: true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_ETC:   true,
 	}
 	disallowedPMDs = map[oc.E_TransportTypes_ETHERNET_PMD_TYPE]bool{
 		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_400GBASE_ZR:	true,
