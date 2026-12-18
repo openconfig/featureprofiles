@@ -43,6 +43,7 @@ platform_exceptions: {
 platform_exceptions: {
   platform: {
     vendor: ARISTA
+    hardware_model_regex: "DCS-728.*|DCS-75.*|DCS-78.*|(?i)ceos"
   }
   deviations: {
     ipv6_discarded_pkts_unsupported: true
@@ -51,6 +52,21 @@ platform_exceptions: {
     default_subinterface_packet_counters_missing: true
     subinterface_0_state_unsupported: true
     interface_last_clear_unsupported: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+    hardware_model_regex: "DCS-7050.*"
+  }
+  deviations: {
+    ipv6_discarded_pkts_unsupported: true
+    default_network_instance: "default"
+    load_interval_not_supported: true
+    default_subinterface_packet_counters_missing: true
+    subinterface_0_state_unsupported: true
+    interface_last_clear_unsupported: true
+    hardware_counter_features_required: true
   }
 }
 

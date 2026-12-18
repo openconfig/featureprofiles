@@ -513,6 +513,9 @@ func TestIntfCounterUpdate(t *testing.T) {
 	// TODO: Uncomment the code which is commented out after the issue fixed.
 	// Configure DUT interfaces.
 	ConfigureDUTIntf(t, dut)
+	if deviations.HardwareCounterFeaturesRequired(dut) {
+		configureHardwareCounterFeatures(t, dut)
+	}
 
 	// Configure ATE interfaces.
 	ate := ondatra.ATE(t, "ate")
@@ -663,6 +666,20 @@ func TestIntfCounterUpdate(t *testing.T) {
 			t.Errorf("Get less outPkts from telemetry: got %v, want >= %v", got, want)
 		}
 	}
+}
+
+func configureHardwareCounterFeatures(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	if dut.Vendor() != ondatra.ARISTA || helpers.AristaPlatform(t, dut) != "strata" {
+		return
+	}
+
+	helpers.GnmiCLIConfig(t, dut, "hardware counter feature ip in\n")
+	helpers.GnmiCLIConfig(t, dut, "hardware counter feature ip out\n")
+	t.Cleanup(func() {
+		helpers.GnmiCLIConfig(t, dut, "default hardware counter feature ip in\n")
+		helpers.GnmiCLIConfig(t, dut, "default hardware counter feature ip out\n")
+	})
 }
 
 func ConfigureDUTIntf(t *testing.T, dut *ondatra.DUTDevice) {

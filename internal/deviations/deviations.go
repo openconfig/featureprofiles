@@ -2655,3 +2655,9 @@ func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
 func GNOIRebootInvalidSubcomponentInternalError(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetGnoiRebootInvalidSubcomponentInternalError()
 }
+
+// HardwareCounterFeaturesRequired returns true if the device requires explicit
+// hardware counter feature configuration.
+func HardwareCounterFeaturesRequired(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetHardwareCounterFeaturesRequired()
+}
