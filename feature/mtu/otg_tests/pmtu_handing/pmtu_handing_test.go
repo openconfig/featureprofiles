@@ -16,7 +16,6 @@ package pmtu_handing_test
 
 import (
 	"fmt"
-	"log"
 	"net"
 	"os"
 	"regexp"
@@ -271,6 +270,9 @@ func createFlow(flowName string, flowSize uint32, ipv string) gosnappi.Flow {
 		v6 := flow.Packet().Add().Ipv6()
 		v6.Src().SetValue(ateSrc.IPv6)
 		v6.Dst().SetValue(ateDst.IPv6)
+		// Give the PMTU probe a defined upper-layer header instead of the
+		// generator's default IPv6 No Next Header payload.
+		flow.Packet().Add().Udp()
 	}
 	flow.EgressPacket().Add().Ethernet()
 	return flow
@@ -309,9 +311,12 @@ func captureAndValidateICMPPacketsReceived(t *testing.T, td testData, packetVal 
 		t.Fatalf("ERROR: Could not write bytes to pcap file: %v\n", err)
 	}
 	f.Close()
+	if len(bytes) == 0 {
+		t.Fatalf("captureAndValidateICMPPacketsReceived(%s, %s): OTG returned an empty capture (0 bytes); no ICMP response received", packetVal.portName, td.flowProto)
+	}
 	handle, err := pcap.OpenOffline(f.Name())
 	if err != nil {
-		log.Fatal(err)
+		t.Fatalf("ERROR: Could not open pcap file %s: %v", f.Name(), err)
 	}
 	defer handle.Close()
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
