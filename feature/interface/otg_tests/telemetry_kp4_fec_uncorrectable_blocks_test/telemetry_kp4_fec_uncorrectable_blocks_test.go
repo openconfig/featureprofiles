@@ -344,12 +344,14 @@ func TestKP4FECUncorrectableBlocks(t *testing.T) {
 		} else {
 			t.Log("gNMI-1.31.2 Step 1: Reusing active 30s SAMPLE subscription from gNMI-1.31.1")
 		}
-		// Step 2: Set ate:port1 link state DOWN with immediate deferred restoration to UP.
+		var portRestored bool
+		t.Cleanup(func() {
+			if !portRestored {
+				t.Logf("Cleanup: Ensuring OTG port %s link state is restored to UP", ap1.ID())
+				setOTGPortLinkState(t, ate, ap1, gosnappi.StatePortLinkState.UP)
+			}
+		})
 		t.Logf("gNMI-1.31.2 Step 2: Setting OTG port %s link state DOWN", ap1.ID())
-		defer func() {
-			t.Logf("Cleanup: Ensuring OTG port %s link state is restored to UP", ap1.ID())
-			setOTGPortLinkState(t, ate, ap1, gosnappi.StatePortLinkState.UP)
-		}()
 		setOTGPortLinkState(t, ate, ap1, gosnappi.StatePortLinkState.DOWN)
 		// Step 3: Wait for DUT oper-status DOWN.
 		t.Logf("gNMI-1.31.2 Step 3: Waiting for %s oper-status to transition DOWN", dp1.Name())
@@ -357,6 +359,7 @@ func TestKP4FECUncorrectableBlocks(t *testing.T) {
 		// Step 4: Restore ate:port1 link state UP.
 		t.Logf("gNMI-1.31.2 Step 4: Restoring OTG port %s link state UP", ap1.ID())
 		setOTGPortLinkState(t, ate, ap1, gosnappi.StatePortLinkState.UP)
+		portRestored = true
 		// Step 5: Wait for DUT oper-status UP.
 		t.Logf("gNMI-1.31.2 Step 5: Waiting for %s oper-status to return UP", dp1.Name())
 		gnmi.Await(t, dut, intfPath.OperStatus().State(), operStatusTimeout, oc.Interface_OperStatus_UP)
