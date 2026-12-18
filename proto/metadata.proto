@@ -1681,6 +1681,17 @@ message Metadata {
     // Cisco: https://issuetracker.google.com/issues/595888007
     bool gnoi_reboot_invalid_subcomponent_internal_error = 498;
 
+    // ATE cannot capture packets on ports that are members of a LAG. Tests
+    // determine the egress port of a flow from DUT interface counters instead.
+    // Tracking: https://issuetracker.google.com/issues/598145047
+    bool ate_lag_member_capture_unsupported = 499;
+
+    // ATE cannot transmit port-level (raw) flows on a port that is an active
+    // member of a LAG. Tests transmit LAG-level flows instead and force the
+    // member by disabling the other members on the DUT.
+    // Tracking: https://issuetracker.google.com/issues/598145047
+    bool ate_lag_member_port_flows_unsupported = 500;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
