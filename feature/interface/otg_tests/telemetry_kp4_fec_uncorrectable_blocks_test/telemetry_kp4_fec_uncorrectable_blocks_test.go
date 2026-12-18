@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grpc/grpc-go/codes"
+	"github.com/grpc/grpc-go/codes/codes"
 	"github.com/grpc/grpc-go/status"
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/deviations"
