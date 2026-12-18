@@ -51,21 +51,21 @@ var (
 		ondatra.Speed800Gb: true,
 	}
 	allowedKP4FECModes = map[oc.E_IfEthernet_INTERFACE_FEC]bool{
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544:					   true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_LOW_LATENCY:		   true,
-		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE:	   true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544:                     true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_LOW_LATENCY:         true,
+		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE:       true,
 		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_CL172: true,
 		oc.IfEthernet_INTERFACE_FEC_FEC_RS544_2X_INTERLEAVE_ETC:   true,
 	}
 	disallowedPMDs = map[oc.E_TransportTypes_ETHERNET_PMD_TYPE]bool{
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_400GBASE_ZR:	true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_800GBASE_ZR:	true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_DR:	true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_FR:	true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_LR4:	true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_SR4:	true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_CWDM4:	true,
-		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_PSM4:	true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_400GBASE_ZR:    true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_800GBASE_ZR:    true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_DR:    true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_FR:    true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_LR4:   true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_SR4:   true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_CWDM4: true,
+		oc.TransportTypes_ETHERNET_PMD_TYPE_ETH_100GBASE_PSM4:  true,
 	}
 )
 
@@ -74,18 +74,18 @@ func TestMain(m *testing.M) {
 }
 
 type fecSample struct {
-	val			*ygnmi.Value[uint64]
-	receivedAt	time.Time
+	val        *ygnmi.Value[uint64]
+	receivedAt time.Time
 }
 
 // fecSampleStream collects fresh gNMI SAMPLE updates via ygnmi.Watch without
 // static sleeps or returning stale cached values when an interval is missed.
 type fecSampleStream struct {
-	cancel	context.CancelFunc
-	notify	chan struct{}
-	mu		sync.Mutex
+	cancel  context.CancelFunc
+	notify  chan struct{}
+	mu      sync.Mutex
 	samples []fecSample
-	err		error
+	err     error
 }
 
 func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, interval time.Duration) *fecSampleStream {
@@ -100,13 +100,12 @@ func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, i
 		cancel: cancel,
 		notify: make(chan struct{}, 1),
 	}
-	
 	q := gnmi.OC().Interface(intfName).Ethernet().Counters().FecUncorrectableBlocks().State()
 	watcher := ygnmi.Watch(ctx, c, q, func(v *ygnmi.Value[uint64]) error {
 		s.mu.Lock()
 		s.samples = append(s.samples, fecSample{
-			val:		v,
-			receivedAt:	time.Now(),
+			val:        v,
+			receivedAt: time.Now(),
 		})
 		s.mu.Unlock()
 		select {
@@ -326,9 +325,9 @@ func TestKP4FECUncorrectableBlocks(t *testing.T) {
 	ap1 := ate.Port(t, "port1")
 	setupDUTAndOTG(t, dut, dp1, ate, ap1)
 	var (
-		stream		*fecSampleStream
-		baseline 	uint64
-		baselineOK	bool
+		stream     *fecSampleStream
+		baseline   uint64
+		baselineOK bool
 	)
 	t.Cleanup(func() {
 		if stream != nil {
