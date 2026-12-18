@@ -22,7 +22,8 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"github.com/open_traffic_generator/snappi/gosnappi"
+
+	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/deviations/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest/fptest"
 	"github.com/openconfig/ondatra/gnmi/gnmi"
