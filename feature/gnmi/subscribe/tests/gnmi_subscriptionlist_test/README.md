@@ -102,10 +102,17 @@ The subtests refer to these parameters by name.
     does not affect other RPCs, while keeping the number of extra concurrent
     streams small.
 *   `motd-banner` values: when the test sets the banner, it adds any delimiter
-    characters that the DUT requires around the text. The text of the values
-    set by the test does not contain these delimiter characters. Values are
-    compared after removing these delimiter characters and any leading and
-    trailing whitespace.
+    characters that the DUT requires at the start and at the end of the text.
+    The text of the values set by the test does not contain these delimiter
+    characters. Values are compared after this normalization: remove leading
+    and trailing whitespace, remove the delimiter characters at the start and
+    at the end of the value if present, and remove leading and trailing
+    whitespace again. Delimiter characters inside the text, for example in an
+    existing banner, are kept.
+*   `in-octets` updates: a `SubscribeResponse` contains an `update` for
+    `/interfaces/interface/state/counters/in-octets` of an interface if it
+    carries this leaf for that interface, either as its own `update` or
+    inside an `update` for the `counters` container of that interface.
 *   Deprecated `SubscribeResponse.error` field: a `SubscribeResponse` that
     carries only this field is not counted as a received message. Only the
     gRPC status of the RPC is evaluated.
@@ -126,23 +133,33 @@ response, on RPC termination, or on one of the limits above.
         it as `HOSTNAME`.
     *   `/system/config/motd-banner`. Record the value as `ORIGINAL_MOTD`, or
         record that the leaf is not present.
-    *   `/interfaces/interface[name=*]/state/name`. Record the list of names as
-        `INTF_LIST` and its length as `N_INTF`. `N_INTF` must be at least 1.
+    *   `/system/state/motd-banner`. Record the value as `ORIGINAL_MOTD_STATE`,
+        or record that the leaf is not present. Cleanup step 3 compares the
+        restored state with this value, because the format of the config and
+        state values can differ.
     *   `/interfaces/interface[name=*]/state/type` in one request.
-    *   `/interfaces/interface[name=*]/state/counters/in-octets` in one
-        request. If no interface returns a value, read
-        `/interfaces/interface[name=*]/state/counters` in one request instead
-        and use the `in-octets` leaves of the result, because some targets
-        only report the counters for a subscription to the `counters`
-        container. Record the path that returned values as `IN_OCTETS_SUB`.
-        Record as `INTF_A` the first interface name in lexicographic order
-        that returns an `in-octets` value and has the type `ethernetCsmacd`
+    *   `/interfaces/interface[name=*]/state/name`. Record as `INTF_LIST` the
+        names of the interfaces with the type `ethernetCsmacd`
         (`iana-if-type:ethernetCsmacd`, with or without the module prefix), so
-        that gNMI-2.2 measures a physical Ethernet interface rather than a
-        loopback, aggregate or other logical interface. If no such interface
-        exists, use the first interface name in lexicographic order that
-        returns an `in-octets` value. The test fails if no interface returns a
-        value with either path.
+        that internal and pseudo interfaces, which may not report status
+        leaves, are not required in gNMI-2.1 step 3. If no interface has this
+        type, record all names. Record the length of `INTF_LIST` as `N_INTF`.
+        `N_INTF` must be at least 1.
+    *   `/interfaces/interface[name=*]/state/counters/in-octets` in one
+        request. If no interface returns a value, or if the DUT is known to
+        report interface counters only for a subscription to the `counters`
+        container, read `/interfaces/interface[name=*]/state/counters` in one
+        request instead and use the `in-octets` leaves of the result. Some
+        targets answer a `ONCE` read of a counter leaf but stream the counters
+        only for a subscription to the container. Record the path used as
+        `IN_OCTETS_SUB`.
+        Record as `INTF_A` the first interface in `INTF_LIST`, in
+        lexicographic order, that returns an `in-octets` value, so that
+        gNMI-2.2 measures a physical Ethernet interface rather than a
+        loopback, aggregate or other logical interface. If no interface in
+        `INTF_LIST` returns a value, use the first interface name in
+        lexicographic order that returns an `in-octets` value. The test fails
+        if no interface returns a value with either path.
     *   `/components/component[name=*]/state/type`. If at least 2 components
         have the type `CONTROLLER_CARD`
         (`openconfig-platform-types:CONTROLLER_CARD`, with or without the
@@ -186,10 +203,10 @@ response, on RPC termination, or on one of the limits above.
     the value `""` after the normalization of `motd-banner` values, or when it
     sends the `sync_response` of the watch without an `update` for the leaf.
     If the limit expires first, read the leaf once with a `ONCE`
-    subscription. A target may remove the leaf without sending a `delete`
-    notification on an open subscription, and this read still detects the
-    removal. The check passes if the watch ends, or if the `ONCE` read
-    returns `<V>` (or no value or `""` for "not present").
+    subscription, bounded by `CONTROL_LIMIT`. A target may remove the leaf
+    without sending a `delete` notification on an open subscription, and this
+    read still detects the removal. The check passes if the watch ends, or if
+    the `ONCE` read returns `<V>` (or no value or `""` for "not present").
 *   **Probe check**: Open a new `Subscribe` RPC and send one `SubscriptionList`
     with `mode` set to `ONCE` and one `Subscription` for
     `/system/state/hostname`. The check passes if, within `RESPONSE_LIMIT`, the
@@ -198,15 +215,21 @@ response, on RPC termination, or on one of the limits above.
 *   **POLL probe check**: Open a new `Subscribe` RPC with a client deadline of
     30 seconds instead of `RPC_DEADLINE`, because this check allows up to 4
     times `RESPONSE_LIMIT`. Send one `SubscriptionList` with `mode` set to
-    `POLL` and one `Subscription` for `/system/state/hostname`. As in the
+    `POLL` and one `Subscription` for `/system/state/hostname`. The gNMI
+    specification requires updates only after a `Poll` message, while some
+    implementations, such as the
     [openconfig/gnmi reference implementation](https://github.com/openconfig/gnmi/blob/master/subscribe/subscribe.go),
-    the DUT must send the current value and a `sync_response` after the
-    `SubscriptionList`, so that the client starts from a complete snapshot.
-    Then send a `SubscribeRequest` with `poll` set to an empty `Poll` message 3
-    times, each time after the previous `sync_response` was received. The check
-    passes if, after the `SubscriptionList` and after each `Poll`, the DUT sends
-    an `update` with the value `HOSTNAME` and then `sync_response` set to `true`
-    within `RESPONSE_LIMIT`. Cancel the RPC from the client at the end.
+    also send the current value and a `sync_response` after the
+    `SubscriptionList`. Wait up to `RESPONSE_LIMIT` for this initial snapshot.
+    If it arrives, it must contain an `update` with the value `HOSTNAME`
+    followed by `sync_response` set to `true`. If no message arrives within
+    `RESPONSE_LIMIT`, continue without it. Then send a `SubscribeRequest` with
+    `poll` set to an empty `Poll` message 3 times, each time after the
+    previous `sync_response` was received (the first time after the initial
+    snapshot or after the `RESPONSE_LIMIT` wait). The check passes if, after
+    each `Poll`, the DUT sends an `update` with the value `HOSTNAME` and then
+    `sync_response` set to `true` within `RESPONSE_LIMIT`, and the initial
+    snapshot, if sent, is complete. Cancel the RPC from the client at the end.
 *   **Sentinel liveness check with value `<V>`**: Use `gNMI.Set` with `replace`
     to set `/system/config/motd-banner` to `<V>`. Record the time the `gNMI.Set`
     request is sent as `T_REQ` and the time its response is received as
@@ -240,9 +263,14 @@ components of the DUT.
     *   Only on MFF DUTs, every path under the `MFF only` comments of the
         coverage section, with the mode that the comment states.
 
-    *   Only if `IN_OCTETS_SUB` is `/interfaces/interface/state/counters`, one
-        more `Subscription` for `/interfaces/interface[name=*]/state/counters`
-        with `mode` set to `TARGET_DEFINED`.
+    *   Only if `IN_OCTETS_SUB` is `/interfaces/interface/state/counters`:
+        replace the 13 `/interfaces/interface/state/counters/...` paths of the
+        `TARGET_DEFINED` group with one `Subscription` for
+        `/interfaces/interface[name=*]/state/counters` with `mode` set to
+        `TARGET_DEFINED`. The `counters` container contains these 13 leaves.
+        Replacing them, instead of adding the container to them, keeps any two
+        `Subscription` messages of `SUBLIST-A` from overlapping, so that the
+        DUT does not reject the list or send each counter twice.
 
     Component paths are subscribed with `component[name=*]`. The
     `platform_type` in the coverage section names the component type that each
@@ -255,7 +283,7 @@ components of the DUT.
         `/interfaces/interface/state/oper-status` for each of the `N_INTF`
         interfaces in `INTF_LIST`.
     *   An `update` for `/interfaces/interface/state/counters/in-octets` of
-        `INTF_A`.
+        `INTF_A`, as defined by the `in-octets` updates test parameter.
 
     The other subscribed paths are not required to return an `update`,
     because their presence depends on the hardware and configuration of the
@@ -279,7 +307,8 @@ modes, to verify that the DUT honors the mode of each `Subscription` message.
     gNMI-2.1 step 3.
 3.  On the same RPC, wait for the `SubscribeResponse` messages after the
     `sync_response` that contain an `update` for
-    `/interfaces/interface/state/counters/in-octets` of `INTF_A`. Discard the
+    `/interfaces/interface/state/counters/in-octets` of `INTF_A`, as defined by
+    the `in-octets` updates test parameter. Discard the
     first of these messages, because a target may send the first sample after
     the `sync_response` at any time within the first `SAMPLE_INTERVAL`. Record
     the client receive time of each of the next 3 messages, with a limit of
@@ -399,9 +428,11 @@ message.
 
 Cleanup runs even if setup or a subtest fails, so that the DUT always returns
 to its baseline state. Step 1 cancels whatever RPCs are open. Steps 2 and 3 run
-whenever setup step 3 was attempted. Each cleanup step is bounded by
-`CONTROL_LIMIT` and runs even if a previous cleanup step fails, so that a stuck
-RPC cannot prevent the DUT from returning to its baseline state.
+whenever setup step 3 was attempted. Each RPC in cleanup is bounded by
+`CONTROL_LIMIT`, and each cleanup step runs even if a previous cleanup step
+fails, so that a stuck RPC cannot prevent the DUT from returning to its
+baseline state. Cleanup step 3 can take up to 40 seconds: the 10 second watch
+of the motd-banner state check plus its `ONCE` read.
 
 1.  Cancel `SENTINEL-1` to `SENTINEL-4` and every other `Subscribe` RPC that is
     still open, so that no subscription of this test stays active on the DUT.
@@ -409,10 +440,10 @@ RPC cannot prevent the DUT from returning to its baseline state.
     was recorded, `replace` the leaf with `ORIGINAL_MOTD` exactly as read in
     setup step 2, without adding delimiter characters. If the leaf was not
     present, `delete` it.
-3.  Run the motd-banner state check with value `ORIGINAL_MOTD`, or with
-    value "not present" if the leaf was not present at setup. The test fails
-    if the leaf does not return to its baseline within the limit of the
-    check.
+3.  Run the motd-banner state check with value `ORIGINAL_MOTD_STATE`, or with
+    value "not present" if `/system/state/motd-banner` was not present at
+    setup. The test fails if the leaf does not return to its baseline within
+    the limit of the check.
 
 ## Canonical OC
 
