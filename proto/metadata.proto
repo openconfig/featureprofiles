@@ -1708,6 +1708,14 @@ message Metadata {
     // Juniper: https://issuetracker.google.com/issues/596908291
     bool aft_origin_protocol_stale_on_shared_nh_pref_change = 503;
 
+    // Device does not support configuring BGP confederations via OpenConfig
+    // (bgp/global/confederation), or does not enable the confederation from
+    // it, so confederation-dependent subtests are skipped.
+    // Nokia: OpenConfig confederation container not supported.
+    // Juniper: confederation is not enabled unless the local AS is also listed
+    // in member-as.
+    bool bgp_confederation_oc_unsupported = 505;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }

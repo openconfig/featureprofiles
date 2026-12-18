@@ -2695,3 +2695,12 @@ func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
 }
+
+// BGPConfederationOCUnsupported returns true if the DUT does not support configuring
+// BGP confederations via OpenConfig bgp/global/confederation, or does not enable the
+// confederation from that configuration.
+// Nokia: OpenConfig confederation container not supported.
+// Juniper: confederation is not enabled unless the local AS is also listed in member-as.
+func BGPConfederationOCUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpConfederationOcUnsupported()
+}
