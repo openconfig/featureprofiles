@@ -1326,6 +1326,7 @@ message Metadata {
 
     // Devices that do not support multipath under bgp peer-group
     // Cisco: https://partnerissuetracker.corp.google.com/issues/512818868
+    // Nokia: https://issuetracker.google.com/issues/598388673
     bool bgp_multipath_paths_under_peer_group_unsupported = 423;
 
     // Functional translator for Cisco XR vendor drop counters.
@@ -1680,6 +1681,12 @@ message Metadata {
     // NOT_FOUND. Nothing is rebooted; only the status code differs.
     // Cisco: https://issuetracker.google.com/issues/595888007
     bool gnoi_reboot_invalid_subcomponent_internal_error = 498;
+
+    // Device leaves AFT origin-protocol as BGP instead of updating it to STATIC
+    // when a floating static route sharing the exact same next-hops as an eBGP
+    // route becomes preferred via a static preference update or deletion.
+    // Juniper: https://issuetracker.google.com/issues/596908291
+    bool aft_origin_protocol_stale_on_shared_nh_pref_change = 499;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
