@@ -930,9 +930,6 @@ type Metadata_Deviations struct {
 	InterfaceCountersUpdateDelayed bool `protobuf:"varint,224,opt,name=interface_counters_update_delayed,json=interfaceCountersUpdateDelayed,proto3" json:"interface_counters_update_delayed,omitempty"`
 	// device does not support a Healthz GET RPC against Chassis level component like "CHASSIS" or "Rack 0"
 	ChassisGetRpcUnsupported bool `protobuf:"varint,225,opt,name=chassis_get_rpc_unsupported,json=chassisGetRpcUnsupported,proto3" json:"chassis_get_rpc_unsupported,omitempty"`
-	// Leaf-ref validation for list keys which is enforced for Cisco and hence deviation
-	// b/373581140
-	PowerDisableEnableLeafRefValidation bool `protobuf:"varint,226,opt,name=power_disable_enable_leaf_ref_validation,json=powerDisableEnableLeafRefValidation,proto3" json:"power_disable_enable_leaf_ref_validation,omitempty"`
 	// Device does not support ssh server counters.
 	SshServerCountersUnsupported bool `protobuf:"varint,227,opt,name=ssh_server_counters_unsupported,json=sshServerCountersUnsupported,proto3" json:"ssh_server_counters_unsupported,omitempty"`
 	// True when the optical-channel operational-mode is unsupported.
@@ -1424,7 +1421,7 @@ type Metadata_Deviations struct {
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/570573973
 	// Device is missing subinterface state packet counters.
 	DefaultSubinterfacePacketCountersMissing bool `protobuf:"varint,409,opt,name=default_subinterface_packet_counters_missing,json=defaultSubinterfacePacketCountersMissing,proto3" json:"default_subinterface_packet_counters_missing,omitempty"`
-	// Device Does not support session channel id
+	// Device does not support session channel id
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/494474526
 	AcctzRecordSessionChannelIdUnsupported bool `protobuf:"varint,410,opt,name=acctz_record_session_channel_id_unsupported,json=acctzRecordSessionChannelIdUnsupported,proto3" json:"acctz_record_session_channel_id_unsupported,omitempty"`
 	// Functional translator to be used for carrier-transitions paths.
@@ -3151,13 +3148,6 @@ func (x *Metadata_Deviations) GetInterfaceCountersUpdateDelayed() bool {
 func (x *Metadata_Deviations) GetChassisGetRpcUnsupported() bool {
 	if x != nil {
 		return x.ChassisGetRpcUnsupported
-	}
-	return false
-}
-
-func (x *Metadata_Deviations) GetPowerDisableEnableLeafRefValidation() bool {
-	if x != nil {
-		return x.PowerDisableEnableLeafRefValidation
 	}
 	return false
 }
@@ -5087,7 +5077,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xee\x9e\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\x9e\x9e\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5099,7 +5089,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1aƒ\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xf6\x91\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5298,8 +5288,7 @@ const file_metadata_proto_rawDesc = "" +
 	"*eth_channel_ingress_parameters_unsupported\x18\xde\x01 \x01(\bR&ethChannelIngressParametersUnsupported\x12S\n" +
 	"&eth_channel_assignment_cisco_numbering\x18\xdf\x01 \x01(\bR\"ethChannelAssignmentCiscoNumbering\x12J\n" +
 	"!interface_counters_update_delayed\x18\xe0\x01 \x01(\bR\x1einterfaceCountersUpdateDelayed\x12>\n" +
-	"\x1bchassis_get_rpc_unsupported\x18\xe1\x01 \x01(\bR\x18chassisGetRpcUnsupported\x12V\n" +
-	"(power_disable_enable_leaf_ref_validation\x18\xe2\x01 \x01(\bR#powerDisableEnableLeafRefValidation\x12F\n" +
+	"\x1bchassis_get_rpc_unsupported\x18\xe1\x01 \x01(\bR\x18chassisGetRpcUnsupported\x12F\n" +
 	"\x1fssh_server_counters_unsupported\x18\xe3\x01 \x01(\bR\x1csshServerCountersUnsupported\x12A\n" +
 	"\x1coperational_mode_unsupported\x18\xe4\x01 \x01(\bR\x1aoperationalModeUnsupported\x12Q\n" +
 	"&bgp_session_state_idle_in_passive_mode\x18\xe5\x01 \x01(\bR bgpSessionStateIdleInPassiveMode\x12E\n" +
@@ -5569,7 +5558,7 @@ const file_metadata_proto_rawDesc = "" +
 	"+subinterface_counters_in_errors_unsupported\x18\xf4\x03 \x01(\bR'subinterfaceCountersInErrorsUnsupported\x12c\n" +
 	".subinterface_counters_out_discards_unsupported\x18\xf5\x03 \x01(\bR*subinterfaceCountersOutDiscardsUnsupported\x12_\n" +
 	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
-	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
+	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xe2\x01\x10\xe3\x01J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
 	"\n" +

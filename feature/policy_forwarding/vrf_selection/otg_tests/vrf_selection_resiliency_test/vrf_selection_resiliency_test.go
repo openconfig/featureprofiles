@@ -1195,7 +1195,7 @@ func linecardForPort(t *testing.T, dut *ondatra.DUTDevice, portID string) string
 func setLinecardPower(t testing.TB, dut *ondatra.DUTDevice, lc string, state oc.E_Platform_ComponentPowerType) {
 	t.Helper()
 	awaitAcrossReconnect(t, fmt.Sprintf("setting %s power-admin-state to %v", lc, state), configRetryTimeout, func(t testing.TB, _ time.Duration) bool {
-		if deviations.PowerDisableEnableLeafRefValidation(dut) {
+		if deviations.ConfigLeafCreateRequired(dut) {
 			gnmi.Update(t, dut, gnmi.OC().Component(lc).Config(), &oc.Component{Name: ygot.String(lc)})
 		}
 		gnmi.Replace(t, dut, gnmi.OC().Component(lc).Linecard().PowerAdminState().Config(), state)

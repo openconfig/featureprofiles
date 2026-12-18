@@ -415,18 +415,15 @@ func watchCurrentDatetime(t *testing.T, dut *ondatra.DUTDevice, timeout time.Dur
 
 // SetLinecardPowerAdminState sets /components/component/linecard/config/power-admin-state
 // of the linecard component name to state and waits up to timeout for the
-// corresponding state leaf to report the same value. The
-// PowerDisableEnableLeafRefValidation deviation is honoured by creating the
-// component config node first. When state is POWER_ENABLED and the
-// MissingValueForDefaults deviation is set, the state leaf is not verified since
-// the device does not report default values. The test is failed fatally if the
-// state leaf does not converge.
+// corresponding state leaf to report the same value. It creates the component
+// config node first so the leafref to the component name resolves. When state
+// is POWER_ENABLED and the MissingValueForDefaults deviation is set, the state
+// leaf is not verified since the device does not report default values. The
+// test is failed fatally if the state leaf does not converge.
 func SetLinecardPowerAdminState(t *testing.T, dut *ondatra.DUTDevice, name string, state oc.E_Platform_ComponentPowerType, timeout time.Duration) {
 	t.Helper()
 	c := gnmi.OC().Component(name)
-	if deviations.PowerDisableEnableLeafRefValidation(dut) {
-		gnmi.Update(t, dut, c.Config(), &oc.Component{Name: ygot.String(name)})
-	}
+	gnmi.Update(t, dut, c.Config(), &oc.Component{Name: ygot.String(name)})
 	t.Logf("Setting linecard %s power-admin-state to %v", name, state)
 	gnmi.Replace(t, dut, c.Linecard().PowerAdminState().Config(), state)
 
@@ -534,10 +531,8 @@ func PowerAdminStateQueries(name string, cType oc.E_PlatformTypes_OPENCONFIG_HAR
 }
 
 // TrySetPowerAdminState replaces the config/power-admin-state leaf of component
-// name, which is of hardware type cType, with power. When the
-// PowerDisableEnableLeafRefValidation or ConfigLeafCreateRequired deviation is
-// set, the component config node is created first so the leafref to the
-// component name resolves.
+// name, which is of hardware type cType, with power. It creates the component
+// config node first so the leafref to the component name resolves.
 //
 // Unlike SetPowerAdminState, a rejected gNMI Set is returned as an error rather
 // than failing the test, which allows negative scenarios (e.g. powering down
@@ -548,12 +543,10 @@ func TrySetPowerAdminState(t *testing.T, dut *ondatra.DUTDevice, name string, cT
 	if err != nil {
 		return err
 	}
-	if deviations.PowerDisableEnableLeafRefValidation(dut) || deviations.ConfigLeafCreateRequired(dut) {
-		if msg := testt.CaptureFatal(t, func(t testing.TB) {
-			gnmi.Update(t, dut, gnmi.OC().Component(name).Config(), &oc.Component{Name: ygot.String(name)})
-		}); msg != nil {
-			return fmt.Errorf("creating config node of component %s: %s", name, *msg)
-		}
+	if msg := testt.CaptureFatal(t, func(t testing.TB) {
+		gnmi.Update(t, dut, gnmi.OC().Component(name).Config(), &oc.Component{Name: ygot.String(name)})
+	}); msg != nil {
+		return fmt.Errorf("creating config node of component %s: %s", name, *msg)
 	}
 	t.Logf("Setting %v component %s config/power-admin-state to %v", cType, name, power)
 	if msg := testt.CaptureFatal(t, func(t testing.TB) {
