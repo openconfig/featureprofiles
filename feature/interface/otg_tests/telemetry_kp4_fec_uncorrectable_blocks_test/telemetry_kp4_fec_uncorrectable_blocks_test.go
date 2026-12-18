@@ -81,11 +81,12 @@ type fecSample struct {
 // fecSampleStream collects fresh gNMI SAMPLE updates via ygnmi.Watch without
 // static sleeps or returning stale cached values when an interval is missed.
 type fecSampleStream struct {
-	cancel  context.CancelFunc
-	notify  chan struct{}
-	mu      sync.Mutex
-	samples []fecSample
-	err     error
+	cancel     context.CancelFunc
+	notify     chan struct{}
+	mu         sync.Mutex
+	samples    []fecSample
+	nonPresent int
+	err        error
 }
 
 func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, interval time.Duration) *fecSampleStream {
@@ -102,6 +103,12 @@ func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, i
 	}
 	q := gnmi.OC().Interface(intfName).Ethernet().Counters().FecUncorrectableBlocks().State()
 	watcher := ygnmi.Watch(ctx, c, q, func(v *ygnmi.Value[uint64]) error {
+		if !v.IsPresent() {
+			s.mu.Lock()
+			s.nonPresent++
+			s.mu.Unlock()
+			return ygnmi.Continue
+		}
 		s.mu.Lock()
 		s.samples = append(s.samples, fecSample{
 			val:        v,
@@ -159,14 +166,23 @@ func (s *fecSampleStream) awaitFreshSamples(count int, afterTime time.Time, time
 			}
 		}
 		streamErr := s.err
+		nonPresent := s.nonPresent
 		s.mu.Unlock()
 		if streamErr != nil {
-			return fresh, fmt.Errorf("SAMPLE subscription ended prematurely after %d/%d samples: %w", len(fresh), count, streamErr)
+			return fresh, fmt.Errorf("SAMPLE subscription ended prematurely after %d/%d samples (ignored %d non-present updates): %w", len(fresh), count, nonPresent, streamErr)
 		}
 		select {
 		case <-s.notify:
 		case <-timer.C:
-			return fresh, fmt.Errorf("timed out after %v waiting for %d fresh SAMPLE reports (got %d)", timeout, count, len(fresh))
+			s.mu.Lock()
+			nonPresent = s.nonPresent
+			s.mu.Unlock()
+			var details []string
+			for i, sample := range fresh {
+				v, _ := sample.val.Val()
+				details = append(details, fmt.Sprintf("#%d=%d(dev=%v,recv=%v)", i+1, v, sample.val.Timestamp, sample.receivedAt))
+			}
+			return fresh, fmt.Errorf("timed out after %v waiting for %d fresh SAMPLE reports (got %d [%s], ignored %d non-present updates)", timeout, count, len(fresh), strings.Join(details, ", "), nonPresent)
 		}
 	}
 }
