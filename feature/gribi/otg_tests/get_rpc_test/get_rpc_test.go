@@ -1268,22 +1268,13 @@ func ensureVRFs(t *testing.T, args *testArgs) {
 	// the config but do not expose network-instance type in state. Verify the
 	// configured objects instead; the subsequent gRIBI Modify/Get and AFT
 	// checks prove that the VRF is operational for this test.
-	deadline := time.Now().Add(baselineTimeout)
-	for {
-		present := map[string]bool{}
-		for _, name := range []string{vrfA, vrfEmpty} {
-			v := gnmi.Lookup(t, args.dut, d.NetworkInstance(name).Config())
-			if ni, ok := v.Val(); ok && ni.GetType() == oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_L3VRF {
-				present[name] = true
-			}
+	for _, name := range []string{vrfA, vrfEmpty} {
+		if _, ok := gnmi.Watch(t, args.dut, d.NetworkInstance(name).Config(), baselineTimeout, func(val *ygnmi.Value[*oc.NetworkInstance]) bool {
+			ni, present := val.Val()
+			return present && ni.GetType() == oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_L3VRF
+		}).Await(t); !ok {
+			t.Fatalf("network instance %s not configured as L3VRF within %v", name, baselineTimeout)
 		}
-		if present[vrfA] && present[vrfEmpty] {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("network instances %s and %s not configured as L3VRF within %v (configured L3VRFs: %v)", vrfA, vrfEmpty, baselineTimeout, present)
-		}
-		time.Sleep(time.Second)
 	}
 }
 
