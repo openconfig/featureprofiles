@@ -23,8 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grpc/grpc-go/codes/codes"
-	"github.com/grpc/grpc-go/status"
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
@@ -33,6 +31,8 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ygnmi/ygnmi"
 	gpb "github.com/openconfig/gnmi/proto/gnmi/gnmi_go_proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 const (
 	sampleInterval          = 30 * time.Second
