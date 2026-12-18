@@ -26,7 +26,6 @@ import (
 
 	"github.com/cisco-open/go-p4/p4rt_client"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
@@ -34,6 +33,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gribi"
 	"github.com/openconfig/featureprofiles/internal/helpers"
+	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/featureprofiles/internal/vrfpolicy"
 	"github.com/openconfig/gribigo/chk"
 	"github.com/openconfig/gribigo/constants"
@@ -79,7 +79,6 @@ const (
 	niTeVrf222              = "TE_VRF_222"
 	niRepairVrf             = "REPAIR_VRF"
 	niTransitVRF            = "TRANSIT_VRF"
-	tolerance               = 0.02
 	encapFlow               = "encapFlow"
 	gribiIPv4EntryVRF1111   = "203.0.113.1"
 	gribiIPv4EntryVRF1112   = "203.0.113.2"
@@ -202,11 +201,6 @@ var (
 	nh14DummyIP4Links = "192.0.2.43"
 	nh16DummyIP4Links = "192.0.2.44"
 
-	// loopbackIntfName string
-	// TODO : https://github.com/open-traffic-generator/fp-testbed-juniper/issues/42
-	// Below code will be uncommented once ixia issue is fixed.
-	// tolerance        = 0.2
-
 	portsMap = map[string]attrs.Attributes{
 		"dutPort1": dutPort1,
 		"atePort1": atePort1,
@@ -285,6 +279,8 @@ type flowArgs struct {
 	outHdrDscp                   []uint32
 	innHdrDscp                   uint32
 	proto                        uint32
+	udpEntropySeedOffset         int64
+	ratePps                      uint64
 }
 
 func TestMain(m *testing.M) {
@@ -940,26 +936,6 @@ func bgpCreateNbr(localAs uint32, dut *ondatra.DUTDevice) *oc.NetworkInstance_Pr
 	return niProto
 }
 
-// verifyISISTelemetry verifies ISIS telemetry.
-func verifyISISTelemetry(t *testing.T, dut *ondatra.DUTDevice, dutIntf string) {
-	t.Helper()
-	if deviations.InterfaceRefInterfaceIDFormat(dut) {
-		dutIntf += ".0"
-	}
-	statePath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isisInstance).Isis()
-
-	nbrPath := statePath.Interface(dutIntf)
-	query := nbrPath.LevelAny().AdjacencyAny().AdjacencyState().State()
-	_, ok := gnmi.WatchAll(t, dut, query, time.Minute, func(val *ygnmi.Value[oc.E_Isis_IsisInterfaceAdjState]) bool {
-		state, present := val.Val()
-		return present && state == oc.Isis_IsisInterfaceAdjState_UP
-	}).Await(t)
-	if !ok {
-		t.Logf("IS-IS state on %v has no adjacencies", dutIntf)
-		t.Fatal("No IS-IS adjacencies reported.")
-	}
-}
-
 // verifyBgpTelemetry verifies BGP telemetry.
 func verifyBgpTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
@@ -985,9 +961,8 @@ func verifyBgpTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 }
 
-func getDUTControlPlaneTimestamps(t *testing.T, args *testArgs) (prevBGPLastEstablished, prevISISUpTimestamp uint64) {
+func getDUTControlPlaneTimestamps(t *testing.T, dut *ondatra.DUTDevice) (prevBGPLastEstablished, prevISISUpTimestamp uint64) {
 	t.Helper()
-	dut := args.dut
 	bgpNbr := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
 		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(otgIsisPort4LoopV4)
 	if val, present := gnmi.Lookup(t, dut, bgpNbr.LastEstablished().State()).Val(); present {
@@ -1012,10 +987,9 @@ func getDUTControlPlaneTimestamps(t *testing.T, args *testArgs) (prevBGPLastEsta
 	return prevBGPLastEstablished, prevISISUpTimestamp
 }
 
-// awaitDUTControlPlaneConvergence waits for DUT BGP and IS-IS sessions to reconverge after OTG protocols are restarted.
-func awaitDUTControlPlaneConvergence(t *testing.T, args *testArgs, prevBGPLastEstablished, prevISISUpTimestamp uint64) {
+// awaitDUTControlPlaneConvergence waits for DUT BGP and IS-IS sessions after OTG protocol startup.
+func awaitDUTControlPlaneConvergence(t *testing.T, dut *ondatra.DUTDevice, prevBGPLastEstablished, prevISISUpTimestamp uint64) {
 	t.Helper()
-	dut := args.dut
 
 	t.Log("Verify BGP telemetry")
 	bgpNbr := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
@@ -1052,7 +1026,7 @@ func awaitDUTControlPlaneConvergence(t *testing.T, args *testArgs, prevBGPLastEs
 }
 
 // configureOTG configures the 4-link topology of the ATE (IS-IS + iBGP on port4).
-func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
+func configureOTG(t *testing.T, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
 	t.Helper()
 	t.Logf("configureOTG")
 	config := gosnappi.NewConfig()
@@ -1135,6 +1109,8 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 	otg.PushConfig(t, config)
 	time.Sleep(30 * time.Second)
 	otg.StartProtocols(t)
+	otgutils.WaitForARP(t, otg, config, "IPv4")
+	otgutils.WaitForARP(t, otg, config, "IPv6")
 	time.Sleep(30 * time.Second)
 	return config
 }
@@ -1159,7 +1135,7 @@ func validateTrafficDistribution(t *testing.T, ate *ondatra.ATEDevice, wantWeigh
 	t.Log("Verify packet load balancing as per the programmed weight")
 	t.Log("got ratio:", gotWeights)
 	t.Log("want ratio:", wantWeights)
-	if diff := cmp.Diff(wantWeights, gotWeights, cmpopts.EquateApprox(0, tolerance)); diff != "" {
+	if diff := cmp.Diff(wantWeights, gotWeights, cmp.Comparer(distributionRatiosWithinTolerance)); diff != "" {
 		t.Errorf("Packet distribution ratios -want,+got:\n%s", diff)
 	}
 }
@@ -1179,9 +1155,9 @@ func testGribiMatchNoSourceNoProtocolMacthDSCP(ctx context.Context, t *testing.T
 
 	EgressPortMap := map[string]bool{"10": true, "11": true, "12": true, "13": true}
 	LoadBalancePercent := []float64{0.75, 0.0156, 0.0468, 0.1875}
-	flow := []*flowArgs{{flowName: "flow4in4",
+	flow := distributionFlowArgs(flowArgs{flowName: "flow4in4",
 		outHdrSrcIP: ipv4OuterSrcAddr, outHdrDstIP: ipv4InnerDst, outHdrDscp: []uint32{dscpEncapA1},
-		InnHdrSrcIP: ipv4OuterSrcAddr, InnHdrDstIP: ipv4InnerDst, isInnHdrV4: true, udp: true}}
+		InnHdrSrcIP: ipv4OuterSrcAddr, InnHdrDstIP: ipv4InnerDst, isInnHdrV4: true, udp: true})
 	gotWeights := testPacket(t, args, flow, EgressPortMap)
 	validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 }
@@ -1220,9 +1196,9 @@ func testGribiDecapMatchSrcProtoDSCP(ctx context.Context, t *testing.T, dut *ond
 	configureAdditionalGribiAft(ctx, t, dut, args)
 	EgressPortMap := map[string]bool{"10": false, "11": true, "12": true, "13": true}
 	LoadBalancePercent := []float64{0, 0.0625, 0.1875, 0.75}
-	flow := []*flowArgs{{flowName: "flow4in4",
+	flow := distributionFlowArgs(flowArgs{flowName: "flow4in4",
 		outHdrSrcIP: ipv4OuterSrc111Addr, outHdrDstIP: gribiIPv4EntryVRF1111, outHdrDscp: []uint32{dscpEncapA1},
-		InnHdrSrcIP: atePort1.IPv4, InnHdrDstIP: ipv4InnerDst, isInnHdrV4: true}}
+		InnHdrSrcIP: atePort1.IPv4, InnHdrDstIP: ipv4InnerDst, isInnHdrV4: true})
 	gotWeights := testPacket(t, args, flow, EgressPortMap)
 	validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 }
@@ -1369,9 +1345,13 @@ func TestTraceRoute(t *testing.T) {
 	fptest.LogQuery(t, "DUT BGP Config", dutConfPath.Config(), gnmi.Get(t, dut, dutConfPath.Config()))
 
 	var otgConfig gosnappi.Config
-	t.Run("Configure OTG", func(t *testing.T) {
+	if !t.Run("Configure OTG", func(t *testing.T) {
+		prevBGPLastEstablished, prevISISUpTimestamp := getDUTControlPlaneTimestamps(t, dut)
 		otgConfig = configureOTG(t, otg, atePorts)
-	})
+		awaitDUTControlPlaneConvergence(t, dut, prevBGPLastEstablished, prevISISUpTimestamp)
+	}) {
+		return
+	}
 
 	// Connect gRIBI client to DUT referred to as gRIBI - using PRESERVE persistence and
 	// SINGLE_PRIMARY mode, with FIB ACK requested. Specify gRIBI as the leader.
@@ -1424,11 +1404,6 @@ func TestTraceRoute(t *testing.T) {
 	t.Log("Verify whether the ports are in up state")
 	portList := []string{"port1", "port2", "port3", "port4"}
 	verifyPortStatus(t, args, portList, true)
-
-	t.Log("Verify ISIS telemetry")
-	verifyISISTelemetry(t, dut, dut.Port(t, "port4").Name())
-	t.Log("Verify BGP telemetry")
-	verifyBgpTelemetry(t, dut)
 
 	t.Run("Test-1: Match on DSCP, no Source and no Protocol", func(t *testing.T) {
 		testGribiMatchNoSourceNoProtocolMacthDSCP(ctx, t, dut, args)

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // package to test P4RT with traceroute traffic of IPV4 and IPV6 with TTL/HopLimit as 0&1.
-// go test -v . -testbed /root/ondatra/featureprofiles/topologies/atedut_2.testbed -binding /root/ondatra/featureprofiles/topologies/atedut_2.binding -outputs_dir logs
 
 package traceroute_packetin_with_vrf_selection_test
 
@@ -128,7 +127,6 @@ func testPacket(t *testing.T, args *testArgs, flowValues []*flowArgs, EgressPort
 	ctx := context.Background()
 	ate := ondatra.ATE(t, "ate")
 	top := args.otgConfig
-	top.Flows().Clear()
 
 	configureDeviceID(ctx, t, dut)
 
@@ -188,13 +186,6 @@ func (traceroute *TraceroutePacketIO) GetPacketTemplate() *PacketIOPacket {
 	return &traceroute.PacketIOPacket
 }
 
-func addUDPEntropyHeader(flow gosnappi.Flow) {
-	udpHeader := flow.Packet().Add().Udp()
-	// Use distinct ranges and steps for src/dst ports to avoid symmetric XOR cancellation.
-	udpHeader.SrcPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
-	udpHeader.DstPort().Increment().SetStart(10001).SetCount(18000).SetStep(3)
-}
-
 func (traceroute *TraceroutePacketIO) GetTrafficFlow(ate *ondatra.ATEDevice, dstMac string, isIpv4 bool,
 	TTL uint8, frameSize uint32, frameRate uint64, dstIP string, flowValues *flowArgs) gosnappi.Flow {
 
@@ -212,7 +203,8 @@ func (traceroute *TraceroutePacketIO) GetTrafficFlow(ate *ondatra.ATEDevice, dst
 		ipHeader.Priority().Dscp().Phb().SetValues(flowValues.outHdrDscp)
 	}
 	if flowValues.udp {
-		addUDPEntropyHeader(flow)
+		UDPHeader := flow.Packet().Add().Udp()
+		configureUDPFlowEntropy(UDPHeader, 1+flowValues.udpEntropySeedOffset, 2+flowValues.udpEntropySeedOffset)
 	}
 
 	if flowValues.proto != 0 {
@@ -227,13 +219,15 @@ func (traceroute *TraceroutePacketIO) GetTrafficFlow(ate *ondatra.ATEDevice, dst
 			innerIPHdr.Src().SetValue(flowValues.InnHdrSrcIP)
 			innerIPHdr.Dst().SetValue(flowValues.InnHdrDstIP)
 			innerIPHdr.Priority().Dscp().Phb().SetValue(flowValues.innHdrDscp)
-			addUDPEntropyHeader(flow)
+			UDPHeader := flow.Packet().Add().Udp()
+			configureUDPFlowEntropy(UDPHeader, 3+flowValues.udpEntropySeedOffset, 4+flowValues.udpEntropySeedOffset)
 		} else {
 			innerIpv6Hdr := flow.Packet().Add().Ipv6()
 			innerIpv6Hdr.Src().SetValue(flowValues.InnHdrSrcIPv6)
 			innerIpv6Hdr.Dst().SetValue(flowValues.InnHdrDstIPv6)
 			innerIpv6Hdr.TrafficClass().SetValue(flowValues.innHdrDscp << 2)
-			addUDPEntropyHeader(flow)
+			UDPHeader := flow.Packet().Add().Udp()
+			configureUDPFlowEntropy(UDPHeader, 3+flowValues.udpEntropySeedOffset, 4+flowValues.udpEntropySeedOffset)
 		}
 	}
 
