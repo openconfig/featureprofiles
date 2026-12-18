@@ -1,4 +1,4 @@
-# PLT-MLC-1: Multi-linecard readiness: inventory and telemetry
+# PLT-2.1: Multi-linecard readiness: inventory and telemetry
 
 ## Summary
 

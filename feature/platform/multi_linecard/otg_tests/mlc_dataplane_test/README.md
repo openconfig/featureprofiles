@@ -1,4 +1,4 @@
-# PLT-MLC-3: Multi-linecard readiness: cross-linecard forwarding, gRIBI and LAG
+# PLT-2.3: Multi-linecard readiness: cross-linecard forwarding, gRIBI and LAG
 
 ## Summary
 

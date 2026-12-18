@@ -1,4 +1,4 @@
-# PLT-MLC-2: Multi-linecard readiness: per-chip P4Runtime and packet I/O
+# PLT-2.2: Multi-linecard readiness: per-chip P4Runtime and packet I/O
 
 ## Summary
 
@@ -38,12 +38,13 @@ rpcs:
   gnmi:
     gNMI.Set:
     gNMI.Subscribe:
-  p4rt:
-    P4Runtime.StreamChannel:
-    P4Runtime.SetForwardingPipelineConfig:
-    P4Runtime.GetForwardingPipelineConfig:
-    P4Runtime.Write:
-    P4Runtime.Read:
+  # TODO: Uncomment p4runtime RPCs once validated by validate_readme_spec.
+  # p4runtime:
+  #   p4runtime.P4Runtime.StreamChannel:
+  #   p4runtime.P4Runtime.SetForwardingPipelineConfig:
+  #   p4runtime.P4Runtime.GetForwardingPipelineConfig:
+  #   p4runtime.P4Runtime.Write:
+  #   p4runtime.P4Runtime.Read:
 ```
 
 #### Canonical OC

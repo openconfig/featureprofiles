@@ -55,12 +55,12 @@ Use `-run 'TestMLCInventory/MLC-INV-002'` to iterate on a single requirement.
 
 ## Tests
 
-| Test                          | Plan ID   | Covers                                        |
-| ----------------------------- | --------- | --------------------------------------------- |
-| `tests/mlc_inventory_test`    | PLT-MLC-1 | L0 and L1: instantiation, inventory, telemetry |
-| `tests/mlc_p4rt_test`         | PLT-MLC-2 | L2 and L3: per-IC P4Runtime, packet I/O        |
-| `otg_tests/mlc_dataplane_test`| PLT-MLC-3 | L1, L2 and L3: cross-linecard forwarding, LAG, gRIBI |
-| `tests/mlc_lifecycle_test`    | PLT-MLC-4 | L4: linecard and chassis lifecycle             |
+| Test                          | Plan ID | Covers                                        |
+| ----------------------------- | ------- | --------------------------------------------- |
+| `tests/mlc_inventory_test`    | PLT-2.1 | L0 and L1: instantiation, inventory, telemetry |
+| `tests/mlc_p4rt_test`         | PLT-2.2 | L2 and L3: per-IC P4Runtime, packet I/O        |
+| `otg_tests/mlc_dataplane_test`| PLT-2.3 | L1, L2 and L3: cross-linecard forwarding, LAG, gRIBI |
+| `tests/mlc_lifecycle_test`    | PLT-2.4 | L4: linecard and chassis lifecycle             |
 
 ## Requirements
 
@@ -143,12 +143,13 @@ rpcs:
     gNMI.Subscribe:
   gnoi:
     system.System.Reboot:
-  p4rt:
-    P4Runtime.StreamChannel:
-    P4Runtime.SetForwardingPipelineConfig:
-    P4Runtime.GetForwardingPipelineConfig:
-    P4Runtime.Write:
-    P4Runtime.Read:
+  # TODO: Uncomment p4runtime RPCs once validated by validate_readme_spec.
+  # p4runtime:
+  #   p4runtime.P4Runtime.StreamChannel:
+  #   p4runtime.P4Runtime.SetForwardingPipelineConfig:
+  #   p4runtime.P4Runtime.GetForwardingPipelineConfig:
+  #   p4runtime.P4Runtime.Write:
+  #   p4runtime.P4Runtime.Read:
   gribi:
     gRIBI.Modify:
 ```

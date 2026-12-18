@@ -1,4 +1,4 @@
-# PLT-MLC-4: Multi-linecard readiness: linecard and chassis lifecycle
+# PLT-2.4: Multi-linecard readiness: linecard and chassis lifecycle
 
 ## Summary
 
@@ -41,8 +41,9 @@ rpcs:
     gNMI.Subscribe:
   gnoi:
     system.System.Reboot:
-  p4rt:
-    P4Runtime.StreamChannel:
+  # TODO: Uncomment p4runtime RPCs once validated by validate_readme_spec.
+  # p4runtime:
+  #   p4runtime.P4Runtime.StreamChannel:
 ```
 
 #### Canonical OC

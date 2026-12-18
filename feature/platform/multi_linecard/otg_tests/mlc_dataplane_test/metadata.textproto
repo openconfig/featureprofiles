@@ -2,7 +2,7 @@
 # proto-message: Metadata
 
 uuid: "4fc82a10-dd1a-4612-bcd3-8491f44e3b32"
-plan_id: "PLT-MLC-3"
+plan_id: "PLT-2.3"
 description: "Multi-linecard readiness: cross-linecard forwarding, gRIBI and LAG"
 testbed: TESTBED_DUT_ATE_4LINKS
 platform_exceptions: {
