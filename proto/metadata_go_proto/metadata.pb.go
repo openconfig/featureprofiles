@@ -1215,8 +1215,8 @@ type Metadata_Deviations struct {
 	// Device does not support sid_per_interface_counter_unsupported
 	// Cisco b/447350490
 	SidPerInterfaceCounterUnsupported bool `protobuf:"varint,340,opt,name=sid_per_interface_counter_unsupported,json=sidPerInterfaceCounterUnsupported,proto3" json:"sid_per_interface_counter_unsupported,omitempty"`
-	// Juniper does not support localhost yet
-	// b/448173472
+	//  Juniper does not support localhost yet
+	//  b/448173472
 	LocalhostForContainerz bool `protobuf:"varint,341,opt,name=localhost_for_containerz,json=localhostForContainerz,proto3" json:"localhost_for_containerz,omitempty"`
 	// Juniper: b/434633267
 	// Devices that do not support oc path for aggregate bandwidth policy
@@ -1424,7 +1424,7 @@ type Metadata_Deviations struct {
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/570573973
 	// Device is missing subinterface state packet counters.
 	DefaultSubinterfacePacketCountersMissing bool `protobuf:"varint,409,opt,name=default_subinterface_packet_counters_missing,json=defaultSubinterfacePacketCountersMissing,proto3" json:"default_subinterface_packet_counters_missing,omitempty"`
-	// Device Does not support session channel id
+	// Device does not support session channel id
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/494474526
 	AcctzRecordSessionChannelIdUnsupported bool `protobuf:"varint,410,opt,name=acctz_record_session_channel_id_unsupported,json=acctzRecordSessionChannelIdUnsupported,proto3" json:"acctz_record_session_channel_id_unsupported,omitempty"`
 	// Functional translator to be used for carrier-transitions paths.
@@ -1756,8 +1756,15 @@ type Metadata_Deviations struct {
 	// Device does not support subinterface counters OutErrors
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 	SubinterfaceCountersOutErrorsUnsupported bool `protobuf:"varint,502,opt,name=subinterface_counters_out_errors_unsupported,json=subinterfaceCountersOutErrorsUnsupported,proto3" json:"subinterface_counters_out_errors_unsupported,omitempty"`
-	unknownFields                            protoimpl.UnknownFields
-	sizeCache                                protoimpl.SizeCache
+	// Device rejects the BGP neighbor
+	// route-reflector/config/route-reflector-client leaf and instead makes the
+	// neighbor a route-reflector client when
+	// route-reflector/config/route-reflector-cluster-id is configured (state
+	// route-reflector-client then reports true).
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/534122367
+	BgpRouteReflectorClientViaClusterId bool `protobuf:"varint,503,opt,name=bgp_route_reflector_client_via_cluster_id,json=bgpRouteReflectorClientViaClusterId,proto3" json:"bgp_route_reflector_client_via_cluster_id,omitempty"`
+	unknownFields                       protoimpl.UnknownFields
+	sizeCache                           protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -5031,6 +5038,13 @@ func (x *Metadata_Deviations) GetSubinterfaceCountersOutErrorsUnsupported() bool
 	return false
 }
 
+func (x *Metadata_Deviations) GetBgpRouteReflectorClientViaClusterId() bool {
+	if x != nil {
+		return x.BgpRouteReflectorClientViaClusterId
+	}
+	return false
+}
+
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5087,7 +5101,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xee\x9e\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"ǟ\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5099,7 +5113,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1aƒ\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\x9f\x93\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5568,7 +5582,8 @@ const file_metadata_proto_rawDesc = "" +
 	"-subinterface_counters_in_discards_unsupported\x18\xf3\x03 \x01(\bR)subinterfaceCountersInDiscardsUnsupported\x12]\n" +
 	"+subinterface_counters_in_errors_unsupported\x18\xf4\x03 \x01(\bR'subinterfaceCountersInErrorsUnsupported\x12c\n" +
 	".subinterface_counters_out_discards_unsupported\x18\xf5\x03 \x01(\bR*subinterfaceCountersOutDiscardsUnsupported\x12_\n" +
-	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupported\x12W\n" +
+	")bgp_route_reflector_client_via_cluster_id\x18\xf7\x03 \x01(\bR#bgpRouteReflectorClientViaClusterIdJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
