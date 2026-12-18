@@ -513,7 +513,9 @@ func TestIntfCounterUpdate(t *testing.T) {
 	// TODO: Uncomment the code which is commented out after the issue fixed.
 	// Configure DUT interfaces.
 	ConfigureDUTIntf(t, dut)
-	configureAristaHardwareCounterFeatures(t, dut)
+	if deviations.HardwareCounterFeaturesRequired(dut) {
+		configureHardwareCounterFeatures(t, dut)
+	}
 
 	// Configure ATE interfaces.
 	ate := ondatra.ATE(t, "ate")
@@ -666,8 +668,7 @@ func TestIntfCounterUpdate(t *testing.T) {
 	}
 }
 
-// ARISTA strata hardware counter configuration
-func configureAristaHardwareCounterFeatures(t *testing.T, dut *ondatra.DUTDevice) {
+func configureHardwareCounterFeatures(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	if dut.Vendor() != ondatra.ARISTA || helpers.AristaPlatform(t, dut) != "strata" {
 		return
