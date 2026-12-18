@@ -233,25 +233,30 @@ func linkAddresses(idx int, sameDUT bool, nameA, nameB string) (interfaceAddress
 	return a, b, err
 }
 
-func lagAddresses(sameDUT bool, aggA, aggB string) (interfaceAddressing, interfaceAddressing, error) {
+// lagAddresses allocates the addresses of the lagIdx-th set of LAGs. Each additional set uses the
+// next free LAG subnet slots, so LAG sets configured at the same time do not overlap.
+func lagAddresses(sameDUT bool, aggA, aggB string, lagIdx int) (interfaceAddressing, interfaceAddressing, error) {
 	const (
 		twoDUTLagSlot     = 126
 		singleDUTLagSlotA = 127
 		singleDUTLagSlotB = 128
 	)
+	if lagIdx < 0 {
+		return interfaceAddressing{}, interfaceAddressing{}, fmt.Errorf("LAG index must be >= 0, got %d", lagIdx)
+	}
 	if sameDUT {
-		a, err := endpointAddressing(singleDUTLagSlotA, 1, fmt.Sprintf("PLQ LAG %s", aggA))
+		a, err := endpointAddressing(singleDUTLagSlotA+2*lagIdx, 1, fmt.Sprintf("PLQ LAG %s", aggA))
 		if err != nil {
 			return interfaceAddressing{}, interfaceAddressing{}, err
 		}
-		b, err := endpointAddressing(singleDUTLagSlotB, 1, fmt.Sprintf("PLQ LAG %s", aggB))
+		b, err := endpointAddressing(singleDUTLagSlotB+2*lagIdx, 1, fmt.Sprintf("PLQ LAG %s", aggB))
 		return a, b, err
 	}
-	a, err := endpointAddressing(twoDUTLagSlot, 1, fmt.Sprintf("PLQ LAG %s", aggA))
+	a, err := endpointAddressing(twoDUTLagSlot+lagIdx, 1, fmt.Sprintf("PLQ LAG %s", aggA))
 	if err != nil {
 		return interfaceAddressing{}, interfaceAddressing{}, err
 	}
-	b, err := endpointAddressing(twoDUTLagSlot, 2, fmt.Sprintf("PLQ LAG %s", aggB))
+	b, err := endpointAddressing(twoDUTLagSlot+lagIdx, 2, fmt.Sprintf("PLQ LAG %s", aggB))
 	return a, b, err
 }
 
@@ -437,6 +442,32 @@ func watchInterfaceUp(t *testing.T, dut *ondatra.DUTDevice, intfName string) {
 // placed into two distinct aggregate interfaces so the LAG is not self-looped.
 func ConfigureLAGLinks(t *testing.T, pairs []LinkPair) bool {
 	t.Helper()
+	return configureLAG(t, pairs, 0, make(map[*ondatra.DUTDevice]string))
+}
+
+// ConfigureLAGLinksPerPair configures a separate set of dual-stack static LAGs for each link pair,
+// so that pairs of different speeds can be qualified concurrently as LAG member links. All pairs
+// must use the same DUT topology (all single-DUT or all two-DUT). For a single pair it is
+// equivalent to ConfigureLAGLinks.
+func ConfigureLAGLinksPerPair(t *testing.T, pairs []LinkPair) bool {
+	t.Helper()
+	if len(pairs) == 0 {
+		return false
+	}
+	lastAgg := make(map[*ondatra.DUTDevice]string)
+	for idx, pair := range pairs {
+		if !configureLAG(t, []LinkPair{pair}, idx, lastAgg) {
+			return false
+		}
+	}
+	return true
+}
+
+// configureLAG configures the static LAGs for pairs using the addresses of LAG slot lagIdx.
+// lastAgg holds the last aggregate interface allocated on each DUT and is updated; new aggregates
+// are allocated after it, so earlier LAG sets are not reused even before they appear in state.
+func configureLAG(t *testing.T, pairs []LinkPair, lagIdx int, lastAgg map[*ondatra.DUTDevice]string) bool {
+	t.Helper()
 	if len(pairs) == 0 {
 		return false
 	}
@@ -446,15 +477,17 @@ func ConfigureLAGLinks(t *testing.T, pairs []LinkPair) bool {
 		t.Fatalf("Failed to resolve LAG members: %v", err)
 	}
 
-	aggA := netutil.NextAggregateInterface(t, dutA)
+	aggA := nextLAGAggregate(t, dutA, lastAgg)
+	lastAgg[dutA] = aggA
 	var aggB string
 	if dutB == dutA {
 		aggB = nextAvailableAggregateAfter(t, dutA, aggA)
 	} else {
-		aggB = netutil.NextAggregateInterface(t, dutB)
+		aggB = nextLAGAggregate(t, dutB, lastAgg)
 	}
+	lastAgg[dutB] = aggB
 
-	addrA, addrB, err := lagAddresses(dutA == dutB, aggA, aggB)
+	addrA, addrB, err := lagAddresses(dutA == dutB, aggA, aggB, lagIdx)
 	if err != nil {
 		t.Fatalf("Failed to allocate LAG addresses: %v", err)
 	}
@@ -555,6 +588,16 @@ func revertStaticLAG(t *testing.T, dut *ondatra.DUTDevice, aggName string, membe
 		gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(defNI).Interface(aggName+".0").Config())
 	}
 	gnmi.Delete(t, dut, gnmi.OC().Interface(aggName).Config())
+}
+
+// nextLAGAggregate returns the next unused aggregate interface on dut. When lastAgg records an
+// aggregate already allocated on dut, the new one is allocated after it.
+func nextLAGAggregate(t *testing.T, dut *ondatra.DUTDevice, lastAgg map[*ondatra.DUTDevice]string) string {
+	t.Helper()
+	if last, ok := lastAgg[dut]; ok {
+		return nextAvailableAggregateAfter(t, dut, last)
+	}
+	return netutil.NextAggregateInterface(t, dut)
 }
 
 func nextAvailableAggregateAfter(t *testing.T, dut *ondatra.DUTDevice, firstAgg string) string {
