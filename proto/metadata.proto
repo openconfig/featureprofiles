@@ -1699,6 +1699,14 @@ message Metadata {
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subinterface_counters_out_errors_unsupported = 502;
 
+    // Device does not support configuring BGP confederations via OpenConfig
+    // (bgp/global/confederation), or does not enable the confederation from
+    // it, so confederation-dependent subtests are skipped.
+    // Nokia: OpenConfig confederation container not supported.
+    // Juniper: confederation is not enabled unless the local AS is also listed
+    // in member-as.
+    bool bgp_confederation_oc_unsupported = 503;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
