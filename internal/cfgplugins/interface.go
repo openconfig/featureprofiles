@@ -850,8 +850,8 @@ func InterfaceGetOpMode() uint16 {
 	return opmode
 }
 
-// InterfaceConfig configures the interface with the given port.
-func InterfaceConfig(t *testing.T, dut *ondatra.DUTDevice, dp *ondatra.Port) {
+// InterfaceConfig configures the given port and its optical channel.
+func InterfaceConfig(t *testing.T, dut *ondatra.DUTDevice, dp *ondatra.Port, opts ...OpticalChannelOpt) {
 	t.Helper()
 	d := &oc.Root{}
 	i := d.GetOrCreateInterface(dp.Name())
@@ -867,8 +867,8 @@ func InterfaceConfig(t *testing.T, dut *ondatra.DUTDevice, dp *ondatra.Port) {
 			},
 		})
 	}
-	oc := components.OpticalChannelComponentFromPort(t, dut, dp)
-	ConfigOpticalChannel(t, dut, oc, targetFrequencyMHz, targetOutputPowerdBm, opmode)
+	och := components.OpticalChannelComponentFromPort(t, dut, dp)
+	ConfigOpticalChannel(t, dut, och, targetFrequencyMHz, targetOutputPowerdBm, opmode, opts...)
 }
 
 // ValidateInterfaceConfig validates the output power and frequency for the given port.
@@ -899,6 +899,13 @@ func ToggleInterface(t *testing.T, dut *ondatra.DUTDevice, intf string, isEnable
 
 // OpticalChannelOpt is an option for ConfigOpticalChannel.
 type OpticalChannelOpt func(*oc.Component_OpticalChannel)
+
+// WithTargetOutputPower overrides the optical channel's target output power in dBm.
+func WithTargetOutputPower(powerDBm float64) OpticalChannelOpt {
+	return func(channel *oc.Component_OpticalChannel) {
+		channel.TargetOutputPower = ygot.Float64(powerDBm)
+	}
+}
 
 // WithLinePort sets the line-port for the optical channel if supported by the DUT.
 func WithLinePort(dut *ondatra.DUTDevice, och string) OpticalChannelOpt {
