@@ -1,0 +1,15 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "1ae7c6ef-deae-43be-a369-3a9fbb570277"
+plan_id: "gNMI-1.31"
+description: "gNMI Capabilities Conformance"
+testbed: TESTBED_DUT
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    default_network_instance: "default"
+  }
+}
