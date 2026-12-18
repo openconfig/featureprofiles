@@ -362,27 +362,28 @@ var namingVendors = map[ondatra.Vendor]entname.Vendor{
 }
 
 // dedicatedLoopbackName probes the OpenConfig entity-naming library for the
-// platform name of the dedicated test loopback (index 10). It returns false if
-// the platform's loopback naming does not support a non-zero index (for
+// platform name of the dedicated test loopback (index 10). It returns ok=false
+// if the platform's loopback naming does not support a non-zero index (for
 // example, platforms that only support loopback index 0), instead of failing
-// the test as netutil.LoopbackInterface would.
-func dedicatedLoopbackName(t *testing.T, dut *ondatra.DUTDevice) (string, bool) {
+// the test as netutil.LoopbackInterface would. vendorSupported is false if the
+// entity-naming library does not support the DUT vendor at all.
+func dedicatedLoopbackName(t *testing.T, dut *ondatra.DUTDevice) (name string, ok bool, vendorSupported bool) {
 	t.Helper()
 	// dut.Vendor() is used only to build the entname.DeviceParams that the
 	// OpenConfig entity-naming library needs to resolve the platform loopback
 	// name (the same lookup netutil.LoopbackInterface performs); it never
 	// selects vendor-specific test behavior, which is gated by deviations.
-	vendor, ok := namingVendors[dut.Vendor()]
-	if !ok {
+	vendor, supported := namingVendors[dut.Vendor()]
+	if !supported {
 		t.Logf("DUT vendor %v is not supported by the OpenConfig entity-naming library", dut.Vendor())
-		return "", false
+		return "", false, false
 	}
 	name, err := entname.LoopbackInterface(&entname.DeviceParams{Vendor: vendor, HardwareModel: dut.Model()}, testLoopbackIndex)
 	if err != nil {
 		t.Logf("Loopback index %d is not supported by the platform loopback naming (%v); falling back to loopback index %d", testLoopbackIndex, err, defaultLoopbackIndex)
-		return "", false
+		return "", false, true
 	}
-	return name, true
+	return name, true, true
 }
 
 // resolveTestLoopback selects the loopback that carries the dual-stack test
@@ -391,12 +392,19 @@ func dedicatedLoopbackName(t *testing.T, dut *ondatra.DUTDevice) (string, bool) 
 // platform's loopback naming only supports index 0 (e.g. only one loopback
 // unit is permitted per routing instance), as reported by the entity-naming
 // probe, an active non-zero lo0 subinterface is reused instead (reused=true);
-// if none exists, the test loopback is skipped, since the gNOI File checks do
-// not depend on it. All later loopback handling uses the returned reused flag.
+// if none exists, or the entity-naming library does not support the DUT vendor
+// (so netutil.LoopbackInterface would fail the test), the test loopback is
+// skipped, since the gNOI File checks do not depend on it. All later loopback
+// handling uses the returned reused flag.
 func resolveTestLoopback(t *testing.T, dut *ondatra.DUTDevice) testLoopback {
 	t.Helper()
-	if name, ok := dedicatedLoopbackName(t, dut); ok {
+	name, ok, vendorSupported := dedicatedLoopbackName(t, dut)
+	if ok {
 		return testLoopback{name: name, subIdx: loopbackSubintf, configured: true}
+	}
+	if !vendorSupported {
+		t.Log("Skipping test loopback configuration because the platform loopback name cannot be resolved")
+		return testLoopback{}
 	}
 	lbIntfName := netutil.LoopbackInterface(t, dut, defaultLoopbackIndex)
 	for _, subVal := range gnmi.LookupAll(t, dut, gnmi.OC().Interface(lbIntfName).SubinterfaceAny().Index().State()) {
@@ -610,10 +618,6 @@ func awaitEnvironmentConvergence(t *testing.T, dut *ondatra.DUTDevice, targetHos
 	switch {
 	case targetHostname == "":
 		t.Log("DUT reported no hostname; skipping the hostname convergence check")
-	case deviations.CLITakesPrecedenceOverOC(dut):
-		if gotHost := gnmi.Get(t, dut, gnmi.OC().System().Hostname().Config()); gotHost != targetHostname {
-			t.Fatalf("Config hostname mismatch: got %q, want %q", gotHost, targetHostname)
-		}
 	default:
 		gnmi.Await(t, dut, gnmi.OC().System().Hostname().State(), watchTimeout, targetHostname)
 	}
@@ -1067,12 +1071,12 @@ func verifyErrorDigestHex(t *testing.T, errMsg, wantHex string) {
 }
 
 // isStatServerFailure reports whether a gnoi.file.File.Stat error is a server
-// or session failure (UNAVAILABLE, UNIMPLEMENTED, PERMISSION_DENIED, or
-// UNAUTHENTICATED), which is never accepted as a valid file-absent result or
-// as a valid rejection of an invalid path.
+// or session failure (UNAVAILABLE, UNIMPLEMENTED, PERMISSION_DENIED,
+// UNAUTHENTICATED, or RESOURCE_EXHAUSTED), which is never accepted as a valid
+// file-absent result or as a valid rejection of an invalid path.
 func isStatServerFailure(err error) bool {
 	switch status.Code(err) {
-	case codes.Unavailable, codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
+	case codes.Unavailable, codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated, codes.ResourceExhausted:
 		return true
 	}
 	return false
@@ -1080,12 +1084,13 @@ func isStatServerFailure(err error) bool {
 
 // isServerFailure reports whether a negative-case gnoi.file.File Put, Get,
 // Remove, or TransferToRemote error is a server or session failure
-// (UNAVAILABLE, UNAUTHENTICATED, or UNIMPLEMENTED) rather than a rejection of
-// the invalid request, so a crashed or unreachable gNOI server never passes a
-// negative case. TransferToRemote callers accept UNIMPLEMENTED separately.
+// (UNAVAILABLE, UNAUTHENTICATED, UNIMPLEMENTED, or RESOURCE_EXHAUSTED) rather
+// than a rejection of the invalid request, so a crashed, unreachable, or
+// session-exhausted gNOI server never passes a negative case. TransferToRemote
+// callers accept UNIMPLEMENTED separately.
 func isServerFailure(err error) bool {
 	switch status.Code(err) {
-	case codes.Unavailable, codes.Unauthenticated, codes.Unimplemented:
+	case codes.Unavailable, codes.Unauthenticated, codes.Unimplemented, codes.ResourceExhausted:
 		return true
 	}
 	return false
@@ -1095,8 +1100,9 @@ func isServerFailure(err error) bool {
 // gRPC error (for example NOT_FOUND) for a removed or uncommitted file path,
 // and reports whether the file is confirmed absent. Failures are reported with
 // t.Errorf so the remaining steps and cleanup still run. Server or session
-// failures (UNAVAILABLE, UNIMPLEMENTED, PERMISSION_DENIED, UNAUTHENTICATED)
-// and client timeouts are not accepted as file-absent results.
+// failures (UNAVAILABLE, UNIMPLEMENTED, PERMISSION_DENIED, UNAUTHENTICATED,
+// RESOURCE_EXHAUSTED) and client timeouts are not accepted as file-absent
+// results.
 func verifyFileStatNotFound(ctx context.Context, t *testing.T, fc fpb.FileClient, path string) bool {
 	t.Helper()
 	resp, err := statFile(ctx, fc, path)
@@ -1325,34 +1331,53 @@ func transferToRemoteResponse(ctx context.Context, fc fpb.FileClient, req *fpb.T
 // exists unmodified after the gNOI-5.4.5 Step 4 probe described by after:
 // gnoi.file.File.Stat reports its exact size (49 bytes) and, if checkContents
 // is set, gnoi.file.File.Get returns its bytes byte-for-byte. Failures are
-// reported with t.Errorf so the remaining probes and cleanup still run.
-func verifyProbeTargetIntact(ctx context.Context, t *testing.T, fc fpb.FileClient, target fileSpec, checkContents bool, after string) {
+// reported with t.Errorf so the remaining probes and cleanup still run. It
+// returns whether the file was found intact.
+func verifyProbeTargetIntact(ctx context.Context, t *testing.T, fc fpb.FileClient, target fileSpec, checkContents bool, after string) bool {
 	t.Helper()
 	wantSize := uint64(len(target.payload))
 	resp, err := statFile(ctx, fc, target.path)
 	if err != nil {
 		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Stat(%q) failed: %v, want the %d-byte probe target file to still exist", after, target.path, err, wantSize)
-		return
+		return false
 	}
 	stats := resp.GetStats()
 	if len(stats) == 0 {
 		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Stat(%q) returned 0 StatInfo entries, want the %d-byte probe target file", after, target.path, wantSize)
-		return
+		return false
 	}
+	intact := true
 	if gotSize := stats[0].GetSize(); gotSize != wantSize {
 		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Stat(%q) size = %d, want %d (the probe target file was modified)", after, target.path, gotSize, wantSize)
+		intact = false
 	}
 	if !checkContents {
-		return
+		return intact
 	}
 	got, _, err := getStreamAll(ctx, fc, target.path)
 	if err != nil {
 		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Get(%q) failed: %v, want the %d bytes of Payload D", after, target.path, err, wantSize)
-		return
+		return false
 	}
 	if !bytes.Equal(got, target.payload) {
 		t.Errorf("gNOI-5.4.5 Step 4 Defect: after %s, gnoi.file.File.Get(%q) returned %d bytes that differ from the %d bytes of Payload D (the probe target file was modified)", after, target.path, len(got), wantSize)
+		return false
 	}
+	return intact
+}
+
+// restageProbeTargetIfChanged uploads Payload D again with a complete
+// gnoi.file.File.Put stream when the probe described by after modified or
+// deleted it (intact is false), so the next gNOI-5.4.5 Step 4 probe, and the
+// Step 5 File.Remove, start from the intact 49-byte file and a defect is
+// reported only by the probe that caused it.
+func restageProbeTargetIfChanged(ctx context.Context, t *testing.T, fc fpb.FileClient, target fileSpec, intact bool, after string) {
+	t.Helper()
+	if intact {
+		return
+	}
+	t.Logf("Re-staging Payload D at %q after %s modified or removed it, so the next probe starts from the intact file", target.path, after)
+	putFileComplete(ctx, t, fc, target)
 }
 
 // verifyStatProbeRejected invokes gnoi.file.File.Stat on probe path p and
@@ -1448,7 +1473,11 @@ func (r *probeRecorder) verifyLexicalCollapseGet(ctx context.Context, t *testing
 // Payload A file (<scratch_dir>/gnoi_conformance_roundtrip_sha256.txt, 25
 // bytes) and probeTarget is the Payload D file
 // (<scratch_dir>/gnoi_conformance_nul_probe.txt, 49 bytes). Probing only a
-// non-existent prefix would hide truncation behind NOT_FOUND.
+// non-existent prefix would hide truncation behind NOT_FOUND. After each probe
+// that can change the probe target (Steps 4.4 overwrite, 4.5 and 4.6), Payload D
+// is uploaded again if the probe modified or removed it, so each probe is
+// judged on the intact file and a defect is reported only by the probe that
+// caused it.
 func runEmbeddedNULByteProbes(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, fc fpb.FileClient, scratchDir string, baselineSpecs []fileSpec, probeTarget fileSpec) {
 	t.Helper()
 	baseline := baselineSpecs[0]
@@ -1494,7 +1523,8 @@ func runEmbeddedNULByteProbes(ctx context.Context, t *testing.T, dut *ondatra.DU
 	overwriteDesc := fmt.Sprintf("gnoi.file.File.Put(remote_file=%q)", overwriteProbe)
 	err = putFileStatus(ctx, t, fc, overwriteProbe, baseline.payload, baseline.wantDigest)
 	r.checkRejection(t, overwriteDesc, err, false)
-	verifyProbeTargetIntact(ctx, t, fc, probeTarget, true, overwriteDesc)
+	intact := verifyProbeTargetIntact(ctx, t, fc, probeTarget, true, overwriteDesc)
+	restageProbeTargetIfChanged(ctx, t, fc, probeTarget, intact, overwriteDesc)
 
 	// gNOI-5.4.5 Step 4.5: File.TransferToRemote with an embedded NUL byte runs
 	// before the File.Remove probe, so a DUT that truncates and deletes the
@@ -1520,7 +1550,8 @@ func runEmbeddedNULByteProbes(ctx context.Context, t *testing.T, dut *ondatra.DU
 	if transferResp.GetHash() != nil {
 		t.Errorf("gNOI-5.4.5 Step 4 Defect: %s returned TransferToRemoteResponse.hash %+v, want no hash", transferDesc, transferResp.GetHash())
 	}
-	verifyProbeTargetIntact(ctx, t, fc, probeTarget, false, transferDesc)
+	intact = verifyProbeTargetIntact(ctx, t, fc, probeTarget, false, transferDesc)
+	restageProbeTargetIfChanged(ctx, t, fc, probeTarget, intact, transferDesc)
 
 	// gNOI-5.4.5 Step 4.6: File.Remove with an embedded NUL byte is rejected
 	// and the probe target file still exists intact.
@@ -1528,7 +1559,8 @@ func runEmbeddedNULByteProbes(ctx context.Context, t *testing.T, dut *ondatra.DU
 	removeProbe := probeTarget.path + nulSuffixIgnored
 	removeDesc := fmt.Sprintf("gnoi.file.File.Remove(%q)", removeProbe)
 	r.checkRejection(t, removeDesc, removeFile(ctx, fc, removeProbe), false)
-	verifyProbeTargetIntact(ctx, t, fc, probeTarget, true, removeDesc)
+	intact = verifyProbeTargetIntact(ctx, t, fc, probeTarget, true, removeDesc)
+	restageProbeTargetIfChanged(ctx, t, fc, probeTarget, intact, removeDesc)
 
 	// gNOI-5.4.5 Step 4.7: Path-traversal companion probes on File.Stat and
 	// File.Get. The relative ".." path violates the absolute-path requirement

@@ -22,19 +22,3 @@ platform_exceptions: {
     interface_enabled: true
   }
 }
-platform_exceptions: {
-  platform: {
-    vendor: CISCO
-  }
-  deviations: {
-    system_mount_point_state_ft: "ciscoxr-mount-ft"
-  }
-}
-platform_exceptions: {
-  platform: {
-    vendor: JUNIPER
-  }
-  deviations: {
-    cli_takes_precedence_over_oc: true
-  }
-}
