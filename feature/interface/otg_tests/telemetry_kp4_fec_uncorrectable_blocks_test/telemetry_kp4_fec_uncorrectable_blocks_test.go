@@ -105,7 +105,7 @@ func newFECSampleStream(t *testing.T, dut *ondatra.DUTDevice, intfName string, i
 		case s.notify <- struct{}{}:
 		default:
 		}
-		return ygnmi.Continue
+		return nil
 	}, ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(interval))
 	go func() {
 		_, watchErr := watcher.Await()
