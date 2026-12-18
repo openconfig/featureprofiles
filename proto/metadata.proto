@@ -1681,16 +1681,32 @@ message Metadata {
     // Cisco: https://issuetracker.google.com/issues/595888007
     bool gnoi_reboot_invalid_subcomponent_internal_error = 498;
 
+    // Device does not support subinterface counters InDiscards
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_in_discards_unsupported = 499;
+
+    // Device does not support subinterface counters InErrors
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_in_errors_unsupported = 500;
+
+    // Device does not support subinterface counters OutDiscards
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_out_discards_unsupported = 501;
+
+    // Device does not support subinterface counters OutErrors
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_out_errors_unsupported = 502;
+
     // GribiGetMplsAftUnsupported returns true if the device responds to a
     // gRIBI Get with aft=MPLS with gRPC status UNIMPLEMENTED.
     // Arista: https://partnerissuetracker.corp.google.com/issues/598040893
-    bool gribi_get_mpls_aft_unsupported = 499;
+    bool gribi_get_mpls_aft_unsupported = 503;
 
     // GribiGetMacAftUnsupported returns true if the device responds to a
     // gRIBI Get with aft=MAC with gRPC status UNIMPLEMENTED.
     // Arista: https://partnerissuetracker.corp.google.com/issues/598040893
-    bool gribi_get_mac_aft_unsupported = 500;
-    
+    bool gribi_get_mac_aft_unsupported = 504;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }

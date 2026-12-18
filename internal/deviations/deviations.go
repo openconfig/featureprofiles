@@ -2656,6 +2656,34 @@ func GNOIRebootInvalidSubcomponentInternalError(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetGnoiRebootInvalidSubcomponentInternalError()
 }
 
+// SubinterfaceCountersInDiscardsUnsupported returns true if the DUT does not support
+// in-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInDiscardsUnsupported()
+}
+
+// SubinterfaceCountersInErrorsUnsupported returns true if the DUT does not support
+// in-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInErrorsUnsupported()
+}
+
+// SubinterfaceCountersOutDiscardsUnsupported returns true if the DUT does not support
+// out-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutDiscardsUnsupported()
+}
+
+// SubinterfaceCountersOutErrorsUnsupported returns true if the DUT does not support
+// out-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
+}
+
 // GribiGetMPLSAFTUnsupported returns true if the device responds to a gRIBI
 // Get with aft=MPLS with gRPC status UNIMPLEMENTED.
 // Arista: https://partnerissuetracker.corp.google.com/issues/598040893
