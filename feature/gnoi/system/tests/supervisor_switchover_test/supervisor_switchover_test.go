@@ -30,6 +30,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	spb "github.com/openconfig/gnoi/system"
+	"github.com/openconfig/gnoigo"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
@@ -41,6 +42,13 @@ import (
 
 const (
 	maxSwitchoverTime = 30 * time.Minute
+	gnoiDialTimeout   = 30 * time.Second
+	// roleSettleTime is how long supervisor redundant-roles must stay unchanged before the
+	// outcome of an accepted back-to-back SwitchControlProcessor request is classified.
+	roleSettleTime = 5 * time.Minute
+	// powerOnAttempts is how many times the gNOI-3.3.3 cleanup re-sends POWER_ENABLED to the
+	// standby supervisor before reporting that it needs manual recovery.
+	powerOnAttempts   = 2
 	controlcardType   = oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_CONTROLLER_CARD
 	activeController  = oc.Platform_ComponentRedundantRole_PRIMARY
 	standbyController = oc.Platform_ComponentRedundantRole_SECONDARY
@@ -490,20 +498,119 @@ func awaitSupervisorRoles(t *testing.T, dut *ondatra.DUTDevice, expectedPrimary,
 	return fmt.Errorf("supervisor switchover validation failed due to timeout: %s", strings.Join(errMsgs, "; "))
 }
 
-// setControllerCardPowerState (gNOI-3.3.2 Step 2 / Step 3) updates the controller card
-// power-admin-state (POWER_DISABLED / POWER_ENABLED) and verifies state and oper-status transition.
+// roleOutcome classifies the supervisor redundant-roles observed after an accepted
+// back-to-back SwitchControlProcessor request (gNOI-3.3.2 Step 3).
+type roleOutcome int
+
+const (
+	// roleOutcomeUnknown means neither role assignment stayed unchanged for the settle time.
+	roleOutcomeUnknown roleOutcome = iota
+	// roleOutcomeUnchanged means the roles set by the first switchover held: the second
+	// request was a no-op.
+	roleOutcomeUnchanged
+	// roleOutcomeReverted means a second switchover restored the original roles.
+	roleOutcomeReverted
+)
+
+func (o roleOutcome) String() string {
+	switch o {
+	case roleOutcomeUnchanged:
+		return "UNCHANGED"
+	case roleOutcomeReverted:
+		return "REVERTED"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// awaitStableRoleOutcome polls the redundant-role of postSwitchPrimary and postSwitchSecondary
+// (the roles expected after the first gNOI-3.3.2 switchover) until one of the two possible role
+// assignments stays unchanged for settle: postSwitchPrimary=PRIMARY/postSwitchSecondary=SECONDARY
+// (roleOutcomeUnchanged) or the reverse (roleOutcomeReverted). It returns roleOutcomeUnknown if
+// neither does within timeout. Read errors (e.g. while a supervisor restarts) restart the settle
+// window. The returned string describes the last roles observed.
+func awaitStableRoleOutcome(t *testing.T, dut *ondatra.DUTDevice, postSwitchPrimary, postSwitchSecondary string, settle, timeout time.Duration) (roleOutcome, string) {
+	t.Helper()
+	c, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.Name()))
+	if err != nil {
+		return roleOutcomeUnknown, fmt.Sprintf("failed to create ygnmi client: %v", err)
+	}
+	var opts []ygnmi.Option
+	if deviations.SwitchoverSubscribeUnsupported(dut) {
+		opts = append(opts, ygnmi.WithUseGet())
+	}
+	readRole := func(name string) (oc.E_Platform_ComponentRedundantRole, error) {
+		val, err := lookupWithGetFallback(t, dut, c, gnmi.OC().Component(name).RedundantRole().State(), &opts, "gNOI-3.3.2 Step 3")
+		if err != nil {
+			return oc.Platform_ComponentRedundantRole_UNSET, err
+		}
+		role, present := val.Val()
+		if !present {
+			return oc.Platform_ComponentRedundantRole_UNSET, fmt.Errorf("redundant-role not present")
+		}
+		return role, nil
+	}
+
+	start := time.Now()
+	candidate := roleOutcomeUnknown
+	candidateSince := start
+	last := "no role reading yet"
+	for time.Since(start) < timeout {
+		primaryRole, primaryErr := readRole(postSwitchPrimary)
+		secondaryRole, secondaryErr := readRole(postSwitchSecondary)
+		observed := roleOutcomeUnknown
+		if primaryErr != nil || secondaryErr != nil {
+			last = fmt.Sprintf("%s=%v (err: %v), %s=%v (err: %v)", postSwitchPrimary, primaryRole, primaryErr, postSwitchSecondary, secondaryRole, secondaryErr)
+		} else {
+			last = fmt.Sprintf("%s=%v, %s=%v", postSwitchPrimary, primaryRole, postSwitchSecondary, secondaryRole)
+			switch {
+			case primaryRole == activeController && secondaryRole == standbyController:
+				observed = roleOutcomeUnchanged
+			case primaryRole == standbyController && secondaryRole == activeController:
+				observed = roleOutcomeReverted
+			}
+		}
+		if observed != candidate {
+			t.Logf("DEBUG: [gNOI-3.3.2 Step 3] [%.1fs] Supervisor roles: %s (outcome so far: %v)", time.Since(start).Seconds(), last, observed)
+			candidate = observed
+			candidateSince = time.Now()
+		}
+		if candidate != roleOutcomeUnknown && time.Since(candidateSince) >= settle {
+			t.Logf("INFO: [gNOI-3.3.2 Step 3] Supervisor roles stayed unchanged for %v (%s): outcome %v.", settle, last, candidate)
+			return candidate, last
+		}
+		time.Sleep(10 * time.Second)
+	}
+	return roleOutcomeUnknown, last
+}
+
+// setControllerCardPowerState (gNOI-3.3.3 Step 1) updates the controller card
+// power-admin-state (POWER_DISABLED / POWER_ENABLED) and verifies state and oper-status
+// transition, failing the test via t.Fatal if any step does not complete.
 func setControllerCardPowerState(t *testing.T, dut *ondatra.DUTDevice, cardName string, powerType oc.E_Platform_ComponentPowerType, timeout time.Duration) {
 	t.Helper()
-	c := gnmi.OC().Component(cardName)
-	if deviations.PowerDisableEnableLeafRefValidation(dut) {
-		t.Logf("WARNING: [PowerAdminState] Deviation PowerDisableEnableLeafRefValidation is enabled for %s (%s): pre-creating /components/component[name=%s]/config leafref before updating power-admin-state.", dut.Name(), dut.Model(), cardName)
-		gnmi.Update(t, dut, c.Config(), &oc.Component{
-			Name: ygot.String(cardName),
-		})
+	if err := trySetControllerCardPowerState(t, dut, cardName, powerType, timeout); err != nil {
+		t.Fatal(err)
 	}
+}
+
+// trySetControllerCardPowerState updates the controller card power-admin-state and waits up to
+// timeout each for power-admin-state and oper-status to reach the expected values. It returns an
+// error instead of failing the test so that callers running in t.Cleanup can still restore and
+// report DUT state. Read errors and observed values are logged whenever they change, so a
+// timeout shows what the DUT actually reported.
+func trySetControllerCardPowerState(t *testing.T, dut *ondatra.DUTDevice, cardName string, powerType oc.E_Platform_ComponentPowerType, timeout time.Duration) error {
+	t.Helper()
+	c := gnmi.OC().Component(cardName)
 	yc, err := ygnmi.NewClient(dut.RawAPIs().GNMI(t), ygnmi.WithTarget(dut.Name()))
 	if err != nil {
-		t.Fatalf("Failed to create ygnmi client in setControllerCardPowerState: %v", err)
+		return fmt.Errorf("failed to create ygnmi client in setControllerCardPowerState: %w", err)
+	}
+	if deviations.PowerDisableEnableLeafRefValidation(dut) {
+		t.Logf("WARNING: [PowerAdminState] Deviation PowerDisableEnableLeafRefValidation is enabled for %s (%s): pre-creating /components/component[name=%s]/config leafref before updating power-admin-state.", dut.Name(), dut.Model(), cardName)
+		if _, err := ygnmi.Update(context.Background(), yc, c.Config(), &oc.Component{Name: ygot.String(cardName)}); err != nil {
+			return fmt.Errorf("Update(t) on dut(%s) at %v: %w", dut.Name(), c.Config(), err)
+		}
 	}
 
 	start := time.Now()
@@ -518,7 +625,7 @@ func setControllerCardPowerState(t *testing.T, dut *ondatra.DUTDevice, cardName 
 			time.Sleep(10 * time.Second)
 			continue
 		}
-		t.Fatalf("Replace(t) on dut(%s) at %v: %v", dut.Name(), c.ControllerCard().PowerAdminState().Config(), err)
+		return fmt.Errorf("Replace(t) on dut(%s) at %v: %w", dut.Name(), c.ControllerCard().PowerAdminState().Config(), err)
 	}
 
 	var opts []ygnmi.Option
@@ -528,19 +635,36 @@ func setControllerCardPowerState(t *testing.T, dut *ondatra.DUTDevice, cardName 
 	}
 
 	powerMatched := false
+	lastPower := "no reading yet"
 	for time.Since(start) < timeout {
 		val, err := lookupWithGetFallback(t, dut, yc, c.ControllerCard().PowerAdminState().State(), &opts, "PowerAdminState")
-		if err == nil {
-			if power, present := val.Val(); present && power == powerType {
-				powerMatched = true
-				t.Logf("Component %s, power-admin-state reached %v after %.2f minutes", cardName, power, time.Since(start).Minutes())
+		var observed string
+		switch {
+		case err != nil:
+			observed = fmt.Sprintf("read error: %v", err)
+		default:
+			power, present := val.Val()
+			if !present {
+				observed = "not present"
 				break
 			}
+			if power == powerType {
+				powerMatched = true
+				t.Logf("Component %s, power-admin-state reached %v after %.2f minutes", cardName, power, time.Since(start).Minutes())
+			}
+			observed = power.String()
+		}
+		if powerMatched {
+			break
+		}
+		if observed != lastPower {
+			t.Logf("DEBUG: [PowerAdminState] [%.1fm] %s power-admin-state: %s (want %v)", time.Since(start).Minutes(), cardName, observed, powerType)
+			lastPower = observed
 		}
 		time.Sleep(10 * time.Second)
 	}
 	if !powerMatched {
-		t.Fatalf("Component %s, power-admin-state did not reach %v within %v", cardName, powerType, timeout)
+		return fmt.Errorf("Component %s, power-admin-state did not reach %v within %v (last observed: %s)", cardName, powerType, timeout, lastPower)
 	}
 
 	wantOper := oc.PlatformTypes_COMPONENT_OPER_STATUS_DISABLED
@@ -550,20 +674,53 @@ func setControllerCardPowerState(t *testing.T, dut *ondatra.DUTDevice, cardName 
 
 	startOper := time.Now()
 	operMatched := false
+	lastOper := "no reading yet"
 	for time.Since(startOper) < timeout {
 		val, err := lookupWithGetFallback(t, dut, yc, c.OperStatus().State(), &opts, "PowerAdminState")
-		if err == nil {
-			if oper, present := val.Val(); present && oper == wantOper {
-				operMatched = true
-				t.Logf("Component %s, oper-status reached %v after %.2f minutes", cardName, oper, time.Since(startOper).Minutes())
+		var observed string
+		switch {
+		case err != nil:
+			observed = fmt.Sprintf("read error: %v", err)
+		default:
+			oper, present := val.Val()
+			if !present {
+				observed = "not present"
 				break
 			}
+			if oper == wantOper {
+				operMatched = true
+				t.Logf("Component %s, oper-status reached %v after %.2f minutes", cardName, oper, time.Since(startOper).Minutes())
+			}
+			observed = oper.String()
+		}
+		if operMatched {
+			break
+		}
+		if observed != lastOper {
+			t.Logf("DEBUG: [PowerAdminState] [%.1fm] %s oper-status: %s (want %v)", time.Since(startOper).Minutes(), cardName, observed, wantOper)
+			lastOper = observed
 		}
 		time.Sleep(10 * time.Second)
 	}
 	if !operMatched {
-		t.Fatalf("Component %s oper-status did not reach %v within %v", cardName, wantOper, timeout)
+		return fmt.Errorf("Component %s oper-status did not reach %v within %v (last observed: %s)", cardName, wantOper, timeout, lastOper)
 	}
+	return nil
+}
+
+// restoreControllerCardPower (gNOI-3.3.3 Cleanup) re-enables power on a controller card,
+// re-sending POWER_ENABLED up to powerOnAttempts times within maxSwitchoverTime in total.
+func restoreControllerCardPower(t *testing.T, dut *ondatra.DUTDevice, cardName string) error {
+	t.Helper()
+	perAttempt := maxSwitchoverTime / powerOnAttempts
+	var err error
+	for attempt := 1; attempt <= powerOnAttempts; attempt++ {
+		if err = trySetControllerCardPowerState(t, dut, cardName, oc.Platform_ComponentPowerType_POWER_ENABLED, perAttempt); err == nil {
+			return nil
+		}
+		t.Logf("WARNING: [gNOI-3.3.3 Cleanup] Power-on attempt %d/%d for supervisor %s failed: %v", attempt, powerOnAttempts, cardName, err)
+	}
+	return fmt.Errorf("re-enabling power on supervisor %s failed after %d attempts: %w", cardName, powerOnAttempts, err)
 }
 
 // awaitSwitchoverReady waits for `/components/component[name=targetSupervisor]/state/switchover-ready`
@@ -611,6 +768,25 @@ func awaitSwitchoverReady(t *testing.T, dut *ondatra.DUTDevice, targetSupervisor
 	return false
 }
 
+// dialFreshGNOI dials a new gNOI connection to the DUT, bounded by gnoiDialTimeout.
+//
+// dut.RawAPIs().GNOI(t) returns a client cached from the first call. After a supervisor
+// switchover that cached connection can still point at a TCP session to the previous active
+// supervisor, so the next RPC on it fails with "Unavailable ... connection reset by peer"
+// without reaching the new active supervisor. Dialing a fresh client before each
+// SwitchControlProcessor request avoids reusing such a stale connection.
+func dialFreshGNOI(t *testing.T, dut *ondatra.DUTDevice, stepContext string) (gnoigo.Clients, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), gnoiDialTimeout)
+	defer cancel()
+	clients, err := dut.RawAPIs().BindingDUT().DialGNOI(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("dialing a fresh gNOI client to %s within %v: %w", dut.Name(), gnoiDialTimeout, err)
+	}
+	t.Logf("INFO: [%s] Dialed a fresh gNOI client to %s (avoids reusing a gNOI connection that may predate a supervisor switchover).", stepContext, dut.Name())
+	return clients, nil
+}
+
 // testRecoveryValidation implements README "gNOI-3.3.1: Supervisor Switchover and Recovery Validation".
 func testRecoveryValidation(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, top gosnappi.Config, controllerCards []string, dutPorts []*ondatra.Port, lagName string, intfsOperStatusUPBeforeSwitch []string) {
 	rpStandbyBeforeSwitch, rpActiveBeforeSwitch := findStandbyControllerCard(t, dut, controllerCards)
@@ -618,7 +794,6 @@ func testRecoveryValidation(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.A
 
 	awaitSwitchoverReady(t, dut, rpActiveBeforeSwitch, maxSwitchoverTime, "gNOI-3.3.1 Pre-Switchover Readiness")
 
-	gnoiClient := dut.RawAPIs().GNOI(t)
 	useNameOnly := deviations.GNOISubcomponentPath(dut)
 	if useNameOnly {
 		t.Logf("WARNING: [gNOI-3.3.1 Step 1] Deviation GNOISubcomponentPath is enabled on %s (%s): sending component name-only path %q in gNOI SwitchControlProcessorRequest.", dut.Name(), dut.Model(), rpStandbyBeforeSwitch)
@@ -631,6 +806,10 @@ func testRecoveryValidation(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.A
 		ControlProcessor: components.GetSubcomponentPath(rpStandbyBeforeSwitch, useNameOnly),
 	}
 	t.Logf("INFO: [gNOI-3.3.1 Step 1] Issuing gnoi.SwitchControlProcessor request targeting standby supervisor %q...", rpStandbyBeforeSwitch)
+	gnoiClient, err := dialFreshGNOI(t, dut, "gNOI-3.3.1 Step 1")
+	if err != nil {
+		t.Fatalf("Failed to dial gNOI client for supervisor switchover: %v", err)
+	}
 	if _, err := gnoiClient.System().SwitchControlProcessor(context.Background(), switchoverRequest); err != nil {
 		t.Fatalf("Failed to initiate supervisor switchover: %v", err)
 	}
@@ -757,7 +936,6 @@ func testBackToBackSwitchover(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 		t.Logf("WARNING: [gNOI-3.3.2] Active supervisor %q did not report switchover-ready=true within %v after previous switchover. Proceeding to attempt gNOI-3.3.2 Step 1 SwitchControlProcessor with graceful error handling so the test does not hang.", rpActiveBeforeSwitch, maxSwitchoverTime)
 	}
 
-	gnoiClient := dut.RawAPIs().GNOI(t)
 	useNameOnly := deviations.GNOISubcomponentPath(dut)
 	if useNameOnly {
 		t.Logf("WARNING: [gNOI-3.3.2 Step 1] Deviation GNOISubcomponentPath is enabled on %s (%s): using component name-only path in SwitchControlProcessorRequest.", dut.Name(), dut.Model())
@@ -768,7 +946,11 @@ func testBackToBackSwitchover(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 		ControlProcessor: components.GetSubcomponentPath(rpStandbyBeforeSwitch, useNameOnly),
 	}
 	t.Logf("INFO: [gNOI-3.3.2 Step 1] Issuing first SwitchControlProcessor request targeting standby %q...", rpStandbyBeforeSwitch)
-	if _, err := gnoiClient.System().SwitchControlProcessor(context.Background(), firstRequest); err != nil {
+	firstClient, err := dialFreshGNOI(t, dut, "gNOI-3.3.2 Step 1")
+	if err == nil {
+		_, err = firstClient.System().SwitchControlProcessor(context.Background(), firstRequest)
+	}
+	if err != nil {
 		t.Logf("WARNING: [gNOI-3.3.2 Step 1] First SwitchControlProcessor request to %q failed (err: %v). Recording error via t.Errorf and verifying traffic/DUT stability instead of crashing via t.Fatalf.", rpStandbyBeforeSwitch, err)
 		t.Errorf("Failed to initiate first supervisor switchover in BackToBackSwitchover: %v", err)
 		verifyZeroTrafficLoss(t, ate, top, true)
@@ -805,22 +987,37 @@ func testBackToBackSwitchover(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 		ControlProcessor: components.GetSubcomponentPath(rpActiveBeforeSwitch, useNameOnly),
 	}
 	t.Logf("INFO: [gNOI-3.3.2 Step 2] Immediately sending second SwitchControlProcessor request targeting unready supervisor: %v", secondRequest)
-	_, err := gnoiClient.System().SwitchControlProcessor(context.Background(), secondRequest)
-
-	// gNOI-3.3.2 Step 3: Validate the system gracefully rejects the second request, active supervisor maintains control, and zero traffic loss occurs.
-	if err == nil {
-		t.Logf("WARNING: [gNOI-3.3.2 Step 3] [Vendor Bug] Back-to-back SwitchControlProcessor request unexpectedly succeeded while new standby %q was unready; expected rejection.", rpActiveBeforeSwitch)
-		t.Errorf("Back-to-back switchover request unexpectedly succeeded while new standby was unready; expected rejection. This is a vendor bug and must be fixed.")
-
-		t.Logf("WARNING: [gNOI-3.3.2 Step 3] Recovering DUT from double-switchover: waiting up to %v for original roles (%s=PRIMARY, %s=SECONDARY) to recover...", maxSwitchoverTime, rpActiveBeforeSwitch, rpStandbyBeforeSwitch)
-		if err := awaitSupervisorRoles(t, dut, rpActiveBeforeSwitch, rpStandbyBeforeSwitch, maxSwitchoverTime); err != nil {
-			t.Logf("WARNING: [gNOI-3.3.2 Step 3] Supervisors failed to recover to original roles after double-switchover: %v", err)
-		}
-
-		awaitSwitchoverReady(t, dut, rpActiveBeforeSwitch, maxSwitchoverTime, "gNOI-3.3.2 Double-Switchover Recovery")
-		verifyZeroTrafficLoss(t, ate, top, true)
-		return
+	secondClient, dialErr := dialFreshGNOI(t, dut, "gNOI-3.3.2 Step 2")
+	if dialErr != nil {
+		// Without a gNOI client the back-to-back request was never sent, so don't treat this as
+		// the DUT rejecting it; record the failure and still verify the post-switchover state below.
+		t.Errorf("[gNOI-3.3.2 Step 2] Failed to send back-to-back SwitchControlProcessor request: %v", dialErr)
 	} else {
+		_, err = secondClient.System().SwitchControlProcessor(context.Background(), secondRequest)
+
+		// gNOI-3.3.2 Step 3: Validate the system gracefully rejects the second request, active supervisor maintains control, and zero traffic loss occurs.
+		if err == nil {
+			t.Logf("WARNING: [gNOI-3.3.2 Step 3] [Vendor Bug] Back-to-back SwitchControlProcessor request unexpectedly succeeded while new standby %q was unready; expected rejection.", rpActiveBeforeSwitch)
+			t.Errorf("Back-to-back switchover request unexpectedly succeeded while new standby was unready; expected rejection. This is a vendor bug and must be fixed.")
+
+			// Check what the accepted request actually did before waiting on recovery: either a
+			// second switchover restored the original roles, or the request was a no-op and the
+			// first switchover's roles held.
+			t.Logf("INFO: [gNOI-3.3.2 Step 3] Checking whether the accepted request triggered a second switchover: waiting up to %v for supervisor roles to stay unchanged for %v...", maxSwitchoverTime, roleSettleTime)
+			outcome, lastRoles := awaitStableRoleOutcome(t, dut, rpStandbyBeforeSwitch, rpActiveBeforeSwitch, roleSettleTime, maxSwitchoverTime)
+			switch outcome {
+			case roleOutcomeReverted:
+				t.Logf("WARNING: [gNOI-3.3.2 Step 3] Double switchover occurred: original roles restored (%s).", lastRoles)
+				awaitSwitchoverReady(t, dut, rpActiveBeforeSwitch, maxSwitchoverTime, "gNOI-3.3.2 Double-Switchover Recovery")
+			case roleOutcomeUnchanged:
+				t.Logf("WARNING: [gNOI-3.3.2 Step 3] Accepted back-to-back request was a no-op: roles stayed %s=PRIMARY, %s=SECONDARY for %v (%s). Skipping the double-switchover recovery wait.", rpStandbyBeforeSwitch, rpActiveBeforeSwitch, roleSettleTime, lastRoles)
+				awaitSwitchoverReady(t, dut, rpStandbyBeforeSwitch, maxSwitchoverTime, "gNOI-3.3.2 Post-Switchover Stabilization")
+			default:
+				t.Logf("WARNING: [gNOI-3.3.2 Step 3] Supervisor roles did not stay unchanged for %v within %v after the accepted back-to-back request (last: %s).", roleSettleTime, maxSwitchoverTime, lastRoles)
+			}
+			verifyZeroTrafficLoss(t, ate, top, true)
+			return
+		}
 		t.Logf("INFO: [gNOI-3.3.2 Step 3] Back-to-back switchover request safely and correctly rejected with err: %v", err)
 	}
 
@@ -841,7 +1038,15 @@ func testPowerDisabledStandby(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 
 	t.Cleanup(func() {
 		t.Logf("INFO: [gNOI-3.3.3 Cleanup] Re-enabling power on standby supervisor %s to restore chassis redundancy...", rpStandbyBeforeSwitch)
-		setControllerCardPowerState(t, dut, rpStandbyBeforeSwitch, oc.Platform_ComponentPowerType_POWER_ENABLED, 10*time.Minute)
+		if err := restoreControllerCardPower(t, dut, rpStandbyBeforeSwitch); err != nil {
+			t.Errorf("[gNOI-3.3.3 Cleanup] %v. Supervisor %s may still be powered off: DUT %s has lost supervisor redundancy and needs manual recovery (power on %s and verify it returns as SECONDARY).", err, rpStandbyBeforeSwitch, dut.Name(), rpStandbyBeforeSwitch)
+			// Still record the current supervisor roles for debugging, with a short timeout since
+			// the standby is not expected to recover on its own.
+			if err := awaitSupervisorRoles(t, dut, rpActiveBeforeSwitch, rpStandbyBeforeSwitch, roleSettleTime); err != nil {
+				t.Logf("WARNING: [gNOI-3.3.3 Cleanup] Supervisor roles after failed power-on: %v", err)
+			}
+			return
+		}
 		if err := awaitSupervisorRoles(t, dut, rpActiveBeforeSwitch, rpStandbyBeforeSwitch, maxSwitchoverTime); err != nil {
 			t.Errorf("[gNOI-3.3.3 Cleanup] Failed to verify supervisor roles (%s=PRIMARY, %s=SECONDARY) after re-enabling power: %v", rpActiveBeforeSwitch, rpStandbyBeforeSwitch, err)
 		}
@@ -851,7 +1056,6 @@ func testPowerDisabledStandby(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 	t.Logf("INFO: [gNOI-3.3.3 Step 1] Disabling power on standby supervisor %q (POWER_DISABLED)...", rpStandbyBeforeSwitch)
 	setControllerCardPowerState(t, dut, rpStandbyBeforeSwitch, oc.Platform_ComponentPowerType_POWER_DISABLED, 8*time.Minute)
 
-	gnoiClient := dut.RawAPIs().GNOI(t)
 	useNameOnly := deviations.GNOISubcomponentPath(dut)
 	if useNameOnly {
 		t.Logf("WARNING: [gNOI-3.3.3 Step 2] Deviation GNOISubcomponentPath is enabled on %s (%s): using component name-only path in SwitchControlProcessorRequest.", dut.Name(), dut.Model())
@@ -862,9 +1066,13 @@ func testPowerDisabledStandby(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra
 		ControlProcessor: components.GetSubcomponentPath(rpStandbyBeforeSwitch, useNameOnly),
 	}
 	t.Logf("INFO: [gNOI-3.3.3 Step 2] Attempting SwitchControlProcessor request targeting power-disabled standby: %v", switchoverRequest)
+	gnoiClient, err := dialFreshGNOI(t, dut, "gNOI-3.3.3 Step 2")
+	if err != nil {
+		t.Fatalf("Failed to dial gNOI client for SwitchControlProcessor request to power-disabled standby: %v", err)
+	}
 
 	// gNOI-3.3.3 Step 3: Verify the switchover request is rejected.
-	_, err := gnoiClient.System().SwitchControlProcessor(context.Background(), switchoverRequest)
+	_, err = gnoiClient.System().SwitchControlProcessor(context.Background(), switchoverRequest)
 	if err == nil {
 		t.Logf("WARNING: [gNOI-3.3.3 Step 3] [Vendor Bug] SwitchControlProcessor request to power-disabled standby %q unexpectedly succeeded; expected rejection.", rpStandbyBeforeSwitch)
 		t.Errorf("SwitchControlProcessor request to power-disabled standby unexpectedly succeeded; expected rejection")
