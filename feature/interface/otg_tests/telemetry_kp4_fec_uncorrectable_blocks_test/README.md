@@ -1,20 +1,3 @@
-Skip to content
-Search CLs
-Search CLs
-
-Automated readability review (groupagent-readability) is rolling out across google3. Learn more at go/readability-agent.
-CL 1045811067
-by
-szarecki
- 
-Pending
-third_party/openconfig/featureprofiles/feature/interface/otg_tests/telemetry_kp4_fec_uncorrectable_blocks_test/README.md
-Diff view:
-Ignore:
-
-File 2 of 3
-/dev/null
-Snapshot #2 - Dec 16, 8:16 PMtext
 # gNMI-1.31: Telemetry: Host/ASIC KP4 FEC Uncorrectable Blocks
 ## Summary
 This test validates support for the OpenConfig Ethernet **host/ASIC-side** KP4
