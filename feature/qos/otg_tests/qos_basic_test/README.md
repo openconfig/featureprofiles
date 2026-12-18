@@ -96,8 +96,8 @@ Verify that DUT supports QoS config and forward QoS traffic correctly.
 
 #### DP-1.14.1
 
-*   Oversubscription traffic test case (120% of aggregated line rate, run one
-    traffic class at a time for ~3-5 seconds after the 80% and 98%
+*   Oversubscription traffic test case 3 with 120% of aggregated linerate (run
+    one traffic class at a time for ~3-5 seconds after the 80% and 98%
     non-oversubscription test cases above)
 
     Traffic class | Interface1(line rate %) | Interface2(line rate %) | Rx from interface1(%) | Rx from interface2(%)
@@ -113,8 +113,9 @@ Verify that DUT supports QoS config and forward QoS traffic correctly.
 *   Verify that there is packet loss (`dropped-pkts > 0` and
     `dropped-octets > 0`) on all 7 egress queues.
 
-*   Counters should be verified using gNMI subscribe with `SAMPLE` mode
-    concurrently across the 7 unique egress queues:
+*   Counters should be verified using gNMI subscribe with `SAMPLE` mode across
+    the 7 unique egress queues (subscribing to the 4 counters concurrently per
+    queue):
 
     *   Run twice with a 30-second collection window, once with a `SAMPLE`
         interval of 10 seconds and once with a `SAMPLE` interval of 15 seconds,
