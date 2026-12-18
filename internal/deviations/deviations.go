@@ -2685,3 +2685,9 @@ func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
 func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
 }
+
+// Devices that do not support RPD restart while LLGR is in progress.
+// Juniper :  b/567579406
+func BgpRpdRestartDuringLlgrNotSupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpRpdRestartDuringLlgrNotSupported()
+}  
