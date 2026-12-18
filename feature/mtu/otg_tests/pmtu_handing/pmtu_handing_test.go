@@ -307,6 +307,7 @@ func captureAndValidateICMPPacketsReceived(t *testing.T, td testData, packetVal 
 	if err != nil {
 		t.Fatalf("ERROR: Could not create temporary pcap file: %v\n", err)
 	}
+	defer os.Remove(f.Name())
 	if _, err := f.Write(bytes); err != nil {
 		t.Fatalf("ERROR: Could not write bytes to pcap file: %v\n", err)
 	}
