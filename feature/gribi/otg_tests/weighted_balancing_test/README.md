@@ -12,15 +12,16 @@ Ensure that traffic splits within a `NextHopGroup` are correctly honoured.
 
 # Procedure
 
-*   Configure ATE port-1 connected to DUT port-1, and ATE port 2-8 connected to
-    DUT port 2-8. Connect to gRIBI with persistence `PRESERVE`, make it become
-    leader and flush all entries before each case.
+*   Configure ATE port-1 connected to DUT port-1, and ATE port 2-4 connected to
+    DUT port 2-4 (using `/30` on port-1 and `/29` on ports 2-4 to host 7
+    distinct next-hop IPs across ports 2-4). Connect to gRIBI with persistence
+    `PRESERVE`, make it become leader and flush all entries before each case.
 
 *   Via gRIBI, install an `IPv4Entry` for 203.0.113.0/24 pointing to a
     `NextHopGroup` id 10.
 
-*   Install next-hops corresponding to each of ATE port 2-9 from the DUT mapped
-    to an IPv4 address, e.g., 192.0.2.2/30 corresponding to ATE port 2. For the
+*   Install next-hops corresponding to ATE ports 2-4 from the DUT mapped
+    to IPv4 addresses, e.g., 192.0.2.10/29 corresponding to ATE port 2. For the
     following cases, verify (ensuring traffic with sufficient entropy - mixed
     IPv4 source and destination ports):
 
@@ -28,8 +29,12 @@ Ensure that traffic splits within a `NextHopGroup` are correctly honoured.
         installed next-hop.
     *   With NHG 10 containing 2 next hops with no associated weights assigned,
         50% of traffic is forwarded to each next-hop.
-    *   With NHG 10 containing 7 next hops, with no associated weights assigned,
-        14.29% of traffic is forwarded to each next-hop.
+    *   With NHG 10 containing 3 next hops across ports 2-4 with no associated
+        weights assigned, 33.33% of traffic is forwarded to each next-hop.
+    *   With NHG 10 containing 7 next hops across ports 2-4 (3 on port 2, 2 on
+        port 3, 2 on port 4) with no associated weights assigned, 14.29% of
+        traffic is forwarded to each next-hop (42.86% on port 2, 28.57% on port
+        3, 28.57% on port 4).
     *   With NHG 10 containing 2 next-hops, specify and validate the following
         ratios:
 
@@ -44,10 +49,10 @@ Ensure that traffic splits within a `NextHopGroup` are correctly honoured.
     *   <64K are supported
     *   \>64K are correctly balanced if the device supports it.
 
-*   With NHG10 containing 7 next-hops, with a weight of 1 assigned to each,
-    sequentially remove each next-hop by turning down the port at the ATE
-    (invalidates nexthop), ensure that traffic is rebalanced across remaining
-    NHs until only one NH remains.
+*   With NHG10 containing 3 next-hops across ports 2-4, with a weight of 1
+    assigned to each, sequentially remove each next-hop by turning down the port
+    at the ATE (invalidates nexthop), ensure that traffic is rebalanced across
+    remaining NHs until only one NH remains.
 
 # Telemetry Parameter Coverage
 
