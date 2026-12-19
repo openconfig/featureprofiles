@@ -16,8 +16,8 @@ package inner_ttl_ipv4_ipv6_test
 
 import (
 	"fmt"
-	"net"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -76,8 +76,6 @@ const (
 	// ATE and DUT LAG configuration
 	ateLAG1Name = "lag1"
 	ateLAG2Name = "lag2"
-	aggID1      = "Port-Channel1"
-	aggID2      = "Port-Channel2"
 	plenIPv4    = 30
 	plenIPv6    = 126
 )
@@ -118,7 +116,7 @@ func TestMain(m *testing.M) {
 func TestIngressInnerPktTTL(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	ate := ondatra.ATE(t, "ate")
-	batch := configureDUT(t, dut)
+	batch, aggID1 := configureDUT(t, dut)
 	otgConfig := configureATE(t, ate)
 	otg := ate.OTG()
 	configPush(t, otg, otgConfig)
@@ -163,7 +161,7 @@ func TestIngressInnerPktTTL(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ocNHGParams := defaultStaticNextHopGroupParams()
-			ocPFParams := defaultOcPolicyForwardingParams()
+			ocPFParams := defaultOcPolicyForwardingParams(aggID1)
 			_, ni, pf := cfgplugins.SetupPolicyForwardingInfraOC(ocPFParams.NetworkInstanceName)
 			cfgplugins.NextHopGroupConfig(t, dut, "v4", ni, ocNHGParams)
 
@@ -225,12 +223,12 @@ func defaultStaticNextHopGroupParams() cfgplugins.StaticNextHopGroupParams {
 }
 
 // defaultOcPolicyForwardingParams provides default parameters for the generator, matching the values in the provided JSON example.
-func defaultOcPolicyForwardingParams() cfgplugins.OcPolicyForwardingParams {
+func defaultOcPolicyForwardingParams(aggID string) cfgplugins.OcPolicyForwardingParams {
 	return cfgplugins.OcPolicyForwardingParams{
 		NetworkInstanceName: "DEFAULT",
 		InterfaceID:         "Agg1.10",
 		AppliedPolicyName:   "customer1",
-		InterfaceName:       aggID1 + ".10",
+		InterfaceName:       aggID + ".10",
 		MatchTTL:            matchTTL,
 		ActionSetTTL:        rewrittenIPTTL,
 		PolicyName:          policyForwardingName,
@@ -238,25 +236,53 @@ func defaultOcPolicyForwardingParams() cfgplugins.OcPolicyForwardingParams {
 	}
 }
 
+var aggNumRE = regexp.MustCompile(`(\d+)`)
+
+// nextAggregates obtains n unused aggregate interface names on the DUT.
+func nextAggregates(t *testing.T, dut *ondatra.DUTDevice, n int) []string {
+	t.Helper()
+	firstAgg := netutil.NextAggregateInterface(t, dut)
+	start, err := strconv.Atoi(aggNumRE.FindString(firstAgg))
+	if err != nil {
+		t.Fatalf("Cannot extract integer from %q: %v", firstAgg, err)
+	}
+	aggs := []string{firstAgg}
+	for i := start + 1; len(aggs) < n; i++ {
+		agg := aggNumRE.ReplaceAllStringFunc(firstAgg, func(_ string) string {
+			return strconv.Itoa(i)
+		})
+		if _, present := gnmi.Lookup(t, dut, gnmi.OC().Interface(agg).Name().State()).Val(); !present {
+			aggs = append(aggs, agg)
+		}
+	}
+	return aggs
+}
+
 // configureDUT orchestrates the entire DUT configuration.
-func configureDUT(t *testing.T, dut *ondatra.DUTDevice) *gnmi.SetBatch {
+func configureDUT(t *testing.T, dut *ondatra.DUTDevice) (*gnmi.SetBatch, string) {
 	t.Helper()
 	t.Logf("Configuring Hardware Init")
 	batch := &gnmi.SetBatch{}
 	configureHardwareInit(t, dut)
 	nonDefaultNI := cfgplugins.ConfigureNetworkInstance(t, dut, vrfName, !isDefaultVRF)
+	aggs := nextAggregates(t, dut, 2)
+	aggID1, aggID2 := aggs[0], aggs[1]
+	t.Logf("Selected aggregate interfaces: %s, %s", aggID1, aggID2)
 	// LAG1
 	dutAggPorts1 := []*ondatra.Port{dut.Port(t, "port1"), dut.Port(t, "port2")}
-	clearLAGInterfaces(t, dut, dutAggPorts1, aggID1)
+	clearLAGInterfaces(t, dut, dutAggPorts1)
 	aggObj, aggSubint := configureDUTLag(t, dut, batch, dutAggPorts1, aggID1, dutLag1, vlanID)
 	// LAG2
 	dutAggPorts2 := []*ondatra.Port{dut.Port(t, "port3"), dut.Port(t, "port4")}
-	clearLAGInterfaces(t, dut, dutAggPorts2, aggID2)
+	clearLAGInterfaces(t, dut, dutAggPorts2)
 	configureDUTLag(t, dut, batch, dutAggPorts2, aggID2, dutLag2, 0)
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
 
 	cfgplugins.UpdateNetworkInstanceOnDut(t, dut, vrfName, nonDefaultNI)
 	assignToNetworkInstance(t, dut, batch, aggID1, vrfName, 10, true)
+	batch.Set(t, dut)
+
+	batch = &gnmi.SetBatch{}
 	updateLagInterfaceDetails(t, dut, batch, aggSubint, dutLag1, aggObj, aggID1)
 
 	configureDUTLoopback(t, dut, batch)
@@ -266,7 +292,7 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) *gnmi.SetBatch {
 	}
 	batch.Set(t, dut)
 
-	return batch
+	return batch, aggID1
 }
 
 // configureDUTLag configures a LAG (Port-Channel) interface on the DUT, assigns its member interfaces, and applies IPv4/IPv6 addressing. It supports both untagged (default) and VLAN-tagged subinterfaces.
@@ -330,19 +356,12 @@ func configureDUTLag(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetBatch,
 	return agg, subif
 }
 
-// configureHardwareInit sets up the initial hardware configuration on the DUT. It pushes hardware initialization configs for VRF Selection Extended feature and Policy Forwarding feature.
+// configureHardwareInit sets up the initial hardware configuration on the DUT for Policy Forwarding with TTL matching/rewrite.
 func configureHardwareInit(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
-	features := []cfgplugins.FeatureType{
-		cfgplugins.FeatureVrfSelectionExtended,
-		cfgplugins.FeaturePolicyForwarding,
-		cfgplugins.FeatureTTLPolicyForwarding,
-	}
-	for _, feature := range features {
-		hardwareInitCfg := cfgplugins.NewDUTHardwareInit(t, dut, feature)
-		if hardwareInitCfg != "" {
-			cfgplugins.PushDUTHardwareInitConfig(t, dut, hardwareInitCfg)
-		}
+	hardwareInitCfg := cfgplugins.NewDUTHardwareInit(t, dut, cfgplugins.FeatureTTLPolicyForwarding)
+	if hardwareInitCfg != "" {
+		cfgplugins.PushDUTHardwareInitConfig(t, dut, hardwareInitCfg)
 	}
 }
 
@@ -384,14 +403,13 @@ func assignToNetworkInstance(t testing.TB, d *ondatra.DUTDevice, batch *gnmi.Set
 	}
 }
 
-// clearLAGInterfaces deletes member port configs and the aggregate interface config.
-func clearLAGInterfaces(t *testing.T, dut *ondatra.DUTDevice, aggPorts []*ondatra.Port, aggID string) {
+// clearLAGInterfaces clears existing member port configs before LAG creation.
+func clearLAGInterfaces(t *testing.T, dut *ondatra.DUTDevice, aggPorts []*ondatra.Port) {
 	t.Helper()
 	d := gnmi.OC()
 	for _, port := range aggPorts {
 		gnmi.Delete(t, dut, d.Interface(port.Name()).Config())
 	}
-	gnmi.Delete(t, dut, d.Interface(aggID).Config())
 }
 
 // configureStaticRoute installs a static IPv4 route on the DUT.
@@ -430,22 +448,24 @@ func configureDUTLoopback(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetB
 
 	ipv4Addrs := gnmi.LookupAll(t, dut, lo0.Ipv4().AddressAny().State())
 	ipv6Addrs := gnmi.LookupAll(t, dut, lo0.Ipv6().AddressAny().State())
-	var subif *oc.Interface_Subinterface
 	loop1 := &oc.Interface{Name: ygot.String(loopbackIntfName), Type: oc.IETFInterfaces_InterfaceType_softwareLoopback}
+	loop1.Enabled = ygot.Bool(true)
+	subif := loop1.GetOrCreateSubinterface(0)
+	subif.GetOrCreateIpv4().Enabled = ygot.Bool(true)
+	subif.GetOrCreateIpv6().Enabled = ygot.Bool(true)
 	if len(ipv4Addrs) == 0 && len(ipv6Addrs) == 0 {
-		loop1.Enabled = ygot.Bool(true)
-		// Subif 0 (required for loopback)
-		subif = loop1.GetOrCreateSubinterface(0)
-		subif.GetOrCreateIpv4().Enabled = ygot.Bool(true)
-		subif.GetOrCreateIpv6().Enabled = ygot.Bool(true)
 		// Push loopback config
 		gnmi.BatchUpdate(batch, d.Interface(loopbackIntfName).Config(), loop1)
 	} else {
-		if v4, ok := ipv4Addrs[0].Val(); ok {
-			dutLoopback.IPv4 = v4.GetIp()
+		if len(ipv4Addrs) > 0 {
+			if v4, ok := ipv4Addrs[0].Val(); ok {
+				dutLoopback.IPv4 = v4.GetIp()
+			}
 		}
-		if v6, ok := ipv6Addrs[0].Val(); ok {
-			dutLoopback.IPv6 = v6.GetIp()
+		if len(ipv6Addrs) > 0 {
+			if v6, ok := ipv6Addrs[0].Val(); ok {
+				dutLoopback.IPv6 = v6.GetIp()
+			}
 		}
 		t.Logf("Got DUT IPv4 loopback address: %v", dutLoopback.IPv4)
 		t.Logf("Got DUT IPv6 loopback address: %v", dutLoopback.IPv6)
@@ -584,13 +604,15 @@ func otgOperation(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, 
 	otgutils.StopCapture(t, otgConfig, cs)
 	verifyTrafficFlow(t, ate, config, flow)
 	if protoType == "ipv4" {
-		// TODO: We cannot add an error return here because the GenerateIPs method is already merged into main. To fix this, we’ll need to raise a new PR and update it.
-		IPList := iputil.GenerateIPs(v4DstNet, dstIPcount)
+		IPList, err := iputil.GenerateIPsWithStep(v4DstNet, dstIPcount, "0.0.0.1")
+		if err != nil {
+			t.Fatalf("Failed to generate expected IPv4 addresses: %v", err)
+		}
 		captureAndValidatePackets(t, ate, IPList, protoType, ttl)
 	} else {
-		IPList, err := iputil.GenerateIPv6s(net.ParseIP(v6DstNet), dstIPcount)
+		IPList, err := iputil.GenerateIPv6sWithStep(v6DstNet, dstIPcount, v6Step)
 		if err != nil {
-			t.Errorf("%s", err)
+			t.Fatalf("Failed to generate expected IPv6 addresses: %v", err)
 		}
 		captureAndValidatePackets(t, ate, IPList, protoType, ttl)
 	}
@@ -614,27 +636,60 @@ func validateATEPkts(t *testing.T, otgConfig *otg.OTG, flowName string) {
 	}
 }
 
-// captureAndValidatePackets captures packets on all configured capture ports and validates them against expected values (destination IPs, TTL/HopLimit, MPLS label).
+// captureAndValidatePackets captures packets on all configured capture ports and validates them against expected values (outer tunnel headers, destination IPs, TTL/HopLimit, MPLS label).
 func captureAndValidatePackets(t *testing.T, ate *ondatra.ATEDevice, dstIPs []string, protocolType string, ttl int) {
 	t.Helper()
+	totalMatched := 0
+	totalMismatched := 0
+	var firstErr string
 	for _, p := range capturePorts {
 		packetCaptureGRE := processCapture(t, ate.OTG(), p)
+		defer os.Remove(packetCaptureGRE)
+		fi, err := os.Stat(packetCaptureGRE)
+		if err != nil {
+			t.Errorf("Failed to stat capture file for %s: %v", p, err)
+			continue
+		}
+		if fi.Size() == 0 {
+			t.Logf("Capture file for port %s is empty (0 bytes); skipping", p)
+			continue
+		}
 		handle, err := pcap.OpenOffline(packetCaptureGRE)
 		if err != nil {
-			t.Fatal(err)
+			t.Errorf("Failed to open capture file for %s: %v", p, err)
+			continue
 		}
 		defer handle.Close()
 		packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-		validatePackets(t, packetSource, dstIPs, ttl, mplsLabel, protocolType)
+		matched, mismatched, errMsg := validatePackets(t, packetSource, dstIPs, ttl, mplsLabel, protocolType)
+		totalMatched += matched
+		totalMismatched += mismatched
+		if firstErr == "" && errMsg != "" {
+			firstErr = errMsg
+		}
+	}
+	if totalMismatched > 0 {
+		t.Errorf("packet validation failed for protocol=%s: %d mismatched packets (matched %d); first mismatch: %s", protocolType, totalMismatched, totalMatched, firstErr)
+	} else if totalMatched == 0 {
+		t.Errorf("packet validation failed for protocol=%s: captured 0 matching GRE/MPLS packets across %v", protocolType, capturePorts)
+	} else {
+		t.Logf("Packet validation succeeded for protocol=%s: verified %d packets across %v", protocolType, totalMatched, capturePorts)
 	}
 }
 
-// validatePackets iterates through captured packets and validates protocol headers.
-func validatePackets(t *testing.T, packetSource *gopacket.PacketSource, expectedIPs []string, expectedTTL, expectedLabel int, protocolType string) {
+// validatePackets iterates through captured packets and validates outer GRE/MPLS tunnel headers and inner IP TTL/HopLimit.
+func validatePackets(t *testing.T, packetSource *gopacket.PacketSource, expectedIPs []string, expectedTTL, expectedLabel int, protocolType string) (matchedCount, mismatchCount int, firstErr string) {
 	t.Helper()
-	var matched bool
-	var lastErr string
+	expectedTunnelDsts := []string{IPv4TunnelDstA, IPv4TunnelDstB}
+	recordErr := func(msg string) {
+		mismatchCount++
+		if firstErr == "" {
+			firstErr = msg
+		}
+	}
+
 	for packet := range packetSource.Packets() {
+		var outerIPv4 *layers.IPv4
 		var innerIPv4 *layers.IPv4
 		var innerIPv6 *layers.IPv6
 		ipv4Count, ipv6Count := 0, 0
@@ -643,77 +698,94 @@ func validatePackets(t *testing.T, packetSource *gopacket.PacketSource, expected
 			switch l.LayerType() {
 			case layers.LayerTypeIPv4:
 				ipv4Count++
-				// second IPv4 = inner
-				if ipv4Count == 2 {
+				if ipv4Count == 1 {
+					outerIPv4 = l.(*layers.IPv4)
+				} else if ipv4Count == 2 {
 					innerIPv4 = l.(*layers.IPv4)
 				}
 			case layers.LayerTypeIPv6:
 				ipv6Count++
-				// Using IPv4 for the GRE tunnel since IPv6 is not supported, so checking the first IPv6 (inner) occurrence instead.
+				// Outer tunnel is IPv4 GRE, so the first IPv6 layer is the inner payload.
 				if ipv6Count == 1 {
 					innerIPv6 = l.(*layers.IPv6)
 				}
 			}
 		}
 
+		// Skip unrelated background/control traffic unless it carries a test destination IP without GRE encap.
+		greLayer := packet.Layer(layers.LayerTypeGRE)
+		if greLayer == nil {
+			if protocolType == "ipv4" && outerIPv4 != nil && slices.Contains(expectedIPs, outerIPv4.DstIP.String()) {
+				recordErr(fmt.Sprintf("unencapsulated IPv4 test packet to %s missing GRE header", outerIPv4.DstIP))
+			} else if protocolType == "ipv6" && innerIPv6 != nil && slices.Contains(expectedIPs, innerIPv6.DstIP.String()) {
+				recordErr(fmt.Sprintf("unencapsulated IPv6 test packet to %s missing GRE header", innerIPv6.DstIP))
+			}
+			continue
+		}
+
+		// Validate outer GRE IPv4 tunnel header.
+		if outerIPv4 == nil {
+			recordErr("GRE packet missing outer IPv4 header")
+			continue
+		}
+		if gotSrc := outerIPv4.SrcIP.String(); gotSrc != IPv4TunnelSrc {
+			recordErr(fmt.Sprintf("outer IPv4 SrcIP mismatch: got %s, want %s", gotSrc, IPv4TunnelSrc))
+			continue
+		}
+		if gotDst := outerIPv4.DstIP.String(); !slices.Contains(expectedTunnelDsts, gotDst) {
+			recordErr(fmt.Sprintf("outer IPv4 DstIP mismatch: got %s, want one of %v", gotDst, expectedTunnelDsts))
+			continue
+		}
+		if gotTTL := int(outerIPv4.TTL); gotTTL != tunnelIPTTL {
+			recordErr(fmt.Sprintf("outer IPv4 TTL mismatch: got %d, want %d", gotTTL, tunnelIPTTL))
+			continue
+		}
+
+		// Validate MPLS layer.
+		mplsLayer := packet.Layer(layers.LayerTypeMPLS)
+		if mplsLayer == nil {
+			recordErr("GRE packet missing MPLS header")
+			continue
+		}
+		mplsPacket := mplsLayer.(*layers.MPLS)
+		if mplsPacket.Label != uint32(expectedLabel) {
+			recordErr(fmt.Sprintf("MPLS label mismatch: got %d, want %d", mplsPacket.Label, expectedLabel))
+			continue
+		}
+
+		// Validate inner IP destination and TTL/HopLimit.
 		switch protocolType {
 		case "ipv4":
 			if innerIPv4 == nil {
-				lastErr = "missing inner IPv4 layer"
+				recordErr("missing inner IPv4 layer")
 				continue
 			}
 			gotTTL := int(innerIPv4.TTL)
 			gotDstIP := innerIPv4.DstIP.String()
-
-			if slices.Contains(expectedIPs, gotDstIP) && gotTTL == expectedTTL {
-				matched = true
-			} else {
-				lastErr = fmt.Sprintf("INNER IPv4 mismatch: GotIP=%s TTL=%d, ExpectedIPs=%v ExpectedTTL=%d", gotDstIP, gotTTL, expectedIPs, expectedTTL)
+			if !slices.Contains(expectedIPs, gotDstIP) || gotTTL != expectedTTL {
+				recordErr(fmt.Sprintf("inner IPv4 mismatch: got DstIP=%s TTL=%d, want DstIP in %v and TTL=%d", gotDstIP, gotTTL, expectedIPs, expectedTTL))
+				continue
 			}
 
 		case "ipv6":
 			if innerIPv6 == nil {
-				lastErr = "missing inner IPv6 layer"
+				recordErr("missing inner IPv6 layer")
 				continue
 			}
 			gotHopLimit := int(innerIPv6.HopLimit)
 			gotDstIP := innerIPv6.DstIP.String()
-
-			if slices.Contains(expectedIPs, gotDstIP) && gotHopLimit == expectedTTL {
-				matched = true
-			} else {
-				lastErr = fmt.Sprintf("INNER IPv6 mismatch: GotIP=%s HopLimit=%d, ExpectedIPs=%v ExpectedTTL=%d", gotDstIP, gotHopLimit, expectedIPs, expectedTTL)
+			if !slices.Contains(expectedIPs, gotDstIP) || gotHopLimit != expectedTTL {
+				recordErr(fmt.Sprintf("inner IPv6 mismatch: got DstIP=%s HopLimit=%d, want DstIP in %v and HopLimit=%d", gotDstIP, gotHopLimit, expectedIPs, expectedTTL))
+				continue
 			}
 
 		default:
 			t.Fatalf("Unsupported protocol type: %s. Must be 'ipv4' or 'ipv6'", protocolType)
 		}
-		// Validate GRE layer
-		if packet.Layer(layers.LayerTypeGRE) == nil {
-			lastErr = "missing GRE header"
-			continue
-		}
 
-		// Validate MPLS layer
-		mplsLayer := packet.Layer(layers.LayerTypeMPLS)
-		if mplsLayer == nil {
-			lastErr = "missing MPLS header"
-			continue
-		}
-		mplsPacket := mplsLayer.(*layers.MPLS)
-		if mplsPacket.Label != uint32(expectedLabel) {
-			lastErr = fmt.Sprintf("MPLS label mismatch: Got=%d, Expected=%d", mplsPacket.Label, expectedLabel)
-			continue
-		}
-		matched = true
+		matchedCount++
 	}
-
-	// Final result
-	if matched {
-		t.Logf("Packet validation succeeded for protocol=%s", protocolType)
-	} else {
-		t.Errorf("packet validation failed for protocol=%s: %s", protocolType, lastErr)
-	}
+	return matchedCount, mismatchCount, firstErr
 }
 
 // enableCapture configures packet capture on the provided OTG configuration for the specified port names. The captures are stored in PCAP format.
