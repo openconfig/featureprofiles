@@ -87,6 +87,53 @@ Base IS-IS functionality and adjacency establishment.
     *   Verify that the updated Hello-Multiplier is reflected in isis adjacency output in the ATE.
     *   Verify that the correct streaming telemetry values are reported correctly by the DUT.
 
+### RT-2.1.7 Level-1 Adjacency, Telemetry, and Dual-Stack Routing
+
+*   Configuration:
+    *   Configure DUT port-1 (`192.0.2.1/30`, `2001:db8::1/126`) and port-2
+        (`192.0.2.5/30`, `2001:db8::5/126`) with matching ATE addresses
+        (`192.0.2.2/30`, `2001:db8::2/126` and `192.0.2.6/30`,
+        `2001:db8::6/126`).
+    *   Configure IS-IS on the DUT as `LEVEL_1` (Area `49.0001`, NET
+        `49.0001.1920.0000.2001.00`, `WIDE_METRIC`, hello padding `DISABLE`,
+        IPv4/IPv6 unicast) with Level 1 explicitly enabled globally and on
+        port-1 (`POINT_TO_POINT`). Leave IS-IS disabled on port-2.
+    *   Configure ATE port-1 as a same-area `LEVEL_1` point-to-point peer (NET
+        `49.0001.6400.0000.0001.00`, ATT bit disabled) advertising
+        `198.51.100.0/24` and `2001:db8:100::/64` (metric 10).
+*   Verification:
+    *   Verify DUT config readback (`LEVEL_1`, NET, IPv4/IPv6 unicast, global
+        and port-1 Level 1 enabled, `WIDE_METRIC`, `POINT_TO_POINT`) and confirm
+        0 active adjacencies before starting ATE.
+    *   Start ATE port-1 and verify DUT port-1 Level-1 adjacency reaches `UP`
+        (`LEVEL_1`, Area `49.0001`, IPv4/IPv6 neighbor addresses, `IPV4`/`IPV6`
+        NLPIDs, `up-timestamp` > 0).
+    *   Verify ATE port-1's Level-1 `00-00` LSP appears in the DUT Level-1 LSDB,
+        active adjacency count is 1, Level-1 IIH/LSP sent and received counters
+        are > 0, and Level-1 SPF runs increased.
+    *   Verify `198.51.100.0/24` and `2001:db8:100::/64` are installed in the
+        DUT AFT with origin `ISIS` via ATE port-1.
+    *   Send dual-stack traffic from ATE port-2 (50 pps, 128-byte frames, 30s):
+        verify < 1% loss to advertised prefixes (`198.51.100.1`,
+        `2001:db8:100::1`) and 100% loss to unadvertised prefixes
+        (`203.0.113.1`, `2001:db8:113::1`).
+
+### RT-2.1.8 Level-1 Area-ID Mismatch Negative Test
+
+*   Configuration:
+    *   Keep the DUT `LEVEL_1` configuration from RT-2.1.7.
+    *   Reconfigure ATE port-1 to a mismatched area (`49.0002`) while keeping
+        its System ID and advertised prefixes.
+*   Verification:
+    *   Verify DUT port-1 forms no Level-1 adjacency (`adj-number` stays 0 over
+        30s) and neither `198.51.100.0/24` nor `2001:db8:100::/64` is present
+        in the DUT AFT.
+    *   Send dual-stack traffic from ATE port-2 to `198.51.100.1` and
+        `2001:db8:100::1` (15s) and verify 100% loss.
+    *   Restore ATE port-1 area to `49.0001` and verify Level-1 adjacency
+        returns to `UP` and both prefixes are reinstalled in the DUT AFT with
+        origin `ISIS`.
+
 ## Canonical OC
 
 ```json
@@ -136,22 +183,35 @@ The below yaml defines the OC paths intended to be covered by this test.
 ```yaml
 paths:
   ## Config paths
+  /interfaces/interface/config/enabled:
+  /interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled:
+  /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/ip:
+  /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/prefix-length:
+  /interfaces/interface/subinterfaces/subinterface/ipv6/config/enabled:
+  /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/ip:
+  /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/prefix-length:
+  /network-instances/network-instance/protocols/protocol/config/enabled:
   /network-instances/network-instance/protocols/protocol/isis/global/config/authentication-check:
   /network-instances/network-instance/protocols/protocol/isis/global/config/net:
   /network-instances/network-instance/protocols/protocol/isis/global/config/level-capability:
   /network-instances/network-instance/protocols/protocol/isis/global/config/hello-padding:
+  /network-instances/network-instance/protocols/protocol/isis/global/afi-safi/af/config/afi-name:
+  /network-instances/network-instance/protocols/protocol/isis/global/afi-safi/af/config/safi-name:
   /network-instances/network-instance/protocols/protocol/isis/global/afi-safi/af/config/enabled:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/config/level-number:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/config/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/levels/level/config/metric-style:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/authentication/config/enabled:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/authentication/config/auth-mode:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/authentication/config/auth-password:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/authentication/config/auth-type:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/config/interface-id:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/config/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/config/circuit-type:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/timers/config/csnp-interval:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/timers/config/lsp-pacing-interval:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/config/level-number:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/config/enabled:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/timers/config/hello-interval:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/timers/config/hello-multiplier:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/hello-authentication/config/auth-mode:
@@ -164,11 +224,17 @@ paths:
 
 
   ## State paths
+  /interfaces/interface/state/oper-status:
+  /network-instances/network-instance/protocols/protocol/isis/global/state/net:
+  /network-instances/network-instance/protocols/protocol/isis/global/state/level-capability:
   /network-instances/network-instance/protocols/protocol/isis/global/afi-safi/af/state/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/levels/level/state/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/levels/level/state/metric-style:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/state/circuit-type:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/state/interface-id:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/state/enabled:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/afi-safi/af/state/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/state/enabled:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/adjacencies/adjacency/state/system-id:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/afi-safi/af/state/afi-name:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/afi-safi/af/state/metric:
@@ -240,9 +306,18 @@ paths:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/link-state-database/lsp/tlvs/tlv/ipv6-interface-addresses/state/address:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/link-state-database/lsp/tlvs/tlv/ipv4-te-router-id/state/router-id:
   /network-instances/network-instance/protocols/protocol/isis/levels/level/link-state-database/lsp/tlvs/tlv/ipv6-te-router-id/state/router-id:
+  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/prefix:
+  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/origin-protocol:
+  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/next-hop-group:
+  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/prefix:
+  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/origin-protocol:
+  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/next-hop-group:
+  /network-instances/network-instance/afts/next-hop-groups/next-hop-group/next-hops/next-hop/state/index:
+  /network-instances/network-instance/afts/next-hops/next-hop/state/ip-address:
 
 rpcs:
   gnmi:
+    gNMI.Get:
     gNMI.Set:
     gNMI.Subscribe:
 ```
