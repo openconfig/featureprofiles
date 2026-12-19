@@ -632,6 +632,10 @@ func TestPBR(t *testing.T) {
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan10, "ipinipd10_p1_p2", 10),
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan20, "ipinipd20_p1_p2", 20),
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan30, "ipinipd30_p1_p2", 30)},
+			failingFlows: []gosnappi.Flow{
+				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan20, "ipinipd10v20_p1_p2", 10),
+				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan30, "ipinipd20v30_p1_p2", 20),
+				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan10, "ipinipd30v10_p1_p2", 30)},
 		},
 		{
 			name:        "RT3.2 Case2 - Port 1 Ingress to Port 2 Egress (Range DSCP)",
@@ -661,6 +665,10 @@ func TestPBR(t *testing.T) {
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan30, "ipinipd30_p1_p2", 30),
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan30, "ipinipd31_p1_p2", 31),
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan30, "ipinipd32_p1_p2", 32)},
+			failingFlows: []gosnappi.Flow{
+				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan20, "ipinipd11v20_p1_p2", 11),
+				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan30, "ipinipd21v30_p1_p2", 21),
+				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan10, "ipinipd31v10_p1_p2", 31)},
 		},
 		{
 			name:        "RT3.2 Case3 - Port 1 Ingress (Precedence)",
@@ -705,7 +713,8 @@ func TestPBR(t *testing.T) {
 			passingFlows: []gosnappi.Flow{
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan10, "ipinipd10_p1_p2", 10),
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan10, "ipinipd11_p1_p2", 11),
-				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan10, "ipinipd12_p1_p2", 12)},
+				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan10, "ipinipd12_p1_p2", 12),
+				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan10, "ipinipd20v10_p1_p2", 20)},
 			failingFlows: []gosnappi.Flow{
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan20, "ipinipd10v20_p1_p2", 10),
 				getIPinIPFlow(&testArgs{iptype: "ipv4"}, atePort1, atePort2Vlan20, "ipinipd11v20_p1_p2", 11),
