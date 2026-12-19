@@ -232,6 +232,16 @@ and Peer 2 (`4209967107`, `port4`) advertise `P1` and `P2` with explicit
     `LOCAL_PREF = 100`. Verify `2:1` (`66.7% : 33.3%`), `port3` down
     (`50% : 50%`), and `port3` restore (`66.7% : 33.3%`).
 
+### Cleanup
+
+Restore the DUT and ATE to their baseline operational state upon completion:
+
+*   Stop all OTG traffic flows and BGP/LACP protocols.
+*   Re-enable any administratively disabled interfaces (e.g., `port3`).
+*   Remove temporary `hold-down-time`, per-neighbor `auto-link-bandwidth`
+    overrides, and `SET_LBW_4X` import policies, and restore baseline UCMP
+    configuration.
+
 ## Canonical OC
 
 ```json
