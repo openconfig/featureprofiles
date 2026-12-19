@@ -566,9 +566,10 @@ These rules apply to every `gNPSI.Subscribe` message in every subtest:
 *   In `port2` egress samples, the Ethernet header is DUT `port2` MAC ->
     `02:00:02:01:01:01`, every IPv4 header checksum must be valid, and the
     DSCP and ECN bits of every IP header are logged, not compared, because
-    egress CoS remarking is platform-defined (as in TE-16.1). The
-    Identification and flags of an outer IPv4 header added by the DUT are not
-    compared. All other fields must match the values stated for the stream.
+    egress CoS remarking is platform-defined and outside the scope of this
+    sampling test. The Identification and flags of an outer IPv4 header added
+    by the DUT are not compared. All other fields must match the values stated
+    for the stream.
 *   The decoder walks flow records by their XDR length and skips, without
     discarding the rest of the datagram, any record that it does not validate,
     including enterprise-specific records. The stock gopacket
@@ -596,7 +597,7 @@ failure. When one of the records below is present, it must match:
 | `1028` `extended_decapsulate_ingress` | `port2` egress samples of DUT-encapsulated streams (gNPSI-2.1) | `inner_header_offset = 34` (Ethernet `14` + outer IPv4 `20`) |
 | `1027` `extended_decapsulate_egress` | `port1` ingress samples of DUT-decapsulated streams (gNPSI-2.5) | `inner_header_offset = 34` |
 | `1024` `extended_ipv4_tunnel_ingress` | `port2` egress samples of DUT-decapsulated streams (gNPSI-2.5) | `src_ip = 198.51.100.3`, `dst_ip = 198.51.100.100`, `protocol = 4` (`Flow-Decap-v4-in-v4`) or `41` (`Flow-Decap-v6-in-v4`) |
-| `1006` `extended_mpls` | samples of gNPSI-2.3 streams | `nexthop = 192.0.2.6`; `in_stack` labels `[1001, 2001]`; `out_stack` labels `[1002, 2001]` |
+| `1006` `extended_mpls` | samples of gNPSI-2.3 streams | `nexthop = 192.0.2.6`; per the sFlow v5 specification, `in_stack` and `out_stack` may be empty if unknown or contain a single entry if only one label is known (`in_stack` in `{[], [1001], [2001], [1001, 2001]}`; `out_stack` in `{[], [1002], [2001], [1002, 2001]}`) |
 | `1008` `extended_mpls_tunnel` | samples of gNPSI-2.3 streams | logged only; LSP naming is implementation-defined |
 
 *   An IPv4 tunnel record (`1023` or `1024`) on any sample must describe the
@@ -611,12 +612,18 @@ failure. When one of the records below is present, it must match:
     gNPSI-2.4).
 *   An `extended_mpls` label-stack entry is compared as a label value; an
     entry larger than `1048575` is treated as a full label-stack entry, whose
-    label is `entry >> 12`.
-*   A `port2` egress sample of a DUT-encapsulated stream must carry the outer
-    header in its raw packet header. A raw header that contains only the inner
-    packet fails, even with a matching `1023` record: sFlow v5 defines the
-    sampled header as the packet observed at the data source, and on an egress
-    data source that packet includes the outer header the DUT added.
+    label is `entry >> 12`. Full label-stack presence (`[1001, 2001]` on
+    ingress and `[1002, 2001]` on egress) is always enforced via the raw
+    `sampled_header`.
+*   As an explicit `gNPSI-2` test requirement, a `port2` egress sample of a
+    DUT-encapsulated stream must carry the outer IPv4 header together with the
+    inner header in its raw `sampled_header`. Although `sflow_tunnels.txt`
+    (Section 2, Case 3) allows an egress sampler to report an inner-only
+    `sampled_header` alongside an `extended_ipv4_tunnel_egress` (`1023`)
+    record when sampling occurs before encapsulation, this test specifically
+    verifies that `port2` egress raw packet samples capture the post-encap
+    packet observed on the wire (outer + inner headers), so an inner-only raw
+    header on `port2` fails even if a matching `1023` record is present.
 
 #### Per-stream measurement procedure
 
@@ -707,12 +714,12 @@ test:
 | `Flow-v6-in-v4` | as sent: unencapsulated IPv6 + UDP + signature | outer IPv4 `198.51.100.1` -> `203.0.113.10`, protocol `41`, TTL `63`, total length `514`; inner IPv6, UDP and signature as sent except inner hop limit `63` | `512` / `532` |
 | `Flow-v6-in-v6` | as sent: outer IPv6 + inner IPv6 + UDP + signature | outer IPv6 as sent except hop limit `63`; inner IPv6 (hop limit `64`), UDP and signature as sent | `512` / `512` |
 
-*   The inner TTL and hop limit of `63` in `port2` egress samples reflect the
-    DUT routing the inner packet before encapsulation; the outer TTL of `63` is
-    the decremented inner TTL copied into the outer header, the encapsulation
-    behavior that TE-16.1 requires for `gRIBI` IP-in-IP encapsulation. The
-    `port2` EtherType is `0x0800` for the DUT-encapsulated streams and
-    `0x86DD` for `Flow-v6-in-v6`.
+*   In `port2` egress samples of the DUT-encapsulated streams, the inner TTL
+    or hop limit of `63` reflects the DUT decrementing the inner packet's TTL
+    when routing it before encapsulation, and the outer IPv4 TTL of `63`
+    reflects copying the decremented TTL into the outer header (matching the
+    outer `ttl - 1` behavior asserted in TE-16.1). The `port2` EtherType is
+    `0x0800` for the DUT-encapsulated streams and `0x86DD` for `Flow-v6-in-v6`.
 *   The `port1` ingress samples of the DUT-encapsulated streams are taken
     before encapsulation and therefore contain only the inner packet; the
     `port2` egress samples must contain both the outer IPv4 header and the
