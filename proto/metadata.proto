@@ -333,6 +333,7 @@ message Metadata {
     // remaining-lifetime.
     bool isis_lsp_metadata_leafs_unsupported = 111;
     // QOS queue requires configuration with queue-id
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/504498018
     bool qos_queue_requires_id = 112;
     // QOS requires buffer-allocation-profile configuration
     bool qos_buffer_allocation_config_required = 114;

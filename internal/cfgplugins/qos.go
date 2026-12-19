@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/helpers"
@@ -50,6 +51,7 @@ type SchedulerPolicy struct {
 	InputID     string
 	InputType   oc.E_Input_InputType
 	SetWeight   bool
+	Weight      uint64 // Applied only when SetWeight is true.
 	QueueName   string
 	TargetGroup string
 }
@@ -168,6 +170,9 @@ func NewQoSSchedulerPolicy(t *testing.T, dut *ondatra.DUTDevice, q *oc.Qos, poli
 		input.SetId(policy.InputID)
 		input.SetInputType(policy.InputType)
 		input.SetQueue(policy.QueueName)
+		if policy.SetWeight {
+			input.SetWeight(policy.Weight)
+		}
 	}
 	return q
 }
@@ -285,6 +290,102 @@ func CreateQueues(t *testing.T, dut *ondatra.DUTDevice, qos *oc.Qos, queues []st
 		if deviations.QOSQueueRequiresID(dut) {
 			queue.QueueId = ygot.Uint8(uint8(index))
 		}
+	}
+}
+
+// CreateQueuesWithIDs adds the given queues to qos. queueIDs maps each queue
+// name to its queue ID; the ID is configured only on DUTs with
+// deviations.QOSQueueRequiresID.
+func CreateQueuesWithIDs(t *testing.T, dut *ondatra.DUTDevice, qos *oc.Qos, queueIDs map[string]uint8) {
+	t.Helper()
+	for name, id := range queueIDs {
+		queue := qos.GetOrCreateQueue(name)
+		queue.SetName(name)
+		if deviations.QOSQueueRequiresID(dut) {
+			queue.SetQueueId(id)
+		}
+	}
+}
+
+// VerifyQoSForwardingGroups verifies the forwarding-group name and
+// output-queue, and the referenced queue name, for each forwarding group.
+// State paths are used, or config paths on DUTs without QoS state support.
+func VerifyQoSForwardingGroups(t *testing.T, dut *ondatra.DUTDevice, forwardingGroups []ForwardingGroup, timeout time.Duration) {
+	t.Helper()
+	for _, fg := range forwardingGroups {
+		fgPath := gnmi.OC().Qos().ForwardingGroup(fg.TargetGroup)
+		qoscfg.VerifyLeaf(t, dut, fgPath.Name().State(), fgPath.Name().Config(), fg.TargetGroup, timeout)
+		qoscfg.VerifyLeaf(t, dut, fgPath.OutputQueue().State(), fgPath.OutputQueue().Config(), fg.QueueName, timeout)
+		qPath := gnmi.OC().Qos().Queue(fg.QueueName)
+		qoscfg.VerifyLeaf(t, dut, qPath.Name().State(), qPath.Name().Config(), fg.QueueName, timeout)
+	}
+}
+
+// VerifyQoSClassifiers verifies the classifier name and type, and the term id,
+// target-group and DSCP set, for each classifier term.
+// State paths are used, or config paths on DUTs without QoS state support.
+func VerifyQoSClassifiers(t *testing.T, dut *ondatra.DUTDevice, classifiers []QosClassifier, timeout time.Duration) {
+	t.Helper()
+	for _, c := range classifiers {
+		cPath := gnmi.OC().Qos().Classifier(c.Name)
+		qoscfg.VerifyLeaf(t, dut, cPath.Name().State(), cPath.Name().Config(), c.Name, timeout)
+		qoscfg.VerifyLeaf(t, dut, cPath.Type().State(), cPath.Type().Config(), c.ClassType, timeout)
+		termPath := cPath.Term(c.TermID)
+		qoscfg.VerifyLeaf(t, dut, termPath.Id().State(), termPath.Id().Config(), c.TermID, timeout)
+		if c.TargetGroup != "" {
+			qoscfg.VerifyLeaf(t, dut, termPath.Actions().TargetGroup().State(), termPath.Actions().TargetGroup().Config(), c.TargetGroup, timeout)
+		}
+		if len(c.DscpSet) == 0 {
+			continue
+		}
+		switch c.ClassType {
+		case oc.Qos_Classifier_Type_IPV4:
+			p := termPath.Conditions().Ipv4().DscpSet()
+			qoscfg.VerifyLeafSet(t, dut, p.State(), p.Config(), c.DscpSet, timeout)
+		case oc.Qos_Classifier_Type_IPV6:
+			p := termPath.Conditions().Ipv6().DscpSet()
+			qoscfg.VerifyLeafSet(t, dut, p.State(), p.Config(), c.DscpSet, timeout)
+		}
+	}
+}
+
+// VerifyQoSSchedulerPolicy verifies scheduler policy policyName and, for each
+// entry in policies, the scheduler sequence and priority (when SetPriority)
+// and the input id, input-type, queue and weight (when SetWeight).
+// State paths are used, or config paths on DUTs without QoS state support.
+func VerifyQoSSchedulerPolicy(t *testing.T, dut *ondatra.DUTDevice, policyName string, policies []SchedulerPolicy, timeout time.Duration) {
+	t.Helper()
+	spPath := gnmi.OC().Qos().SchedulerPolicy(policyName)
+	qoscfg.VerifyLeaf(t, dut, spPath.Name().State(), spPath.Name().Config(), policyName, timeout)
+	for _, p := range policies {
+		sPath := spPath.Scheduler(p.Sequence)
+		qoscfg.VerifyLeaf(t, dut, sPath.Sequence().State(), sPath.Sequence().Config(), p.Sequence, timeout)
+		if p.SetPriority {
+			qoscfg.VerifyLeaf(t, dut, sPath.Priority().State(), sPath.Priority().Config(), p.Priority, timeout)
+		}
+		inPath := sPath.Input(p.InputID)
+		qoscfg.VerifyLeaf(t, dut, inPath.Id().State(), inPath.Id().Config(), p.InputID, timeout)
+		qoscfg.VerifyLeaf(t, dut, inPath.InputType().State(), inPath.InputType().Config(), p.InputType, timeout)
+		qoscfg.VerifyLeaf(t, dut, inPath.Queue().State(), inPath.Queue().Config(), p.QueueName, timeout)
+		if p.SetWeight {
+			qoscfg.VerifyLeaf(t, dut, inPath.Weight().State(), inPath.Weight().Config(), p.Weight, timeout)
+		}
+	}
+}
+
+// VerifyQoSSchedulerInterface verifies the output scheduler-policy name and
+// output queue names on QoS interface intfID, as configured by
+// NewQoSSchedulerInterface.
+// State paths are used, or config paths on DUTs without QoS state support.
+func VerifyQoSSchedulerInterface(t *testing.T, dut *ondatra.DUTDevice, intfID string, schedulerIntfs []QoSSchedulerInterface, timeout time.Duration) {
+	t.Helper()
+	outPath := gnmi.OC().Qos().Interface(intfID).Output()
+	if len(schedulerIntfs) > 0 {
+		qoscfg.VerifyLeaf(t, dut, outPath.SchedulerPolicy().Name().State(), outPath.SchedulerPolicy().Name().Config(), schedulerIntfs[0].Scheduler, timeout)
+	}
+	for _, intf := range schedulerIntfs {
+		qPath := outPath.Queue(intf.QueueName)
+		qoscfg.VerifyLeaf(t, dut, qPath.Name().State(), qPath.Name().Config(), intf.QueueName, timeout)
 	}
 }
 

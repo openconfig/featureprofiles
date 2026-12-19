@@ -158,3 +158,85 @@ func VerifyDUTInterfaceInPkts(t testing.TB, dut *ondatra.DUTDevice, otg *otg.OTG
 		t.Errorf("DUT interface %s traffic loss convergence failed for flow %s: final loss got %f%%, want <= %f%%", portName, flowName, lastLoss, maxLossPct)
 	}
 }
+
+// WaitForFlowsToStop waits up to timeout for each of the given flows to
+// start transmitting (out-pkts > 0) and then to stop transmitting, i.e. for
+// /flows/flow/state/transmit to become false. Use it after StartTraffic with
+// flows configured with a fixed duration (e.g. Duration().FixedSeconds())
+// instead of sleeping for the traffic duration.
+func WaitForFlowsToStop(t testing.TB, otg *otg.OTG, flowNames []string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	remaining := func() time.Duration {
+		if r := time.Until(deadline); r > time.Second {
+			return r
+		}
+		return time.Second
+	}
+	for _, flowName := range flowNames {
+		flowPath := gnmi.OTG().Flow(flowName)
+		// Wait for the flow to start first, so a stale transmit=false from before
+		// StartTraffic is not mistaken for the end of the flow.
+		if _, ok := gnmi.Watch(t, otg, flowPath.Counters().OutPkts().State(), remaining(), func(v *ygnmi.Value[uint64]) bool {
+			pkts, present := v.Val()
+			return present && pkts > 0
+		}).Await(t); !ok {
+			t.Errorf("Flow %s did not start transmitting within %v", flowName, timeout)
+			continue
+		}
+		if _, ok := gnmi.Watch(t, otg, flowPath.Transmit().State(), remaining(), func(v *ygnmi.Value[bool]) bool {
+			transmit, present := v.Val()
+			return present && !transmit
+		}).Await(t); !ok {
+			t.Errorf("Flow %s did not stop transmitting within %v", flowName, timeout)
+		}
+	}
+}
+
+// AwaitFlowCountersStable waits up to timeout for the counters of flowName to
+// stop changing, i.e. until two consecutive telemetry updates report the same
+// out-pkts and in-pkts, and returns those counters. If the OTG only sends
+// updates on change, no further update arrives once the counters are final;
+// the last value received is then returned when timeout expires. Call it
+// after the flow has stopped transmitting.
+func AwaitFlowCountersStable(t testing.TB, otg *otg.OTG, flowName string, timeout time.Duration) (txPkts, rxPkts uint64) {
+	t.Helper()
+	var prevTx, prevRx uint64
+	seen := false
+	got, _ := gnmi.Watch(t, otg, gnmi.OTG().Flow(flowName).Counters().State(), timeout, func(v *ygnmi.Value[*otgtelemetry.Flow_Counters]) bool {
+		c, present := v.Val()
+		if !present || c == nil {
+			return false
+		}
+		tx, rx := c.GetOutPkts(), c.GetInPkts()
+		stable := seen && tx == prevTx && rx == prevRx
+		prevTx, prevRx, seen = tx, rx, true
+		return stable
+	}).Await(t)
+	if got != nil {
+		if c, present := got.Val(); present && c != nil {
+			return c.GetOutPkts(), c.GetInPkts()
+		}
+	}
+	t.Fatalf("[%s] OTG traffic generation failed: no counters for flow %s within %v", fperrorspb.ErrorCategory_ERROR_CATEGORY_TRAFFIC_GENERATION_FAILED.String(), flowName, timeout)
+	return 0, 0
+}
+
+// VerifyFlowMaxLatency checks that the maximum latency reported for flowName
+// (/flows/flow/state/maximum-latency, in nanoseconds) is less than maxNs.
+// Latency metrics must be enabled on the flow (flow.Metrics().Latency()).
+// It returns the maximum latency reported.
+func VerifyFlowMaxLatency(t testing.TB, otg *otg.OTG, flowName string, maxNs uint64) uint64 {
+	t.Helper()
+	val := gnmi.Lookup(t, otg, gnmi.OTG().Flow(flowName).MaximumLatency().State())
+	gotNs, present := val.Val()
+	if !present {
+		t.Errorf("Flow %s: maximum-latency not reported; is latency measurement enabled?", flowName)
+		return 0
+	}
+	t.Logf("Flow %s: maximum latency %d ns", flowName, gotNs)
+	if gotNs >= maxNs {
+		t.Errorf("Flow %s: maximum latency got %d ns, want < %d ns", flowName, gotNs, maxNs)
+	}
+	return gotNs
+}
