@@ -154,7 +154,10 @@ the DUT in one `gnmi.Set` using the `replace` option.
     `<DUT_PORT2>`, and `<DUT_PORT3>`, and attach egress strict priority
     scheduler-policy `mgmt_qos_sched` (`AF4` `STRICT` priority over `BE1`) under
     `/qos/interfaces/interface/output` on `<DUT_PORT1>`, `<DUT_PORT2>`, and
-    `<DUT_PORT3>`:
+    `<DUT_PORT3>`. The scheduler `type` is not configured: strict priority
+    scheduling only requires `priority = STRICT`, and
+    `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/type`
+    is not supported by every platform:
     *   `/qos/queues/queue/config/name`
     *   `/qos/forwarding-groups/forwarding-group/config/name`
     *   `/qos/forwarding-groups/forwarding-group/config/output-queue`
@@ -167,7 +170,6 @@ the DUT in one `gnmi.Set` using the `replace` option.
     *   `/qos/scheduler-policies/scheduler-policy/config/name`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/sequence`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/priority`
-    *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/type`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/id`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/input-type`
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/queue`
@@ -191,29 +193,51 @@ criteria:
         `2001:db8:100::1` (`source-address = 2001:db8::101`) in
         `network-instance = mgmt`, and trigger an NTP poll/re-sync via
         `gNMI.Set` so the DUT transmits outbound UDP `123` client requests.
-    *   **TACACS+** (TCP `49`): Enable AAA `TACACS_ALL` with server-group
-        `TACACS-MGMT` (`198.51.100.1:49` with `source-address = 192.0.2.101`
-        and `2001:db8:100::1:49` with `source-address = 2001:db8::101` in VRF
-        `mgmt`). Because a stateless OTG TCP `SYN` to port `22` does not reach
-        the SSH user-authentication phase, trigger TACACS+ by invoking an
-        authenticated management RPC/CLI action or AAA authentication/accounting
-        event on the DUT so the AAA daemon initiates outbound TCP `49` `SYN`
-        packets from `<DUT_LO1>` in VRF `mgmt`.
+    *   **TACACS+** (TCP `49`): Configure server-group `TACACS-MGMT`
+        (`198.51.100.1:49` with `source-address = 192.0.2.101` and
+        `2001:db8:100::1:49` with `source-address = 2001:db8::101` in VRF
+        `mgmt`) and enable AAA **accounting** to that server group
+        (`/system/aaa/accounting/config/accounting-method = TACACS-MGMT`) for
+        the `AAA_ACCOUNTING_EVENT_COMMAND` event with `record = START_STOP`.
+        `AAA_ACCOUNTING_EVENT_LOGIN` is not used because it is not supported
+        by every platform, and command accounting alone is sufficient to make
+        the DUT emit TACACS+ packets. AAA authentication methods are not
+        modified, so the simulated TACACS+ servers (which never answer) cannot
+        affect how the test harness logs in to the DUT. Trigger TACACS+ by
+        invoking authenticated management RPCs and configuration commits
+        (`gNMI.Set`) on the DUT so the AAA daemon initiates outbound TCP `49`
+        `SYN` packets for the accounting records from `<DUT_LO1>` in VRF
+        `mgmt`.
     *   **DNS Client** (UDP/TCP `53`): Configure DNS servers `198.51.100.1` and
-        `2001:db8:100::1` under `/system/dns/servers/server/config`. Because
-        OpenConfig `/system/dns/servers/server/config` only defines `address`
-        and `port` (without `network-instance` or `source-address` leaves),
+        `2001:db8:100::1` under `/system/dns/servers/server/config/address`.
+        The server port is left at its YANG default (`53`) and is not
+        configured explicitly, because `/system/dns/servers/server/config/port`
+        is not supported by every platform. Because OpenConfig
+        `/system/dns/servers/server/config` does not define
+        `network-instance` or `source-address` leaves,
         ensure `198.51.100.0/24` and `2001:db8:100::/64` are reachable in VRF
         `mgmt` (binding the DNS resolver to VRF `mgmt` and source `<DUT_LO1>`)
         and invoke `gNOI.System.Ping` to unresolved hostname
         `mgmt-target.example.com` in VRF `mgmt` sourced from `<DUT_LO1>` to
         trigger outbound DNS queries.
     *   **sFlow** (UDP `6343`): Enable `/sampling/sflow/config/enabled = true`
-        (`dscp = 32`, rate `1`, size `256`) on `<DUT_PORT4>` with collectors
-        `198.51.100.1` (`source-address = 192.0.2.101`) and `2001:db8:100::1`
-        (`source-address = 2001:db8::101`) in `network-instance = mgmt`, and
-        send transit traffic from `<ATE_PORT4>` to `<DUT_PORT4>` to trigger
-        outbound sFlow datagrams.
+        (`dscp = 32`, rate `1`, size `256`) on `<DUT_PORT4>`, and send transit
+        traffic from `<ATE_PORT4>` to `<DUT_PORT4>` to trigger outbound sFlow
+        datagrams. Some platforms do not allow IPv4 and IPv6 sFlow collectors
+        to be configured at the same time, so the collectors are validated one
+        address family at a time within every trigger suite run:
+        *   **IPv4 phase**: configure only collector `198.51.100.1`
+            (`source-address = 192.0.2.101`, port `6343`) in
+            `network-instance = mgmt`, verify
+            `/sampling/sflow/collectors/collector/state/address`, and wait for
+            AF4 egress packets so that IPv4 sFlow datagrams are exported.
+        *   **IPv6 phase**: replace the IPv4 collector with collector
+            `2001:db8:100::1` (`source-address = 2001:db8::101`, port `6343`) in
+            `network-instance = mgmt` in a single `gNMI.Set`, verify
+            `/sampling/sflow/collectors/collector/state/address`, and wait for
+            AF4 egress packets so that IPv6 sFlow datagrams are exported.
+        *   Restore the IPv4 collector after the IPv6 phase so that every
+            trigger suite run starts from the same configuration.
     *   **Syslog** (UDP `514`): Configure remote servers `198.51.100.1`
         (`source-address = 192.0.2.101`) and `2001:db8:100::1`
         (`source-address = 2001:db8::101`) (`ALL` / `INFORMATIONAL`) in
@@ -362,8 +386,10 @@ criteria:
 #### Testing negative verification of total management path failure (VRF isolation)
 ---
 
-*   Configure temporary default routes (`0.0.0.0/0` via `192.0.2.14`, `::/0` via
-    `2001:db8::e`) in the `DEFAULT` VRF over `<DUT_PORT4>`.
+*   Read and save the existing `DEFAULT` VRF static route configuration for
+    `0.0.0.0/0` and `::/0` (if any), then configure temporary default routes
+    (`0.0.0.0/0` via `192.0.2.14`, `::/0` via `2001:db8::e`) in the `DEFAULT`
+    VRF over `<DUT_PORT4>`.
 *   Disable `<DUT_PORT1>`, `<DUT_PORT2>`, and `<DUT_PORT3>`, start packet
     capture on `<ATE_PORT1>`–`<ATE_PORT4>`, and trigger the **10-Protocol
     Trigger Suite**.
@@ -372,7 +398,9 @@ criteria:
 *   Bring up `<DUT_PORT3>` then `<DUT_PORT1>` and `<DUT_PORT2>`, stop captures,
     validate recovery on `<DUT_PORT3>` and failback to
     `<DUT_PORT1>`/`<DUT_PORT2>` meet the **Standard Egress AF4 Verification**,
-    and remove the temporary `DEFAULT` VRF default routes.
+    and remove the temporary `DEFAULT` VRF default routes by restoring the
+    saved `0.0.0.0/0` and `::/0` static route configuration (a route is
+    deleted only if it did not exist before `MGT-2.7`).
 
 ### Cleanup
 
@@ -381,13 +409,15 @@ criteria:
 *   **Interface & Subtest State Restoration**: Ensure
     `<DUT_PORT1>`–`<DUT_PORT4>` are enabled
     (`/interfaces/interface/config/enabled = true`) with
-    `/interfaces/interface/state/oper-status = UP`, remove any temporary
-    `DEFAULT` VRF static default routes configured on `<DUT_PORT4>` during
-    `MGT-2.7`, and ensure `/sampling/sflow/config/dscp` is restored to `32` if
-    modified during `MGT-2.6`.
+    `/interfaces/interface/state/oper-status = UP`, restore the `DEFAULT` VRF
+    `0.0.0.0/0` and `::/0` static routes to the configuration saved before
+    `MGT-2.7` if the temporary routes on `<DUT_PORT4>` are still present
+    (pre-existing default static routes are never deleted), and ensure
+    `/sampling/sflow/config/dscp` is restored to `32` if modified during
+    `MGT-2.6`.
 *   **DUT Configuration Teardown**: Remove the 10-protocol management
     configurations (NTP servers, AAA `TACACS-MGMT` server-group and
-    authentication method, DNS servers, sFlow collectors and `<DUT_PORT4>`
+    accounting configuration, DNS servers, sFlow collectors and `<DUT_PORT4>`
     sampling interface, remote Syslog servers, and gRPC servers `mgmt-grpc`,
     `mgmt-gribi`, and `mgmt-p4rt`), QoS
     configuration (`mgmt_qos_sched` scheduler-policy, `dscp_af4_v4` and
@@ -399,6 +429,10 @@ criteria:
     to restore the DUT to its pre-test baseline state.
 
 ## Canonical OC
+
+The sFlow collector below shows the IPv4 phase. During the IPv6 phase of the
+trigger suite, collector `2001:db8:100::1` (`source-address = 2001:db8::101`,
+port `6343`, `network-instance = mgmt`) replaces it.
 
 ```json
 {
@@ -688,12 +722,12 @@ criteria:
             "scheduler": [
               {
                 "sequence": 0,
-                "config": {"priority": "STRICT", "sequence": 0, "type": "openconfig-qos-types:TWO_RATE_THREE_COLOR"},
+                "config": {"priority": "STRICT", "sequence": 0},
                 "inputs": {"input": [{"id": "AF4", "config": {"id": "AF4", "input-type": "QUEUE", "queue": "AF4", "weight": "100"}}]}
               },
               {
                 "sequence": 1,
-                "config": {"sequence": 1, "type": "openconfig-qos-types:TWO_RATE_THREE_COLOR"},
+                "config": {"sequence": 1},
                 "inputs": {"input": [{"id": "BE1", "config": {"id": "BE1", "input-type": "QUEUE", "queue": "BE1", "weight": "1"}}]}
               }
             ]
@@ -757,8 +791,7 @@ criteria:
       "config": {"dscp": 32, "enabled": true, "ingress-sampling-rate": 1, "sample-size": 256},
       "collectors": {
         "collector": [
-          {"address": "198.51.100.1", "port": 6343, "config": {"address": "198.51.100.1", "network-instance": "mgmt", "port": 6343, "source-address": "192.0.2.101"}},
-          {"address": "2001:db8:100::1", "port": 6343, "config": {"address": "2001:db8:100::1", "network-instance": "mgmt", "port": 6343, "source-address": "2001:db8::101"}}
+          {"address": "198.51.100.1", "port": 6343, "config": {"address": "198.51.100.1", "network-instance": "mgmt", "port": 6343, "source-address": "192.0.2.101"}}
         ]
       },
       "interfaces": {"interface": [{"name": "port4", "config": {"enabled": true, "name": "port4"}}]}
@@ -766,7 +799,14 @@ criteria:
   },
   "system": {
     "aaa": {
-      "authentication": {"config": {"authentication-method": ["openconfig-aaa-types:TACACS_ALL"]}},
+      "accounting": {
+        "config": {"accounting-method": ["TACACS-MGMT"]},
+        "events": {
+          "event": [
+            {"event-type": "openconfig-aaa-types:AAA_ACCOUNTING_EVENT_COMMAND", "config": {"event-type": "openconfig-aaa-types:AAA_ACCOUNTING_EVENT_COMMAND", "record": "START_STOP"}}
+          ]
+        }
+      },
       "server-groups": {
         "server-group": [
           {
@@ -793,8 +833,8 @@ criteria:
     "dns": {
       "servers": {
         "server": [
-          {"address": "198.51.100.1", "config": {"address": "198.51.100.1", "port": 53}},
-          {"address": "2001:db8:100::1", "config": {"address": "2001:db8:100::1", "port": 53}}
+          {"address": "198.51.100.1", "config": {"address": "198.51.100.1"}},
+          {"address": "2001:db8:100::1", "config": {"address": "2001:db8:100::1"}}
         ]
       }
     },
@@ -913,7 +953,6 @@ paths:
   /qos/scheduler-policies/scheduler-policy/config/name:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/priority:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/sequence:
-  /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/type:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/id:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/input-type:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/queue:
@@ -937,7 +976,9 @@ paths:
   /sampling/sflow/config/sample-size:
   /sampling/sflow/interfaces/interface/config/enabled:
   /sampling/sflow/interfaces/interface/config/name:
-  /system/aaa/authentication/config/authentication-method:
+  /system/aaa/accounting/config/accounting-method:
+  /system/aaa/accounting/events/event/config/event-type:
+  /system/aaa/accounting/events/event/config/record:
   /system/aaa/server-groups/server-group/config/name:
   /system/aaa/server-groups/server-group/config/type:
   /system/aaa/server-groups/server-group/servers/server/config/address:
@@ -946,7 +987,6 @@ paths:
   /system/aaa/server-groups/server-group/servers/server/tacacs/config/secret-key:
   /system/aaa/server-groups/server-group/servers/server/tacacs/config/source-address:
   /system/dns/servers/server/config/address:
-  /system/dns/servers/server/config/port:
   /system/grpc-servers/grpc-server/config/enable:
   /system/grpc-servers/grpc-server/config/listen-addresses:
   /system/grpc-servers/grpc-server/config/name:
@@ -975,7 +1015,6 @@ paths:
   /qos/scheduler-policies/scheduler-policy/state/name:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/state/priority:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/state/sequence:
-  /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/state/type:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/state/id:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/state/input-type:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/state/queue:
@@ -986,12 +1025,13 @@ paths:
   /sampling/sflow/collectors/collector/state/source-address:
   /sampling/sflow/state/dscp:
   /sampling/sflow/state/enabled:
-  /system/aaa/authentication/state/authentication-method:
+  /system/aaa/accounting/state/accounting-method:
+  /system/aaa/accounting/events/event/state/event-type:
+  /system/aaa/accounting/events/event/state/record:
   /system/aaa/server-groups/server-group/servers/server/state/address:
   /system/aaa/server-groups/server-group/servers/server/tacacs/state/port:
   /system/aaa/server-groups/server-group/servers/server/tacacs/state/source-address:
   /system/dns/servers/server/state/address:
-  /system/dns/servers/server/state/port:
   /system/grpc-servers/grpc-server/state/enable:
   /system/grpc-servers/grpc-server/state/listen-addresses:
   /system/grpc-servers/grpc-server/state/name:
