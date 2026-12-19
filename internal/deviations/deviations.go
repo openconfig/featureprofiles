@@ -2685,3 +2685,11 @@ func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
 func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
 }
+
+// VRFSelectionPolicyIPv6Unsupported returns true if the device does not support IPv6 match
+// criteria in VRF_SELECTION_POLICY policies (it rejects IPv6-only policies and policies mixing
+// IPv4 and IPv6 match conditions), so only IPv4 VRF selection rules can be configured.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/597258823
+func VRFSelectionPolicyIPv6Unsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetVrfSelectionPolicyIpv6Unsupported()
+}
