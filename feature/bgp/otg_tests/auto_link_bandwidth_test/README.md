@@ -1,61 +1,294 @@
 # RT-7.51: BGP Auto-Generated Link-Bandwidth Community
 
+## Summary
 
-## **Summary**
+These tests validate BGP auto-generated link-bandwidth (LBW) extended community
+configuration, state, and Weighted Equal-Cost Multi-Path (WCMP / wECMP)
+forwarding behavior on a 4-link testbed (`TESTBED_DUT_ATE_4LINKS`) with one
+2-member LACP LAG (`LAG-1`, 2x speed) and one single physical link (`port4`, 1x
+speed).
 
-These tests validate the functionality of the BGP auto-generated link-bandwidth extended community feature, which is configured using OpenConfig. The primary goal is to verify that the DUT correctly performs **Weighted Equal-Cost Multi-Path (wECMP)** forwarding based on the dynamic bandwidth of its BGP paths.
+The test verifies that the DUT:
 
-The tests ensure that a DUT correctly generates and attaches the link-bandwidth extended community to routes learned from eBGP peers. They also validate that separate IPv4 and IPv6 traffic flows are load-balanced across these BGP paths in direct proportion to the bandwidths indicated. The plan covers LAG dynamics, the hold-down timer, transitivity configuration, and precedence rules for both peer-advertised communities and local configuration hierarchy (neighbor vs. peer-group).
+*   Auto-generates and attaches a non-transitive LBW extended community (in
+    bytes/sec) to IPv4 and IPv6 routes learned from single-hop BGP peers on both
+    LAG and single-link interfaces.
+*   Programs proportional AFT next-hop weights and load-balances IPv4 and IPv6
+    traffic accordingly (`66.7:33.3` at `2:1`, `50:50` at `1:1`) as `LAG-1`
+    capacity drops or recovers.
+*   Enforces asymmetric hold-down timing (immediate update on member down,
+    delayed update on member up).
+*   Enforces precedence of peer-advertised LBW and import-policy-set LBW over
+    locally auto-generated LBW, and per-neighbor override over a disabled
+    peer-group.
+*   Generates a non-transitive community (`0x4004`) when `transitive: false` and
+    strips it at an external eBGP AS boundary.
+*   Supports auto-LBW + WCMP over single-hop confederation (`cbgp`) peers using
+    4-byte member-ASNs with zero external eBGP peers, over both native
+    dual-stack and RFC 5549 (IPv4-over-IPv6) transports.
 
+## Testbed type
 
-## **Testbed Topology**
+*   [`featureprofiles/topologies/atedut_4.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_4.testbed)
+    (`TESTBED_DUT_ATE_4LINKS`)
 
-**Testbed Type:**[ atedut5](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_5.testbed).
+All egress member ports (`port2`, `port3`, and `port4`) must have the same port
+speed so that `LAG-1` (2 members) vs. `port4` (1 link) yields a deterministic
+`2:1` baseline and `1:1` degraded ratio.
 
-The test requires a single DUT with at least 5 ports connected to an ATE/OTG with at least 5 ports. The topology consists of one traffic-source ATE port and two sets of BGP peer links, each configured as a LAG.
+## Topology
 
+Traffic flows left to right (`ATE port1` -> `DUT` -> `LAG-1` / `port4`); BGP
+route advertisements flow right to left. `ATE port1` also hosts a receive-only
+BGP observer (never advertising `P1`/`P2`) to verify emitted extended
+communities directly on the wire.
 
+### Physical Wiring & LACP LAG
 
-*   `ATE Port 1 <--> DUT Port 1`: Used as the source for the test traffic.
-*   `ATE Ports 2,3 <--> DUT Ports 2,3`: Forms `LAG-1` for the eBGP session with Peer 1.
-*   `ATE Ports 4,5 <--> DUT Ports 4,5`: Forms `LAG-2` for the eBGP session with Peer 2.
+```mermaid
+graph LR
+    subgraph LEFT["ATE (Ingress / Observer)"]
+        AP1["ate:port1<br/>192.0.2.130/25 (src pool .131-.250)<br/>2001:db8:0:1::2/64 (pool ::3-::7a)"]
+    end
 
+    subgraph MID["DUT"]
+        DP1["dut:port1<br/>192.0.2.129/25<br/>2001:db8:0:1::1/64"]
+        subgraph DL1["DUT LAG-1 (192.0.2.1/30, 2001:db8::1/126)"]
+            DP2["dut:port2"]
+            DP3["dut:port3"]
+        end
+        DP4["dut:port4 (single link)<br/>192.0.2.5/30<br/>2001:db8::5/126"]
+    end
 
-## **RPCs and Protocols**
+    subgraph RIGHT["ATE (Egress Peers)"]
+        subgraph AL1["ATE LAG-1 (192.0.2.2/30, 2001:db8::2/126)"]
+            AP2["ate:port2"]
+            AP3["ate:port3"]
+        end
+        AP4["ate:port4 (single link)<br/>192.0.2.6/30<br/>2001:db8::6/126"]
+    end
 
+    AP1 <-->|"1x link"| DP1
+    DP2 <-->|"1x link"| AP2
+    DP3 <-.->|"1x link (toggled for 1:1 / 2:1)"| AP3
+    DP4 <-->|"1x link"| AP4
+```
 
+### Logical BGP — eBGP Mode (`RT-7.51.1`–`RT-7.51.7`)
 
-*   **gNMI:** Used for all configuration and telemetry operations.
-*   **eBGP:** Used for advertising routes from ATE Peers 1 and 2 to the DUT.
-*   **LACP: **Used for logically grouping physical links between DUT and Peers 1 and 2. 
+*   DUT: AS `65501`, Router ID `192.0.2.1`.
+*   `ATE port1` Observer: iBGP AS `65501` (reconfigured to external eBGP AS
+    `65500` in `RT-7.51.7b`).
+*   `ATE Peer 1` (`LAG-1`): eBGP AS `65502`, advertises `P1` (`198.51.100.0/24`)
+    and `P2` (`2001:db8:100::/48`).
+*   `ATE Peer 2` (`port4`): eBGP AS `65503`, advertises `P1` (`198.51.100.0/24`)
+    and `P2` (`2001:db8:100::/48`).
 
+### Logical BGP — Confederation / `cbgp` Mode (`RT-7.51.8`)
 
-## **Design & Implementation Details**
+*   Confederation Identifier: `65500` (zero external eBGP peers).
+*   DUT & `ATE port1` iBGP Observer: 4-byte sub-AS `4209967105`.
+*   `ATE Peer 1` (`LAG-1`): `cbgp` 4-byte sub-AS `4209967106`, advertises `P1`
+    and `P2` with explicit `LOCAL_PREF = 100`.
+*   `ATE Peer 2` (`port4`): `cbgp` 4-byte sub-AS `4209967107`, advertises `P1`
+    and `P2` with explicit `LOCAL_PREF = 100`.
 
-This feature enables wECMP by automatically attaching a BGP extended community to learned routes, with a value representing the **real-time bandwidth** of the ingress interface. The BGP decision process can then use this bandwidth value as a weight.
+## Procedure
 
-This test validates this functionality by creating a classic wECMP scenario:
+### Initial Setup
 
+1.  Configure `LAG-1` (`port2` + `port3`) using active LACP on both DUT and ATE,
+    and configure `port1` and `port4` as routed interfaces with dual-stack IPv4
+    and IPv6 addresses.
+2.  Verify `port2`, `port3`, and `port4` report equal speed `S`; compute
+    `unitBW = S_Gbps * 1e9 / 8` bytes/sec (1x) and `fullBW = 2 * unitBW` (2x).
+3.  Configure an `ALLOW_ALL` (`ACCEPT_ROUTE`) policy and attach it as import and
+    export policy on eBGP/cbgp peer groups (RFC 8212).
+4.  Configure BGP on the DUT with `maximum-paths = 2`,
+    `allow-multiple-as = true`, `link-bandwidth-ext-community/enabled = true`,
+    and peer groups `EBGP-V4` / `EBGP-V6` with
+    `auto-link-bandwidth/import/config/{enabled: true, transitive: false, hold-down-time: 0}`.
+5.  Establish all 4 eBGP sessions (`LAG-1` and `port4`, IPv4 and IPv6) and both
+    iBGP observer sessions on `port1` (`send-community-type: [STANDARD, EXTENDED]`).
+6.  For data-plane checks, send high-entropy UDP flows from `ATE port1` (varying
+    source IP across `120` connected addresses, destination IP across `254`
+    addresses in `P1`/`P2`, and UDP src/dst ports across `1000` values) one
+    address family at a time. Assert packet loss `<= 0.5%`, AFT `next-hop-group`
+    weight ratio within `+/- 2%`, and `LAG-1 : port4` traffic split within
+    `+/- 5%`.
 
+### RT-7.51.1: Baseline wECMP Forwarding
 
-1. ATE Peer 1 (on `LAG-1`) and ATE Peer 2 (on `LAG-2`) advertise the **same destination prefix** to the DUT, creating two paths.
-2. The DUT, with `auto-link-bandwidth` enabled on the peer-group, attaches an LBW community to the routes learned from each peer.
-3. ATE Source (on `Port 1`) sends traffic to the destination prefix.
-4. The tests measure the traffic received by ATE Peer 1 and ATE Peer 2 to verify that the DUT load-balanced the traffic in proportion to the bandwidths specified in the LBW communities.
+*   **RT-7.51.1a (IPv4) & RT-7.51.1b (IPv6):** With `LAG-1` (2x) and `port4`
+    (1x) both healthy and Peer 1 & Peer 2 advertising `P1` and `P2` without LBW
+    communities, verify peer-group `auto-link-bandwidth` state, AFT next-hop
+    weights are `2:1`, and traffic splits `66.7%` to `LAG-1` and `33.3%` to
+    `port4` (`+/- 5%`).
 
+### RT-7.51.2: Dynamic wECMP Re-balancing
+
+*   **RT-7.51.2a (IPv4) & RT-7.51.2b (IPv6) — Link Down (`2:1 -> 1:1`):**
+    Disable DUT `port3` (`enabled: false`). Verify `port3` `oper-status`
+    transitions to `DOWN`, BGP remains `ESTABLISHED`, AFT weights update to
+    `1:1`, and traffic splits `50% : 50%` (`+/- 5%`).
+*   **RT-7.51.2c (IPv4) & RT-7.51.2d (IPv6) — Link Restore (`1:1 -> 2:1`):**
+    Re-enable DUT `port3` (`enabled: true`). Wait for `port3` `UP` and LACP
+    `distributing`, then verify AFT weights return to `2:1` and traffic returns
+    to `66.7% : 33.3%` (`+/- 5%`).
+
+### RT-7.51.3: Capacity Building from 1-Member LAG
+
+*   **RT-7.51.3a (IPv4 & IPv6) — 1-Member Baseline (`1:1`):** Start with `LAG-1`
+    having 1 active member (`port2` up, `port3` disabled) and `port4` up. Verify
+    AFT weights are `1:1` and both IPv4 and IPv6 traffic split `50% : 50%`.
+*   **RT-7.51.3b (IPv4 & IPv6) — Capacity Addition (`1:1 -> 2:1`):** Enable
+    `port3` on `LAG-1`. Wait for LACP `distributing`, then verify AFT weights
+    update to `2:1` and both IPv4 and IPv6 traffic re-balance to `66.7% : 33.3%`.
+
+### RT-7.51.4: Hold-Down Timer Impact on Forwarding
+
+Configure `hold-down-time: 30` on `EBGP-V4` and `EBGP-V6` **before** disabling
+`port3` so asymmetric behavior (immediate down, delayed up) is verified for both
+IPv4 and IPv6:
+
+*   **RT-7.51.4a (IPv4) & RT-7.51.4d (IPv6) — Link Down (Immediate):** Disable
+    `port3`. Verify AFT weights and traffic shift to `50% : 50%` immediately
+    (within `<= 10s`).
+*   **RT-7.51.4b (IPv4) & RT-7.51.4e (IPv6) — Link Up (Delayed):** Re-enable
+    `port3`. Once `port3` is `distributing` in LACP, verify AFT weights and
+    traffic stay at `50% : 50%` during the `30s` hold-down window (checked at
+    `t = +10s` and `+20s` after LACP recovery), and return to `66.7% : 33.3%`
+    after the timer expires (`t > 30s`).
+*   **RT-7.51.4c (IPv4) & RT-7.51.4f (IPv6) — Transient Flap:** With
+    `hold-down-time` still `30`, disable `port3`, verify immediate shift to
+    `50% : 50%` while down (holding for at least `5s`), then re-enable `port3`.
+    Verify `50% : 50%` holds during the `30s` window after LACP recovery
+    (`t = +10s` and `+20s`) and returns to `66.7% : 33.3%` after expiration.
+
+### RT-7.51.5: Precedence Over Auto-Generated LBW
+
+Starting from `LAG-1` (auto 2x) and `port4` (auto 1x), verify both peer-advertised
+and import-policy LBW override auto-generated LBW by flipping the traffic split
+from `66.7:33.3` to `33.3:66.7`:
+
+*   **RT-7.51.5a (IPv4) & RT-7.51.5b (IPv6) — Peer-Advertised Precedence:**
+    Peer 2 (`port4`) advertises `P1`/`P2` with a static non-transitive LBW
+    community of `4 * unitBW` bytes/sec (`AS 23456`), while Peer 1 (`LAG-1`)
+    advertises without LBW. Verify AFT weights flip to `1:2` (`LAG-1 : port4`)
+    and traffic splits `33.3% : 66.7%` (`+/- 5%`).
+*   **RT-7.51.5c (IPv4) & RT-7.51.5d (IPv6) — Import-Policy Precedence:**
+    Neither peer advertises LBW. Attach import policy `SET_LBW_4X` on Peer 2
+    (`port4`) adding OpenConfig `link-bandwidth:23456:<4*S>G` (bits/sec,
+    encoding `4 * unitBW` bytes/sec on the wire). Verify AFT weights flip to
+    `1:2` and traffic splits `33.3% : 66.7%` (`+/- 5%`).
+
+### RT-7.51.6: Configuration Precedence (Neighbor vs. Peer-Group)
+
+*   **RT-7.51.6a (IPv4) & RT-7.51.6b (IPv6) — Neighbor Override:** With `LAG-1`
+    (2x) and `port4` (1x):
+    1.  Configure `auto-link-bandwidth/import/config/enabled: false` on
+        `EBGP-V4`/`EBGP-V6` with no neighbor override. Verify peer-group
+        `auto-link-bandwidth` state reports disabled, the `port1` iBGP observer
+        receives `P1` and `P2` with **no** LBW extended community, AFT weights
+        are `1:1`, and traffic splits `50% : 50%` (plain ECMP negative control).
+    2.  Keep peer-group `enabled: false`, and configure
+        `auto-link-bandwidth/import/config/enabled: true` on both Peer 1 and
+        Peer 2 neighbors. Verify neighbor `auto-link-bandwidth` state reports
+        enabled, the `port1` iBGP observer receives `P1` and `P2` with the
+        `0x4004` LBW extended community, AFT weights shift to `2:1`, and traffic
+        splits `66.7% : 33.3%` (`+/- 5%`).
+
+### RT-7.51.7: Transitive Flag Configuration (`transitive: false`)
+
+With `transitive: false` on `EBGP-V4`/`EBGP-V6`:
+
+*   **RT-7.51.7a (iBGP Observer, IPv4 & IPv6) — Non-Transitive Encoding:** On the
+    `ATE port1` **iBGP** observer (AS `65501`), inspect received prefixes `P1`
+    and `P2` via OTG telemetry. Verify each carries a
+    `NonTransitive_2OctetAsType` LBW extended community (`0x4004`) matching the
+    best path's runtime bandwidth (`fullBW` or `unitBW`, `+/- 1%`) and no
+    `Transitive_2OctetAsType` (`0x0004`) LBW community.
+*   **RT-7.51.7b (eBGP Observer, IPv4 & IPv6) — Boundary Stripping:** Switch the
+    `ATE port1` observer to external **eBGP** (AS `65500`). Verify `P1` and `P2`
+    are received with **no** LBW extended community.
+
+### RT-7.51.8: Confederation (`cbgp`) Auto-Link-Bandwidth
+
+Reconfigure DUT BGP with `confederation/config/identifier = 65500`, local 4-byte
+sub-AS `4209967105`, `member-as = [4209967106, 4209967107]`, **zero external
+eBGP peers**, `allow-multiple-as = true`, and
+`link-bandwidth-ext-community/enabled = true`. Peer 1 (`4209967106`, `LAG-1`)
+and Peer 2 (`4209967107`, `port4`) advertise `P1` and `P2` with explicit
+`LOCAL_PREF = 100` and no LBW community (no DUT inbound `LOCAL_PREF` rewrite).
+
+*   **RT-7.51.8a (Native IPv4 `cbgp`) & RT-7.51.8b (Native IPv6 `cbgp`):** Over
+    separate IPv4 and IPv6 `cbgp` sessions, verify `2:1` baseline
+    (`66.7% : 33.3%`), `port3` down (`50% : 50%`), `port3` restore
+    (`66.7% : 33.3%`), matching AFT weight ratios, and `0x4004` LBW (`AS_TRANS`
+    `23456`) + `LOCAL_PREF = 100` on the `port1` iBGP observer (`4209967105`).
+*   **RT-7.51.8c (RFC 5549 IPv4-over-IPv6 `cbgp`):** Remove IPv4 `cbgp` sessions
+    and enable `ipv4-unicast` with `extended-next-hop-encoding: true` on the
+    IPv6 `cbgp` sessions. Advertise `P1` with IPv6 next-hop and explicit
+    `LOCAL_PREF = 100`. Verify `2:1` (`66.7% : 33.3%`), `port3` down
+    (`50% : 50%`), and `port3` restore (`66.7% : 33.3%`).
+
+### Cleanup
+
+Restore the DUT and ATE to their baseline operational state upon completion:
+
+*   Stop all OTG traffic flows and BGP/LACP protocols.
+*   Re-enable any administratively disabled interfaces (e.g., `port3`).
+*   Remove temporary `hold-down-time`, per-neighbor `auto-link-bandwidth`
+    overrides, and `SET_LBW_4X` import policies, and restore baseline UCMP
+    configuration.
 
 ## Canonical OC
+
 ```json
 {
+  "routing-policy": {
+    "policy-definitions": {
+      "policy-definition": [
+        {
+          "name": "ALLOW_ALL",
+          "config": {
+            "name": "ALLOW_ALL"
+          },
+          "statements": {
+            "statement": [
+              {
+                "name": "accept-all",
+                "config": {
+                  "name": "accept-all"
+                },
+                "actions": {
+                  "config": {
+                    "policy-result": "ACCEPT_ROUTE"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
   "network-instances": {
     "network-instance": [
       {
         "name": "DEFAULT",
+        "config": {
+          "name": "DEFAULT"
+        },
         "protocols": {
           "protocol": [
             {
               "identifier": "BGP",
               "name": "BGP",
+              "config": {
+                "identifier": "BGP",
+                "name": "BGP"
+              },
               "bgp": {
                 "global": {
                   "config": {
@@ -73,7 +306,13 @@ This test validates this functionality by creating a classic wECMP scenario:
                         "use-multiple-paths": {
                           "ebgp": {
                             "config": {
-                              "maximum-paths": 2
+                              "maximum-paths": 2,
+                              "allow-multiple-as": true
+                            },
+                            "link-bandwidth-ext-community": {
+                              "config": {
+                                "enabled": true
+                              }
                             }
                           }
                         }
@@ -87,7 +326,13 @@ This test validates this functionality by creating a classic wECMP scenario:
                         "use-multiple-paths": {
                           "ebgp": {
                             "config": {
-                              "maximum-paths": 2
+                              "maximum-paths": 2,
+                              "allow-multiple-as": true
+                            },
+                            "link-bandwidth-ext-community": {
+                              "config": {
+                                "enabled": true
+                              }
                             }
                           }
                         }
@@ -98,25 +343,79 @@ This test validates this functionality by creating a classic wECMP scenario:
                 "peer-groups": {
                   "peer-group": [
                     {
-                      "peer-group-name": "ATE-PEERS-V4",
+                      "peer-group-name": "EBGP-V4",
+                      "config": {
+                        "peer-group-name": "EBGP-V4",
+                        "send-community-type": ["STANDARD", "EXTENDED"]
+                      },
                       "auto-link-bandwidth": {
                         "import": {
                           "config": {
                             "enabled": true,
+                            "hold-down-time": 0,
                             "transitive": false
                           }
                         }
+                      },
+                      "afi-safis": {
+                        "afi-safi": [
+                          {
+                            "afi-safi-name": "IPV4_UNICAST",
+                            "config": {
+                              "afi-safi-name": "IPV4_UNICAST",
+                              "enabled": true
+                            },
+                            "apply-policy": {
+                              "config": {
+                                "import-policy": ["ALLOW_ALL"],
+                                "export-policy": ["ALLOW_ALL"]
+                              }
+                            },
+                            "use-multiple-paths": {
+                              "config": {
+                                "enabled": true
+                              }
+                            }
+                          }
+                        ]
                       }
                     },
                     {
-                      "peer-group-name": "ATE-PEERS-V6",
+                      "peer-group-name": "EBGP-V6",
+                      "config": {
+                        "peer-group-name": "EBGP-V6",
+                        "send-community-type": ["STANDARD", "EXTENDED"]
+                      },
                       "auto-link-bandwidth": {
                         "import": {
                           "config": {
                             "enabled": true,
+                            "hold-down-time": 0,
                             "transitive": false
                           }
                         }
+                      },
+                      "afi-safis": {
+                        "afi-safi": [
+                          {
+                            "afi-safi-name": "IPV6_UNICAST",
+                            "config": {
+                              "afi-safi-name": "IPV6_UNICAST",
+                              "enabled": true
+                            },
+                            "apply-policy": {
+                              "config": {
+                                "import-policy": ["ALLOW_ALL"],
+                                "export-policy": ["ALLOW_ALL"]
+                              }
+                            },
+                            "use-multiple-paths": {
+                              "config": {
+                                "enabled": true
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   ]
@@ -126,25 +425,37 @@ This test validates this functionality by creating a classic wECMP scenario:
                     {
                       "neighbor-address": "192.0.2.2",
                       "config": {
-                        "peer-group": "ATE-PEERS-V4"
+                        "neighbor-address": "192.0.2.2",
+                        "enabled": true,
+                        "peer-as": 65502,
+                        "peer-group": "EBGP-V4"
                       }
                     },
                     {
-                      "neighbor-address": "192.0.2.4",
+                      "neighbor-address": "192.0.2.6",
                       "config": {
-                        "peer-group": "ATE-PEERS-V4"
+                        "neighbor-address": "192.0.2.6",
+                        "enabled": true,
+                        "peer-as": 65503,
+                        "peer-group": "EBGP-V4"
                       }
                     },
                     {
                       "neighbor-address": "2001:db8::2",
                       "config": {
-                        "peer-group": "ATE-PEERS-V6"
+                        "neighbor-address": "2001:db8::2",
+                        "enabled": true,
+                        "peer-as": 65502,
+                        "peer-group": "EBGP-V6"
                       }
                     },
                     {
-                      "neighbor-address": "2001:db8::4",
+                      "neighbor-address": "2001:db8::6",
                       "config": {
-                        "peer-group": "ATE-PEERS-V6"
+                        "neighbor-address": "2001:db8::6",
+                        "enabled": true,
+                        "peer-as": 65503,
+                        "peer-group": "EBGP-V6"
                       }
                     }
                   ]
@@ -157,417 +468,68 @@ This test validates this functionality by creating a classic wECMP scenario:
     ]
   }
 }
-
 ```
-
-
-
-## **Feature Coverage**
-
-This test plan covers the following OpenConfig paths under `/network-instances/network-instance/protocols/protocol/bgp/`:
-
-
-```
-peer-groups/peer-group/auto-link-bandwidth/import/config/enabled
-peer-groups/peer-group/auto-link-bandwidth/import/config/hold-down-time
-peer-groups/peer-group/auto-link-bandwidth/import/config/transitive
-neighbors/neighbor/auto-link-bandwidth/import/config/enabled
-neighbors/neighbor/auto-link-bandwidth/import/config/hold-down-time
-neighbors/neighbor/auto-link-bandwidth/import/config/transitive
-
-```
-
-
-
-## **Test Cases**
-
-
-### **RT-7.51.1: Baseline wECMP Forwarding**
-
-
-
-*   **Objective:** Verify that with two healthy, equal-sized LAGs, traffic is balanced proportionally (50/50) for both IPv4 and IPv6.
-*   **Procedure Details:** Both LAGs consist of 2 member ports of the same speed. Both ATE Peer 1 and Peer 2 advertise prefix `P1` (IPv4) and `P2` (IPv6).
-
-<table>
-  <tr>
-   <td style="background-color: null">
-<strong>Test Case</strong>
-   </td>
-   <td style="background-color: null"><strong>Procedure</strong>
-   </td>
-   <td style="background-color: null"><strong>Validation</strong>
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.1.1 - Equal Balancing (IPv4)</strong>
-   </td>
-   <td style="background-color: null">1. Establish both eBGP sessions (IPv4 AF) over <code>LAG-1</code> and <code>LAG-2</code>.
-<p>
-2. On DUT, configure a peer-group for IPv4 and enable <code>auto-link-bandwidth</code>. Assign both neighbors to this peer-group.
-<p>
-3. ATE Peers 1 & 2 advertise IPv4 prefix <code>P1</code>.
-<p>
-4. ATE Source sends a baseline rate of IPv4 traffic to <code>P1</code>.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify that ATE Peer 1 and ATE Peer 2 each receive approximately 50% of the sent traffic (+/- 5% tolerance).
-<p>
-<strong>Control Plane (Optional):</strong> If DUT streaming telemetry is enabled, query the <code>.../adj-rib-in-post/.../ext-community-index</code> for the routes to <code>P1</code> from both peers. Verify the index points to a valid LBW community with a value for the full LAG bandwidth (2x member link speed). Also, check the <code>/network-instances/network-instance/afts/...</code> for equal <code>weight</code> for both next-hops.
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.1.2 - Equal Balancing (IPv6)</strong>
-   </td>
-   <td style="background-color: null">1. Establish both eBGP sessions (IPv6 AF) over <code>LAG-1</code> and <code>LAG-2</code>.
-<p>
-2. On DUT, configure a peer-group for IPv6 and enable <code>auto-link-bandwidth</code>. Assign both neighbors to this peer-group.
-<p>
-3. ATE Peers 1 & 2 advertise IPv6 prefix <code>P2</code>.
-<p>
-4. ATE Source sends a baseline rate of IPv6 traffic to <code>P2</code>.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify that ATE Peer 1 and ATE Peer 2 each receive approximately 50% of the sent traffic (+/- 5% tolerance).
-<p>
-<strong>Control Plane (Optional):</strong> Verify the <code>ext-community-index</code> for routes to <code>P2</code> from both peers points to a valid LBW community with a value for the full LAG bandwidth. Check AFT for equal <code>weight</code>.
-   </td>
-  </tr>
-</table>
-
-
-
-### **RT-7.51.2: Dynamic wECMP Re-balancing**
-
-
-
-*   **Objective:** Verify that when one LAG's capacity is reduced, the DUT adjusts the traffic split proportionally for both IPv4 and IPv6.
-*   **Procedure Details:** Both LAGs consist of 2 member ports of the same speed. Both ATE Peer 1 and Peer 2 advertise prefix `P1` (IPv4) and `P2` (IPv6).
-
-<table>
-  <tr>
-   <td style="background-color: null">
-<strong>Test Case</strong>
-   </td>
-   <td style="background-color: null"><strong>Procedure</strong>
-   </td>
-   <td style="background-color: null"><strong>Validation</strong>
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.2.1 - Unequal Balancing</strong>
-   </td>
-   <td style="background-color: null">1. From the state in TC 7.51.1.1, disable one member port on <code>LAG-1</code> (link to ATE Peer 1).
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify the IPv4 traffic is re-balanced to a 1:2 ratio. ATE Peer 1 should receive ~33% and ATE Peer 2 should receive ~67% of the sent traffic (+/- 5% tolerance).
-<p>
-<strong>Control Plane (Optional):</strong> Verify the <code>ext-community-index</code> for the path via Peer 1 points to an LBW community with a value for the new runtime bandwidth (1x member link speed).
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.2.2 - Restore Balancing</strong>
-   </td>
-   <td style="background-color: null">1. Re-enable the member port on <code>LAG-1</code>.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify the IPv4 traffic split returns to an equal 50/50 balance (+/- 5% tolerance).
-<p>
-<strong>Control Plane (Optional):</strong> Verify the <code>ext-community-index</code> for the path via Peer 1 points to an LBW community with a value for the full LAG bandwidth.
-   </td>
-  </tr>
-</table>
-
-
-### **RT-7.51.3: Dynamic wECMP Re-balancing - Capacity Building from 1-Member LAG**
-
-
-*   **Objective:** Verify wECMP re-balancing when starting from a 1-member LAG baseline and adding capacity.
-*   **Procedure Details:** This test starts by configuring <code>LAG-1</code> and <code>LAG-2</code> with only one member port each.
-
-<table>
-  <tr>
-   <td style="background-color: null">
-<strong>Test Case</strong></li></ul>
-
-   </td>
-   <td style="background-color: null"><strong>Procedure</strong>
-   </td>
-   <td style="background-color: null"><strong>Validation</strong>
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.3.1 - Baseline 1:1 Balancing</strong>
-   </td>
-   <td style="background-color: null">1. Configure <code>LAG-1</code> with 1 member port (e.g., DUT Port 2) and <code>LAG-2</code> with 1 member port (e.g., DUT Port 4).
-<p>
-2. Establish BGP sessions (IPv4 & IPv6). Enable <code>auto-link-bandwidth</code>.
-<p>
-3. ATE Peers 1 & 2 advertise <code>P1</code> (IPv4) and <code>P2</code> (IPv6).
-<p>
-4. Send IPv4 and IPv6 traffic.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify both IPv4 and IPv6 traffic streams are balanced 50/50 (+/- 5% tolerance) between Peer 1 and Peer 2.
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.3.2 - Capacity Addition (1:1 -> 1:2)</strong>
-   </td>
-   <td style="background-color: null">1. From the state in 7.51.7.1, add a second member port to <code>LAG-2</code> (e.g., DUT Port 5).
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify both IPv4 and IPv6 traffic streams re-balance to a 1:2 ratio, with ~33.3% to Peer 1 and ~66.7% to Peer 2 (+/- 5% tolerance).
-<p>
-<strong>Control Plane (Optional):</strong> Verify the LBW community for Peer 2's path is updated to 2x link speed, while Peer 1's remains 1x.
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.3.3 - Capacity Addition (1:2 -> 2:2)</strong>
-   </td>
-   <td style="background-color: null">1. From the state in 7.51.7.2, add a second member port to <code>LAG-1</code> (e.g., DUT Port 3).
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify both IPv4 and IPv6 traffic streams re-balance to a 50/50 split (+/- 5% tolerance).
-<p>
-<strong>Control Plane (Optional):</strong> Verify the LBW community for Peer 1's path is updated to 2x link speed.
-   </td>
-  </tr>
-</table>
-
-
-### **RT-7.51.4: Hold-Down Timer Impact on Forwarding**
-
-
-
-*   **Objective:** Verify the asymmetric hold-down timer logic (immediate update on link-down, delayed update on link-up) for both IPv4 and IPv6 traffic.
-*   **Procedure Details:** Both LAGs consist of 2 member ports of the same speed. Both ATE Peer 1 and Peer 2 advertise prefix `P1` (IPv4) and `P2` (IPv6).
-
-<table>
-  <tr>
-   <td style="background-color: null">
-<strong>Test Case</strong>
-   </td>
-   <td style="background-color: null"><strong>Procedure</strong>
-   </td>
-   <td style="background-color: null"><strong>Validation</strong>
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.4.1 - Link Down (Immediate Update - IPv4)</strong>
-   </td>
-   <td style="background-color: null">1. From state TC 7.51.1.1, disable a member port on <code>LAG-1</code>.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify the traffic split shifts to the unbalanced 1:2 ratio (+/- 5% tolerance) <strong>immediately</strong> (without any hold-down delay).
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.4.2 - Link Up (Delayed Update - IPv4)</strong>
-   </td>
-   <td style="background-color: null">1. From state in TC 7.51.3.1, configure <code>hold-down-time: 30</code> on the DUT peer-group. 2. Re-enable the failed member port on <code>LAG-1</code>.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify the traffic split <strong>remains</strong> in the unbalanced 1:2 ratio (+/- 5% tolerance) for the full 30s. After the timer expires, verify the split returns to the balanced 50/50 state.
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.4.3 - Transient Flap (IPv4)</strong>
-   </td>
-   <td style="background-color: null">1. From state TC 7.51.1.1, configure a 30s <code>hold-down-time</code> on the peer-group. 2. Disable a member port on <code>LAG-1</code> for 5s, then re-enable it.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong>
-<p>
-1. Verify traffic shifts to 1:2 (+/- 5% tolerance) <strong>immediately</strong> when the link goes down.
-<p>
-2. Verify traffic <strong>remains</strong> at 1:2 (+/- 5% tolerance) for the full 30s after the link comes up.
-<p>
-3. Verify traffic returns to 50/50 after the timer expires.
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.4.4 - Link Down (Immediate Update - IPv6)</strong>
-   </td>
-   <td style="background-color: null">1. From state TC 7.51.1.2, disable a member port on <code>LAG-1</code>.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify the IPv6 traffic split shifts to the unbalanced 1:2 ratio (+/- 5% tolerance) <strong>immediately</strong> (without any hold-down delay).
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.4.5 - Link Up (Delayed Update - IPv6)</strong>
-   </td>
-   <td style="background-color: null">1. From state in TC 7.51.4.4, configure <code>hold-down-time: 30</code> on the DUT peer-group for IPv6.
-<p>
-2. Re-enable the failed member port on <code>LAG-1</code>.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify the IPv6 traffic split <strong>remains</strong> in the unbalanced 1:2 ratio (+/- 5% tolerance) for the full 30s. After the timer expires, verify the split returns to the balanced 50/50 state.
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.4.6 - Transient Flap (IPv6)</strong>
-   </td>
-   <td style="background-color: null">1. From state TC 7.51.1.2, configure a 30s <code>hold-down-time</code> on the peer-group for IPv6.
-<p>
-2. Disable a member port on <code>LAG-1</code> for 5s, then re-enable it.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong>
-<p>
-1. Verify IPv6 traffic shifts to 1:2 (+/- 5% tolerance) <strong>immediately</strong> when the link goes down.
-<p>
-2. Verify traffic <strong>remains</strong> at 1:2 (+/- 5% tolerance) for the full 30s after the link comes up. 3. Verify traffic returns to 50/50 (+/- 5% tolerance) after the timer expires.
-   </td>
-  </tr>
-</table>
-
-
-
-### **RT-7.51.5: Precedence of Peer-Advertised Community**
-
-
-
-*   **Objective:** Verify that a link-bandwidth community advertised by an eBGP peer takes precedence over the locally auto-generated one for both IPv4 and IPv6.
-*   **Procedure Details:** Both LAGs consist of 2 member ports of the same speed. Both ATE Peer 1 and Peer 2 advertise prefix `P1` (IPv4) and `P2` (IPv6).
-
-<table>
-  <tr>
-   <td style="background-color: null">
-<strong>Test Case</strong>
-   </td>
-   <td style="background-color: null"><strong>Procedure</strong>
-   </td>
-   <td style="background-color: null"><strong>Validation</strong>
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.5.1 - Peer-Advertised Precedence (IPv4)</strong>
-   </td>
-   <td style="background-color: null">1. Establish BGP sessions (IPv4 AF). On DUT, enable <code>auto-link-bandwidth</code> on the peer-group.
-<p>
-2. Configure ATE Peer 1 to advertise <code>P1</code> <strong>with a static LBW community</strong> (value equivalent to 1x link speed).
-<p>
-3. Configure ATE Peer 2 to advertise <code>P1</code> <strong>without</strong> any LBW community.
-<p>
-4. ATE Source sends IPv4 traffic to <code>P1</code>.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify IPv4 traffic is forwarded in a 1:2 ratio, with ~33% going to Peer 1 and ~67% going to Peer 2 (+/- 5% tolerance). This confirms the DUT used the lower, peer-advertised value for Peer 1's path and the higher, auto-generated value for Peer 2's path.
-<p>
-<strong>Control Plane (Optional):</strong> Verify the <code>ext-community-index</code> for the path via Peer 1 points to the static LBW from the ATE, while the path via Peer 2 points to the auto-generated LBW.
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.5.2 - Peer-Advertised Precedence (IPv6)</strong>
-   </td>
-   <td style="background-color: null">1. Establish BGP sessions (IPv6 AF). On DUT, enable <code>auto-link-bandwidth</code> on the peer-group.
-<p>
-2. Configure ATE Peer 1 to advertise <code>P2</code> <strong>with a static LBW community</strong> (value equivalent to 1x link speed).
-<p>
-3. Configure ATE Peer 2 to advertise <code>P2</code> <strong>without</strong> any LBW community.
-<p>
-4. ATE Source sends IPv6 traffic to <code>P2</code>.
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify IPv6 traffic is forwarded in a 1:2 ratio, with ~33% going to Peer 1 and ~67% going to Peer 2 (+/- 5% tolerance).
-<p>
-<strong>Control Plane (Optional):</strong> Verify the <code>ext-community-index</code> for the IPv6 path via Peer 1 points to the static LBW from the ATE, while the path via Peer 2 points to the auto-generated LBW.
-   </td>
-  </tr>
-</table>
-
-
-
-### **RT-7.51.6: Configuration Precedence (Neighbor vs. Peer-Group)**
-
-
-
-*   **Objective:** Verify that per-neighbor `auto-link-bandwidth` configuration overrides a disabled setting inherited from its peer-group for both IPv4 and IPv6.
-*   **Procedure Details:** Both LAGs consist of 2 member ports of the same speed. Both ATE Peer 1 and Peer 2 advertise prefix `P1` (IPv4) and `P2` (IPv6).
-
-<table>
-  <tr>
-   <td style="background-color: null">
-<strong>Test Case</strong>
-   </td>
-   <td style="background-color: null"><strong>Procedure</strong>
-   </td>
-   <td style="background-color: null"><strong>Validation</strong>
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.6.1 - Neighbor Override of Disabled Peer-Group (IPv4)</strong>
-   </td>
-   <td style="background-color: null">1. From state TC 7.51.1.1, configure <code>enabled: false</code> under the <code>auto-link-bandwidth</code> hierarchy for the <strong>peer-group</strong>. 2. Configure <code>enabled: true</code> under the <code>auto-link-bandwidth</code> hierarchy for <strong>both IPv4 neighbors</strong> (on <code>LAG-1</code> and <code>LAG-2</code>).
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify that IPv4 traffic is forwarded in a 50/50 ratio towards ATE Peer 1 and ATE Peer 2 (+/- 5% tolerance). This confirms wECMP is active because both neighbor configurations overrode the disabled peer-group setting. <strong>Control Plane (Optional):</strong> Verify that the routes to <code>P1</code> via <strong>both</strong> Peer 1 and Peer 2 <strong>do</strong> have a valid <code>ext-community-index</code>.
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.6.2 - Neighbor Override of Disabled Peer-Group (IPv6)</strong>
-   </td>
-   <td style="background-color: null">1. From state TC 7.51.1.2, configure <code>enabled: false</code> under the <code>auto-link-bandwidth</code> hierarchy for the <strong>peer-group</strong>. 2. Configure <code>enabled: true</code> under the <code>auto-link-bandwidth</code> hierarchy for <strong>both IPv6 neighbors</strong> (on <code>LAG-1</code> and <code>LAG-2</code>).
-   </td>
-   <td style="background-color: null"><strong>Data Plane (Primary):</strong> Verify that IPv6 traffic is forwarded in a 50/50 ratio towards ATE Peer 1 and ATE Peer 2 (+/- 5% tolerance). <strong>Control Plane (Optional):</strong> Verify that the routes to <code>P2</code> via <strong>both</strong> Peer 1 and Peer 2 <strong>do</strong> have a valid <code>ext-community-index</code>.
-   </td>
-  </tr>
-</table>
-
-
-
-### **RT-7.51.7: Transitive Flag Configuration (UNDER DEVELOPMENT)**
-
-
-
-*   **Objective:** Verify that the DUT correctly generates a non-transitive community when `transitive: false` is explicitly configured for both IPv4 and IPv6.
-*   **Procedure Details:** This is a control-plane focused test.
-
-<table>
-  <tr>
-   <td style="background-color: null">
-<strong>Test Case</strong>
-   </td>
-   <td style="background-color: null"><strong>Procedure</strong>
-   </td>
-   <td style="background-color: null"><strong>Validation</strong>
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.7.1 - Non-Transitive Behavior (IPv4)</strong>
-   </td>
-   <td style="background-color: null">1. From state TC 7.51.1.1, ensure <code>transitive: false</code> is configured on the peer-group.
-<p>
-2. ATE advertises prefix <code>P1</code>.
-   </td>
-   <td style="background-color: null"><strong>Control Plane (Optional):</strong> If DUT telemetry is enabled, query the <code>ext-community-index</code> for the route to <code>P1</code>. Verify the index points to an extended community that is correctly formatted as non-transitive.
-   </td>
-  </tr>
-  <tr>
-   <td style="background-color: null"><strong>7.51.7.2 - Non-Transitive Behavior (IPv6)</strong>
-   </td>
-   <td style="background-color: null">1. From state TC 7.51.1.2, ensure <code>transitive: false</code> is configured on the peer-group.
-<p>
-2. ATE advertises prefix <code>P2</code>.
-   </td>
-   <td style="background-color: null"><strong>Control Plane (Optional):</strong> If DUT telemetry is enabled, query the <code>ext-community-index</code> for the route to <code>P2</code>. Verify the index points to an extended community that is correctly formatted as non-transitive.
-   </td>
-  </tr>
-</table>
-
-
 
 ## OpenConfig Path and RPC Coverage
 
 ```yaml
-
 paths:
+  # configuration
+  /interfaces/interface/aggregation/config/lag-type:
+  /interfaces/interface/config/enabled:
+  /interfaces/interface/ethernet/config/aggregate-id:
+  /lacp/interfaces/interface/config/interval:
+  /lacp/interfaces/interface/config/lacp-mode:
+  /lacp/interfaces/interface/config/system-id-mac:
+  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/ipv4-unicast/config/extended-next-hop-encoding:
+  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/ebgp/config/allow-multiple-as:
+  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/ebgp/config/maximum-paths:
+  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/ebgp/link-bandwidth-ext-community/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/ibgp/config/maximum-paths:
+  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/use-multiple-paths/ibgp/link-bandwidth-ext-community/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/global/confederation/config/identifier:
+  /network-instances/network-instance/protocols/protocol/bgp/global/confederation/config/member-as:
+  /network-instances/network-instance/protocols/protocol/bgp/global/use-multiple-paths/ebgp/config/allow-multiple-as:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/apply-policy/config/import-policy:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/auto-link-bandwidth/import/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/auto-link-bandwidth/import/config/transitive:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/apply-policy/config/export-policy:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/apply-policy/config/import-policy:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/config/send-community-type:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/ipv4-unicast/config/extended-next-hop-encoding:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/use-multiple-paths/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/auto-link-bandwidth/import/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/auto-link-bandwidth/import/config/hold-down-time:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/auto-link-bandwidth/import/config/transitive:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/config/send-community-type:
+  /routing-policy/defined-sets/bgp-defined-sets/ext-community-sets/ext-community-set/config/ext-community-member:
+  /routing-policy/policy-definitions/policy-definition/statements/statement/actions/bgp-actions/set-ext-community/config/method:
+  /routing-policy/policy-definitions/policy-definition/statements/statement/actions/bgp-actions/set-ext-community/config/options:
+  /routing-policy/policy-definitions/policy-definition/statements/statement/actions/bgp-actions/set-ext-community/reference/config/ext-community-set-refs:
 
-# configuration
-/network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/auto-link-bandwidth/import/config/enabled:
-/network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/auto-link-bandwidth/import/config/hold-down-time:
-/network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/auto-link-bandwidth/import/config/transitive:
-/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/auto-link-bandwidth/import/config/enabled:
-/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/auto-link-bandwidth/import/config/hold-down-time:
-/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/auto-link-bandwidth/import/config/transitive:
-
-# telemetry
-/interfaces/interface/subinterfaces/subinterface/state/counters/in-octets:
-/network-instances/network-instance/protocols/protocol/bgp/rib/afi-safis/afi-safi/ipv4-unicast/neighbors/neighbor/adj-rib-in-post/routes/route/state/ext-community-index:
-/network-instances/network-instance/protocols/protocol/bgp/rib/afi-safis/afi-safi/ipv6-unicast/neighbors/neighbor/adj-rib-in-post/routes/route/state/ext-community-index:
-/network-instances/network-instance/afts/next-hop-groups/next-hop-group/next-hops/next-hop/state/weight:
-/interfaces/interface/state/oper-status:
-/interfaces/interface/aggregation/state/member:
-/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
+  # telemetry
+  /interfaces/interface/ethernet/state/negotiated-port-speed:
+  /interfaces/interface/ethernet/state/port-speed:
+  /interfaces/interface/state/oper-status:
+  /lacp/interfaces/interface/members/member/state/distributing:
+  /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/next-hop-group:
+  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/next-hop-group:
+  /network-instances/network-instance/afts/next-hop-groups/next-hop-group/next-hops/next-hop/state/weight:
+  /network-instances/network-instance/afts/next-hops/next-hop/state/ip-address:
+  /network-instances/network-instance/protocols/protocol/bgp/global/confederation/state/identifier:
+  /network-instances/network-instance/protocols/protocol/bgp/global/confederation/state/member-as:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/auto-link-bandwidth/import/state/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/auto-link-bandwidth/import/state/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/auto-link-bandwidth/import/state/hold-down-time:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/auto-link-bandwidth/import/state/transitive:
 
 rpcs:
   gnmi:
     gNMI.Set:
     gNMI.Subscribe:
 ```
+
+## Minimum DUT platform requirement
+
+FFF - fixed form factor
