@@ -133,12 +133,13 @@ func testPacket(t *testing.T, args *testArgs, flowValues []*flowArgs, EgressPort
 	configureDeviceID(ctx, t, dut)
 
 	args = &testArgs{
-		ctx:      ctx,
-		leader:   args.leader,
-		follower: args.follower,
-		dut:      dut,
-		ate:      ate,
-		top:      top,
+		ctx:         ctx,
+		leader:      args.leader,
+		follower:    args.follower,
+		dut:         dut,
+		ate:         ate,
+		top:         top,
+		bgpPrefixes: args.bgpPrefixes,
 	}
 
 	if err := setupP4RTClient(ctx, args); err != nil {

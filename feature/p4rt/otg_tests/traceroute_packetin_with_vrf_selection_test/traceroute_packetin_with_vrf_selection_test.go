@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"testing"
@@ -263,17 +264,18 @@ func awaitTimeout(ctx context.Context, t testing.TB, c *fluent.GRIBIClient, time
 }
 
 type testArgs struct {
-	ctx        context.Context
-	client     *fluent.GRIBIClient
-	dut        *ondatra.DUTDevice
-	ate        *ondatra.ATEDevice
-	otgConfig  gosnappi.Config
-	top        gosnappi.Config
-	electionID gribi.Uint128
-	otg        *otg.OTG
-	leader     *p4rt_client.P4RTClient
-	follower   *p4rt_client.P4RTClient
-	packetIO   PacketIO
+	ctx         context.Context
+	client      *fluent.GRIBIClient
+	dut         *ondatra.DUTDevice
+	ate         *ondatra.ATEDevice
+	otgConfig   gosnappi.Config
+	top         gosnappi.Config
+	electionID  gribi.Uint128
+	otg         *otg.OTG
+	leader      *p4rt_client.P4RTClient
+	follower    *p4rt_client.P4RTClient
+	packetIO    PacketIO
+	bgpPrefixes []string
 }
 
 type flowArgs struct {
@@ -1051,6 +1053,38 @@ func awaitDUTControlPlaneConvergence(t *testing.T, args *testArgs, prevBGPLastEs
 	}
 }
 
+func awaitAFTPrefix[Entry interface{ GetPrefix() string }](t *testing.T, dut *ondatra.DUTDevice, query ygnmi.SingletonQuery[Entry], vrf, prefix string) {
+	t.Helper()
+	const aftTimeout = time.Minute
+	if _, ok := gnmi.Watch(t, dut, query, aftTimeout, func(val *ygnmi.Value[Entry]) bool {
+		entry, present := val.Val()
+		return present && entry.GetPrefix() == prefix
+	}).Await(t); !ok {
+		t.Fatalf("BGP prefix %s did not appear in the %s AFT within %v", prefix, vrf, aftTimeout)
+	}
+}
+
+func waitForBGPRoutes(t *testing.T, dut *ondatra.DUTDevice, prefixes []string) {
+	t.Helper()
+	const settleTime = 10 * time.Second
+	vrf := deviations.DefaultNetworkInstance(dut)
+	afts := gnmi.OC().NetworkInstance(vrf).Afts()
+
+	for _, prefix := range prefixes {
+		parsed, err := netip.ParsePrefix(prefix)
+		if err != nil {
+			t.Fatalf("Invalid BGP prefix %q: %v", prefix, err)
+		}
+		if parsed.Addr().Is4() {
+			awaitAFTPrefix(t, dut, afts.Ipv4Entry(prefix).State(), vrf, prefix)
+		} else {
+			awaitAFTPrefix(t, dut, afts.Ipv6Entry(prefix).State(), vrf, prefix)
+		}
+	}
+	t.Logf("Confirmed %v in the %s AFT; waiting %v before starting traffic", prefixes, vrf, settleTime)
+	time.Sleep(settleTime)
+}
+
 // configureOTG configures the 4-link topology of the ATE (IS-IS + iBGP on port4).
 func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
 	t.Helper()
@@ -1203,7 +1237,9 @@ func testTunnelTrafficMatchDefaultTerm(ctx context.Context, t *testing.T, dut *o
 	flow := []*flowArgs{{flowName: "flow4in4",
 		outHdrSrcIP: ipv4OuterSrcAddr, outHdrDstIP: noMatchEncapDest,
 		InnHdrSrcIP: ipv4OuterSrcAddr, InnHdrDstIP: noMatchEncapDest, isInnHdrV4: true, udp: true}}
-	gotWeights := testPacket(t, args, flow, EgressPortMap)
+	trafficArgs := *args
+	trafficArgs.bgpPrefixes = []string{noMatchEncapDest + "/32"}
+	gotWeights := testPacket(t, &trafficArgs, flow, EgressPortMap)
 	validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 }
 
@@ -1231,6 +1267,8 @@ func testGribiDecapMatchSrcProtoDSCP(ctx context.Context, t *testing.T, dut *ond
 // Test-6
 func testTunnelTrafficNoDecap(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, args *testArgs) {
 	t.Helper()
+	trafficArgs := *args
+	trafficArgs.bgpPrefixes = []string{ipv4InnerDst + "/32", ipv6InnerDst + "/128"}
 	EgressPortMap := map[string]bool{"10": false, "11": false, "12": false, "13": true}
 	LoadBalancePercent := []float64{0, 0, 0, 1}
 
@@ -1275,7 +1313,7 @@ func testTunnelTrafficNoDecap(ctx context.Context, t *testing.T, dut *ondatra.DU
 						{flowName: "flow6in4",
 							outHdrSrcIP: ipv4OuterSrc111Addr, outHdrDstIP: ipv4OuterDst111, outHdrDscp: []uint32{dscpEncapNoMatch},
 							InnHdrSrcIPv6: atePort1.IPv6, InnHdrDstIPv6: ipv6InnerDst, isInnHdrV4: false}}
-					gotWeights := testPacket(t, args, flow, EgressPortMap)
+					gotWeights := testPacket(t, &trafficArgs, flow, EgressPortMap)
 					validateTrafficDistribution(t, args.ate, LoadBalancePercent, gotWeights)
 				})
 		})

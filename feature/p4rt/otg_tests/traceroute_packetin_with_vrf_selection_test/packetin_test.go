@@ -125,6 +125,10 @@ func testTraffic(t *testing.T, args *testArgs, flows []gosnappi.Flow, srcEndPoin
 
 	awaitDUTControlPlaneConvergence(t, args, prevBGPLastEstablished, prevISISUpTimestamp)
 
+	if len(args.bgpPrefixes) > 0 {
+		waitForBGPRoutes(t, args.dut, args.bgpPrefixes)
+	}
+
 	for _, flow := range flows {
 		initialOutPkts[flow.Name()] = gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flow.Name()).Counters().OutPkts().State())
 	}
