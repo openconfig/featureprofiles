@@ -33,3 +33,11 @@ platform_exceptions: {
     default_network_instance: "default"
   }
 }
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
+  }
+  deviations: {
+    switchover_stabilize_delay_m: 10
+  }
+}

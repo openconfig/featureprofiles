@@ -433,6 +433,26 @@ func validateSwitchover(t *testing.T, dut *ondatra.DUTDevice, controller string,
 	t.Logf("Waiting for new Primary controller %s to become PRIMARY (timeout: %v)...", controller, timeout)
 	rolePath := gnmi.OC().Component(controller).RedundantRole().State()
 
+	if deviations.SwitchoverStabilizeDelayM(dut) > 0 {
+		// Some platforms stream redundant-role only minutes after a switchover and
+		// need a long-lived subscription to deliver it, so re-subscribing every 20s
+		// never succeeds. Wait for the new active RP, then use a single watch.
+		cmp.WaitForSwitchover(t, dut, timeout)
+		remaining := time.Until(start.Add(timeout))
+		if remaining <= 0 {
+			t.Fatalf("Controller %s did not become PRIMARY within %v", controller, timeout)
+		}
+		val, ok := gnmi.Watch(t, dut, rolePath, remaining, func(v *ygnmi.Value[oc.E_Platform_ComponentRedundantRole]) bool {
+			role, present := v.Val()
+			return present && role == primaryController
+		}).Await(t)
+		if !ok {
+			t.Fatalf("Controller %s did not become PRIMARY within %v, last observed value: %v", controller, timeout, val)
+		}
+		t.Logf("Controller switchover has completed successfully, %s is now %v in %.2f seconds.", controller, primaryController, time.Since(start).Seconds())
+		return
+	}
+
 	for time.Since(start) < timeout {
 		attemptTimeout := 20 * time.Second
 		if remaining := time.Until(start.Add(timeout)); remaining < attemptTimeout {
