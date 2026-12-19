@@ -1903,6 +1903,10 @@ type LoopbackConfig struct {
 	PrefixLen uint8
 	IsIPv6    bool
 	Batch     *gnmi.SetBatch
+	// Enabled sets the interface and IP enabled leaves even when the
+	// InterfaceEnabled deviation is not set. The IP enabled leaf is still
+	// omitted when the IPv4MissingEnabled deviation is set.
+	Enabled bool
 }
 
 // ConfigureLoopback configures a loopback interface with IPv4 or IPv6 addressing.
@@ -1913,7 +1917,8 @@ func ConfigureLoopback(t *testing.T, dut *ondatra.DUTDevice, cfg LoopbackConfig)
 	i.Name = ygot.String(cfg.Name)
 	i.Type = oc.IETFInterfaces_InterfaceType_softwareLoopback
 
-	if deviations.InterfaceEnabled(dut) {
+	ipEnabled := deviations.InterfaceEnabled(dut) || (cfg.Enabled && !deviations.IPv4MissingEnabled(dut))
+	if cfg.Enabled || deviations.InterfaceEnabled(dut) {
 		i.Enabled = ygot.Bool(true)
 	}
 
@@ -1921,14 +1926,14 @@ func ConfigureLoopback(t *testing.T, dut *ondatra.DUTDevice, cfg LoopbackConfig)
 
 	if cfg.IsIPv6 {
 		ipv6 := s0.GetOrCreateIpv6()
-		if deviations.InterfaceEnabled(dut) {
+		if ipEnabled {
 			ipv6.Enabled = ygot.Bool(true)
 		}
 		addr := ipv6.GetOrCreateAddress(cfg.IP)
 		addr.PrefixLength = ygot.Uint8(cfg.PrefixLen)
 	} else {
 		ipv4 := s0.GetOrCreateIpv4()
-		if deviations.InterfaceEnabled(dut) {
+		if ipEnabled {
 			ipv4.Enabled = ygot.Bool(true)
 		}
 		addr := ipv4.GetOrCreateAddress(cfg.IP)
