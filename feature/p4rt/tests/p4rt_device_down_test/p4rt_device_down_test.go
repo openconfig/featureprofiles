@@ -19,8 +19,10 @@
 package p4rt_device_down_test
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"slices"
 	"sort"
 	"testing"
@@ -31,7 +33,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
-	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/components"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
@@ -39,10 +40,13 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/testt"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 	p4configpb "github.com/p4lang/p4runtime/go/p4/config/v1"
 	p4pb "github.com/p4lang/p4runtime/go/p4/v1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
@@ -89,6 +93,16 @@ const (
 	notFoundTimeout = 60 * time.Second
 	// notFoundPollInterval is the delay between retries within notFoundTimeout.
 	notFoundPollInterval = 5 * time.Second
+	// p4rtReconnectTimeout bounds retries for P4RT client connection and
+	// MasterArbitrationUpdate on an available device after a linecard power
+	// transition, allowing transient in-band management routing failover to
+	// converge onto a surviving uplink.
+	p4rtReconnectTimeout = 60 * time.Second
+	// p4rtReconnectInterval is the delay between P4RT reconnect attempts.
+	p4rtReconnectInterval = 5 * time.Second
+	// nodeIDWatchRetryInterval is the slice interval for disconnect-tolerant
+	// node-id state watches.
+	nodeIDWatchRetryInterval = 15 * time.Second
 )
 
 var (
@@ -252,7 +266,9 @@ func testDownDevice(t *testing.T, env *testEnv) {
 
 	// P4RT-1.3.1 Step 2: establish a StreamChannel and send MasterArbitrationUpdate
 	// for device_id = 111 (needed to become primary before pushing the pipeline).
-	if err := env.arbitrate(env.primary1, "p4rt_1_3_1_dev111", deviceID1); err != nil {
+	// Retry on transient transport errors while in-band management routing
+	// reconverges after disabling Linecard 2.
+	if err := env.arbitrateAvailable(t, env.primary1, "p4rt_1_3_1_dev111", deviceID1); err != nil {
 		t.Fatalf("P4RT-1.3.1 Step 2: MasterArbitrationUpdate for available device_id %d failed: %v", deviceID1, err)
 	}
 	// P4RT-1.3.1 Step 2: attempt to establish a StreamChannel and send a
@@ -415,7 +431,7 @@ func testDeviceStateTransitions(t *testing.T, env *testEnv) {
 
 	client2 := newP4RTClient(t, env.dut)
 	// P4RT-1.3.2 Step 1: Mastership (MasterArbitrationUpdate) is accepted.
-	if err := env.arbitrate(client2, "p4rt_1_3_2_dev222", deviceID2); err != nil {
+	if err := env.arbitrateAvailable(t, client2, "p4rt_1_3_2_dev222", deviceID2); err != nil {
 		t.Fatalf("P4RT-1.3.2 Step 1: MasterArbitrationUpdate for re-enabled device_id %d failed: %v", deviceID2, err)
 	}
 	// P4RT-1.3.2 Step 1: SetForwardingPipelineConfig is accepted.
@@ -543,28 +559,58 @@ func operStatusComponents(dut *ondatra.DUTDevice, node p4rtNode) []string {
 }
 
 // disableLinecard implements P4RT-1.3.1 Step 1 and the disable action of
-// P4RT-1.3.2 Step 2: it sets the linecard power-admin-state to POWER_DISABLED and
-// verifies that the oper-status of the components for the device_id (see
-// operStatusComponents) transition to DISABLED or INACTIVE. An integrated circuit
-// that is removed from the component tree while its linecard is powered off also
-// satisfies the check, since it is no longer operational. Waiting for every
-// component ensures that no P4RT RPC is sent while the device is still up.
+// P4RT-1.3.2 Step 2: it verifies that powering off the linecard will not sever
+// the DUT's sole operational in-band management uplink, sets power-admin-state
+// to POWER_DISABLED, and verifies (tolerating transient gNMI disconnects during
+// redundant management failover) that the oper-status of the components for the
+// device_id (see operStatusComponents) transition to DISABLED or INACTIVE. An
+// integrated circuit that is removed from the component tree while its linecard
+// is powered off also satisfies the check, since it is no longer operational.
 func disableLinecard(t *testing.T, env *testEnv, node p4rtNode) {
 	t.Helper()
-	components.SetLinecardPowerAdminState(t, env.dut, node.lcName, oc.Platform_ComponentPowerType_POWER_DISABLED, linecardTimeout)
+	if mgmtLCs := components.InBandManagementLinecards(t, env.dut); mgmtLCs.IsSoleActiveLinecard(node.lcName) {
+		t.Fatalf("Refusing to disable linecard %s: it carries the sole operational in-band management uplink(s) %v; powering it off would sever DUT management", node.lcName, mgmtLCs.Active[node.lcName])
+	}
+	const lcType = oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_LINECARD
+	components.SetPowerAdminState(t, env.dut, node.lcName, lcType, oc.Platform_ComponentPowerType_POWER_DISABLED)
+	if got, ok := components.AwaitPowerAdminState(t, env.dut, node.lcName, lcType, oc.Platform_ComponentPowerType_POWER_DISABLED, linecardTimeout); !ok {
+		t.Fatalf("Linecard %s power-admin-state: got %v, want %v", node.lcName, got, oc.Platform_ComponentPowerType_POWER_DISABLED)
+	}
 	want := []oc.E_PlatformTypes_COMPONENT_OPER_STATUS{oc.PlatformTypes_COMPONENT_OPER_STATUS_DISABLED, oc.PlatformTypes_COMPONENT_OPER_STATUS_INACTIVE}
 	for _, name := range operStatusComponents(env.dut, node) {
 		t.Logf("Verifying oper-status of component %s transitions to DISABLED or INACTIVE", name)
 		var got oc.E_PlatformTypes_COMPONENT_OPER_STATUS
 		var ok bool
 		if name == node.lcName {
-			got, ok = components.AwaitOperStatus(t, env.dut, name, linecardTimeout, want...)
+			got, ok = components.AwaitOperStatusWithRetry(t, env.dut, name, linecardTimeout, want...)
 		} else {
-			got, ok = components.AwaitOperStatusOrAbsent(t, env.dut, name, linecardTimeout, want...)
+			got, ok = components.AwaitOperStatusOrAbsentWithRetry(t, env.dut, name, linecardTimeout, want...)
 		}
 		if !ok {
 			t.Fatalf("Component %s oper-status got %v, want DISABLED or INACTIVE", name, got)
 		}
+	}
+}
+
+// setLinecardPowerEnabledWithRetry sets the linecard power-admin-state to
+// POWER_ENABLED, retrying across transient gNMI disconnects (for example, when
+// re-enabling immediately after a redundant management uplink failover).
+func setLinecardPowerEnabledWithRetry(t *testing.T, dut *ondatra.DUTDevice, lcName string) {
+	t.Helper()
+	const lcType = oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_LINECARD
+	deadline := time.Now().Add(p4rtReconnectTimeout)
+	var lastErr error
+	for attempt := 1; ; attempt++ {
+		err := components.TrySetPowerAdminState(t, dut, lcName, lcType, oc.Platform_ComponentPowerType_POWER_ENABLED)
+		if err == nil {
+			return
+		}
+		lastErr = err
+		if time.Now().Add(p4rtReconnectInterval).After(deadline) {
+			t.Fatalf("Setting linecard %s power-admin-state to POWER_ENABLED failed after %v (%d attempts): %v", lcName, p4rtReconnectTimeout, attempt, lastErr)
+		}
+		t.Logf("Transient error setting linecard %s to POWER_ENABLED (attempt %d), retrying in %v: %v", lcName, attempt, p4rtReconnectInterval, err)
+		time.Sleep(p4rtReconnectInterval)
 	}
 }
 
@@ -575,10 +621,14 @@ func disableLinecard(t *testing.T, env *testEnv, node p4rtNode) {
 // before any P4RT RPC is issued.
 func enableLinecard(t *testing.T, env *testEnv, node p4rtNode) {
 	t.Helper()
-	components.SetLinecardPowerAdminState(t, env.dut, node.lcName, oc.Platform_ComponentPowerType_POWER_ENABLED, linecardTimeout)
+	const lcType = oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_LINECARD
+	setLinecardPowerEnabledWithRetry(t, env.dut, node.lcName)
+	if got, ok := components.AwaitPowerAdminState(t, env.dut, node.lcName, lcType, oc.Platform_ComponentPowerType_POWER_ENABLED, linecardTimeout); !ok {
+		t.Fatalf("Linecard %s power-admin-state: got %v, want %v", node.lcName, got, oc.Platform_ComponentPowerType_POWER_ENABLED)
+	}
 	for _, name := range operStatusComponents(env.dut, node) {
 		t.Logf("Verifying oper-status of component %s transitions to ACTIVE", name)
-		if got, ok := components.AwaitOperStatus(t, env.dut, name, linecardTimeout, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE); !ok {
+		if got, ok := components.AwaitOperStatusWithRetry(t, env.dut, name, linecardTimeout, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE); !ok {
 			t.Fatalf("Component %s oper-status got %v, want %v", name, got, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE)
 		}
 	}
@@ -606,7 +656,16 @@ func (e *testEnv) restoreDevice2(t *testing.T) {
 func (e *testEnv) enableLinecardIfDisabled(t *testing.T) {
 	t.Helper()
 	lc2 := gnmi.OC().Component(e.node2.lcName)
-	if v, ok := gnmi.Lookup(t, e.dut, lc2.Linecard().PowerAdminState().State()).Val(); ok && v == oc.Platform_ComponentPowerType_POWER_DISABLED {
+	var powerState oc.E_Platform_ComponentPowerType
+	var powerOK bool
+	if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
+		powerState, powerOK = gnmi.Lookup(t, e.dut, lc2.Linecard().PowerAdminState().State()).Val()
+	}); errMsg != nil {
+		t.Logf("Cleanup: transient gNMI error querying %s power-admin-state, waiting for gNMI reachability: %s", e.node2.lcName, *errMsg)
+		components.AwaitGNMIReachable(t, e.dut, p4rtReconnectTimeout)
+		powerState, powerOK = gnmi.Lookup(t, e.dut, lc2.Linecard().PowerAdminState().State()).Val()
+	}
+	if powerOK && powerState == oc.Platform_ComponentPowerType_POWER_DISABLED {
 		t.Logf("Cleanup: re-enabling Linecard %s", e.node2.lcName)
 		enableLinecard(t, e, e.node2)
 		return
@@ -615,7 +674,7 @@ func (e *testEnv) enableLinecardIfDisabled(t *testing.T) {
 		return
 	}
 	t.Logf("Cleanup: Linecard %s is POWER_ENABLED but not ACTIVE, waiting for it to come up", e.node2.lcName)
-	if got, ok := components.AwaitOperStatus(t, e.dut, e.node2.lcName, linecardTimeout, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE); !ok {
+	if got, ok := components.AwaitOperStatusWithRetry(t, e.dut, e.node2.lcName, linecardTimeout, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE); !ok {
 		t.Errorf("Cleanup: Linecard %s oper-status got %v, want %v; the DUT is left with this linecard down and needs manual recovery", e.node2.lcName, got, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE)
 	}
 }
@@ -637,7 +696,7 @@ func (e *testEnv) cleanup(t *testing.T) {
 func (e *testEnv) deleteLLDPEntryIfPresent(t *testing.T, deviceID uint64) {
 	t.Helper()
 	c := newP4RTClient(t, e.dut)
-	if err := e.arbitrate(c, fmt.Sprintf("p4rt_cleanup_dev%d", deviceID), deviceID); err != nil {
+	if err := e.arbitrateAvailable(t, c, fmt.Sprintf("p4rt_cleanup_dev%d", deviceID), deviceID); err != nil {
 		t.Errorf("Cleanup: MasterArbitrationUpdate for device_id %d failed: %v", deviceID, err)
 		return
 	}
@@ -671,10 +730,40 @@ func (e *testEnv) destroyStreams(deviceIDs ...uint64) {
 	}
 }
 
+// selectSafeNodePair chooses an ordered pair (node1, node2) on distinct
+// integrated circuits and distinct parent linecards where powering off
+// node2.lcName will not sever the DUT's sole operational in-band management
+// uplink. Pairs whose node2.lcName has a lower DisableSafetyRank (preferring a
+// linecard with no active management uplinks) are chosen first; ties keep the
+// deterministic sorted order of nodes.
+func selectSafeNodePair(nodes []p4rtNode, mgmtLCs *components.ManagementLinecardState) (p4rtNode, p4rtNode, int, bool) {
+	var best1, best2 p4rtNode
+	bestRank := 0
+	found := false
+	for i := range nodes {
+		for j := range nodes {
+			if i == j || nodes[i].icName == nodes[j].icName || nodes[i].lcName == nodes[j].lcName {
+				continue
+			}
+			rank, safe := mgmtLCs.DisableSafetyRank(nodes[j].lcName)
+			if !safe {
+				continue
+			}
+			if !found || rank < bestRank {
+				best1, best2 = nodes[i], nodes[j]
+				bestRank = rank
+				found = true
+			}
+		}
+	}
+	return best1, best2, bestRank, found
+}
+
 // selectPortsOnDistinctLinecards selects two DUT ports whose P4RT integrated
 // circuits are different and whose parent linecards are also different, as
-// required by "Test environment setup". Ports are evaluated in sorted order so the
-// selection is deterministic.
+// required by "Test environment setup", while avoiding selecting a node2
+// linecard that hosts the DUT's sole operational in-band management uplink.
+// Ports are evaluated in sorted order so the selection is deterministic.
 func selectPortsOnDistinctLinecards(t *testing.T, dut *ondatra.DUTDevice) (p4rtNode, p4rtNode) {
 	t.Helper()
 	portToIC := p4rtutils.P4RTNodesByPort(t, dut)
@@ -692,20 +781,22 @@ func selectPortsOnDistinctLinecards(t *testing.T, dut *ondatra.DUTDevice) (p4rtN
 	for _, port := range ports {
 		ic := portToIC[port]
 		if _, ok := lcByIC[ic]; !ok {
-			lcByIC[ic] = cfgplugins.FindLineCardParent(t, dut, ic)
+			lc, err := components.LinecardParent(t, dut, ic)
+			if err != nil {
+				t.Fatalf("Failed to find parent linecard for integrated circuit %s (port %s): %v", ic, port, err)
+			}
+			lcByIC[ic] = lc
 		}
 		nodes = append(nodes, p4rtNode{portID: port, icName: ic, lcName: lcByIC[ic]})
 	}
 
-	for i := range nodes {
-		for j := i + 1; j < len(nodes); j++ {
-			if nodes[i].icName != nodes[j].icName && nodes[i].lcName != nodes[j].lcName {
-				return nodes[i], nodes[j]
-			}
-		}
+	mgmtLCs := components.InBandManagementLinecards(t, dut)
+	node1, node2, rank, ok := selectSafeNodePair(nodes, mgmtLCs)
+	if !ok {
+		t.Fatalf("Test requires two DUT ports on integrated circuits with different parent linecards where Linecard 2 can be safely powered off; P4RT nodes by port: %v, candidates: %+v, active mgmt linecards: %v", portToIC, nodes, mgmtLCs.Active)
 	}
-	t.Fatalf("Test requires two DUT ports on integrated circuits with different parent linecards; P4RT nodes by port: %v, candidates: %+v", portToIC, nodes)
-	return p4rtNode{}, p4rtNode{}
+	t.Logf("Selected node1 (stays up): %+v; node2 (power-cycled, management safety rank %d): %+v", node1, rank, node2)
+	return node1, node2
 }
 
 // configureDeviceIDs implements the "Test environment setup" step "Configure P4RT
@@ -761,10 +852,19 @@ func configureDeviceIDs(t *testing.T, dut *ondatra.DUTDevice, node1, node2 p4rtN
 }
 
 // awaitNodeID waits for /components/component/integrated-circuit/state/node-id of
-// ic to report id.
+// ic to report id, tolerating transient gNMI disconnects.
 func awaitNodeID(t *testing.T, dut *ondatra.DUTDevice, ic string, id uint64) {
 	t.Helper()
-	if got, ok := gnmi.Await(t, dut, gnmi.OC().Component(ic).IntegratedCircuit().NodeId().State(), nodeIDTimeout, id).Val(); !ok {
+	query := gnmi.OC().Component(ic).IntegratedCircuit().NodeId().State()
+	val, ok := components.WatchWithRetry(t, dut, query, nodeIDTimeout, nodeIDWatchRetryInterval, func(v *ygnmi.Value[uint64]) bool {
+		got, present := v.Val()
+		return present && got == id
+	})
+	if !ok {
+		var got uint64
+		if val != nil {
+			got, _ = val.Val()
+		}
 		t.Fatalf("Component %s integrated-circuit node-id state got %v, want %d", ic, got, id)
 	}
 }
@@ -890,14 +990,31 @@ func loadP4Info(t *testing.T) *p4configpb.P4Info {
 	return p4Info
 }
 
-// newP4RTClient returns a P4RT client using the DUT's P4RT connection.
+// newP4RTClient returns a P4RT client using the DUT's P4RT connection, retrying
+// on transient dial failures (for example, during in-band management failover).
 func newP4RTClient(t *testing.T, dut *ondatra.DUTDevice) *p4rt_client.P4RTClient {
 	t.Helper()
-	client := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
-	if err := client.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
-		t.Fatalf("Could not initialize P4RT client: %v", err)
+	deadline := time.Now().Add(p4rtReconnectTimeout)
+	var lastErr string
+	for attempt := 1; ; attempt++ {
+		client := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
+		var setErr error
+		errMsg := testt.CaptureFatal(t, func(t testing.TB) {
+			setErr = client.P4rtClientSet(dut.RawAPIs().P4RT(t))
+		})
+		if errMsg == nil {
+			if setErr != nil {
+				t.Fatalf("Could not initialize P4RT client: %v", setErr)
+			}
+			return client
+		}
+		lastErr = *errMsg
+		if time.Now().Add(p4rtReconnectInterval).After(deadline) {
+			t.Fatalf("Could not fetch P4RT client after %v (%d attempts): %s", p4rtReconnectTimeout, attempt, lastErr)
+		}
+		t.Logf("Transient error fetching P4RT client (attempt %d), retrying in %v: %s", attempt, p4rtReconnectInterval, lastErr)
+		time.Sleep(p4rtReconnectInterval)
 	}
-	return client
 }
 
 // electionID returns the election id used by every primary client of the test.
@@ -915,13 +1032,63 @@ func streamParams(name string, deviceID uint64) *p4rt_client.P4RTStreamParameter
 	}
 }
 
+func (e *testEnv) recordStream(client *p4rt_client.P4RTClient, name string, deviceID uint64) {
+	ref := streamRef{client: client, name: name, deviceID: deviceID}
+	if !slices.Contains(e.streams, ref) {
+		e.streams = append(e.streams, ref)
+	}
+}
+
+// isTransientP4RTError reports whether err is a transient transport or dial
+// failure (e.g., while in-band management routing reconverges onto a surviving
+// uplink after powering off a linecard). Non-transient P4RT server rejections
+// such as NOT_FOUND or PERMISSION_DENIED return false.
+func isTransientP4RTError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	if s, ok := status.FromError(err); ok {
+		return s.Code() == codes.Unavailable || s.Code() == codes.DeadlineExceeded
+	}
+	return false
+}
+
 // arbitrate opens the StreamChannel name for deviceID on client, sends a
 // MasterArbitrationUpdate and returns nil if the client became primary, or the
 // error (gRPC status when reported by the server) otherwise.
 func (e *testEnv) arbitrate(client *p4rt_client.P4RTClient, name string, deviceID uint64) error {
 	p4rtutils.DrainStreamTermErr(client.StreamTermErr)
-	e.streams = append(e.streams, streamRef{client: client, name: name, deviceID: deviceID})
+	e.recordStream(client, name, deviceID)
 	return p4rtutils.StreamArbitrate(client, streamParams(name, deviceID), arbitrationTimeout)
+}
+
+// arbitrateAvailable runs MasterArbitrationUpdate for a device_id that is
+// expected to be available, retrying across p4rtReconnectTimeout on transient
+// transport/dial errors (e.g., gRPC Unavailable during in-band management
+// failover after powering off another linecard).
+func (e *testEnv) arbitrateAvailable(t *testing.T, client *p4rt_client.P4RTClient, name string, deviceID uint64) error {
+	t.Helper()
+	deadline := time.Now().Add(p4rtReconnectTimeout)
+	for attempt := 1; ; attempt++ {
+		if client.StreamChannelGet(&name) != nil {
+			client.StreamChannelDestroy(&name)
+		}
+		err := e.arbitrate(client, name, deviceID)
+		if err == nil {
+			return nil
+		}
+		if !isTransientP4RTError(err) {
+			return err
+		}
+		if time.Now().Add(p4rtReconnectInterval).After(deadline) {
+			return fmt.Errorf("arbitration for device_id %d failed after %v (%d attempts): %w", deviceID, p4rtReconnectTimeout, attempt, err)
+		}
+		t.Logf("Transient P4RT error during arbitration for device_id %d (attempt %d), retrying in %v: %v", deviceID, attempt, p4rtReconnectInterval, err)
+		time.Sleep(p4rtReconnectInterval)
+	}
 }
 
 // setForwardingPipeline sends the WBB P4Info via SetForwardingPipelineConfig
