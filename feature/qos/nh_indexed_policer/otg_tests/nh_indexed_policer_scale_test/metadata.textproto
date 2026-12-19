@@ -1,0 +1,10 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "4dd9d70f-6cb1-43eb-bf7e-4ba423e14b9f"
+plan_id: "DP-2.9"
+description: "Next-hop policy-tag 1r2c ingress policing scale and cross-core LAG"
+testbed: TESTBED_DUT_ATE_4LINKS
+tags: TAGS_AGGREGATION
+tags: TAGS_EDGE
+tags: TAGS_DATACENTER_EDGE
