@@ -2581,14 +2581,12 @@ func MountPointStorageComponentUnsupported(dut *ondatra.DUTDevice) bool {
 // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
 // multicast packets at the subinterface state level.
 // Nokia: b/513402739
-// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 func SubintfCountersInMulticastPktsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubintfCountersInmulticastpktsUnsupported()
 }
 
 // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
 // in-fcs-errors counters at the subinterface state level.
-// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
 }
@@ -2684,4 +2682,18 @@ func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
+}
+
+// GribiGetMPLSAFTUnsupported returns true if the device responds to a gRIBI
+// Get with aft=MPLS with gRPC status UNIMPLEMENTED.
+// Arista: https://partnerissuetracker.corp.google.com/issues/598040893
+func GribiGetMPLSAFTUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGribiGetMplsAftUnsupported()
+}
+
+// GribiGetMACAFTUnsupported returns true if the device responds to a gRIBI
+// Get with aft=MAC with gRPC status UNIMPLEMENTED.
+// Arista: https://partnerissuetracker.corp.google.com/issues/598040893
+func GribiGetMACAFTUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGribiGetMacAftUnsupported()
 }

@@ -11,6 +11,10 @@ platform_exceptions: {
   }
   deviations: {
     ipv4_missing_enabled: true
+    gribi_encap_header_unsupported: true
+    gribi_get_mpls_aft_unsupported: true
+    gribi_get_mac_aft_unsupported: true
+    policy_forwarding_to_next_hop_oc_unsupported: true
   }
 }
 platform_exceptions: {
@@ -21,6 +25,10 @@ platform_exceptions: {
     explicit_interface_in_default_vrf: true
     static_protocol_name: "static"
     interface_enabled: true
+    gribi_encap_header_unsupported: true
+    gribi_get_mpls_aft_unsupported: true
+    gribi_get_mac_aft_unsupported: true
+    policy_forwarding_to_next_hop_oc_unsupported: true
   }
 }
 platform_exceptions: {
@@ -31,5 +39,10 @@ platform_exceptions: {
     static_protocol_name: "STATIC"
     interface_enabled: true
     default_network_instance: "default"
+    vendor_pre_config_required: true
+    gribi_encap_header_unsupported: true
+    gribi_get_mpls_aft_unsupported: true
+    gribi_get_mac_aft_unsupported: true
+    policy_forwarding_to_next_hop_oc_unsupported: true
   }
 }
