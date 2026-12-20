@@ -1726,9 +1726,11 @@ type Metadata_Deviations struct {
 	// SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
 	// multicast packets at the subinterface state level.
 	// Nokia: b/513402739
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 	SubintfCountersInmulticastpktsUnsupported bool `protobuf:"varint,494,opt,name=subintf_counters_inmulticastpkts_unsupported,json=subintfCountersInmulticastpktsUnsupported,proto3" json:"subintf_counters_inmulticastpkts_unsupported,omitempty"`
 	// SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
 	// in-fcs-errors counters at the subinterface state level.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 	SubinterfaceCountersInFcsErrorsUnsupported bool `protobuf:"varint,495,opt,name=subinterface_counters_in_fcs_errors_unsupported,json=subinterfaceCountersInFcsErrorsUnsupported,proto3" json:"subinterface_counters_in_fcs_errors_unsupported,omitempty"`
 	// Device maps BGP external/internal route-distance to its route preference
 	// and evaluates it as the first BGP best-path selection criterion, before
@@ -1743,11 +1745,23 @@ type Metadata_Deviations struct {
 	// NOT_FOUND. Nothing is rebooted; only the status code differs.
 	// Cisco: https://issuetracker.google.com/issues/595888007
 	GnoiRebootInvalidSubcomponentInternalError bool `protobuf:"varint,498,opt,name=gnoi_reboot_invalid_subcomponent_internal_error,json=gnoiRebootInvalidSubcomponentInternalError,proto3" json:"gnoi_reboot_invalid_subcomponent_internal_error,omitempty"`
+	// Device does not support subinterface counters InDiscards
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+	SubinterfaceCountersInDiscardsUnsupported bool `protobuf:"varint,499,opt,name=subinterface_counters_in_discards_unsupported,json=subinterfaceCountersInDiscardsUnsupported,proto3" json:"subinterface_counters_in_discards_unsupported,omitempty"`
+	// Device does not support subinterface counters InErrors
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+	SubinterfaceCountersInErrorsUnsupported bool `protobuf:"varint,500,opt,name=subinterface_counters_in_errors_unsupported,json=subinterfaceCountersInErrorsUnsupported,proto3" json:"subinterface_counters_in_errors_unsupported,omitempty"`
+	// Device does not support subinterface counters OutDiscards
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+	SubinterfaceCountersOutDiscardsUnsupported bool `protobuf:"varint,501,opt,name=subinterface_counters_out_discards_unsupported,json=subinterfaceCountersOutDiscardsUnsupported,proto3" json:"subinterface_counters_out_discards_unsupported,omitempty"`
+	// Device does not support subinterface counters OutErrors
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+	SubinterfaceCountersOutErrorsUnsupported bool `protobuf:"varint,502,opt,name=subinterface_counters_out_errors_unsupported,json=subinterfaceCountersOutErrorsUnsupported,proto3" json:"subinterface_counters_out_errors_unsupported,omitempty"`
 	// Device leaves AFT origin-protocol as BGP instead of updating it to STATIC
 	// when a floating static route sharing the exact same next-hops as an eBGP
 	// route becomes preferred via a static preference update or deletion.
 	// Juniper: https://issuetracker.google.com/issues/596908291
-	AftOriginProtocolStaleOnSharedNhPrefChange bool `protobuf:"varint,499,opt,name=aft_origin_protocol_stale_on_shared_nh_pref_change,json=aftOriginProtocolStaleOnSharedNhPrefChange,proto3" json:"aft_origin_protocol_stale_on_shared_nh_pref_change,omitempty"`
+	AftOriginProtocolStaleOnSharedNhPrefChange bool `protobuf:"varint,503,opt,name=aft_origin_protocol_stale_on_shared_nh_pref_change,json=aftOriginProtocolStaleOnSharedNhPrefChange,proto3" json:"aft_origin_protocol_stale_on_shared_nh_pref_change,omitempty"`
 	unknownFields                              protoimpl.UnknownFields
 	sizeCache                                  protoimpl.SizeCache
 }
@@ -4995,6 +5009,34 @@ func (x *Metadata_Deviations) GetGnoiRebootInvalidSubcomponentInternalError() bo
 	return false
 }
 
+func (x *Metadata_Deviations) GetSubinterfaceCountersInDiscardsUnsupported() bool {
+	if x != nil {
+		return x.SubinterfaceCountersInDiscardsUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetSubinterfaceCountersInErrorsUnsupported() bool {
+	if x != nil {
+		return x.SubinterfaceCountersInErrorsUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetSubinterfaceCountersOutDiscardsUnsupported() bool {
+	if x != nil {
+		return x.SubinterfaceCountersOutDiscardsUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetSubinterfaceCountersOutErrorsUnsupported() bool {
+	if x != nil {
+		return x.SubinterfaceCountersOutErrorsUnsupported
+	}
+	return false
+}
+
 func (x *Metadata_Deviations) GetAftOriginProtocolStaleOnSharedNhPrefChange() bool {
 	if x != nil {
 		return x.AftOriginProtocolStaleOnSharedNhPrefChange
@@ -5058,7 +5100,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"Ϝ\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"ן\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5070,7 +5112,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xa7\x90\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xaf\x93\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5535,8 +5577,12 @@ const file_metadata_proto_rawDesc = "" +
 	"/subinterface_counters_in_fcs_errors_unsupported\x18\xef\x03 \x01(\bR*subinterfaceCountersInFcsErrorsUnsupported\x12L\n" +
 	"#bgp_distance_preempts_bgp_best_path\x18\xf0\x03 \x01(\bR\x1ebgpDistancePreemptsBgpBestPath\x12H\n" +
 	" sflow_ipv4_collector_unsupported\x18\xf1\x03 \x01(\bR\x1dsflowIpv4CollectorUnsupported\x12d\n" +
-	"/gnoi_reboot_invalid_subcomponent_internal_error\x18\xf2\x03 \x01(\bR*gnoiRebootInvalidSubcomponentInternalError\x12g\n" +
-	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf3\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChangeJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"/gnoi_reboot_invalid_subcomponent_internal_error\x18\xf2\x03 \x01(\bR*gnoiRebootInvalidSubcomponentInternalError\x12a\n" +
+	"-subinterface_counters_in_discards_unsupported\x18\xf3\x03 \x01(\bR)subinterfaceCountersInDiscardsUnsupported\x12]\n" +
+	"+subinterface_counters_in_errors_unsupported\x18\xf4\x03 \x01(\bR'subinterfaceCountersInErrorsUnsupported\x12c\n" +
+	".subinterface_counters_out_discards_unsupported\x18\xf5\x03 \x01(\bR*subinterfaceCountersOutDiscardsUnsupported\x12_\n" +
+	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupported\x12g\n" +
+	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf7\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChangeJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +

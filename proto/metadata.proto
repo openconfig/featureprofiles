@@ -1660,10 +1660,12 @@ message Metadata {
     // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
     // multicast packets at the subinterface state level.
     // Nokia: b/513402739
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subintf_counters_inmulticastpkts_unsupported = 494;
 
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
 
     // Device maps BGP external/internal route-distance to its route preference
@@ -1682,11 +1684,27 @@ message Metadata {
     // Cisco: https://issuetracker.google.com/issues/595888007
     bool gnoi_reboot_invalid_subcomponent_internal_error = 498;
 
+    // Device does not support subinterface counters InDiscards
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_in_discards_unsupported = 499;
+
+    // Device does not support subinterface counters InErrors
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_in_errors_unsupported = 500;
+
+    // Device does not support subinterface counters OutDiscards
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_out_discards_unsupported = 501;
+
+    // Device does not support subinterface counters OutErrors
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_out_errors_unsupported = 502;
+
     // Device leaves AFT origin-protocol as BGP instead of updating it to STATIC
     // when a floating static route sharing the exact same next-hops as an eBGP
     // route becomes preferred via a static preference update or deletion.
     // Juniper: https://issuetracker.google.com/issues/596908291
-    bool aft_origin_protocol_stale_on_shared_nh_pref_change = 499;
+    bool aft_origin_protocol_stale_on_shared_nh_pref_change = 503;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
