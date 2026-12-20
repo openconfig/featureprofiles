@@ -252,12 +252,16 @@ Using `TESTBED_DUT_ATE_4LINKS` (`topologies/atedut_4.testbed`):
     20000-20999`)**:
     *   Complete `WaitForARP` (IPv4 & IPv6) during baseline setup before
         starting traffic and record DUT `Port-Channel2`'s MAC for the reverse
-        flows. Offer `10%` of a single member link's line rate across the 8
-        forward flows combined and `10%` across the 2 reverse flows combined.
-        Sustain a `10`–`30s` dwell window with `TxFrames >= 10,000` per flow and
-        stop/drain traffic before computing exact `(Tx - Rx) / Tx * 100` loss
-        (or allow a bounded `< 0.01%` in-flight skew tolerance for live counter
-        samples followed by a stop/drain `0%` check).
+        flows. Configure the 8 forward flows with physical `RxNames`
+        (`ATE port-2`, `ATE port-3`, `ATE port-4`) and `rx_name` tagged flow
+        metrics (or compare OTG port `in-frames` minus `lacp-in-pkts`) so
+        per-port routed L3 Rx checks exclude L2 LACP PDUs and isolate
+        individual LAG member ports. Offer `10%` of a single member link's line
+        rate across the 8 forward flows combined and `10%` across the 2 reverse
+        flows combined. Sustain a `10`–`30s` dwell window with `TxFrames >=
+        10,000` per flow; whenever a check stops/drains all 10 OTG flows for
+        exact `(Tx - Rx) / Tx * 100` verification, explicitly restart all 10
+        flows before the next transition snapshot or active-traffic check.
 
 | Flow Name | Direction | Source IP Range | Destination IP Range | Min 5-Tuples |
 | :--- | :--- | :--- | :--- | :--- |
@@ -281,10 +285,10 @@ Using `TESTBED_DUT_ATE_4LINKS` (`topologies/atedut_4.testbed`):
     `synchronization=IN_SYNC`, non-empty `system-id`/`partner-id`, and
     `lag-speed == 0`; per `openconfig-if-sdn-ext.yang` rules 2, 3, and 5, IS-IS
     on `LAG_2` is `INIT`/`DOWN`/absent and iBGP on `LAG_2` is not `ESTABLISHED`
-    (`prefixes/installed == 0`), while viable `LAG_3` maintains IS-IS `UP` and
-    iBGP `ESTABLISHED` (`prefixes/received == 100` and `prefixes/installed ==
-    100` for IPv4 & IPv6); `gRIBI.Get` and gNMI AFT (resolving route
-    `.../afts/.../next-hop-group` to
+    (`prefixes/installed == 0` or absent), while viable `LAG_3` maintains IS-IS
+    `UP` and iBGP `ESTABLISHED` (`prefixes/received == 100` and
+    `prefixes/installed == 100` for IPv4 & IPv6); `gRIBI.Get` and gNMI AFT
+    (resolving route `.../afts/.../next-hop-group` to
     `.../afts/next-hop-groups/next-hop-group/state/{id,programmed-id}`,
     `.../weight`, and `.../afts/next-hops/next-hop/state/ip-address`, with
     `.../interface-ref/state/interface` optional where populated) match
@@ -297,44 +301,50 @@ Using `TESTBED_DUT_ATE_4LINKS` (`topologies/atedut_4.testbed`):
     `lag-speed > 0`, and IS-IS `adjacency-state=UP`; on iBGP peer LAG(s)
     (`LAG_2` and `LAG_3` only — not peerless `LAG_1`), iBGP
     `session-state=ESTABLISHED`, `prefixes/received == 100` per peer for IPv4 &
-    IPv6, `sum(prefixes/installed) >= 100` across
-    active iBGP peers, and AFT `pfx3` entries resolve over IS-IS `pfx2`;
-    `gRIBI.Get` & gNMI AFT (via route `next-hop-group` / `programmed-id`,
-    `weight`, and `ip-address`, with `interface-ref` optional) match programmed
-    NHGs.
+    IPv6, `sum(prefixes/installed) >= 100` across active iBGP peers, and AFT
+    `pfx3` entries resolve over IS-IS `pfx2`; `gRIBI.Get` & gNMI AFT (via route
+    `next-hop-group` / `programmed-id`, `weight`, and `ip-address`, with
+    `interface-ref` optional) match programmed NHGs.
 *   **Check V2a (Forward Transition Window — Zero Blackhole & Egress
     Isolation)**: Evaluated against the **pre-transition** (pre-recovery /
     pre-expiry / pre-re-add) OTG counter snapshot for the **8 forward flows
     only**. After convergence, sustain a `10`–`30s` dwell window and confirm via
     gNMI counter `Watch` that `DUT port-4` `out-unicast-pkts` advances by `>=
-    10,000` packets (and `TxFrames >= 10,000` per flow), then stop/drain traffic
-    before reading final counters (or allow `< 0.01%` bounded in-flight skew on
-    live samples before stopping/draining for exact `0%`). Assert: (1) `0%` loss
-    across all 8 forward flows; (2) `0` routed L3 forward frames received on
-    `ATE port-2` and `ATE port-3` (via OTG flow Rx metrics / routed unicast
-    counters, excluding L2 LACP PDUs), and `100%` received on `ATE port-4`;
-    (3) `DUT port-2` and `DUT port-3` `out-unicast-pkts`/`out-octets` deltas
-    `< 0.1%` of offered forward traffic, and `out-discards` delta `== 0` on
-    viable `DUT port-4`.
-*   **Check V2b (Post-Convergence Reverse Ingress Verification)**: Take a
-    **fresh OTG counter snapshot after `LAG_2` LACP reaches `UP`/`IN_SYNC`** on
-    both `DUT port-2` and `DUT port-3` (excluding drops while ports were down
-    or converging), sustain a `10`–`30s` dwell window gated via gNMI counter
-    `Watch` until `DUT port-2` and `DUT port-3` `in-unicast-pkts` advance and
-    `TxFrames >= 10,000` on both `ipv4_rev_lag2` and `ipv6_rev_lag2`, then
-    stop/drain (or apply bounded `< 0.01%` live in-flight tolerance) and assert
-    `0%` steady-state loss on `ipv4_rev_lag2` and `ipv6_rev_lag2` with
-    `in-unicast-pkts`/`in-octets` advancing ~`50:50` (`±10%`) across both
-    `DUT port-2` and `DUT port-3`.
-*   **Check V3 (Viable ECMP/WCMP Distribution)**: Take a post-convergence OTG
-    snapshot, dwell `10`–`30s` (`TxFrames >= 10,000` per flow), stop/drain, and
-    assert `0%` loss across all 10 flows. Measure egress load-sharing ratios
-    **per traffic class** (using isolated per-class traffic windows or OTG
-    egress tracking, since OTG flow counters are not per-egress-port): ~`50:50`
-    (`±5%`) across `LAG_2` and `LAG_3` for IS-IS (`ipv4/ipv6_isis_fwd`), iBGP
-    (`ipv4/ipv6_bgp_fwd`), and `1:1` gRIBI (`ipv4/ipv6_gribi_ecmp_fwd`), and
-    ~`66.7:33.3` (`±5%`) for `2:1` gRIBI (`ipv4/ipv6_gribi_wcmp_fwd`), with
-    `LAG_2` egress balanced ~`50:50` (`±10%`) across active viable member(s).
+    10,000` packets (and `TxFrames >= 10,000` per flow). Keep traffic running
+    through `Check V2a` (allowing `< 0.01%` bounded live in-flight skew) when
+    chained into `Check V2b` or another transition step, and perform a single
+    `stop/drain` at the end of `Check V2b` to assert exact `0%` loss across the
+    8 forward flows against the pre-transition snapshot (if `Check V2a` runs
+    standalone with `stop/drain`, restart all 10 flows before the next step).
+    Assert: (1) `0%` loss across all 8 forward flows; (2) `0` routed L3 forward
+    frames received on `ATE port-2` and `ATE port-3`, and `100%` received on
+    `ATE port-4`, measured via physical `RxNames` + `rx_name` tagged flow
+    metrics (or OTG port `in-frames` minus `lacp-in-pkts`, excluding L2 LACP
+    PDUs); (3) `DUT port-2` and `DUT port-3` `out-unicast-pkts`/`out-octets`
+    deltas `< 0.1%` of offered forward traffic, and `out-discards` delta `== 0`
+    on viable `DUT port-4`.
+*   **Check V2b (Post-Convergence Reverse Ingress Verification)**: With all 10
+    flows running, take a **fresh OTG counter snapshot after `LAG_2` LACP
+    reaches `UP`/`IN_SYNC`** on both `DUT port-2` and `DUT port-3` (excluding
+    drops while ports were down or converging), sustain a `10`–`30s` dwell
+    window gated via gNMI counter `Watch` until `DUT port-2` and `DUT port-3`
+    `in-unicast-pkts` advance and `TxFrames >= 10,000` on both `ipv4_rev_lag2`
+    and `ipv6_rev_lag2`, then **stop/drain** all 10 flows and assert exact `0%`
+    steady-state loss on `ipv4_rev_lag2` and `ipv6_rev_lag2` (plus exact `0%`
+    forward loss when chained from `Check V2a`) with `in-unicast-pkts` /
+    `in-octets` advancing ~`50:50` (`±10%`) across both `DUT port-2` and
+    `DUT port-3`. Restart all 10 OTG flows before the next transition step.
+*   **Check V3 (Viable ECMP/WCMP Distribution)**: With traffic running, take a
+    post-convergence OTG snapshot, dwell `10`–`30s` (`TxFrames >= 10,000` per
+    flow), **stop/drain**, and assert `0%` loss across all 10 flows. Measure
+    egress load-sharing ratios **per traffic class** using physical `RxNames` +
+    `rx_name` tagged flow metrics (or isolated per-class traffic windows):
+    ~`50:50` (`±5%`) across `LAG_2` and `LAG_3` for IS-IS
+    (`ipv4/ipv6_isis_fwd`), iBGP (`ipv4/ipv6_bgp_fwd`), and `1:1` gRIBI
+    (`ipv4/ipv6_gribi_ecmp_fwd`), and ~`66.7:33.3` (`±5%`) for `2:1` gRIBI
+    (`ipv4/ipv6_gribi_wcmp_fwd`), with `LAG_2` egress balanced ~`50:50` (`±10%`)
+    across active viable member(s).
+    Restart all 10 OTG flows after `Check V3` before any subsequent step.
 
 ### RT-5.7.3.1: LAG Member Port Flap Recovery While Retaining forwarding-viable=FALSE
 
@@ -346,15 +356,17 @@ for `RT-5.7.3.2`.
     `forwarding-viable=true`, `DUT port-2..3` `ethernet/state/aggregate-id ==
     Port-Channel2`, `Port-Channel2` `lag-speed == 2 × port-speed`). Complete
     `WaitForARP`, pin `ipv4_rev_lag2`/`ipv6_rev_lag2` destination MAC to DUT
-    `Port-Channel2`'s MAC, start all 10 OTG flows, and verify **Check V3**.
-*   **Step 2 - Flap `LAG_2` Members Down**: Set OTG link state `DOWN` on
-    `ATE port-2` and `ATE port-3` (with deferred restoration to `UP`). `Await`
-    `oper-status=DOWN` on `DUT port-2` and `DUT port-3`, `oper-status` in
-    `{DOWN, LOWER_LAYER_DOWN}` on `Port-Channel2`, IS-IS down, and `LAG_2` BGP
-    `prefixes/installed == 0` (while `LAG_3` stays `UP` / `100` prefixes
-    received and installed). Take a fresh post-convergence OTG counter snapshot
-    (delta), dwell `10`–`30s`, and verify `100%` forward egress on `LAG_3` with
-    `0%` steady-state loss.
+    `Port-Channel2`'s MAC, start all 10 OTG flows, verify **Check V3**, and
+    restart all 10 flows.
+*   **Step 2 - Flap `LAG_2` Members Down**: With all 10 flows running, set OTG
+    link state `DOWN` on `ATE port-2` and `ATE port-3` (with deferred
+    restoration to `UP`). `Await` `oper-status=DOWN` on `DUT port-2` and
+    `DUT port-3`, `oper-status` in `{DOWN, LOWER_LAYER_DOWN}` on
+    `Port-Channel2`, IS-IS down, and `LAG_2` BGP `prefixes/installed == 0` or
+    absent (while `LAG_3` stays `UP` / `100` prefixes received and installed).
+    Take a fresh post-convergence OTG counter snapshot (delta), dwell
+    `10`–`30s`, and verify `100%` forward egress on `LAG_3` with `0%`
+    steady-state loss (keeping traffic running into Steps 3–4).
 *   **Step 3 - Set `forwarding-viable=false` While Down**: Push a targeted
     `gNMI.Set` (`UPDATE`/`REPLACE`) setting only
     `/interfaces/interface[name=Port-2]/config/forwarding-viable=false` and
@@ -364,40 +376,44 @@ for `RT-5.7.3.2`.
     false` and `ethernet/state/aggregate-id == Port-Channel2` on
     `DUT port-2..3`.
 *   **Step 4 - Recover Links & Validate Zero Blackhole**: Snapshot OTG forward
-    counters with continuous forward traffic running, then set `ATE port-2` and
+    counters with continuous traffic running, then set `ATE port-2` and
     `ATE port-3` link state `UP`. Run **Check V1a** on `LAG_2` (asserting
     `state/forwarding-viable == false` on `DUT port-2..3`, LACP `IN_SYNC`,
     `lag-speed == 0`, and IS-IS/iBGP down on `LAG_2`), verify **Check V2a**
-    against the pre-recovery snapshot, then take a fresh post-convergence
-    snapshot and verify **Check V2b** (fail on any forward loss, egress leakage,
-    reverse ingress drop, or L2/LACP failure).
+    against the pre-recovery snapshot (keeping traffic running), then take a
+    fresh post-convergence snapshot and verify **Check V2b** (single
+    `stop/drain` verifying exact `0%` forward and reverse loss; fail on any
+    forward loss, egress leakage, reverse ingress drop, or L2/LACP failure).
 
 ### RT-5.7.3.2: Dynamically Adding an UP All-Unviable LAG to gRIBI ECMP/WCMP NHGs & Stepwise Restore
 
 Builds on `RT-5.7.3.1` (`LAG_2` UP, all members `forwarding-viable=false`,
 IS-IS/iBGP down on `LAG_2`).
 
-*   **Step 1 - Remove `LAG_2` from Active gRIBI ECMP/WCMP NHGs**: Update all 20
-    gRIBI NHGs (`NHG#10`–`NHG#29`) via `gRIBI.Modify` to reference only
-    `NH#2`/`NH#4` (`Port-Channel3`). `Await` `FIB_PROGRAMMED` and gRIBI/AFT
-    resolving solely via `Port-Channel3`. Take a post-convergence OTG snapshot,
-    dwell `10`–`30s`, and verify `100%` forward egress on `LAG_3` (`0%` loss).
+*   **Step 1 - Remove `LAG_2` from Active gRIBI ECMP/WCMP NHGs**: Restart all
+    10 OTG flows and update all 20 gRIBI NHGs (`NHG#10`–`NHG#29`) via
+    `gRIBI.Modify` to reference only `NH#2`/`NH#4` (`Port-Channel3`). `Await`
+    `FIB_PROGRAMMED` and gRIBI/AFT resolving solely via `Port-Channel3`. Take a
+    post-convergence OTG snapshot, dwell `10`–`30s`, and verify `100%` forward
+    egress on `LAG_3` (`0%` loss), keeping flows running into Step 2.
 *   **Step 2 - Re-Add UP All-Unviable `LAG_2` to gRIBI ECMP/WCMP NHGs**:
-    Snapshot OTG forward counters with continuous forward traffic running and
-    re-add `NH#1`/`NH#3` (`Port-Channel2`, `1:1` on `NHG#10..14`/`NHG#20..24`
-    and `2:1` on `NHG#15..19`/`NHG#25..29`) via `gRIBI.Modify`. `Await`
+    Snapshot OTG forward counters with continuous traffic running and re-add
+    `NH#1`/`NH#3` (`Port-Channel2`, `1:1` on `NHG#10..14`/`NHG#20..24` and
+    `2:1` on `NHG#15..19`/`NHG#25..29`) via `gRIBI.Modify`. `Await`
     `FIB_PROGRAMMED`, run **Check V1a** on `LAG_2`, verify **Check V2a** against
-    the pre-re-add snapshot, and verify **Check V2b**.
+    the pre-re-add snapshot, and chain into **Check V2b** (single `stop/drain`).
 *   **Step 3 - Stepwise Viability Restore (Re-Enabling L3 Protocols & ECMP)**:
-    *   Push a targeted `gNMI.Set` (`UPDATE`/`REPLACE`) setting
-        `DUT port-2` `forwarding-viable=true` (`DUT port-3` stays `false`),
-        `Await` **Check V1b** on `LAG_2` (`lag-speed == 1 × port-speed`, IS-IS
-        `UP`, iBGP `ESTABLISHED` with `prefixes/received == 100` on `LAG_2` and
-        `sum(prefixes/installed) >= 100` across `LAG_2..3`), verify `0` routed
-        L3 egress frames on `ATE port-3`, and verify **Check V3** across
-        `DUT port-2` and `LAG_3`.
-    *   Push a targeted `gNMI.Set` (`UPDATE`/`REPLACE`) setting
-        `DUT port-3` `forwarding-viable=true`, `Await`
+    *   Restart all 10 OTG flows, push a targeted `gNMI.Set` (`UPDATE`/
+        `REPLACE`) setting `DUT port-2` `forwarding-viable=true` (`DUT port-3`
+        stays `false`), `Await` **Check V1b** on `LAG_2` (`lag-speed == 1 ×
+        port-speed`, IS-IS `UP`, iBGP `ESTABLISHED` with `prefixes/received ==
+        100` on `LAG_2` and `sum(prefixes/installed) >= 100` across `LAG_2..3`),
+        verify `0` routed L3 egress frames on `ATE port-3` via physical
+        `RxNames` + `rx_name` tagged flow metrics (or `ATE port-3` `in-frames`
+        minus `lacp-in-pkts`), and verify **Check V3** across `DUT port-2` and
+        `LAG_3`.
+    *   Restart all 10 OTG flows, push a targeted `gNMI.Set` (`UPDATE`/
+        `REPLACE`) setting `DUT port-3` `forwarding-viable=true`, `Await`
         `state/forwarding-viable == true` on `DUT port-2..3` and `lag-speed ==
         2 × port-speed`, and verify **Check V3**.
 
@@ -409,89 +425,97 @@ Builds from `RT-5.7.3.2`.
     `DUT port-2`, `DUT port-3`, and `DUT port-4`; `Await`
     `state/forwarding-viable == false` on all three and `lag-speed == 0` on
     `Port-Channel2` and `Port-Channel3`.
-*   **Step 2**: Confirm L2/LACP (`oper-status=UP`, `IN_SYNC`, `collecting=true`,
+*   **Step 2**: Restart all 10 OTG flows (stopped after `RT-5.7.3.2`
+    **Check V3**), take a fresh post-Step-1 OTG delta snapshot, and confirm
+    L2/LACP (`oper-status=UP`, `IN_SYNC`, `collecting=true`,
     `distributing=true`) stays UP and gRIBI NHGs remain programmed while IS-IS
-    (`INIT`/`DOWN`/absent) and iBGP (`!= ESTABLISHED`) go down on both unviable
-    `LAG_2` and `LAG_3` (per `openconfig-if-sdn-ext.yang`), `0` routed L3
-    forward frames arrive on `ATE port-2..4` (`100%` forward drop, zero egress
-    leakage), and **Check V2b** passes (`0%` loss on
-    `ipv4_rev_lag2`/`ipv6_rev_lag2`).
+    (`INIT`/`DOWN`/absent) and iBGP (`!= ESTABLISHED`, `prefixes/installed == 0`
+    or absent) go down on both unviable `LAG_2` and `LAG_3` (per
+    `openconfig-if-sdn-ext.yang`), `0` routed L3 forward frames arrive on
+    `ATE port-2..4` via physical `RxNames` + `rx_name` tagged flow metrics (or
+    `in-frames` minus `lacp-in-pkts`, `100%` forward drop, zero egress leakage),
+    and **Check V2b** passes (`0%` loss on `ipv4_rev_lag2`/`ipv6_rev_lag2`).
 *   **Step 3**: Restore `DUT port-4` (`LAG_3`) `forwarding-viable=true` (keeping
     `LAG_2` unviable), `Await` **Check V1b** on `LAG_3` and **Check V1a** on
-    `LAG_2`, take a post-restore OTG snapshot, and verify **Check V2a** and
-    **Check V2b**.
+    `LAG_2`, restart all 10 OTG flows, take a fresh post-restore OTG snapshot,
+    and verify **Check V2a** chained into **Check V2b**.
 
 ### RT-5.7.3.4: Negative Test - Staggered Single-Member Recovery into an Unviable LAG
 
 Builds from `RT-5.7.3.3` (`LAG_2` unviable, `LAG_3` viable).
 
-*   **Step 1**: Set `ATE port-2` and `ATE port-3` link state `DOWN` (with
-    deferred restore) and `Await` `oper-status=DOWN` on `DUT port-2` and
-    `DUT port-3`, and `oper-status` in `{DOWN, LOWER_LAYER_DOWN}` on
-    `Port-Channel2`.
-*   **Step 2**: Snapshot OTG forward counters, bring only `ATE port-2` `UP`,
-    `Await` **Check V1a** on `DUT port-2`/`Port-Channel2` (`lag-speed == 0`,
-    LACP `IN_SYNC`, IS-IS/iBGP down on `LAG_2`), and verify **Check V2a**.
-*   **Step 3**: Snapshot OTG forward counters, bring `ATE port-3` `UP`
-    (member-join into already-UP unviable LAG), `Await` `DUT port-3`
-    `oper-status=UP` & LACP `IN_SYNC`/`collecting`/`distributing` (**Check V1a**
-    on both members), verify **Check V2a**, then take a fresh post-convergence
-    snapshot and verify **Check V2b**.
+*   **Step 1**: Restart all 10 OTG flows, set `ATE port-2` and `ATE port-3` link
+    state `DOWN` (with deferred restore), and `Await` `oper-status=DOWN` on
+    `DUT port-2` and `DUT port-3`, and `oper-status` in
+    `{DOWN, LOWER_LAYER_DOWN}` on `Port-Channel2`.
+*   **Step 2**: Snapshot OTG forward counters with traffic running, bring only
+    `ATE port-2` `UP`, `Await` **Check V1a** on `DUT port-2`/`Port-Channel2`
+    (`lag-speed == 0`, LACP `IN_SYNC`, IS-IS/iBGP down on `LAG_2`), and verify
+    **Check V2a** (keeping traffic running into Step 3).
+*   **Step 3**: Snapshot OTG forward counters with traffic running, bring
+    `ATE port-3` `UP` (member-join into already-UP unviable LAG), `Await`
+    `DUT port-3` `oper-status=UP` & LACP `IN_SYNC`/`collecting`/`distributing`
+    (**Check V1a** on both members), verify **Check V2a**, then take a fresh
+    post-convergence snapshot and verify **Check V2b** (single `stop/drain`).
 
 ### RT-5.7.3.5: Negative Test - Hold-Time Dampening Window (`hold-time up`) With Unviable Members
 
 Builds from `RT-5.7.3.4`.
 
-*   **Step 1**: Set `forwarding-viable=true` and `hold-time/config/up=20000`
-    (`20s`, within `15`-`30s`) on `DUT port-2..3`; `Await` **Check V1b** on
-    `LAG_2` and `hold-time/state/up == 20000`, and verify **Check V3**.
+*   **Step 1**: Restart all 10 OTG flows, set `forwarding-viable=true` and
+    `hold-time/config/up=20000` (`20s`, within `15`-`30s`) on `DUT port-2..3`;
+    `Await` **Check V1b** on `LAG_2` and `hold-time/state/up == 20000`, verify
+    **Check V3**, and restart all 10 flows.
 *   **Step 2**: Flap `ATE port-2..3` `DOWN` (`Await` `oper-status=DOWN` on
     `DUT port-2..3` and `{DOWN, LOWER_LAYER_DOWN}` on `Port-Channel2`) then
     immediately `UP`. While `DUT port-2..3` remain held `DOWN` during the
     `20000` ms dampening window, push a targeted `gNMI.Set` setting
     `forwarding-viable=false` on both and `Await` `state/forwarding-viable ==
     false`.
-*   **Step 3**: Snapshot OTG forward counters before timer expiry; `Await`
-    **Check V1a** on `LAG_2` (`lag-speed == 0`) upon hold-timer expiry and
-    verify **Check V2a** against the pre-expiry snapshot, then take a fresh
-    post-convergence snapshot and verify **Check V2b**. Reset
-    `hold-time/config/up=0` on `DUT port-2..3` (`Await` `state/up == 0`).
+*   **Step 3**: Snapshot OTG forward counters with traffic running before timer
+    expiry; `Await` **Check V1a** on `LAG_2` (`lag-speed == 0`) upon hold-timer
+    expiry and verify **Check V2a** against the pre-expiry snapshot, then take a
+    fresh post-convergence snapshot and verify **Check V2b** (single
+    `stop/drain`). Reset `hold-time/config/up=0` on `DUT port-2..3` (`Await`
+    `state/up == 0`).
 
 ### RT-5.7.3.6: Negative Test - DUT Admin-Down Flap (`enabled=false` → `true`) Preserving Unviable State
 
 Builds from `RT-5.7.3.5` (`LAG_2` unviable, `LAG_3` viable).
 
-*   **Step 1**: Set `/interfaces/interface/config/enabled=false` on `DUT port-2`
-    and `DUT port-3`; `Await` `state/enabled=false`, `admin-status=DOWN`,
+*   **Step 1**: Restart all 10 OTG flows, set
+    `/interfaces/interface/config/enabled=false` on `DUT port-2` and
+    `DUT port-3`; `Await` `state/enabled=false`, `admin-status=DOWN`,
     `oper-status=DOWN` on `DUT port-2..3`, and `oper-status` in
     `{DOWN, LOWER_LAYER_DOWN}` on `Port-Channel2`.
-*   **Step 2**: Snapshot OTG forward counters, set `enabled=true` on
-    `DUT port-2..3` (without changing `forwarding-viable`), `Await`
-    **Check V1a** on `LAG_2` with `state/forwarding-viable == false` (not reset
-    by admin toggle) and `lag-speed == 0`, verify **Check V2a** against the
-    pre-enable snapshot, then take a fresh post-convergence snapshot and verify
-    **Check V2b**.
+*   **Step 2**: Snapshot OTG forward counters with traffic running, set
+    `enabled=true` on `DUT port-2..3` (without changing `forwarding-viable`),
+    `Await` **Check V1a** on `LAG_2` with `state/forwarding-viable == false`
+    (not reset by admin toggle) and `lag-speed == 0`, verify **Check V2a**
+    against the pre-enable snapshot, then take a fresh post-convergence snapshot
+    and verify **Check V2b** (single `stop/drain`).
 
 ### RT-5.7.3.7: Negative Test - Idempotent `forwarding-viable=false` Re-Push & Final Restore
 
 Builds from `RT-5.7.3.6`.
 
-*   **Step 1**: Snapshot OTG counters and re-push `forwarding-viable=false` on
-    already-unviable `DUT port-2..3` via targeted `gNMI.Set`. Verify zero RPC
-    errors, LACP on `LAG_2` and IS-IS/iBGP on `LAG_3` stay continuously up
-    without flapping (**Check V1a**), and verify **Check V2a** and
-    **Check V2b**.
-*   **Step 2**: Restore `forwarding-viable=true` on `DUT port-2..3`, `Await`
-    **Check V1b** on `LAG_2` (`lag-speed == 2 × port-speed`), and verify
-    **Check V3**.
+*   **Step 1**: Restart all 10 OTG flows, snapshot OTG counters, and re-push
+    `forwarding-viable=false` on already-unviable `DUT port-2..3` via targeted
+    `gNMI.Set`. Verify zero RPC errors, LACP on `LAG_2` and IS-IS/iBGP on
+    `LAG_3` stay continuously up without flapping (**Check V1a**), and verify
+    **Check V2a** chained into **Check V2b** (single `stop/drain`).
+*   **Step 2**: Restart all 10 OTG flows, restore `forwarding-viable=true` on
+    `DUT port-2..3`, `Await` **Check V1b** on `LAG_2` (`lag-speed == 2 ×
+    port-speed`), and verify **Check V3**.
 
 ### Cleanup
 
-*   Stop all 10 OTG flows and protocols. Ensure via `t.Cleanup()`/`defer` that
-    all ATE ports are `UP`, all DUT interfaces (`DUT port-1..4`,
-    `Port-Channel1..3`) have `enabled=true`, `forwarding-viable=true`, and
-    `hold-time` `up=0`/`down=0`, all gRIBI entries are flushed via
-    `gRIBI.Flush`, and all test configs are reverted to baseline.
+*   Stop all 10 OTG flows and protocols, then flush all gRIBI entries via
+    `gRIBI.Flush` **before** tearing down DUT interfaces/protocols. Ensure via
+    `t.Cleanup()`/`defer` that all ATE ports are `UP`, all DUT interfaces
+    (`DUT port-1..4`, `Port-Channel1..3`) have `enabled=true`,
+    `forwarding-viable=true`, and `hold-time` `up=0`/`down=0`, and all test
+    configs are reverted to baseline.
 
 ## Canonical OC
 
@@ -847,6 +871,7 @@ paths:
   /interfaces/interface/config/name:
   /interfaces/interface/config/type:
   /interfaces/interface/ethernet/state/aggregate-id:
+  /interfaces/interface/ethernet/state/port-speed:
   /interfaces/interface/hold-time/config/down:
   /interfaces/interface/hold-time/config/up:
   /interfaces/interface/hold-time/state/down:
@@ -912,7 +937,6 @@ rpcs:
   gnmi:
     gNMI.Get:
     gNMI.Set:
-      union_replace: true
     gNMI.Subscribe:
       on_change: true
 
