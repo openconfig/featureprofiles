@@ -299,19 +299,19 @@ NOTE: regarding gNMI OC validation:
 
 * Everytime a gRPC call (including gNSI calls themselves) is allowed or denied, the following OC leaves should be validated:
   * `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc[name]/state/name` is the matched request path, e.g. "/gribi.gRIBI/Get"
-  * `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/rpc[name]/state/access-accepts` increments if the rpc call is allowed.
-  * `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/rpc[name]/state/access-rejects` increments if the rpc call is denied.
-  * `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/rpc[name]/state/last-access-accept` reflects the timestamp of the method call.
-  * `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/rpc[name]/state/last-access-reject` reflects the timestamp of the method call.
+  * `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc[name]/state/access-accepts` increments if the rpc call is allowed.
+  * `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc[name]/state/access-rejects` increments if the rpc call is denied.
+  * `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc[name]/state/last-access-accept` reflects the timestamp of the method call.
+  * `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc[name]/state/last-access-reject` reflects the timestamp of the method call.
 * Everytime a valid policy is pushed (even it's not finalized), the following OC leaves should be validated:
-  * `/system/grpc-servers/grpc-server/state/authz-policy-version` = `UploadRequest.version` in the API proto.
-  * `/system/grpc-servers/grpc-server/state/authz-policy-created-on` = `UploadRequest.created_on` (in terms of represented time).
+  * `/system/aaa/authorization/state/grpc-authz-policy-version` = `UploadRequest.version` in the API proto.
+  * `/system/aaa/authorization/state/grpc-authz-policy-created-on` = `UploadRequest.created_on` (in terms of represented time).
 * Everytime a valid policy is automatically rolled back, the following OC leaves should be validated:
-  * `/system/grpc-servers/grpc-server/state/authz-policy-version` = `UploadRequest.version` of the previous request (the one rollback to).
-  * `/system/grpc-servers/grpc-server/state/authz-policy-created-on` = `UploadRequest.created_on` of the previous request (the one rollback to).
+  * `/system/aaa/authorization/state/grpc-authz-policy-version` = `UploadRequest.version` of the previous request (the one rollback to).
+  * `/system/aaa/authorization/state/grpc-authz-policy-created-on` = `UploadRequest.created_on` of the previous request (the one rollback to).
 * An invalid policy should not trigger the following OC leaf updates:
-  * `/system/grpc-servers/grpc-server/state/authz-policy-version`
-  * `/system/grpc-servers/grpc-server/state/authz-policy-created-on`
+  * `/system/aaa/authorization/state/grpc-authz-policy-version`
+  * `/system/aaa/authorization/state/grpc-authz-policy-created-on`
 
 ### Authz-1, test policy behaviors, and probe results matches actual client results
 
@@ -406,6 +406,90 @@ For each of the scenarios in this section, we need to exercise the following 3 a
   3. Reconnect to the device, issue `gNSI.Get` and `gNMI.Get` and validate the value of `version`, `created_on` and gRPC policy content does not change.
   4. Ensure actual corresponding clients are authorized per the the above table for policy `policy-normal-1`.
 
+### Authz-5: Test Probe and Get input validation
+
+This test verifies that `gnsi.authz.v1.Authz.Probe` and
+`gnsi.authz.v1.Authz.Get` strictly validate mandatory input fields and profile
+identifiers rather than silently returning `OK (0)` (`ACTION_DENY` or the
+default policy). Failing closed with `INVALID_ARGUMENT (3)` or `NOT_FOUND (5)`
+ensures security-auditing clients detect malformed probe queries and invalid
+profile references instead of misinterpreting them as valid policy evaluations.
+
+* **Baseline Active Policy & State-Table Snapshot**:
+  1. Record the DUT's pre-test authorization policy via
+     `gnsi.authz.v1.Authz.Get` (if set), then push and finalize
+     `policy-normal-1` (with the mandatory `allow-test-infra` rule attached per
+     `Baseline Setup`) via `gnsi.authz.v1.Authz.Rotate` using a unique version
+     string (`version = "policy-normal-1_v5"`, `created_on = 1700000000` Unix
+     seconds, or `force_overwrite = true`) over the DUT management gRPC
+     endpoint (applicable over both IPv4 and IPv6 management transport).
+  2. Use `gNMI.Subscribe` (`ON_CHANGE` / `SAMPLE` with bounded timeout; no
+     static sleep) to confirm:
+     * `/system/aaa/authorization/state/grpc-authz-policy-version` equals
+       `"policy-normal-1_v5"`.
+     * `/system/aaa/authorization/state/grpc-authz-policy-created-on` matches
+       `UploadRequest.created_on` in represented time (`oc-types:timeticks64`
+       nanoseconds since Unix epoch, i.e., `1700000000000000000`).
+  3. Confirm positive baseline behavior by calling `gnsi.authz.v1.Authz.Probe`
+     with `user = "spiffe://test-abc.foo.bar/xyz/admin"` and
+     `rpc = "/gnmi.gNMI/Capabilities"` and verifying gRPC status `OK (0)` with
+     `action = ACTION_PERMIT` and `version = "policy-normal-1_v5"`.
+  4. Record the baseline set of registered RPC names under
+     `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/state/name`
+     via `gNMI.Get`.
+
+* **Authz-5.1: `Authz.Probe` mandatory `user` and qualified `rpc` validation**:
+  1. **Empty `user`**: Call `gnsi.authz.v1.Authz.Probe` with `user = ""` and
+     `rpc = "/gnmi.gNMI/Capabilities"`.
+     * Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)`
+       (including `ACTION_DENY`) is a test failure.
+  2. **Empty `rpc`**: Call `gnsi.authz.v1.Authz.Probe` with
+     `user = "spiffe://test-abc.foo.bar/xyz/admin"` and `rpc = ""`.
+     * Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)`
+       (including `ACTION_DENY`) is a test failure.
+  3. **Empty `ProbeRequest`**: Call `gnsi.authz.v1.Authz.Probe` with an empty
+     `ProbeRequest{}` (`user = ""` and `rpc = ""`).
+     * Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)`
+       (including `ACTION_DENY`) is a test failure.
+  4. **Malformed / unqualified `rpc` matrix**: Call `gnsi.authz.v1.Authz.Probe`
+     with `user = "spiffe://test-abc.foo.bar/xyz/admin"` and each of the
+     following invalid `rpc` strings (none of which conform to the fully
+     qualified gRPC method path format `"/<package>.<Service>/<Method>"`):
+     * `rpc = "not_a_valid_grpc_method_path"` (missing slash separators)
+     * `rpc = "gnmi.gNMI/Capabilities"` (missing leading `/`)
+     * `rpc = "//Capabilities"` (empty service name)
+     * `rpc = "/gnmi.gNMI/*"` (wildcard instead of concrete RPC method)
+     * Expect: Every call returns gRPC status `INVALID_ARGUMENT (3)`.
+       Returning `OK (0)` (including `ACTION_DENY`) for any entry is a test
+       failure.
+
+* **Authz-5.2: `Authz.Get` non-existent `authz_profile_id` validation**:
+  1. Call `gnsi.authz.v1.Authz.Get` with `authz_profile_id = ""` (default
+     profile) and verify gRPC status `OK (0)` returning
+     `version = "policy-normal-1_v5"`.
+  2. Call `gnsi.authz.v1.Authz.Get` with a non-existent profile identifier
+     `authz_profile_id = "non_existent_authz_profile_99999"`.
+     * Expect: gRPC status `NOT_FOUND (5)`, `INVALID_ARGUMENT (3)`, or
+       `FAILED_PRECONDITION (9)`. Silently ignoring the unknown
+       `authz_profile_id` and returning `OK (0)` with the default policy is a
+       test failure.
+
+* **Authz-5.3: Burst Resilience, Counter-Table Hygiene, and Cleanup**:
+  1. Send a burst of `25` sequential malformed `gnsi.authz.v1.Authz.Probe`
+     requests cycling through the invalid inputs in `Authz-5.1` and verify
+     every request returns `INVALID_ARGUMENT (3)` without AAA session
+     exhaustion or server degradation.
+  2. Query
+     `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/state/name`
+     via `gNMI.Get` and verify that **no spurious RPC counter entries** were
+     created for any malformed `rpc` string sent in `Authz-5.1`.
+  3. Re-invoke the positive baseline `gnsi.authz.v1.Authz.Probe` and
+     `gnsi.authz.v1.Authz.Get` calls and verify via `gNMI.Get` on
+     `/system/aaa/authorization/state/grpc-authz-policy-version` that the
+     active policy remains `"policy-normal-1_v5"` and unaffected.
+  4. Restore the DUT's pre-test authorization policy upon test completion so
+     the DUT returns to its baseline operational state.
+
 ## Canonical OC
 ```json
 {
@@ -439,6 +523,8 @@ The below yaml defines the OC paths intended to be covered by this test. OC path
 
 ```yaml
 paths:
+  /system/aaa/authorization/state/grpc-authz-policy-version:
+  /system/aaa/authorization/state/grpc-authz-policy-created-on:
   /system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/state/access-accepts:
   /system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/state/access-rejects:
   /system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/state/last-access-accept:
@@ -453,10 +539,17 @@ paths:
   /system/aaa/authentication/users/user/state/authorized-principals-list-version:
   /system/aaa/authentication/users/user/state/authorized-principals-list-created-on:
 rpcs:
+  gnmi:
+    gNMI.Get:
+    gNMI.Subscribe:
+      on_change: true
   gnsi:
+    authz.v1.Authz.Get:
+    authz.v1.Authz.Probe:
+    authz.v1.Authz.Rotate:
     credentialz.v1.Credentialz.RotateAccountCredentials:
 ```
 
-## Minimum DUT platform requirement
+## Required DUT platform
 * KNE
 
