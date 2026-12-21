@@ -189,12 +189,19 @@ The same oracle is used after every probe.
 
 *   **State reader**: all state reads use a single long-lived gNMI client that
     is created before any baseline is recorded and is never re-dialed during
-    the test. Every oracle snapshot is a sample of one long-lived
-    `gNMI.Subscribe` `STREAM` subscription in `SAMPLE` mode at
-    `<sample_interval>` on the connection list and the session set. It is
-    opened on that client at the start of Setup Step 4, before the baseline is
-    recorded, and kept open until gNOI-5.5.3 Step 8, so its own session and
-    connection are part of the baseline and are never counted as leaked. The
+    the test. Every oracle snapshot is a sample of the oracle subscription:
+    one long-lived `gNMI.Subscribe` `STREAM` subscription in `SAMPLE` mode at
+    `<sample_interval>` per schema origin (the connection list uses the
+    OpenConfig origin; the session set uses the origin named by the
+    deviation below), each carrying its origin once in the request prefix.
+    The OpenConfig subscription also samples `/system/state/current-datetime`
+    as a heartbeat, so that it keeps streaming when the connection list is
+    empty; a subscription that ends, or that stays silent for longer than
+    `<sentinel_gap>` after delivering data, invalidates the oracle. The
+    oracle subscription is opened on that client at the start of Setup Step 4,
+    before the baseline is recorded, and kept open until gNOI-5.5.3 Step 8, so
+    its own sessions and connections are part of the baseline and are never
+    counted as leaked. The
     oracle never opens a new subscription per probe. When the DUT does not
     accept the connection list path and no session source is available, no
     oracle subscription is opened and every connection and session check is
@@ -524,7 +531,7 @@ and connection oracle to these exit paths.
 
     | Probe ID | RPC | First and only message | Accepted result | Explicit failure | Non-mutation check |
     | --- | --- | --- | --- | --- | --- |
-    | N1a | `file.File.Put` | `PutRequest{contents: "contents-before-open"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION` | `OK`; no end within `<rpc_timeout>` | `file.File.Stat` on `<scratch_dir>` lists no `gnoi_conformance_*` entry beyond those recorded in Setup Step 7, and no new entry of `20` bytes (the length of `contents-before-open`) modified after the probe started |
+    | N1a | `file.File.Put` | `PutRequest{contents: "contents-before-open"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION` | `OK`; no end within `<rpc_timeout>` | `file.File.Stat` on `<scratch_dir>` lists no `gnoi_conformance_*` entry beyond those recorded in Setup Step 7, and no entry of `20` bytes (the length of `contents-before-open`) that is new or whose `last_modified` changed compared with a `file.File.Stat` snapshot of `<scratch_dir>` taken just before the probe (DUT clock only) |
     | N1b | `system.System.SetPackage` | `SetPackageRequest{contents: "unexpected-package-bytes"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNIMPLEMENTED` | `OK` | `os.OS.Verify` returns `<running_version>` |
     | N1c | `os.OS.Install` | `InstallRequest{transfer_content: "unexpected-os-content"}` | Non-OK status, or `OK` with an `InstallResponse` carrying `install_error` of any type | `OK` with zero `InstallResponse` messages | Install lock released (Step 4) |
     | N1d | `containerz.Containerz.Deploy` | `DeployRequest{content: "unexpected-image-chunk"}` | `INVALID_ARGUMENT`, or `OK` with `image_transfer_error.code` `3`; `UNIMPLEMENTED` only if Containerz is not supported | `OK` without `image_transfer_error` | `containerz.Containerz.ListImage` returns the same set as Setup Step 7 |
