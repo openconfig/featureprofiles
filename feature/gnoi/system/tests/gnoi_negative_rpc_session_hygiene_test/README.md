@@ -655,7 +655,9 @@ the invariant steps always run, even when the repetition steps are skipped.
     (including any RPC that did not end within `<rpc_timeout>`) for Setup,
     gNOI-5.5.1, and gNOI-5.5.2. Otherwise skip Steps 2 to 4 with the logged
     reason `failure already detected; repetition suppressed to bound residual
-    state and runtime`, and continue with Step 5. Repeating probes on a DUT
+    state and runtime`, and continue with Step 5. Steps 2 to 4 are also
+    skipped after an early stop (see `Early stop`), with the stop reason
+    logged. Repeating probes on a DUT
     that is already known to fail would only add residual sessions and up to
     `<rpc_timeout>` per unresponsive probe without adding diagnostic value.
     The headroom guard in Setup Step 4 has already confirmed that the DUT
@@ -748,6 +750,13 @@ the invariant steps always run, even when the repetition steps are skipped.
         leaf changed; the management server restarted; any liveness RPC fails;
         any non-mutation snapshot differs; or the ledger records any leaked
         entry (reason `session leak`).
+    *   **Skipped**: when Steps 2 to 4 were skipped (early stop or escalation
+        stop), Steps 5 to 8 still run and any failure among them fails the
+        subtest. If they all hold, the subtest is reported as skipped, with
+        the reason and the list of steps that did not run (for example,
+        Step 7 when the Setup Step 7 snapshots were not recorded), because
+        its repetition and burst did not run. A summary of the steps that ran
+        is always logged.
 
 ### Cleanup
 
