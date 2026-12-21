@@ -172,19 +172,15 @@ type testDefinition struct {
 }
 
 type testData struct {
-	flowProto   string
-	otg         *otg.OTG
-	otgConfig   gosnappi.Config
-	dutLAGNames []string
+	tunnelType string
+	flowProto  string
+	otg        *otg.OTG
+	otgConfig  gosnappi.Config
 }
 
 type tunnelDest struct {
 	prefix    string
 	prefixLen uint16
-}
-
-func (d *testData) waitInterface(t *testing.T) {
-	otgutils.WaitForARP(t, d.otg, d.otgConfig, d.flowProto)
 }
 
 func createFlow(flowName string, flowSize uint32, ipv string) gosnappi.Flow {
@@ -214,26 +210,40 @@ func createFlow(flowName string, flowSize uint32, ipv string) gosnappi.Flow {
 	return flow
 }
 
-func runTest(t *testing.T, tt testDefinition, td testData, waitF func(t *testing.T)) {
-	t.Logf("Name: %s, Description: %s", tt.name, tt.desc)
+func addAllFlows(otgConfig gosnappi.Config) {
+	for _, tunnelType := range []string{"gre", "gue"} {
+		for _, tt := range testCases {
+			for _, flowProto := range []string{ipv4, ipv6} {
+				flowName := fmt.Sprintf("%s-%s-%s", tunnelType, tt.name, flowProto)
+				flow := createFlow(flowName, tt.flowSize, flowProto)
+				otgConfig.Flows().Append(flow)
+			}
+		}
+	}
+}
 
-	flowParams := createFlow(tt.name, tt.flowSize, td.flowProto)
-	td.otgConfig.Flows().Clear()
-	td.otgConfig.Flows().Append(flowParams)
-	td.otg.PushConfig(t, td.otgConfig)
-	time.Sleep(time.Second * 30)
-	td.otg.StartProtocols(t)
-	waitF(t)
+func runTest(t *testing.T, tt testDefinition, td testData) {
+	t.Logf("Name: %s, Description: %s, Tunnel: %s, Proto: %s", tt.name, tt.desc, td.tunnelType, td.flowProto)
 
-	td.otg.StartTraffic(t)
+	flowName := fmt.Sprintf("%s-%s-%s", td.tunnelType, tt.name, td.flowProto)
+
+	controlState := gosnappi.NewControlState()
+	controlState.Traffic().FlowTransmit().SetState(gosnappi.StateTrafficFlowTransmitState.START).SetFlowNames([]string{flowName})
+	td.otg.SetControlState(t, controlState)
+
 	time.Sleep(trafficRunDuration)
 
-	td.otg.StopTraffic(t)
+	controlState = gosnappi.NewControlState()
+	controlState.Traffic().FlowTransmit().SetState(gosnappi.StateTrafficFlowTransmitState.STOP).SetFlowNames([]string{flowName})
+	td.otg.SetControlState(t, controlState)
+
 	time.Sleep(trafficStopWaitDuration)
 
-	otgutils.LogFlowMetrics(t, td.otg, td.otgConfig)
+	logConfig := gosnappi.NewConfig()
+	logConfig.Flows().Append(gosnappi.NewFlow().SetName(flowName))
+	otgutils.LogFlowMetrics(t, td.otg, logConfig)
 
-	flow := gnmi.OTG().Flow(tt.name)
+	flow := gnmi.OTG().Flow(flowName)
 	flowCounters := flow.Counters()
 
 	outPkts := gnmi.Get(t, td.otg, flowCounters.OutPkts().State())
@@ -330,13 +340,12 @@ func cleanUpBundle(t *testing.T, dut *ondatra.DUTDevice, lagOne, lagTwo string, 
 			)
 		}
 	}
-	gnmi.Delete(t, dut, gnmi.OC().Interface(lagOne).Config())
-	gnmi.Delete(t, dut, gnmi.OC().Interface(lagTwo).Config())
 	for _, port := range allDutBundleMembers {
 		gnmi.Delete(t, dut, gnmi.OC().Interface(port.Name()).Mtu().Config())
 		gnmi.Delete(t, dut, gnmi.OC().Interface(port.Name()).Ethernet().AggregateId().Config())
-
 	}
+	gnmi.Delete(t, dut, gnmi.OC().Interface(lagOne).Config())
+	gnmi.Delete(t, dut, gnmi.OC().Interface(lagTwo).Config())
 }
 
 func configureDUTPort(
@@ -656,21 +665,18 @@ func buildCliConfigRequest(config string) *gpb.SetRequest {
 	return gpbSetRequest
 }
 
-func cleanTunnelConfigs(t *testing.T, dut *ondatra.DUTDevice, tunnelInterfaceName string) {
-	gnmiClient := dut.RawAPIs().GNMI(t)
-	gpbDelRequest := &gpb.SetRequest{
-		Delete: []*gpb.Path{
-			{
-				Origin: "cli",
-				Elem:   []*gpb.PathElem{},
-				Target: fmt.Sprintf("interfaces{%s{}}", tunnelInterfaceName),
-			},
-		},
+func cleanTunnelConfigs(t *testing.T, dut *ondatra.DUTDevice, tunnelInterfaceName string, tunnelType string) {
+	gnmi.Delete(t, dut, gnmi.OC().Interface(tunnelInterfaceName).Config())
+	if deviations.GreGueTunnelInterfaceOcUnsupported(dut) && dut.Vendor() == ondatra.JUNIPER {
+		cliConfig := fmt.Sprintf("interfaces {\n\tdelete: %s;\n}", tunnelInterfaceName)
+		if tunnelType == "gue" {
+			cliConfig = fmt.Sprintf("forwarding-options {\n\tdelete: tunnels;\n}\n%s", cliConfig)
+		}
+		gnmiClient := dut.RawAPIs().GNMI(t)
+		if _, err := gnmiClient.Set(context.Background(), buildCliConfigRequest(cliConfig)); err != nil {
+			t.Fatalf("gnmiClient.Set() with unexpected error: %v", err)
+		}
 	}
-	if _, err := gnmiClient.Set(context.Background(), gpbDelRequest); err != nil {
-		t.Fatalf("gnmiClient.Set() with unexpected error: %v", err)
-	}
-
 }
 
 func configureTunnelInterface(t *testing.T, intf string, unit int, tunnelSrc string, tunnelDst string, dut *ondatra.DUTDevice, tunnelType string, ttl uint8) {
@@ -753,18 +759,29 @@ func configureTunnelRouting(t *testing.T, dut *ondatra.DUTDevice) {
 }
 
 func testLargeIPPacketTunnelTransmission(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, otg *otg.OTG, tunnelInterfaceName string) {
+	configureDUT(t, dut)
+	t.Cleanup(func() {
+		cleanUpPhysical(t, dut)
+	})
+	configureNetworkInstance(t, dut)
+	configureTunnelRouting(t, dut)
+
+	otgConfig := configureATE(t, ate)
+	addAllFlows(otgConfig)
+	otg.PushConfig(t, otgConfig)
+	otg.StartProtocols(t)
+	otgutils.WaitForARP(t, otg, otgConfig, ipv4)
+	otgutils.WaitForARP(t, otg, otgConfig, ipv6)
+
 	for _, tunnelType := range []string{"gre", "gue"} {
-		configureDUT(t, dut)
-		otgConfig := configureATE(t, ate)
-		configureNetworkInstance(t, dut)
-		configureTunnelRouting(t, dut)
 		configureDUTWithTunnelInterface(t, dut, tunnelType, ttlForPhysicalIntf, tunnelInterfaceName)
 		for _, tt := range testCases {
 			for _, flowProto := range []string{ipv4, ipv6} {
 				td := testData{
-					flowProto: flowProto,
-					otg:       otg,
-					otgConfig: otgConfig,
+					tunnelType: tunnelType,
+					flowProto:  flowProto,
+					otg:        otg,
+					otgConfig:  otgConfig,
 				}
 				var testName string
 				if tunnelType == "gre" {
@@ -773,19 +790,15 @@ func testLargeIPPacketTunnelTransmission(t *testing.T, dut *ondatra.DUTDevice, a
 					testName = fmt.Sprintf("MTU-1.4.2-physical-Tunnel-%s-%s-%s", tunnelType, tt.name, flowProto)
 				}
 				t.Run(testName, func(t *testing.T) {
-					runTest(t, tt, td, td.waitInterface)
+					runTest(t, tt, td)
 				})
 			}
 		}
-		cleanTunnelConfigs(t, dut, tunnelInterfaceName)
+		cleanTunnelConfigs(t, dut, tunnelInterfaceName, tunnelType)
 	}
-	t.Run("MTU-1.4-cleanup-physical", func(t *testing.T) {
-		cleanUpPhysical(t, dut)
-	})
 }
 
 func testLargeIPPacketTunnelTransmissionBundle(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, otg *otg.OTG, tunnelInterfaceName string) {
-	cleanTunnelConfigs(t, dut, tunnelInterfaceName)
 	allDutPorts := sortPorts(dut.Ports())
 	allAtePorts := sortPorts(ate.Ports())
 	if len(allDutPorts) < 2 {
@@ -814,7 +827,11 @@ func testLargeIPPacketTunnelTransmissionBundle(t *testing.T, dut *ondatra.DUTDev
 		cleanUpBundle(t, dut, lagOne, lagTwo, allDutBundleMembers)
 	})
 
+	configureNetworkInstance(t, dut)
+	configureTunnelRouting(t, dut)
+
 	otgConfig := configureATEBundles(allAtePorts, bundleMemberCount)
+	addAllFlows(otgConfig)
 	otg.PushConfig(t, otgConfig)
 	otg.StartProtocols(t)
 
@@ -824,19 +841,19 @@ func testLargeIPPacketTunnelTransmissionBundle(t *testing.T, dut *ondatra.DUTDev
 	for _, lagName := range []string{lagOne, lagTwo} {
 		gnmi.Await(t, dut, gnmi.OC().Interface(lagName).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
 	}
-
-	configureNetworkInstance(t, dut)
-	configureTunnelRouting(t, dut)
+	otg.StartProtocols(t)
+	otgutils.WaitForARP(t, otg, otgConfig, ipv4)
+	otgutils.WaitForARP(t, otg, otgConfig, ipv6)
 
 	for _, tunnelType := range []string{"gre", "gue"} {
 		configureDUTWithTunnelInterface(t, dut, tunnelType, ttlForBundleIntf, tunnelInterfaceName)
 		for _, tt := range testCases {
 			for _, flowProto := range []string{ipv4, ipv6} {
 				td := testData{
-					flowProto:   flowProto,
-					otg:         otg,
-					otgConfig:   otgConfig,
-					dutLAGNames: []string{lagOne, lagTwo},
+					tunnelType: tunnelType,
+					flowProto:  flowProto,
+					otg:        otg,
+					otgConfig:  otgConfig,
 				}
 				var testName string
 				if tunnelType == "gre" {
@@ -845,11 +862,11 @@ func testLargeIPPacketTunnelTransmissionBundle(t *testing.T, dut *ondatra.DUTDev
 					testName = fmt.Sprintf("MTU-1.4.2-bundle-Tunnel-%s-%s-%s", tunnelType, tt.name, flowProto)
 				}
 				t.Run(testName, func(t *testing.T) {
-					runTest(t, tt, td, td.waitInterface)
+					runTest(t, tt, td)
 				})
 			}
 		}
-		cleanTunnelConfigs(t, dut, tunnelInterfaceName)
+		cleanTunnelConfigs(t, dut, tunnelInterfaceName, tunnelType)
 	}
 }
 
@@ -865,6 +882,10 @@ func TestLargeIPPacketTransmissionTunnel(t *testing.T) {
 		t.Fatalf("Update tunnel interface name for vendor %s", dut.Vendor())
 	}
 
-	testLargeIPPacketTunnelTransmission(t, dut, ate, otg, tunnelInterfaceName)
-	testLargeIPPacketTunnelTransmissionBundle(t, dut, ate, otg, tunnelInterfaceName)
+	t.Run("Physical", func(t *testing.T) {
+		testLargeIPPacketTunnelTransmission(t, dut, ate, otg, tunnelInterfaceName)
+	})
+	t.Run("Bundle", func(t *testing.T) {
+		testLargeIPPacketTunnelTransmissionBundle(t, dut, ate, otg, tunnelInterfaceName)
+	})
 }
