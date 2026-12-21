@@ -1559,7 +1559,7 @@ message Metadata {
     // qos_red_unsupported specifies if device does not support RED under
     // queue-management-profiles.
     bool qos_red_unsupported = 475;
-
+    
     // Devices that don't pre-check invalid interface numbers when configured
     // Cisco: https://partnerissuetracker.corp.google.com/issues/570523357
     bool invalid_interface_number_allowed = 476;
@@ -1594,7 +1594,7 @@ message Metadata {
 
     // Maximum number of decap entries supported by the device.
     uint32 max_supported_decap_entries = 482;
-
+    
     // Device does not support /interfaces/interface/ethernet/state/negotiated-port-speed telemetry path.
     // Nokia: https://partnerissuetracker.corp.google.com/issues/572214470
     bool negotiated_port_speed_unsupported = 483;
@@ -1676,7 +1676,7 @@ message Metadata {
     // Device does not support IPv4 sFlow collector or source addresses.
     // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
     bool sflow_ipv4_collector_unsupported = 497;
-
+    
     // Devices that reject a gNOI System.Reboot request for a non-existent
     // subcomponent with gRPC status INTERNAL instead of INVALID_ARGUMENT or
     // NOT_FOUND. Nothing is rebooted; only the status code differs.
@@ -1698,6 +1698,10 @@ message Metadata {
     // Device does not support subinterface counters OutErrors
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subinterface_counters_out_errors_unsupported = 502;
+
+    // Devices that do not support RPD restart while LLGR is in progress.
+    // Juniper :  b/567579406
+    bool bgp_rpd_restart_during_llgr_not_supported = 503;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
