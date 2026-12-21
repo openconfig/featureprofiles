@@ -87,6 +87,7 @@ const (
 	tolerancePct           = 2
 	tolerance              = 0.2
 	encapFlow              = "encapFlow"
+	noMatchEncapFlow       = "noMatchEncapFlow"
 	correspondingHopLimit  = 64
 	maskLen24              = "24"
 	maskLen32              = "32"
@@ -190,7 +191,6 @@ type testArgs struct {
 	dut        *ondatra.DUTDevice
 	ate        *ondatra.ATEDevice
 	otgConfig  gosnappi.Config
-	flowDestIP string
 	electionID gribi.Uint128
 	otg        *otg.OTG
 }
@@ -655,7 +655,7 @@ func configureOTG(t *testing.T, dut *ondatra.DUTDevice, dutPorts []*ondatra.Port
 		autoNegotiate.SetRsFec(false)
 	}
 
-	setEncapFlow(config, ipv4InnerDst)
+	setEncapFlows(config)
 
 	otg.PushConfig(t, config)
 	otg.StartProtocols(t)
@@ -675,10 +675,8 @@ func configureOTG(t *testing.T, dut *ondatra.DUTDevice, dutPorts []*ondatra.Port
 	return config
 }
 
-func setEncapFlow(config gosnappi.Config, trafficDestIP string) {
-	config.Flows().Clear()
-
-	flow1 := gosnappi.NewFlow().SetName(encapFlow)
+func addEncapFlow(config gosnappi.Config, name, trafficDestIP string) {
+	flow1 := gosnappi.NewFlow().SetName(name)
 	flow1.Metrics().SetEnable(true)
 	flow1.TxRx().Device().
 		SetTxNames([]string{otgPortDevices[0].Name() + ".IPv4"}).
@@ -703,35 +701,39 @@ func setEncapFlow(config gosnappi.Config, trafficDestIP string) {
 	config.Flows().Append(flow1)
 }
 
-func createFlow(t *testing.T, args *testArgs, trafficDestIP string) {
-	t.Helper()
-	if args.flowDestIP == trafficDestIP {
-		return
-	}
-
-	// Clear cached destination before mutating OTG so a mid-call failure never
-	// leaves args.flowDestIP claiming the previous flow is still active.
-	args.flowDestIP = ""
-	setEncapFlow(args.otgConfig, trafficDestIP)
-
-	t.Logf("Pushing traffic flow (dst=%s) to OTG and starting protocols...", trafficDestIP)
-	args.otg.PushConfig(t, args.otgConfig)
-	args.otg.StartProtocols(t)
-	otgutils.WaitForARP(t, args.otg, args.otgConfig, "IPv4")
-	verifyOTGBgpTelemetry(t, args.otg)
-	verifyISISTelemetry(t, args.dut, args.dut.Port(t, "port1").Name())
-	verifyBgpTelemetry(t, args.dut)
-	args.flowDestIP = trafficDestIP
+func setEncapFlows(config gosnappi.Config) {
+	config.Flows().Clear()
+	addEncapFlow(config, encapFlow, ipv4InnerDst)
+	addEncapFlow(config, noMatchEncapFlow, noMatchEncapDest)
 }
 
-func sendTraffic(t *testing.T, args *testArgs, cs gosnappi.ControlState) {
+func flowNameForDest(t *testing.T, trafficDestIP string) string {
+	t.Helper()
+	switch trafficDestIP {
+	case ipv4InnerDst:
+		return encapFlow
+	case noMatchEncapDest:
+		return noMatchEncapFlow
+	default:
+		t.Fatalf("Unknown traffic destination IP %q", trafficDestIP)
+		return ""
+	}
+}
+
+func sendTraffic(t *testing.T, args *testArgs, flowName string, cs gosnappi.ControlState) {
 	t.Helper()
 	defer otgutils.StopCapture(t, args.otg, cs)
-	t.Logf("Starting traffic")
-	args.otg.StartTraffic(t)
+	// Keep parity with otg.StartTraffic's pre-transmit settling delay.
+	time.Sleep(2 * time.Second)
+	t.Logf("Starting traffic on flow %s", flowName)
+	startState := gosnappi.NewControlState()
+	startState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.START)
+	args.otg.SetControlState(t, startState)
 	time.Sleep(15 * time.Second)
-	t.Logf("Stop traffic")
-	args.otg.StopTraffic(t)
+	t.Logf("Stopping traffic on flow %s", flowName)
+	stopState := gosnappi.NewControlState()
+	stopState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
+	args.otg.SetControlState(t, stopState)
 }
 
 func readPortInFrames(t *testing.T, otgDev *otg.OTG) []uint64 {
@@ -743,7 +745,7 @@ func readPortInFrames(t *testing.T, otgDev *otg.OTG) []uint64 {
 	return counts
 }
 
-func captureAndVerifyTraffic(t *testing.T, args *testArgs, exp baseScenario.StepExpectation, wantLoss bool) {
+func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp baseScenario.StepExpectation, wantLoss bool) {
 	t.Helper()
 	filter := baseScenario.CaptureFilter{
 		IgnoreSrcMAC: ateSrcPortMac,
@@ -757,15 +759,15 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, exp baseScenario.Step
 			otgutils.StopCapture(t, args.otg, cs)
 		})
 
-		sendTraffic(t, args, cs)
-		waitForFlowMetricsReady(t, args.otg, encapFlow, 1*time.Minute)
+		sendTraffic(t, args, flowName, cs)
+		waitForFlowMetricsReady(t, args.otg, flowName, 1*time.Minute)
 
 		if idx == 0 {
-			// OTG resets flow counters and port InFrames on every StartTraffic().
-			txPkts := gnmi.Get(t, args.otg, gnmi.OTG().Flow(encapFlow).Counters().OutPkts().State())
+			// OTG resets flow counters and port InFrames on every FlowTransmit START.
+			txPkts := gnmi.Get(t, args.otg, gnmi.OTG().Flow(flowName).Counters().OutPkts().State())
 			portInFrames := readPortInFrames(t, args.otg)
-			t.Logf("Port InFrames [port1..port4]: %v (flow %s tx=%d)", portInFrames, encapFlow, txPkts)
-			verifyTrafficMetrics(t, args, txPkts, portInFrames, exp.LoadBalancePercent, wantLoss)
+			t.Logf("Port InFrames [port1..port4]: %v (flow %s tx=%d)", portInFrames, flowName, txPkts)
+			verifyTrafficMetrics(t, args, flowName, txPkts, portInFrames, exp.LoadBalancePercent, wantLoss)
 		}
 
 		check, ok := exp.PortChecks[capturePort]
@@ -780,15 +782,15 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, exp baseScenario.Step
 	}
 }
 
-func verifyTrafficMetrics(t *testing.T, args *testArgs, txPkts uint64, portInFrames []uint64, loadBalancePercent []float64, wantLoss bool) {
+func verifyTrafficMetrics(t *testing.T, args *testArgs, flowName string, txPkts uint64, portInFrames []uint64, loadBalancePercent []float64, wantLoss bool) {
 	t.Helper()
 	if wantLoss {
-		otgutils.ExpectedTrafficLoss(t, args.otg, encapFlow, float64(100-tolerancePct), 100)
+		otgutils.ExpectedTrafficLoss(t, args.otg, flowName, float64(100-tolerancePct), 100)
 	} else if loadBalancePercent[0] > 0 {
 		// port1 is excluded from OTG flow RxNames because it is also the Tx port;
 		// account fallback packets via the per-run 4-port InFrames sum against txPkts.
 		if txPkts == 0 {
-			t.Errorf("Fallback traffic validation failed: txPkts=0 for flow %s (portInFrames=%v)", encapFlow, portInFrames)
+			t.Errorf("Fallback traffic validation failed: txPkts=0 for flow %s (portInFrames=%v)", flowName, portInFrames)
 		} else {
 			var totalRx uint64
 			for _, c := range portInFrames {
@@ -798,13 +800,13 @@ func verifyTrafficMetrics(t *testing.T, args *testArgs, txPkts uint64, portInFra
 			if totalRx < txPkts {
 				lossPct = float64(txPkts-totalRx) * 100.0 / float64(txPkts)
 			}
-			t.Logf("Fallback traffic accounting for flow %s: tx=%d totalRx=%d portInFrames=%v lossPct=%.2f%%", encapFlow, txPkts, totalRx, portInFrames, lossPct)
+			t.Logf("Fallback traffic accounting for flow %s: tx=%d totalRx=%d portInFrames=%v lossPct=%.2f%%", flowName, txPkts, totalRx, portInFrames, lossPct)
 			if lossPct > float64(tolerancePct)+0.99 {
 				t.Errorf("Fallback traffic loss pct got %.2f%%, want <= %.2f%% (txPkts=%d, portInFrames=%v)", lossPct, float64(tolerancePct)+0.99, txPkts, portInFrames)
 			}
 		}
 	} else {
-		otgutils.ExpectedTrafficLoss(t, args.otg, encapFlow, 0, float64(tolerancePct)+0.99)
+		otgutils.ExpectedTrafficLoss(t, args.otg, flowName, 0, float64(tolerancePct)+0.99)
 	}
 	t.Log("Verify packet load balancing as per the programmed weight")
 	gotWeights, err := baseScenario.ValidateTrafficDistribution(portInFrames, loadBalancePercent, tolerance)
@@ -1175,7 +1177,6 @@ func TestEncapFrr(t *testing.T) {
 		dut:        dut,
 		ate:        ate,
 		otgConfig:  otgConfig,
-		flowDestIP: ipv4InnerDst,
 		electionID: eID,
 		otg:        otg,
 	}
@@ -1241,7 +1242,7 @@ func runEncapFrrSubtest(ctx context.Context, t *testing.T, args *testArgs, tc *b
 		if err != nil {
 			st.Fatalf("ResolveStepExpectation(%q): %v", step.ID, err)
 		}
-		captureAndVerifyTraffic(st, args, exp, !wantLoss)
+		captureAndVerifyTraffic(st, args, flowNameForDest(st, tc.TrafficDestIP), exp, !wantLoss)
 		return true
 	}
 
@@ -1270,8 +1271,7 @@ func verifyBaselineForLayout(t *testing.T, args *testArgs, layout baseScenario.L
 	if err != nil {
 		t.Fatalf("BaselineExpectation4Links(%q): %v", layout, err)
 	}
-	createFlow(t, args, ipv4InnerDst)
-	captureAndVerifyTraffic(t, args, baseExp, !wantLoss)
+	captureAndVerifyTraffic(t, args, encapFlow, baseExp, !wantLoss)
 	if !t.Failed() {
 		baselineVerified[layout] = true
 	}
@@ -1309,5 +1309,4 @@ func applySubtestMutations(ctx context.Context, t *testing.T, args *testArgs, tc
 			t.Logf("Could not program entries via client, got err, check error codes: %v", err)
 		}
 	}
-	createFlow(t, args, tc.TrafficDestIP)
 }

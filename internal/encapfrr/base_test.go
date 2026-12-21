@@ -29,6 +29,9 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
+	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/ygot/ygot"
 )
 
 const (
@@ -714,6 +717,39 @@ func TestLoopbackSubifSelectionAndAllocation(t *testing.T) {
 		idx, ok := nextFreeLoopbackSubif(map[uint32]bool{0: true, 1: true}, map[uint32]bool{0: true, 2: true})
 		if !ok || idx != 3 {
 			t.Errorf("got (%d, %v), want (3, true)", idx, ok)
+		}
+	})
+
+	t.Run("extracts_ni_name_and_loopback_subif_from_interface_state", func(t *testing.T) {
+		p := &gpb.Path{
+			Elem: []*gpb.PathElem{
+				{Name: "network-instances"},
+				{Name: "network-instance", Key: map[string]string{"name": "MGMT"}},
+				{Name: "interfaces"},
+				{Name: "interface", Key: map[string]string{"id": "lo0.0"}},
+				{Name: "state"},
+			},
+		}
+		if got := networkInstanceNameFromPath(p); got != "MGMT" {
+			t.Errorf("networkInstanceNameFromPath() = %q, want MGMT", got)
+		}
+		if got := interfaceIDFromPath(p); got != "lo0.0" {
+			t.Errorf("interfaceIDFromPath() = %q, want lo0.0", got)
+		}
+		subif, matched := loopbackSubifFromNIInterface(&oc.NetworkInstance_Interface{Id: ygot.String("lo0.0")}, "", "lo0")
+		if !matched || subif != 0 {
+			t.Errorf("loopbackSubifFromNIInterface(id=lo0.0) = (%d, %v), want (0, true)", subif, matched)
+		}
+		subif, matched = loopbackSubifFromNIInterface(&oc.NetworkInstance_Interface{}, "lo0.100", "lo0")
+		if !matched || subif != 100 {
+			t.Errorf("loopbackSubifFromNIInterface(pathID=lo0.100) = (%d, %v), want (100, true)", subif, matched)
+		}
+		subif, matched = loopbackSubifFromNIInterface(&oc.NetworkInstance_Interface{Interface: ygot.String("Loopback0"), Subinterface: ygot.Uint32(7)}, "", "Loopback0")
+		if !matched || subif != 7 {
+			t.Errorf("loopbackSubifFromNIInterface(subif=7) = (%d, %v), want (7, true)", subif, matched)
+		}
+		if _, matched := loopbackSubifFromNIInterface(&oc.NetworkInstance_Interface{Id: ygot.String("et-0/0/1.0")}, "", "lo0"); matched {
+			t.Errorf("loopbackSubifFromNIInterface(et-0/0/1.0) matched unexpectedly")
 		}
 	})
 }

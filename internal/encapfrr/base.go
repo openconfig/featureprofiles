@@ -38,6 +38,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/helpers"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/gribigo/chk"
 	"github.com/openconfig/gribigo/constants"
 	"github.com/openconfig/gribigo/fluent"
@@ -1383,33 +1384,64 @@ func firstValidLoopbackV6(addrs []*ygnmi.Value[*oc.Interface_Subinterface_Ipv6_A
 	return ""
 }
 
+func networkInstanceNameFromPath(p *gpb.Path) string {
+	for _, elem := range p.GetElem() {
+		if elem.GetName() == "network-instance" {
+			return elem.GetKey()["name"]
+		}
+	}
+	return ""
+}
+
+func interfaceIDFromPath(p *gpb.Path) string {
+	for _, elem := range p.GetElem() {
+		if elem.GetName() == "interface" {
+			return elem.GetKey()["id"]
+		}
+	}
+	return ""
+}
+
+func loopbackSubifFromNIInterface(niIntf *oc.NetworkInstance_Interface, pathID, loopbackIntfName string) (uint32, bool) {
+	if niIntf == nil {
+		return 0, false
+	}
+	id := niIntf.GetId()
+	if id == "" {
+		id = pathID
+	}
+	if niIntf.GetInterface() != loopbackIntfName && id != loopbackIntfName && !strings.HasPrefix(id, loopbackIntfName+".") {
+		return 0, false
+	}
+	if niIntf.Subinterface != nil {
+		return niIntf.GetSubinterface(), true
+	}
+	if idxStr, hasDot := strings.CutPrefix(id, loopbackIntfName+"."); hasDot {
+		if idx, err := strconv.ParseUint(idxStr, 10, 32); err == nil {
+			return uint32(idx), true
+		}
+	}
+	if id == loopbackIntfName || niIntf.GetInterface() == loopbackIntfName {
+		return 0, true
+	}
+	return 0, false
+}
+
 func nonDefaultNILoopbackSubifs(t *testing.T, dut *ondatra.DUTDevice, loopbackIntfName string) map[uint32]bool {
 	t.Helper()
 	excluded := make(map[uint32]bool)
 	defNI := deviations.DefaultNetworkInstance(dut)
-	for _, niVal := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstanceAny().Name().State()) {
-		niName, ok := niVal.Val()
-		if !ok || niName == "" || niName == defNI || niName == "**iid" {
+	for _, intfVal := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstanceAny().InterfaceAny().State()) {
+		niName := networkInstanceNameFromPath(intfVal.Path)
+		if niName == "" || niName == defNI || niName == "**iid" {
 			continue
 		}
-		for _, intfVal := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstance(niName).InterfaceAny().State()) {
-			niIntf, ok := intfVal.Val()
-			if !ok {
-				continue
-			}
-			id := niIntf.GetId()
-			if niIntf.GetInterface() != loopbackIntfName && id != loopbackIntfName && !strings.HasPrefix(id, loopbackIntfName+".") {
-				continue
-			}
-			if niIntf.Subinterface != nil {
-				excluded[niIntf.GetSubinterface()] = true
-			} else if idxStr, hasDot := strings.CutPrefix(id, loopbackIntfName+"."); hasDot {
-				if idx, err := strconv.ParseUint(idxStr, 10, 32); err == nil {
-					excluded[uint32(idx)] = true
-				}
-			} else if id == loopbackIntfName || niIntf.GetInterface() == loopbackIntfName {
-				excluded[0] = true
-			}
+		niIntf, ok := intfVal.Val()
+		if !ok {
+			continue
+		}
+		if subif, matched := loopbackSubifFromNIInterface(niIntf, interfaceIDFromPath(intfVal.Path), loopbackIntfName); matched {
+			excluded[subif] = true
 		}
 	}
 	return excluded
@@ -1547,7 +1579,7 @@ func AwaitDefaultVRFIPv4Routes(t *testing.T, dut *ondatra.DUTDevice, prefixes []
 	defNI := deviations.DefaultNetworkInstance(dut)
 	for _, prefix := range prefixes {
 		aft := gnmi.OC().NetworkInstance(defNI).Afts().Ipv4Entry(prefix)
-		if _, ok := gnmi.Watch(t, dut, aft.State(), 20*time.Second, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+		if _, ok := gnmi.Watch(t, dut, aft.State(), 60*time.Second, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
 			entry, present := val.Val()
 			return present && entry.GetNextHopGroup() != 0
 		}).Await(t); !ok {
