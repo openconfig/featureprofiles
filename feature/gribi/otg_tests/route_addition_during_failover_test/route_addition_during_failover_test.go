@@ -551,7 +551,7 @@ func TestRouteAdditionDuringFailover(t *testing.T) {
 		WithFIBACK().WithRedundancyMode(fluent.ElectedPrimaryClient)
 	initialCtx, cancelStream := context.WithCancel(ctx)
 	client.Start(initialCtx, t)
-	defer func() {
+	t.Cleanup(func() {
 		if client != nil {
 			// Flush all entries after test.
 			if err := gribi.FlushAll(client); err != nil {
@@ -564,7 +564,7 @@ func TestRouteAdditionDuringFailover(t *testing.T) {
 		if client != nil {
 			client.Stop(t)
 		}
-	}()
+	})
 
 	client.StartSending(initialCtx, t)
 	if err := awaitTimeout(initialCtx, client, t, time.Minute); err != nil {
