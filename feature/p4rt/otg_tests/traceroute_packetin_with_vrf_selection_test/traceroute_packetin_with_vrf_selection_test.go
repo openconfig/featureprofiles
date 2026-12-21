@@ -995,15 +995,14 @@ func awaitDUTControlPlaneConvergence(t *testing.T, dut *ondatra.DUTDevice, prevB
 	t.Log("Verify BGP telemetry")
 	bgpNbr := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
 		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(otgIsisPort4LoopV4)
-	_, ok := gnmi.Watch(t, dut, bgpNbr.State(), time.Minute,
+	lastBGP, ok := gnmi.Watch(t, dut, bgpNbr.State(), time.Minute,
 		func(val *ygnmi.Value[*oc.NetworkInstance_Protocol_Bgp_Neighbor]) bool {
 			nbrState, present := val.Val()
 			return present && nbrState.GetSessionState() == oc.Bgp_Neighbor_SessionState_ESTABLISHED &&
 				nbrState.GetLastEstablished() > prevBGPLastEstablished
 		}).Await(t)
 	if !ok {
-		fptest.LogQuery(t, "BGP reported state", bgpNbr.State(), gnmi.Get(t, dut, bgpNbr.State()))
-		t.Fatal("BGP session did not reconverge")
+		t.Fatalf("BGP neighbor %s did not reach ESTABLISHED with last-established > %d. Last observed state: %v", otgIsisPort4LoopV4, prevBGPLastEstablished, lastBGP)
 	}
 
 	t.Log("Verify ISIS telemetry")
@@ -1014,15 +1013,14 @@ func awaitDUTControlPlaneConvergence(t *testing.T, dut *ondatra.DUTDevice, prevB
 	isisIntf := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
 		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isisInstance).Isis().Interface(dutISISIntf)
 	isisAdj := isisIntf.LevelAny().AdjacencyAny().State()
-	_, ok = gnmi.WatchAll(t, dut, isisAdj, time.Minute,
+	lastISIS, ok := gnmi.WatchAll(t, dut, isisAdj, time.Minute,
 		func(val *ygnmi.Value[*oc.NetworkInstance_Protocol_Isis_Interface_Level_Adjacency]) bool {
 			adjState, present := val.Val()
 			return present && adjState.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UP &&
 				adjState.GetUpTimestamp() > prevISISUpTimestamp
 		}).Await(t)
 	if !ok {
-		t.Logf("IS-IS adjacency state on %s: %v", dutISISIntf, gnmi.GetAll(t, dut, isisAdj))
-		t.Fatal("IS-IS adjacency did not reconverge")
+		t.Fatalf("IS-IS adjacency on %s did not reach UP with up-timestamp > %d. Last observed state: %v", dutISISIntf, prevISISUpTimestamp, lastISIS)
 	}
 }
 
