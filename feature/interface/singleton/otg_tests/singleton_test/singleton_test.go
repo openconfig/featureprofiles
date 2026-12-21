@@ -422,11 +422,20 @@ func outCounters(tic *oc.Interface_Counters) *counters {
 		multicast: tic.GetOutMulticastPkts(), broadcast: tic.GetOutBroadcastPkts(), drop: tic.GetInDiscards()}
 }
 
+func safeSub(after, before uint64) uint64 {
+	if after < before {
+		return 0
+	}
+	return after - before
+}
+
 func diffCounters(before, after *counters) *counters {
-	return &counters{unicast: after.unicast - before.unicast,
-		multicast: after.multicast - before.multicast,
-		broadcast: after.broadcast - before.broadcast,
-		drop:      after.drop - before.drop}
+	return &counters{
+		unicast:   safeSub(after.unicast, before.unicast),
+		multicast: safeSub(after.multicast, before.multicast),
+		broadcast: safeSub(after.broadcast, before.broadcast),
+		drop:      safeSub(after.drop, before.drop),
+	}
 }
 
 // testFlow returns whether the traffic flow from ATE port1 to ATE
@@ -481,21 +490,21 @@ func (tc *testCase) testFlow(t *testing.T, packetSize uint16, configIPHeader otg
 	ateOutPkts := fpc.GetOutPkts()
 	ateInPkts := fpc.GetInPkts()
 
-	if deviations.InterfaceCountersUpdateDelayed(tc.dut) {
-		batch := gnmi.OCBatch()
-		batch.AddPaths(
-			gnmi.OC().Interface(p1.Name()).Counters(),
-			gnmi.OC().Interface(p2.Name()).Counters(),
-		)
-		gnmi.Watch(t, tc.dut, batch.State(), time.Second*60, func(v *ygnmi.Value[*oc.Root]) bool {
-			got, present := v.Val()
-			if !present {
-				return false
-			}
-			diffP1 := diffCounters(p1InBefore, inCounters(got.GetInterface(p1.Name()).GetCounters()))
-			diffP2 := diffCounters(p2OutBefore, outCounters(got.GetInterface(p2.Name()).GetCounters()))
-			return (diffP1.unicast+diffP1.drop >= ateOutPkts) && (diffP2.unicast >= ateInPkts-diffP2.drop)
-		}).Await(t)
+	batch := gnmi.OCBatch()
+	batch.AddPaths(
+		gnmi.OC().Interface(p1.Name()).Counters(),
+		gnmi.OC().Interface(p2.Name()).Counters(),
+	)
+	if _, ok := gnmi.Watch(t, tc.dut, batch.State(), time.Second*60, func(v *ygnmi.Value[*oc.Root]) bool {
+		got, present := v.Val()
+		if !present {
+			return false
+		}
+		diffP1 := diffCounters(p1InBefore, inCounters(got.GetInterface(p1.Name()).GetCounters()))
+		diffP2 := diffCounters(p2OutBefore, outCounters(got.GetInterface(p2.Name()).GetCounters()))
+		return (diffP1.unicast+diffP1.drop >= ateOutPkts) && (diffP2.unicast+diffP2.drop >= ateInPkts)
+	}).Await(t); !ok {
+		t.Logf("Warning: DUT interface counters on %s/%s did not converge within 60s (ateOutPkts=%d, ateInPkts=%d)", p1.Name(), p2.Name(), ateOutPkts, ateInPkts)
 	}
 
 	// After Traffic Unicast, Multicast, Broadcast Counter
@@ -513,7 +522,7 @@ func (tc *testCase) testFlow(t *testing.T, packetSize uint16, configIPHeader otg
 	if p1InDiff.broadcast > 100 {
 		t.Errorf("Large number of inbound Broad packets %d, want <= 100)", p1InDiff.broadcast)
 	}
-	if p2OutDiff.multicast > 100 {
+	if p2OutDiff.broadcast > 100 {
 		t.Errorf("Large number of outbound Broadcast packets %d, want <= 100)", p2OutDiff.broadcast)
 	}
 
