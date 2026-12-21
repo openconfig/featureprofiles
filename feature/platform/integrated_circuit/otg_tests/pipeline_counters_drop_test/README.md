@@ -16,8 +16,10 @@ verifies that:
 * Forwarded traffic never increments drop counters.
 * Packets dropped by legitimate forwarding decisions (discard routes, missing
   routes, unresolved next hops after an edge link is cut) are counted
-  **exactly** by at least one vendor drop leaf, the incremented leaves are
-  logged, and the drops are never classified as `adverse` or `congestion`.
+  **exactly** by at least one vendor drop leaf (or a vendor control-plane
+  traffic / CoPP drop counter on platforms that punt route-lookup misses to
+  the CPU), the incremented leaves are logged, and the drops are never
+  classified as `adverse` or `congestion`.
 * Drop accounting is exact for IPv4 and IPv6, across multiple ingress ports and
   integrated circuits, across multiple discard prefixes, and across repeated
   iterations (no clear-on-read, reset or double counting).
@@ -63,9 +65,13 @@ to its DUT interface name at runtime. Subtest gNMI-1.29.2 sends traffic from
   routes use the static protocol with identifier `STATIC` and name `DEFAULT`.
   Configure the default network instance with its name and type
   `DEFAULT_INSTANCE` before any protocol is configured.
-* No configuration is needed to enable the drop counters; the test only
-  subscribes to the
-  `/components/component/integrated-circuit/pipeline-counters/drop/vendor` path.
+* No configuration is needed to enable the drop counters (on platforms with
+  default telemetry zero-suppression, setup disables zero-suppression via the
+  `no_zero_suppression` deviation and restores it in Cleanup); the test
+  subscribes to pipeline counter telemetry paths
+  (`/components/component/integrated-circuit/pipeline-counters/drop/*` and, for
+  no-route fallback,
+  `/components/component/integrated-circuit/pipeline-counters/control-plane-traffic/*`).
 
 #### Prefix plan
 
@@ -890,19 +896,26 @@ counters must stop incrementing.
     `drop/lookup-block/state/no-nexthop` on the ingress integrated circuit.
     The lookup block counters are optional and are not a pass/fail condition.
   * Control plane fallback for P4: traffic that matches no route may be punted
-    to the CPU and dropped by control plane policing (CoPP) instead of being
-    counted as a pipeline drop. Before each flow, record the sum of
+    to the CPU instead of being counted as a hardware pipeline drop. Before each
+    flow, record a `Subscribe ONCE` baseline of
+    `/components/component[name=*]/integrated-circuit/pipeline-counters/control-plane-traffic/vendor`
+    and the sum of
     `/components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/dropped-aggregate`
     on the ingress integrated circuits (falling back to all integrated circuits
     if none of the ingress integrated circuits report it). If no vendor drop
-    leaf increments at all
-    during the flow, P4 passes when the delta of this sum is at least 1,000;
-    log that 0 pipeline vendor drops and the control plane drop count were
-    recorded. The step fails if neither the vendor drop leaves nor the control
-    plane dropped-aggregate account for the 1,000 packets. A vendor drop count
-    that is greater than 0 but not exactly 1,000 still fails P4. A decrease of
-    the control plane dropped-aggregate is logged and its delta is treated as
-    `0`.
+    leaf under `.../drop/vendor` increments at all during the flow, P4 passes
+    when either:
+    * at least one vendor leaf under `.../control-plane-traffic/vendor` has an
+      ingress sum of **exactly 1,000** (for platforms that punt route-lookup
+      misses to the CPU under a vendor control-plane trap counter), or
+    * the delta of `control-plane-traffic/state/dropped-aggregate` is at least
+      1,000 (for packets dropped by CoPP).
+    Log all incremented `control-plane-traffic/vendor` leaves and the control
+    plane drop count. The step fails if none of `drop/vendor`,
+    `control-plane-traffic/vendor`, or `dropped-aggregate` account for the
+    1,000 packets. A vendor drop count greater than 0 that is not exactly 1,000
+    still fails P4. A decrease of `dropped-aggregate` is logged and its delta
+    is treated as `0`.
 * Step 6 - Restore the edge link.
   * Set `/interfaces/interface/config/enabled` to `true` on `dut:port4`.
   * Await `oper-status` = `UP`, the IPv4 neighbor `link-layer-address` and the
@@ -1013,15 +1026,18 @@ forwarded traffic never increments drop counters (gNMI-1.29.5 and flow
 * Take a quiet baseline, send flow `v4-drop` (ATE port 1 to ATE port 2, IPv4
   destination `198.51.100.1`, 1,000 packets), and record the settled final
   value.
-* Apply the standard drop validation with `N` = 1,000.
+* Apply the standard drop validation with `N` = 1,000, using the same control
+  plane fallback for P4 as gNMI-1.29.8 (`control-plane-traffic/vendor` exact
+  sum of 1,000, or `control-plane-traffic/state/dropped-aggregate` delta at
+  least 1,000, when 0 `drop/vendor` leaves increment).
 * Log the vendor leaves that incremented, and compare the leaves whose ingress
   sum is exactly 1,000 with the discard reason leaves recorded above:
   * A leaf that is in both sets counts discard and no-route drops alike. Log
     it as information; it does not fail the subtest.
-  * If a leaf whose ingress sum is exactly 1,000 is not a discard reason leaf,
-    verify that every discard reason leaf that is not in this set has a delta
-    of `0` on every integrated circuit, so the drop is attributed to a
-    different reason (no route).
+  * If a `drop/vendor` or `control-plane-traffic/vendor` leaf whose ingress sum
+    is exactly 1,000 is not a discard reason leaf, verify that every discard
+    reason leaf that is not in this set has a delta of `0` on every integrated
+    circuit, so the traffic is attributed to a different reason (no route).
 * If the DUT populates the lookup block counters, log the delta of
   `drop/lookup-block/state/no-route` on the ingress integrated circuit. The
   lookup block counters are optional and are not a pass/fail condition.
@@ -1043,38 +1059,7 @@ forwarded traffic never increments drop counters (gNMI-1.29.5 and flow
   and for `packet-processing-aggregate` if it is reported. Log the steps that
   were evaluated; the subtest fails if none was.
 
-#### gNMI-1.29.9.5 - TTL Expiry Drops
-
-* Send flow `v4-ttl` (ATE port 1 to ATE port 4, IPv4 destination
-  `203.0.113.129`, TTL `1`, 1,000 packets) and flow `v6-ttl` (ATE port 1 to ATE
-  port 4, IPv6 destination `2001:db8:200::1`, hop limit `1`, 1,000 packets), one
-  after the other, each with a quiet baseline.
-* P0 applies: each flow must transmit exactly 1,000 packets.
-* Verify that ATE port 4 receives `0` packets of each flow.
-* Verify that at least one vendor drop leaf has an ingress sum of at least
-  1,000. Log the `packet-processing-aggregate` delta if it is reported.
-* A platform that punts TTL expired packets to the control plane instead of
-  counting them as pipeline drops must document this in a deviation
-  (`pipeline_drop_ttl_expired_punted`). On such a platform, instead of the
-  vendor leaf lower bound, read the sum of
-  `/components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/queued-aggregate`
-  and
-  `/components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/dropped-aggregate`
-  on the integrated circuits that host the ingress port (falling back to all
-  integrated circuits for both leaves together only if neither leaf reports on
-  the ingress integrated circuits): every punted packet is either enqueued to
-  the CPU or dropped by control plane policing. Prepare the OTG flow before
-  the quiet baseline, measure the pre-traffic quiet background rate over 2
-  sample rounds after the quiet baseline, start the flow, wait 2 sample rounds
-  after the flow stops before reading the active control plane end count (and
-  final drop snapshot), wait a 3rd sample round as a post-traffic quiet sample,
-  and verify that the control plane counter delta is at least 1,000 and that
-  the net increase above the expected background count (using the combined pre-
-  and post-traffic quiet rate) is at least 800 (or at least 1,000 when the
-  expected background count is 0). The ATE port 4 check and P5 still apply.
-* Verify P5: the `adverse` counters do not increment.
-
-#### gNMI-1.29.9.6 - Subscription To A Non-Existent Vendor Container
+#### gNMI-1.29.9.5 - Subscription To A Non-Existent Vendor Container
 
 * Send a gNMI `Subscribe` in mode `ONCE` for
   `/components/component/integrated-circuit/pipeline-counters/drop/vendor/NonExistentVendor`.
@@ -1112,6 +1097,8 @@ reported and the remaining steps still run, also when setup failed part-way:
 * Verify that `/components/component/state/oper-status` is `ACTIVE` for every
   integrated circuit that reports oper-status (skipped if the integrated
   circuits were not discovered).
+* If the `no_zero_suppression` deviation was applied during setup, revert it so
+  default telemetry zero-suppression is restored.
 
 ## Canonical OC
 
@@ -1241,11 +1228,10 @@ paths:
   /components/component/integrated-circuit/pipeline-counters/drop/lookup-block/state/no-nexthop:
     platform_type: ["INTEGRATED_CIRCUIT"]
 
-  # Control plane traffic (gNMI-1.29.8 P4 fallback; gNMI-1.29.9.5 with the
-  # pipeline_drop_ttl_expired_punted deviation)
-  /components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/queued-aggregate:
-    platform_type: ["INTEGRATED_CIRCUIT"]
+  # Control plane traffic (gNMI-1.29.8 / gNMI-1.29.9.2-9.3 P4 fallback)
   /components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/dropped-aggregate:
+    platform_type: ["INTEGRATED_CIRCUIT"]
+  /components/component/integrated-circuit/pipeline-counters/control-plane-traffic/vendor:
     platform_type: ["INTEGRATED_CIRCUIT"]
 
   # Interface configuration

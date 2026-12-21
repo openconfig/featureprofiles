@@ -654,3 +654,41 @@ func TestApplyOnceWithFT(t *testing.T) {
 		t.Errorf("applyOnce() with translation error = nil, want non-nil error")
 	}
 }
+
+func TestParseAndApplyControlPlaneVendor(t *testing.T) {
+	base := Snapshot{}
+	final := Snapshot{}
+	prefix := &gpb.Path{
+		Elem: []*gpb.PathElem{
+			{Name: "components"},
+			{Name: "component", Key: map[string]string{"name": "SwitchChip3/1"}},
+			{Name: "integrated-circuit"},
+			{Name: "pipeline-counters"},
+			{Name: "control-plane-traffic"},
+			{Name: "vendor"},
+		},
+	}
+	leaf := []*gpb.PathElem{
+		{Name: "arista"},
+		{Name: "sand"},
+		{Name: "state"},
+		{Name: "l3-lpm-overflow"},
+	}
+	applyControlPlaneVendor(base, &gpb.Notification{Prefix: prefix, Update: []*gpb.Update{uintUpdate(leaf, 100)}})
+	applyControlPlaneVendor(final, &gpb.Notification{Prefix: prefix, Update: []*gpb.Update{uintUpdate(leaf, 1100)}})
+
+	wantKey := LeafKey{
+		Component: "SwitchChip3/1",
+		RelPath:   "arista/sand/state/l3-lpm-overflow",
+		Class:     ClassControlPlaneVendor,
+	}
+	if got, want := wantKey.FullPath(), "/components/component[name=SwitchChip3/1]/integrated-circuit/pipeline-counters/control-plane-traffic/vendor/arista/sand/state/l3-lpm-overflow"; got != want {
+		t.Errorf("FullPath() = %q, want %q", got, want)
+	}
+	d := Deltas(base, final)
+	sums := IngressSum(d, []string{"SwitchChip3/1"})
+	matches := LeavesWithSum(sums, 1000)
+	if diff := cmp.Diff([]string{"arista/sand/state/l3-lpm-overflow"}, matches); diff != "" {
+		t.Errorf("LeavesWithSum() mismatch (-want +got):\n%s", diff)
+	}
+}

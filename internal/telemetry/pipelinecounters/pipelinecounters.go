@@ -29,6 +29,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,27 +52,37 @@ const (
 	// (paths .../drop/state/* and .../drop/lookup-block/state/*). Leaves of
 	// this class are tracked by Stream but excluded from vendor leaf helpers.
 	ClassOC = "oc"
+	// ClassControlPlaneVendor marks vendor leaves under
+	// .../pipeline-counters/control-plane-traffic/vendor.
+	ClassControlPlaneVendor = "control-plane-traffic"
 )
 
 // DefaultSampleInterval is the SAMPLE interval used when Options does not set
 // one.
 const DefaultSampleInterval = 10 * time.Second
 
-// LeafKey identifies one vendor drop counter on one integrated circuit.
+// LeafKey identifies one pipeline counter leaf on one integrated circuit.
 type LeafKey struct {
 	// Component is the INTEGRATED_CIRCUIT component name.
 	Component string
-	// RelPath is the path below .../pipeline-counters/drop/vendor, for example
-	// "<VENDOR>/<PLATFORM>/packet-processing/state/<REASON>".
+	// RelPath is the path below .../pipeline-counters/drop/vendor (for example
+	// "<VENDOR>/<PLATFORM>/packet-processing/state/<REASON>"), below
+	// .../pipeline-counters/drop (for ClassOC), or below
+	// .../pipeline-counters/control-plane-traffic/vendor (for
+	// ClassControlPlaneVendor).
 	RelPath string
 	// Class is "adverse", "congestion" or "packet-processing" when the leaf is
 	// grouped as recommended by the OpenConfig vendor counter guide, ClassOC
-	// for an OpenConfig aggregate or lookup block counter, else "".
+	// for an OpenConfig aggregate or lookup block counter,
+	// ClassControlPlaneVendor for a vendor control-plane-traffic leaf, else "".
 	Class string
 }
 
 // FullPath returns the full OpenConfig path of the leaf.
 func (k LeafKey) FullPath() string {
+	if k.Class == ClassControlPlaneVendor {
+		return fmt.Sprintf("/components/component[name=%s]/integrated-circuit/pipeline-counters/control-plane-traffic/vendor/%s", k.Component, k.RelPath)
+	}
 	base := fmt.Sprintf("/components/component[name=%s]/integrated-circuit/pipeline-counters/drop", k.Component)
 	if k.Class == ClassOC {
 		return base + "/" + k.RelPath
@@ -159,6 +170,22 @@ func VendorDropPath() *gpb.Path {
 			{Name: "integrated-circuit"},
 			{Name: "pipeline-counters"},
 			{Name: "drop"},
+			{Name: "vendor"},
+		},
+	}
+}
+
+// ControlPlaneVendorPath returns the wildcard OpenConfig path
+// /components/component[name=*]/integrated-circuit/pipeline-counters/control-plane-traffic/vendor.
+func ControlPlaneVendorPath() *gpb.Path {
+	return &gpb.Path{
+		Origin: "openconfig",
+		Elem: []*gpb.PathElem{
+			{Name: "components"},
+			{Name: "component", Key: map[string]string{"name": "*"}},
+			{Name: "integrated-circuit"},
+			{Name: "pipeline-counters"},
+			{Name: "control-plane-traffic"},
 			{Name: "vendor"},
 		},
 	}
@@ -431,6 +458,57 @@ func parseLeaf(elems []*gpb.PathElem) (LeafKey, bool) {
 		}
 	}
 	return LeafKey{Component: component, RelPath: strings.Join(names, "/"), Class: class}, true
+}
+
+// parseControlPlaneVendorLeaf extracts a vendor leaf under
+// .../pipeline-counters/control-plane-traffic/vendor from a fully qualified path.
+func parseControlPlaneVendorLeaf(elems []*gpb.PathElem) (LeafKey, bool) {
+	component := ""
+	vendorIdx := -1
+	for i, e := range elems {
+		if e.GetName() == "component" {
+			component = e.GetKey()["name"]
+		}
+		if e.GetName() == "vendor" && i > 0 && elems[i-1].GetName() == "control-plane-traffic" {
+			vendorIdx = i
+			break
+		}
+	}
+	if vendorIdx < 0 || vendorIdx == len(elems)-1 || component == "" {
+		return LeafKey{}, false
+	}
+	rest := elems[vendorIdx+1:]
+	names := make([]string, len(rest))
+	for i, e := range rest {
+		names[i] = elemString(e)
+	}
+	return LeafKey{Component: component, RelPath: strings.Join(names, "/"), Class: ClassControlPlaneVendor}, true
+}
+
+// applyControlPlaneVendor extracts vendor control-plane-traffic counter leaves
+// from n into snap.
+func applyControlPlaneVendor(snap Snapshot, n *gpb.Notification) {
+	if n == nil {
+		return
+	}
+	prefix := n.GetPrefix().GetElem()
+	for _, u := range n.GetUpdate() {
+		elems := make([]*gpb.PathElem, 0, len(prefix)+len(u.GetPath().GetElem()))
+		elems = append(elems, prefix...)
+		elems = append(elems, u.GetPath().GetElem()...)
+		if isListKeyLeaf(elems) || isRateLeaf(elems) {
+			continue
+		}
+		k, ok := parseControlPlaneVendorLeaf(elems)
+		if !ok {
+			continue
+		}
+		v, ok := counterValue(u.GetVal())
+		if !ok {
+			continue
+		}
+		snap[k] = v
+	}
 }
 
 // elemString formats a path element with its keys in sorted order, for
@@ -917,7 +995,7 @@ func ClassDelta(d Snapshot, class string) uint64 {
 func LogIncremented(t testing.TB, d Snapshot) {
 	t.Helper()
 	if len(d) == 0 {
-		t.Log("  No vendor drop leaf incremented.")
+		t.Log("  No counter leaf incremented.")
 		return
 	}
 	keys := make([]LeafKey, 0, len(d))
@@ -1054,6 +1132,48 @@ func ReadOnce(t testing.TB, dut *ondatra.DUTDevice, o Options) (Snapshot, error)
 		}
 		if n := resp.GetUpdate(); n != nil {
 			ns = append(ns, n)
+		}
+	}
+}
+
+// ReadControlPlaneVendorOnce performs a single gNMI Subscribe ONCE read of
+// /components/component[name=*]/integrated-circuit/pipeline-counters/control-plane-traffic/vendor
+// and returns all unsigned integer counter leaves.
+func ReadControlPlaneVendorOnce(t testing.TB, dut *ondatra.DUTDevice) (Snapshot, error) {
+	t.Helper()
+	client := dut.RawAPIs().GNMI(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	sub, err := client.Subscribe(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("gNMI Subscribe failed: %w", err)
+	}
+	if err := sub.Send(&gpb.SubscribeRequest{
+		Request: &gpb.SubscribeRequest_Subscribe{
+			Subscribe: &gpb.SubscriptionList{
+				Prefix:       &gpb.Path{Target: dut.Name()},
+				Mode:         gpb.SubscriptionList_ONCE,
+				Encoding:     gpb.Encoding_PROTO,
+				Subscription: []*gpb.Subscription{{Path: ControlPlaneVendorPath()}},
+			},
+		},
+	}); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("gNMI Subscribe send failed: %w", err)
+	}
+	snap := Snapshot{}
+	for {
+		resp, err := sub.Recv()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return snap, nil
+			}
+			return nil, fmt.Errorf("gNMI Subscribe ONCE receive failed: %w", err)
+		}
+		if resp.GetSyncResponse() {
+			return snap, nil
+		}
+		if n := resp.GetUpdate(); n != nil {
+			applyControlPlaneVendor(snap, n)
 		}
 	}
 }

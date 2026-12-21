@@ -1,4 +1,4 @@
-# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-file: third_party/openconfig/featureprofiles/proto/metadata.proto
 # proto-message: Metadata
 
 uuid: "d0256233-8b9b-4b07-a40d-1e163eb0f47e"
@@ -30,7 +30,14 @@ platform_exceptions {
     interface_enabled: true
     omit_l2_mtu: true
     static_protocol_name: "STATIC"
-    pipeline_drop_ttl_expired_punted: true
+  }
+}
+platform_exceptions {
+  platform {
+    vendor: JUNIPER
+  }
+  deviations {
+    no_zero_suppression: true
   }
 }
 platform_exceptions {
