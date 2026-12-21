@@ -976,8 +976,9 @@ func getDUTControlPlaneTimestamps(t *testing.T, dut *ondatra.DUTDevice) (prevBGP
 	isisIntf := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
 		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isisInstance).Isis().Interface(dutISISIntf)
 	isisAdj := isisIntf.LevelAny().AdjacencyAny().State()
-	for _, adj := range gnmi.GetAll(t, dut, isisAdj) {
-		if adj.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UP {
+	for _, value := range gnmi.LookupAll(t, dut, isisAdj) {
+		adj, present := value.Val()
+		if present && adj.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UP {
 			prevISISUpTimestamp = adj.GetUpTimestamp()
 			break
 		}
