@@ -16,23 +16,21 @@ package passwordconsolelogin_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/openconfig/featureprofiles/internal/fptest"
-	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/security/credz"
+	credentialzpb "github.com/openconfig/gnsi/credentialz"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
+	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/ygnmi/ygnmi"
 )
 
 const (
 	username = "testuser"
-)
-
-var (
-	passwordCreatedOn = time.Now().Unix()
-	passwordVersion   = credz.GenerateVersion()
 )
 
 func TestMain(m *testing.M) {
@@ -41,105 +39,132 @@ func TestMain(m *testing.M) {
 
 func TestCredentialz(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
-	// target := credz.GetDutTarget(t, dut)
+	passwordCreatedOn := uint64(time.Now().Unix())
+	passwordVersion := credz.GenerateVersion()
 
-	// Add any vendor specific cli to enable the ssh login using password
-	switch dut.Vendor() {
-	case ondatra.ARISTA:
-		t.Logf("Arista vendor, adding CLI config for ssh authentication set to public-key")
-		cliConfig := `
-				management ssh
-			  	 authentication protocol password
-				 `
-		t.Cleanup(func() {
-			t.Logf("Arista vendor, performing SSH cleanup for password authentication")
-			cliConfig := `
-				management ssh
-					no authentication protocol password
-				`
-			helpers.GnmiCLIConfig(t, dut, cliConfig)
-		})
-		helpers.GnmiCLIConfig(t, dut, cliConfig)
-	case ondatra.JUNIPER:
-		t.Logf("Juniper vendor, adding CLI config to enable ssh services and allow root login")
-		cliConfig := `
-			system {
-					services {
-							ssh {
-									root-login allow;
-							}
-					}
-					authentication-order password;
-			}
-			`
-		helpers.GnmiCLIConfig(t, dut, cliConfig)
-	default:
-		t.Logf("Vendor %s, does not need CLI configuration in this test", dut.Vendor())
-	}
-
-	// Setup test user and password.
+	// Setup local test user and rotate password via gNSI Credentialz.
 	credz.SetupUser(t, dut, username)
 	password := credz.GeneratePassword()
 
-	t.Logf("Rotating user password on DUT")
-	credz.RotateUserPassword(t, dut, username, password, passwordVersion, uint64(passwordCreatedOn))
+	t.Logf("Rotating user password on DUT (version=%q)", passwordVersion)
+	credz.RotateUserPassword(t, dut, username, password, passwordVersion, passwordCreatedOn)
 
-	testCases := []struct {
+	// TODO(openconfig/featureprofiles): Switch verification transport to
+	// authenticated serial console login once Ondatra testbed bindings expose
+	// serial console login APIs. Until then, temporarily enable SSH password
+	// authentication alongside public-key while capturing and restoring the
+	// exact pre-test SSH authentication policy baseline in t.Cleanup.
+	if dut.Vendor() == ondatra.JUNIPER {
+		t.Logf("Juniper vendor, capturing baseline and enabling password authentication order for SSH verification")
+		baseline := credz.CaptureJuniperSSHAuthBaseline(t, dut)
+		if !baseline.Captured {
+			t.Fatalf("CaptureJuniperSSHAuthBaseline() failed to read pre-test authentication-order; refusing to mutate Juniper AAA without baseline")
+		}
+		t.Cleanup(func() {
+			t.Logf("Juniper vendor, restoring pre-test authentication-order baseline")
+			if restoreCfg := credz.BuildJuniperSSHAuthRestoreConfig(baseline); restoreCfg != "" {
+				if err := credz.GNMICLIConfigWithRetryErr(t, dut, restoreCfg); err != nil {
+					t.Errorf("Failed restoring Juniper authentication-order baseline: %v", err)
+				}
+			}
+		})
+		cliConfig := `
+system {
+	authentication-order password;
+}
+`
+		credz.GNMICLIConfigWithRetry(t, dut, cliConfig)
+	}
+
+	authBaseline := credz.CaptureSSHAuthTypesBaseline(t.Context(), t, dut, username, password)
+	if !authBaseline.Captured {
+		t.Fatalf("CaptureSSHAuthTypesBaseline() failed to determine pre-test SSH auth policy; refusing to mutate without baseline: %v", authBaseline.Err)
+	}
+	if !slices.Contains(authBaseline.AuthTypes, credentialzpb.AuthenticationType_AUTHENTICATION_TYPE_PASSWORD) {
+		t.Logf("Vendor %s has hardened SSH policy (%v); temporarily enabling PASSWORD alongside PUBKEY and restoring in cleanup", dut.Vendor(), authBaseline.AuthTypes)
+		t.Cleanup(func() {
+			credz.RestoreSSHAuthTypesBaseline(t, dut, authBaseline)
+		})
+		credz.RotateAuthenticationTypes(t, dut, []credentialzpb.AuthenticationType{
+			credentialzpb.AuthenticationType_AUTHENTICATION_TYPE_PASSWORD,
+			credentialzpb.AuthenticationType_AUTHENTICATION_TYPE_PUBKEY,
+		})
+	}
+
+	const (
+		positiveAuthTimeout        = 60 * time.Second
+		positiveAuthAttemptTimeout = 30 * time.Second
+		positiveAuthRetryInterval  = 5 * time.Second
+		negativeAuthTimeout        = 30 * time.Second
+		telemetryWatchTimeout      = 30 * time.Second
+	)
+
+	// Case 1: Positive authentication + OpenConfig password telemetry (fail-fast).
+	var positiveAuthSucceeded bool
+	t.Run("case_1_auth_succeeds_and_telemetry_matches", func(t *testing.T) {
+		client, err := credz.DialSSHWithPasswordRetry(t.Context(), t, dut, username, password, positiveAuthTimeout, positiveAuthAttemptTimeout, positiveAuthRetryInterval)
+		if err != nil {
+			t.Fatalf("DialSSHWithPasswordRetry(%q) failed: %v", username, err)
+		}
+		defer client.Close()
+		positiveAuthSucceeded = true
+
+		// Poll OpenConfig state telemetry for password-version and password-created-on.
+		val, ok := gnmi.Watch(t, dut, gnmi.OC().System().Aaa().Authentication().User(username).State(), telemetryWatchTimeout, func(v *ygnmi.Value[*oc.System_Aaa_Authentication_User]) bool {
+			u, present := v.Val()
+			return present &&
+				u.GetPasswordVersion() == passwordVersion &&
+				credz.CreatedOnMatches(u.GetPasswordCreatedOn(), passwordCreatedOn)
+		}).Await(t)
+		var userState *oc.System_Aaa_Authentication_User
+		if ok && val != nil {
+			userState, _ = val.Val()
+		}
+		if userState == nil {
+			userState = gnmi.Get(t, dut, gnmi.OC().System().Aaa().Authentication().User(username).State())
+		}
+		if got, want := userState.GetPasswordVersion(), passwordVersion; got != want {
+			t.Errorf("OC password-version = %q, want %q", got, want)
+		}
+		if got := userState.GetPasswordCreatedOn(); !credz.CreatedOnMatches(got, passwordCreatedOn) {
+			t.Errorf("OC password-created-on = %d, want %d (seconds) or %d (nanoseconds)", got, passwordCreatedOn, passwordCreatedOn*1e9)
+		}
+	})
+	if !positiveAuthSucceeded {
+		t.Fatalf("Case 1 positive password authentication failed; aborting negative subtests to prevent false positives")
+	}
+
+	// Case 2 (incorrect password) and Case 3 (invalid username).
+	negativeTestCases := []struct {
 		name          string
+		desc          string
 		loginUser     string
 		loginPassword string
-		expectFail    bool
 	}{
 		{
-			name:          "auth should succeed",
-			loginUser:     username,
-			loginPassword: password,
-			expectFail:    false,
-		},
-		{
-			name:          "auth should fail bad username",
-			loginUser:     "notadmin",
-			loginPassword: password,
-			expectFail:    true,
-		},
-		{
-			name:          "auth should fail bad password",
+			name:          "case_2_auth_fails_bad_password",
+			desc:          "Case 2: Failure (incorrect password) - authenticate with testuser and incorrect password and assert explicit rejection",
 			loginUser:     username,
 			loginPassword: "notthepassword",
-			expectFail:    true,
+		},
+		{
+			name:          "case_3_auth_fails_bad_username",
+			desc:          "Case 3: Failure (invalid username) - authenticate with invalid username and valid password and assert explicit rejection",
+			loginUser:     "notadmin",
+			loginPassword: password,
 		},
 	}
-	for _, tc := range testCases {
+	for _, tc := range negativeTestCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Verify ssh succeeds/fails based on expected result.
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			t.Log(tc.desc)
+			ctx, cancel := context.WithTimeout(t.Context(), negativeAuthTimeout)
 			defer cancel()
 			client, err := credz.SSHWithPassword(ctx, dut, tc.loginUser, tc.loginPassword)
-			if tc.expectFail {
-				if err == nil {
-					t.Fatalf("Dialing ssh succeeded, but we expected to fail.")
-				}
-				return
+			if client != nil {
+				defer client.Close()
 			}
-			if err != nil {
-				t.Fatalf("Failed dialing ssh, error: %s", err)
-			}
-			defer client.Close()
-
-			// Verify password telemetry.
-			userState := gnmi.Get(t, dut, gnmi.OC().System().Aaa().Authentication().User(username).State())
-			gotPasswordVersion := userState.GetPasswordVersion()
-			if got, want := gotPasswordVersion, passwordVersion; got != want {
-				t.Fatalf("Telemetry reports password version is not correct\n\tgot: %s\n\twant: %s", got, want)
-			}
-			gotPasswordCreatedOn := userState.GetPasswordCreatedOn()
-			wantPasswordCreatedOn := uint64(passwordCreatedOn)
-			switch dut.Vendor() {
-			case ondatra.NOKIA:
-				wantPasswordCreatedOn *= 1e9
-			}
-			if got, want := gotPasswordCreatedOn, wantPasswordCreatedOn; got != want {
-				t.Fatalf("Telemetry reports password created on is not correct\n\tgot: %d\n\twant: %d", got, want)
+			if valErr := credz.ValidatePasswordAuthRejectionError(err); valErr != nil {
+				t.Fatalf("SSHWithPassword(%q) unexpected result: %v", tc.loginUser, valErr)
 			}
 		})
 	}
