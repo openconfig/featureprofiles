@@ -28,7 +28,7 @@ graph LR;
 4. Establish dynamic or static iBGP peering over IPv6 transit on DUT Port 3/4 with ATE RR1/RR2 in default/transit VRF with `vpn-ipv4` and `vpn-ipv6` enabled, `send-community-type [STANDARD, EXTENDED]` and `add-paths send` on both L3VPN address families.
 5. Apply the per-attachment policies on DUT (names follow the attachment: `PO<port>_<vlan>`):
    - Ingress eBGP (`TAG_CE_PO1_100_V4` / `TAG_CE_PO1_100_V6`, import policy on the CE1 neighbor): preserve customer-signaled MED and attach a Site-of-Origin (SoO) extended community that identifies the attachment (e.g. `route-origin:64500:5196`) to routes whose next-hop is the CE address.
-   - Egress eBGP (`TO_CE_PO1_100`, export policy on the CE1 neighbor): pass received core MED to customer CE via metric preservation (`set-med +0`).
+   - Egress eBGP (`TO_CE_PO1_100`, export policy on the CE1 neighbor): pass the received core MED to the customer CE unchanged (metric preservation; vendor equivalent `set metric +0` / `med += 0`). OpenConfig `set-med` has no "preserve" value, so the Canonical OC models this as an accept-only statement.
    - L3VPN export towards RRs (`VPNV4_NEXTHOP_OUT` / `VPNV6_NEXTHOP_OUT`, export policy on the RR peer-group L3VPN address families): for routes carrying the attachment SoO, set the next-hop to the originating CE address (`192.0.2.2`) and remove the SoO extended community.
 6. Configure the VRF `ce1` import of RR-learned VPN routes to rewrite the next-hop to a locally resolvable address (e.g. `198.51.100.1` / `2001:db8:ff::1`) that is covered by a static default route in the VRF, so imported routes resolve without an MPLS transport label.
 
@@ -148,11 +148,6 @@ graph LR;
                   "name": "pass-med"
                 },
                 "actions": {
-                  "bgp-actions": {
-                    "config": {
-                      "set-med": "+0"
-                    }
-                  },
                   "config": {
                     "policy-result": "ACCEPT_ROUTE"
                   }
