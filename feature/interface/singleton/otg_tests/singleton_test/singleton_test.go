@@ -281,6 +281,35 @@ const (
 	dynamic        = oc.IfIp_NeighborOrigin_DYNAMIC
 )
 
+// watchNeighborLeaf starts a gNMI Watch on a neighbor state leaf so multiple
+// leaves can converge concurrently within the same timeout window.
+func watchNeighborLeaf[T any](t *testing.T, dut *ondatra.DUTDevice, q ygnmi.SingletonQuery[T], timeout time.Duration, match func(T) bool) *gnmi.Watcher[T] {
+	t.Helper()
+	return gnmi.Watch(t, dut, q, timeout, func(val *ygnmi.Value[T]) bool {
+		if val == nil {
+			return false
+		}
+		got, present := val.Val()
+		return present && match(got)
+	})
+}
+
+// awaitNeighborLeaf waits for a neighbor state watch to satisfy its predicate
+// and returns a descriptive mismatch or timeout error if it does not.
+func awaitNeighborLeaf[T any](t *testing.T, w *gnmi.Watcher[T], timeout time.Duration, want T) error {
+	t.Helper()
+	val, ok := w.Await(t)
+	if ok {
+		return nil
+	}
+	if val != nil {
+		if got, present := val.Val(); present {
+			return fmt.Errorf("got %v, want %v", got, want)
+		}
+	}
+	return fmt.Errorf("not present after %v, want %v", timeout, want)
+}
+
 func (tc *testCase) verifyInterfaceDUT(
 	t *testing.T,
 	dp *ondatra.Port,
@@ -340,22 +369,39 @@ func (tc *testCase) verifyInterfaceDUT(
 	}
 
 	if !deviations.IPNeighborMissing(tc.dut) {
-		// IPv4 neighbor discovered by ARP.
-		dis4np := disp.Ipv4().Neighbor(atea.IPv4)
-		if got := gnmi.Get(t, tc.dut, dis4np.Origin().State()); got != dynamic {
-			t.Errorf("%s IPv4 neighbor %s origin got %v, want %v", dp, atea.IPv4, got, dynamic)
-		}
+		// Wait for DUT neighbor telemetry to converge; otgutils.WaitForARP only
+		// checks OTG and IPv6 link-local ND can satisfy it before global unicast
+		// ND entries populate on the DUT.
+		const neighborTimeout = time.Minute
+		isDynamic := func(got oc.E_IfIp_NeighborOrigin) bool { return got == dynamic }
 
-		// IPv6 neighbor discovered by ARP.
+		dis4np := disp.Ipv4().Neighbor(atea.IPv4)
 		dis6np := disp.Ipv6().Neighbor(atea.IPv6)
-		if got := gnmi.Get(t, tc.dut, dis6np.Origin().State()); got != dynamic {
-			t.Errorf("%s IPv6 neighbor %s origin got %v, want %v", dp, atea.IPv6, got, dynamic)
+
+		w4Origin := watchNeighborLeaf(t, tc.dut, dis4np.Origin().State(), neighborTimeout, isDynamic)
+		defer w4Origin.Cancel()
+		w6Origin := watchNeighborLeaf(t, tc.dut, dis6np.Origin().State(), neighborTimeout, isDynamic)
+		defer w6Origin.Cancel()
+		w6IP := watchNeighborLeaf(t, tc.dut, dis6np.Ip().State(), neighborTimeout, func(got string) bool {
+			return strings.EqualFold(got, atea.IPv6)
+		})
+		defer w6IP.Cancel()
+		w6MAC := watchNeighborLeaf(t, tc.dut, dis6np.LinkLayerAddress().State(), neighborTimeout, func(got string) bool {
+			return strings.EqualFold(got, atea.MAC)
+		})
+		defer w6MAC.Cancel()
+
+		if err := awaitNeighborLeaf(t, w4Origin, neighborTimeout, dynamic); err != nil {
+			t.Errorf("%s IPv4 neighbor %s origin %v", dp, atea.IPv4, err)
 		}
-		if got := gnmi.Get(t, tc.dut, dis6np.Ip().State()); !strings.EqualFold(got, atea.IPv6) {
-			t.Errorf("%s IPv6 neighbor %s ip got %v, want %v", dp, atea.IPv6, got, atea.IPv6)
+		if err := awaitNeighborLeaf(t, w6Origin, neighborTimeout, dynamic); err != nil {
+			t.Errorf("%s IPv6 neighbor %s origin %v", dp, atea.IPv6, err)
 		}
-		if got := gnmi.Get(t, tc.dut, dis6np.LinkLayerAddress().State()); !strings.EqualFold(got, atea.MAC) {
-			t.Errorf("%s IPv6 neighbor %s link-layer-address got %v, want %v", dp, atea.IPv6, got, atea.MAC)
+		if err := awaitNeighborLeaf(t, w6IP, neighborTimeout, atea.IPv6); err != nil {
+			t.Errorf("%s IPv6 neighbor %s ip %v", dp, atea.IPv6, err)
+		}
+		if err := awaitNeighborLeaf(t, w6MAC, neighborTimeout, atea.MAC); err != nil {
+			t.Errorf("%s IPv6 neighbor %s link-layer-address %v", dp, atea.IPv6, err)
 		}
 	}
 }
