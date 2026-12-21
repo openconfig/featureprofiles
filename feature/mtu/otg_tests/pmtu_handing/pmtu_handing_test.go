@@ -156,7 +156,7 @@ var (
 
 	icPattern = map[ondatra.Vendor]string{
 		ondatra.ARISTA:  "^SwitchChip",
-		ondatra.CISCO:   "^[0-9]/[0-9]/CPU[0-9]-NPU[0-9]",
+		ondatra.CISCO:   "^[0-9]/([0-9]+|RP[0-9]+)/CPU[0-9]-NPU[0-9]",
 		ondatra.JUNIPER: "NPU[0-9]$",
 		ondatra.NOKIA:   "^SwitchChip",
 	}
@@ -304,23 +304,29 @@ func captureAndValidateICMPPacketsReceived(t *testing.T, td testData, packetVal 
 	bytes := td.otg.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(packetVal.portName))
 	t.Logf("Captured PCAP size on %s: %d bytes (%.2f MiB)", packetVal.portName, len(bytes), float64(len(bytes))/(1024*1024))
 	if len(bytes) == 0 {
-		t.Fatalf("captureAndValidateICMPPacketsReceived(%s, %s): OTG returned an empty capture (0 bytes); no ICMP response received", packetVal.portName, td.flowProto)
+		t.Errorf("captureAndValidateICMPPacketsReceived(%s, %s): OTG returned an empty capture (0 bytes)", packetVal.portName, td.flowProto)
+		return
 	}
 	f, err := os.CreateTemp("", "pcap")
 	if err != nil {
-		t.Fatalf("ERROR: Could not create temporary pcap file: %v\n", err)
+		t.Errorf("Could not create temporary pcap file: %v", err)
+		return
 	}
 	defer os.Remove(f.Name())
-	defer f.Close()
-	if _, err := f.Write(bytes); err != nil {
-		t.Fatalf("ERROR: Could not write bytes to pcap file: %v\n", err)
+	_, writeErr := f.Write(bytes)
+	closeErr := f.Close()
+	if writeErr != nil {
+		t.Errorf("Could not write bytes to pcap file: %v", writeErr)
+		return
 	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("ERROR: Could not close pcap file %s: %v", f.Name(), err)
+	if closeErr != nil {
+		t.Errorf("Could not close pcap file %s: %v", f.Name(), closeErr)
+		return
 	}
 	handle, err := pcap.OpenOffline(f.Name())
 	if err != nil {
-		t.Fatalf("ERROR: Could not open pcap file %s: %v", f.Name(), err)
+		t.Errorf("Could not open pcap file %s: %v", f.Name(), err)
+		return
 	}
 	defer handle.Close()
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
