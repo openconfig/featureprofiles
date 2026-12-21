@@ -1,0 +1,33 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "99678e08-893b-478f-a03c-66f442d3bfcd"
+plan_id: "P4RT-1.5"
+description: "P4RT StreamChannel and Read RPC Error Conformance"
+testbed: TESTBED_DUT_2LINKS
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    interface_enabled: true
+    p4rt_capabilities_unsupported: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    p4rt_capabilities_unsupported: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    interface_enabled: true
+    p4rt_explicit_table_entry_per_controller: true
+  }
+}
