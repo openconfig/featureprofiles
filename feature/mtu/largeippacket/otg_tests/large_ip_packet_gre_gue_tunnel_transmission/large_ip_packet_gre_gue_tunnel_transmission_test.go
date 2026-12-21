@@ -494,13 +494,12 @@ func configureDUTBundle(t *testing.T, dut *ondatra.DUTDevice, lag *attrs.Attribu
 			intf.Enabled = ygot.Bool(true)
 		}
 
+		intfPath := gnmi.OC().Interface(port.Name())
+		gnmi.Replace(t, dut, intfPath.Config(), intf)
+
 		if deviations.ExplicitPortSpeed(dut) {
 			fptest.SetPortSpeed(t, port)
 		}
-
-		intfPath := gnmi.OC().Interface(port.Name())
-
-		gnmi.Replace(t, dut, intfPath.Config(), intf)
 	}
 
 	verifyDUTPort(t, dut, *agg.Name)
@@ -516,28 +515,17 @@ func configureATEBundles(
 	configureATEBundle(otgConfig, ateSrc, dutSrc, allAtePorts[0:bundleMemberCount], 1)
 	configureATEBundle(otgConfig, ateDst, dutDst, allAtePorts[bundleMemberCount:2*bundleMemberCount], 2)
 
-	portNames := make([]string, len(allAtePorts))
-	for idx, port := range allAtePorts {
-		portNames[idx] = port.ID()
+	// Disable FEC for 100G-FR ports because Novus does not support it.
+	var p100gbasefr []string
+	for _, p := range allAtePorts {
+		if p.PMD() == ondatra.PMD100GBASEFR {
+			p100gbasefr = append(p100gbasefr, p.ID())
+		}
 	}
-
-	// note that it seems max in otg containers is 9000 so bundle tests > 1500 bytes will fail,
-	// for whatever reason individual ports work just fine > 1500 bytes though! also, physical gear
-	// seems to work just fine as well, so we'll set this to the max we can for kne tests.
-	layer1 := otgConfig.Layer1().Add().SetName("layerOne").SetPortNames(portNames).SetMtu(9000)
-
-	// set the l1 speed for the otg config based on speed setting in testbed, fallthrough case is
-	// do nothing which defaults to 10g
-	switch allAtePorts[0].Speed() {
-	case ondatra.Speed1Gb:
-		layer1.SetSpeed(gosnappi.Layer1Speed.SPEED_1_GBPS)
-	case ondatra.Speed10Gb:
-		layer1.SetSpeed(gosnappi.Layer1Speed.SPEED_10_GBPS)
-	case ondatra.Speed100Gb:
-		layer1.SetSpeed(gosnappi.Layer1Speed.SPEED_100_GBPS)
-	case ondatra.Speed400Gb:
-		layer1.SetSpeed(gosnappi.Layer1Speed.SPEED_400_GBPS)
-	default:
+	if len(p100gbasefr) > 0 {
+		l1Settings := otgConfig.Layer1().Add().SetName("L1").SetPortNames(p100gbasefr)
+		l1Settings.SetAutoNegotiate(true).SetIeeeMediaDefaults(false).SetSpeed(gosnappi.Layer1Speed.SPEED_100_GBPS)
+		l1Settings.AutoNegotiation().SetRsFec(false)
 	}
 
 	return otgConfig
@@ -820,13 +808,27 @@ func testLargeIPPacketTunnelTransmissionBundle(t *testing.T, dut *ondatra.DUTDev
 	allDutBundleMembers = append(allDutBundleMembers, lagOneDutBundleMembers...)
 	allDutBundleMembers = append(allDutBundleMembers, lagTwoDutBundleMembers...)
 
-	var lagOneGre, lagTwoGre, lagOneGue, lagTwoGue, lagOne, lagTwo string
+	lagOne := configureDUTBundle(t, dut, dutSrc, lagOneDutBundleMembers)
+	lagTwo := configureDUTBundle(t, dut, dutDst, lagTwoDutBundleMembers)
+	t.Cleanup(func() {
+		cleanUpBundle(t, dut, lagOne, lagTwo, allDutBundleMembers)
+	})
+
+	otgConfig := configureATEBundles(allAtePorts, bundleMemberCount)
+	otg.PushConfig(t, otgConfig)
+	otg.StartProtocols(t)
+
+	for _, port := range allDutBundleMembers {
+		gnmi.Await(t, dut, gnmi.OC().Interface(port.Name()).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
+	}
+	for _, lagName := range []string{lagOne, lagTwo} {
+		gnmi.Await(t, dut, gnmi.OC().Interface(lagName).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
+	}
+
+	configureNetworkInstance(t, dut)
+	configureTunnelRouting(t, dut)
+
 	for _, tunnelType := range []string{"gre", "gue"} {
-		lagOne = configureDUTBundle(t, dut, dutSrc, lagOneDutBundleMembers)
-		lagTwo = configureDUTBundle(t, dut, dutDst, lagTwoDutBundleMembers)
-		otgConfig := configureATEBundles(allAtePorts, bundleMemberCount)
-		configureNetworkInstance(t, dut)
-		configureTunnelRouting(t, dut)
 		configureDUTWithTunnelInterface(t, dut, tunnelType, ttlForBundleIntf, tunnelInterfaceName)
 		for _, tt := range testCases {
 			for _, flowProto := range []string{ipv4, ipv6} {
@@ -847,19 +849,8 @@ func testLargeIPPacketTunnelTransmissionBundle(t *testing.T, dut *ondatra.DUTDev
 				})
 			}
 		}
-		if tunnelType == "gre" {
-			lagOneGre = lagOne
-			lagTwoGre = lagTwo
-		} else {
-			lagOneGue = lagOne
-			lagTwoGue = lagTwo
-		}
 		cleanTunnelConfigs(t, dut, tunnelInterfaceName)
 	}
-	t.Run("MTU-1.4-cleanup-bundle", func(t *testing.T) {
-		cleanUpBundle(t, dut, lagOneGre, lagTwoGre, allDutBundleMembers)
-		cleanUpBundle(t, dut, lagOneGue, lagTwoGue, allDutBundleMembers)
-	})
 }
 
 func TestLargeIPPacketTransmissionTunnel(t *testing.T) {
