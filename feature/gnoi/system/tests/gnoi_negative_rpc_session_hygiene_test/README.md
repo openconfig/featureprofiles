@@ -121,9 +121,10 @@ extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
 *   **Circuit breaker**: the test stops sending probes when any of these
     occurs: `<unresponsive_limit>` gNOI RPCs in total have not ended within
     `<rpc_timeout>`; a liveness signal fails (a positive control
-    `system.System.Time` does not return `OK`, or the sentinel subscription
-    is interrupted); the ledger reaches `<leak_stop_threshold>` leaked
-    entries; or `<probe_budget>` has elapsed. It records the reason
+    `system.System.Time` does not return `OK`, the sentinel subscription is
+    interrupted, or the oracle subscription ends or delivers no sample for
+    `3` x `<effective_interval>`); the ledger reaches `<leak_stop_threshold>`
+    leaked entries; or `<probe_budget>` has elapsed. It records the reason
     (`circuit breaker tripped`, `leak stop threshold reached`, or
     `probe budget exhausted`), skips every remaining probe step, and proceeds
     directly to gNOI-5.5.3 Steps 5 to 8 and then Cleanup. The leak stop
@@ -137,7 +138,10 @@ extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
     state is still verified and the boot configuration is still restored.
 *   **Dedicated channel per probe**: each probe opens a new gRPC channel to the
     DUT's gNOI service and closes it when the probe completes, so the session
-    and connection created by the probe can be attributed to it.
+    and connection created by the probe can be attributed to it. The only
+    exception is the gNOI-5.5.3 concurrent burst, which runs `8` probes in
+    order on each of its `4` channels and applies the oracle to the burst as
+    a whole.
 *   **Stream handling**: for streaming probes, the test sends exactly the
     messages listed for the probe, half-closes its request stream
     (`END_STREAM`), and then reads until the DUT ends the RPC. The install
@@ -191,7 +195,10 @@ The same oracle is used after every probe.
     opened on that client at the start of Setup Step 4, before the baseline is
     recorded, and kept open until gNOI-5.5.3 Step 8, so its own session and
     connection are part of the baseline and are never counted as leaked. The
-    oracle never opens a new subscription per probe.
+    oracle never opens a new subscription per probe. When the DUT does not
+    accept the connection list path and no session source is available, no
+    oracle subscription is opened and every connection and session check is
+    reported as not run (never as passed).
 *   **Connection set**: the entries under
     `/system/grpc-servers/grpc-server/connections/connection` for the selected
     gNOI `grpc-server`, keyed by `state/address` and `state/port`. When
@@ -213,11 +220,23 @@ The same oracle is used after every probe.
     because removal of a list entry is not streamed reliably in `ON_CHANGE`
     mode on every platform). The connection checks run only when Setup Step 4
     observes the test's own connection in this list; support is detected from
-    the DUT itself, so no deviation is needed. When the list is not populated,
-    the test logs `connection-table check NOT RUN: list not populated` and
-    still runs every other validation.
+    the DUT itself, so no deviation is needed. Before the oracle subscription
+    opens, a one-off `gNMI.Get` of this list for `<gnoi_server>` confirms
+    that the DUT accepts the path; a rejected path is left out of the
+    subscription, so that it never causes the session set to be rejected, and
+    is treated as a list that is not populated. When the list is not
+    populated, the test logs `connection-table check NOT RUN: list not
+    populated` and still runs every other validation.
 *   **Session set**: the active authenticated management sessions on the
-    selected gRPC server whose username equals the test client identity. This
+    selected gRPC server whose username equals the test client identity. The
+    test client identity is learned in Setup Step 4 as the username of the
+    oracle subscription's own new session. Because other management clients
+    can open sessions in the same window, when more than `1` username
+    results the test opens a short-lived marker `gNMI.Subscribe` channel and
+    keeps only the candidate usernames that also open a new session while
+    the marker is open (repeated at most twice); the marker channel is
+    closed before the baseline is recorded. If no single username results,
+    the test logs `client identity unavailable` and every new session counts. This
     is the primary oracle of the test: when a DUT leaks the authenticated
     session of an RPC, the gRPC connection is usually still closed together
     with the channel, so the connection set alone cannot detect the leak.
@@ -256,14 +275,15 @@ The same oracle is used after every probe.
     and with no gap longer than `<sentinel_gap>`.
 *   **AAA admission counters (optional)**: on platforms that populate
     `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/state/access-accepts`
-    for `<gnoi_server>`, the counter for each probed RPC name increases by at
-    least the number of calls the probe made. A larger increase is expected,
-    because other management clients and the test's own non-mutation checks
-    can call the same RPC. This confirms that each probe reached authenticated
-    admission on the DUT rather than being rejected earlier. The check is
-    informational: a smaller increase is logged as
-    `admission counter below expected` and does not fail the test. Platforms
-    that do not populate these counters skip this check.
+    for `<gnoi_server>`, the counter for each probed RPC name increases
+    between the end of Setup Step 7 and the end of gNOI-5.5.2 by at least the
+    number of calls the test made to that RPC in that interval. A larger
+    increase is expected, because other management clients can call the same
+    RPC. This confirms that the probes reached authenticated admission on the
+    DUT rather than being rejected earlier. The check is informational: a
+    smaller increase is logged as `admission counter below expected`, a
+    decrease is logged as a counter reset, and neither fails the test.
+    Platforms that do not populate these counters skip this check.
 
 #### Setup execution steps
 
@@ -296,14 +316,22 @@ baseline.
         `/system/grpc-servers/grpc-server/state/enable`, and
         `/system/grpc-servers/grpc-server/state/port`.
     *   Select the `grpc-server` whose `state/port` equals the gNOI port used
-        by the testbed binding. If more than `1` instance matches (or none
-        reports a port), select among the candidates the instance whose
-        `state/services` contains `GNOI`. If more than `1` instance still
+        by the testbed binding. If no instance or more than `1` instance
+        matches, select among the candidates (all instances when none
+        matched) the instance whose `state/services` contains `GNMI`;
+        OpenConfig has no gNOI service identity, and gNOI is served by the
+        gRPC server that hosts gNMI. This filter is skipped when no
+        candidate reports `state/services`. If more than `1` instance still
         matches, select the instance whose
+        `/system/grpc-servers/grpc-server/state/counters/connection-accepts`
+        increases, or whose
         `/system/grpc-servers/grpc-server/connections/connection` list gains
-        a new entry while the test holds a newly opened gNOI channel that has
-        completed `gnoi.system.System.Time`. That channel is closed before
-        Step 4.
+        a new entry, while the test holds a newly opened gNOI channel that has
+        completed `gnoi.system.System.Time`. If this does not select exactly
+        `1` instance, repeat the observation once with another new channel
+        and select the instance common to both observations (or the instance
+        selected by the second observation when the first selected none).
+        Each channel is closed before Step 4.
     *   **Validation**: exactly `1` instance is selected and its
         `state/enable` is `true`; otherwise the test stops with a setup
         failure. This instance name is referred to as `<gnoi_server>`.
@@ -311,7 +339,10 @@ baseline.
     baseline, initialize the ledger, and apply the headroom guard**:
     *   Open the oracle subscription described under `State reader` and wait
         for its first sample. All connection and session sets below are taken
-        from its samples.
+        from its samples. A one-off `gNMI.Get` of the session table taken
+        just before the subscription opens identifies the subscription's own
+        new session; its username is the test client identity (see
+        `Session set`).
     *   **Client address**: record the connection set for `<gnoi_server>`,
         open a new gNOI channel, complete `gnoi.system.System.Time`, and
         record the connection set again while the channel is still open. The
@@ -328,7 +359,9 @@ baseline.
         connections (see the oracle above).
     *   Record the connection set for `<gnoi_server>` and the session set for
         the test client identity, as defined in the oracle above, before any
-        further gNOI RPC is sent.
+        further gNOI RPC is sent and once the observation channels of Steps 3
+        and 4 have been closed for at least one oracle sample window, so that
+        their entries are not part of the baseline.
     *   Initialize the ledger with zero probes and zero leaked entries.
     *   **Headroom guard** (only when the session set is available):
         OpenConfig does not model a gRPC session limit, so the test bounds its
@@ -375,7 +408,9 @@ baseline.
         `/system/mount-points/mount-point/state/available` for every mount
         point as `<mount_snapshot>`.
     *   **Validation**: every precondition RPC returns a status other than
-        `PERMISSION_DENIED` and `UNAUTHENTICATED`. Any other status, including
+        `PERMISSION_DENIED`, `UNAUTHENTICATED`, `UNAVAILABLE`, and
+        `RESOURCE_EXHAUSTED`, and ends within `<rpc_timeout>`; otherwise the
+        test stops with a setup failure. Any other status, including
         `UNIMPLEMENTED`, is acceptable here. This guarantees that every later
         negative result comes from the gNOI service itself rather than from
         authorization performed before a session is created.
@@ -433,7 +468,8 @@ without ports, and certificate queries do not change state.
 
 *   **Step 4 - BERT safety stop**: if U4a or U4b returns `OK` with a non-empty
     `per_port_responses`, immediately invoke `diag.Diag.StopBERT` with the
-    returned `bert_operation_id`, record the ID for Cleanup, and fail the step,
+    returned `bert_operation_id` and the ports listed in
+    `per_port_responses`, record that request for Cleanup, and fail the step,
     because a BERT was started without any requested port.
 *   **Step 5 - Close the channel and apply the oracle** after each unary probe,
     and append the results to the ledger.
@@ -479,7 +515,9 @@ and connection oracle to these exit paths.
     in `gnoi/bootconfig/bootconfig.proto` (added after gNOI release `v0.8.0`;
     it is distinct from the unary `SetBootConfig`). A DUT whose gNOI version
     predates it returns `UNIMPLEMENTED`, which is accepted, and must still
-    release the session.
+    release the session. Containerz counts as not supported (for Z4 and N1d)
+    when `containerz.Containerz.ListImage` returned `UNIMPLEMENTED` in Setup
+    Step 7.
 
 *   **Step 2 - Out-of-order first message**: on its own channel, send the
     listed message, half-close, and read until the DUT ends the RPC:
@@ -599,9 +637,9 @@ the invariant steps always run, even when the repetition steps are skipped.
         bounded by `<gnmi_timeout>`, equals `<config_snapshot>` field by
         field. Every differing path is logged with its baseline and current
         value.
-    *   Optional secondary check: where the platform identifies the process
-        hosting `<gnoi_server>`, its
-        `/system/processes/process/state/start-time` is unchanged since Setup.
+    *   A management server restart is detected by the sentinel; no
+        process-level check is made, because OpenConfig does not link a
+        `grpc-server` to the process that hosts it.
 *   **Step 6 - Verify management plane liveness**:
     *   `gnoi.system.System.Time` returns `OK`.
     *   `gNMI.Get` on `/system/state/current-datetime` returns a value that,
@@ -631,8 +669,11 @@ the invariant steps always run, even when the repetition steps are skipped.
     *   The connection set for `<gnoi_server>` (only entries with
         `<client_address>` when attribution is available) and the session set
         for the test client identity contain no entry that is absent from the
-        baselines recorded in Setup Step 4. Baseline entries that have since
-        closed, including the sentinel connection, are ignored.
+        baselines recorded in Setup Step 4, applying the leaked session and
+        leaked connection rules of the oracle (settle and `2` snapshots).
+        Baseline entries that have since closed, including the sentinel
+        connection, are ignored. If the oracle subscription ended during the
+        test, this step fails because earlier leak checks are invalid.
 *   **Validation (pass/fail criteria)**:
     *   **Pass**: when Steps 2 to 4 run, all `<burst_total>` (`137`)
         error-path RPCs end within `<rpc_timeout>` with results from their
@@ -659,21 +700,21 @@ the invariant steps always run, even when the repetition steps are skipped.
     `<rpc_timeout>` or `<gnmi_timeout>`, runs even if an earlier step failed,
     and the whole procedure is bounded by `<cleanup_budget>`; any step still
     pending when the budget expires is reported as not completed. Cleanup:
-    1.  Invokes `diag.Diag.StopBERT` for every `bert_operation_id` recorded
-        by the BERT safety stop (gNOI-5.5.1 Step 4 and gNOI-5.5.3 Step 4), so
-        no BERT remains running.
+    1.  Invokes `diag.Diag.StopBERT` for every request recorded by the BERT
+        safety stop (gNOI-5.5.1 Step 4 and gNOI-5.5.3 Step 4), with its
+        `bert_operation_id` and ports, so no BERT remains running.
     2.  If `<bootconfig_snapshot>` was recorded and `GetBootConfig` no longer
         matches it field by field, invokes
         `bootconfig.BootConfig.SetBootConfig` with
         `SetBootConfigRequest{boot_config: <bootconfig_snapshot>}` (with
         `dynamic_vendor_config` and `dynamic_oc_config` cleared) and verifies
-        that `GetBootConfig` then matches `<bootconfig_snapshot>`. The test
-        still fails in this case.
+        that `GetBootConfig` then matches `<bootconfig_snapshot>`, with or
+        without those two dynamic fields. The test still fails in this case.
     3.  Invokes `file.File.Remove` on `<cancel_file>` and `<probe_file>`,
         ignoring `NOT_FOUND`, so no partial or probe file remains on the DUT.
     4.  If any `os.OS.Install` probe was sent and an install lock release
-        check (gNOI-5.5.2 Step 4 or gNOI-5.5.3 Step 7) did not pass, repeats
-        that check once so that the test reports whether the DUT's install
+        check (gNOI-5.5.2 Step 4 or gNOI-5.5.3 Step 7) did not pass or did
+        not run, repeats that check once; the test fails if the DUT's install
         lock is still held.
     5.  Takes a `gNMI.Get` (data type `CONFIG`) of each path in
         `<config_subtrees>`, bounded by `<gnmi_timeout>`, and compares it
@@ -741,14 +782,14 @@ paths:
   /system/grpc-servers/grpc-server/state/services:
   /system/grpc-servers/grpc-server/state/enable:
   /system/grpc-servers/grpc-server/state/port:
+  /system/grpc-servers/grpc-server/state/counters/connection-accepts:
   /system/grpc-servers/grpc-server/connections/connection/state/address:
   /system/grpc-servers/grpc-server/connections/connection/state/port:
 
   # Optional: AAA admission counters per probed RPC
   /system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/state/access-accepts:
 
-  # Optional: management server process restart and staging space checks
-  /system/processes/process/state/start-time:
+  # Optional: staging space check
   /system/mount-points/mount-point/state/available:
 
   # TODO: Propose an OpenConfig state leaf exposing active authenticated
