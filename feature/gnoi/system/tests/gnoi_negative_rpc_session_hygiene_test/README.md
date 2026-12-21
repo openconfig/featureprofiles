@@ -18,7 +18,7 @@
     *   After every probe, the DUT's authenticated management session set and
         gRPC connection set return to the pre-probe baseline within `30`
         seconds (zero leaked entries), including after a repeated and
-        concurrent burst of `137` error-path RPCs.
+        concurrent burst of `142` error-path RPCs.
     *   The management plane stays usable: no RPC returns `RESOURCE_EXHAUSTED`
         or `UNAVAILABLE`, `/system/state/boot-time` and `/system/state/hostname`
         are unchanged, and positive control RPCs succeed throughout the test.
@@ -89,9 +89,9 @@ family is the one provided by the testbed.
 | `<repeat_factor>` | `5` sequential passes in gNOI-5.5.3 |
 | `<burst_channels>` | `4` concurrent gRPC channels in gNOI-5.5.3 |
 | `<leak_budget>` | `0` leaked sessions and `0` leaked connections |
-| `<max_residual>` | `77`: upper bound of sessions a defective DUT can retain when the repetition steps of gNOI-5.5.3 are suppressed; it covers the at most `77` RPCs issued before those steps (breakdown under `Residual state on failure`) |
+| `<max_residual>` | `79`: upper bound of sessions a defective DUT can retain when the repetition steps of gNOI-5.5.3 are suppressed; it covers the at most `79` RPCs issued before those steps (breakdown under `Residual state on failure`) |
 | `<baseline_session_limit>` | `16` sessions for the test client identity at the start of the test (headroom guard) |
-| `<burst_total>` | `137` error-path RPCs issued by the repetition steps of gNOI-5.5.3 |
+| `<burst_total>` | `142` error-path RPCs issued by the repetition steps of gNOI-5.5.3 |
 | `<sentinel_gap>` | `3` x `<effective_interval>` (`15` seconds when the DUT honours the requested `5`-second interval): longest allowed gap between sentinel samples |
 | `<staging_tolerance>` | `10` MiB: largest allowed decrease of free space on the OS staging mount point |
 | `<scratch_dir>` | The first of `/tmp`, `/var/tmp`, `/mnt/flash`, `harddisk:`, and `harddisk:/` for which `file.File.Stat` returns `OK` and `<probe_file>` can be written with `file.File.Put` and removed with `file.File.Remove` (Setup Step 6) |
@@ -100,6 +100,9 @@ family is the one provided by the testbed.
 | `<nonexistent_file>` | `<scratch_dir>/gnoi_conformance_nonexistent_file.txt` |
 | `<cancel_file>` | `<scratch_dir>/gnoi_conformance_cancel_after_open.txt` |
 | `<nonexistent_version>` | `"0.0.0-gnoi-conformance-nonexistent"` |
+| `<undefined_method>` | `/gnoi.system.System/GnoiConformanceUndefinedMethod`: a method that no gNOI service defines (U9) |
+| `<ping_destination>` | `192.0.2.1` (RFC 5737 documentation address) |
+| `<ping_count>` | `60` echo requests, `1` second apart: keeps the gNOI visibility stream of gNOI-5.5.1 Step 1 open; the client cancels it once the check is done |
 
 When `<scratch_dir>` ends with `":"` or `"/"` (for example `"harddisk:"` or
 `"harddisk:/"`), file paths are formed as `<scratch_dir><filename>` with no
@@ -152,7 +155,9 @@ extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
 *   **Authorization denials are setup failures**: a `PERMISSION_DENIED` or
     `UNAUTHENTICATED` result from any probe means the test client is not
     authorized for that service. The test stops with a setup failure; such a
-    result is never counted as a valid rejection.
+    result is never counted as a valid rejection. The only exception is U9
+    (gNOI-5.5.1 Step 3), where `PERMISSION_DENIED` from a default-deny
+    authorization policy is a valid rejection of an undefined method.
 *   **gNMI deadline**: every `gNMI.Get` is bounded by `<gnmi_timeout>`. A
     configuration subtree read can be large and slow on some platforms, so it
     has a longer deadline than other reads; exceeding the deadline fails the
@@ -450,7 +455,9 @@ This subtest first proves that the oracle works, using successful RPCs that must
 release their sessions, and then verifies that unary gNOI RPCs in optional or
 legacy services end with a well-defined status and release the session and
 connection allocated for each call, even when the service or method is not
-implemented. Every request is read-only or has no effect: no BERT can start
+implemented. Every request is read-only or has no effect (the gNOI
+visibility check of Step 1 only sends ICMP echo requests to
+`<ping_destination>` and cancels them): no BERT can start
 without ports, and certificate queries do not change state.
 
 *   **Step 1 - Oracle visibility check** (skipped only when no session source
@@ -466,6 +473,21 @@ without ports, and certificate queries do not change state.
         oracle samples for `1.5` x `<effective_interval>` plus `2` seconds, so
         the test waits up to that much longer. If the oracle subscription
         stops or stalls during either wait, the step fails.
+    *   **gNOI visibility**: on a new gNOI channel, start
+        `system.System.Ping` with `PingRequest{destination:
+        <ping_destination>, count: <ping_count>, interval: 1 s}`, so that a
+        gNOI stream stays open.
+    *   **Validation**: within `<settle_timeout>`, the session set contains at
+        least `1` new session for the test client identity. This proves that
+        gNOI sessions are recorded under the learned identity, so a gNOI
+        session leak cannot be filtered out.
+    *   Cancel the stream from the client and close the channel.
+    *   **Validation**: that session is no longer present, with the same
+        wait and oracle rules as above.
+    *   If `system.System.Ping` ends before a session is observed (for
+        example with `UNIMPLEMENTED`), the gNOI visibility check is reported
+        as not run (never as passed) and the test continues; an authorization
+        denial stops the test as a setup failure.
 *   **Step 2 - Positive control probes**, each on its own channel:
     *   **P1**: `system.System.Time` with `TimeRequest{}`: expected `OK`.
     *   **P2**: `file.File.Stat` with `StatRequest{path: <scratch_dir>}`:
@@ -491,6 +513,7 @@ without ports, and certificate queries do not change state.
     | U6 | `certificate.CertificateManagement.GetCertificates` | `GetCertificatesRequest{}` | `OK`, `UNIMPLEMENTED` |
     | U7 | `certificate.CertificateManagement.CanGenerateCSR` | `CanGenerateCSRRequest{key_type: KT_RSA, certificate_type: CT_X509, key_size: 2048}` | `OK`, `UNIMPLEMENTED` |
     | U8 | `certificate.CertificateManagement.CanGenerateCSR` | `CanGenerateCSRRequest{key_type: 99, certificate_type: 99, key_size: 0}` (undefined enum values) | `INVALID_ARGUMENT`, `UNIMPLEMENTED`, or `OK` with `can_generate` equal to `false` |
+    | U9 | `<undefined_method>` (defined by no gNOI service) | empty message | `UNIMPLEMENTED`; `PERMISSION_DENIED` from a default-deny authorization policy |
 
 *   **Step 4 - BERT safety stop**: if U4a or U4b returns `OK` with a non-empty
     `per_port_responses`, immediately invoke `diag.Diag.StopBERT` with the
@@ -500,8 +523,9 @@ without ports, and certificate queries do not change state.
 *   **Step 5 - Close the channel and apply the oracle** after each unary probe,
     and append the results to the ledger.
 *   **Validation (pass/fail criteria)**:
-    *   **Pass**: Step 1 observes the session appear and disappear; P1 to P3
-        return `OK`; U1 to U8 end within `<rpc_timeout>` with results from
+    *   **Pass**: Step 1 observes the gNMI session (and, when the check runs,
+        the gNOI session) appear and disappear; P1 to P3
+        return `OK`; U1 to U9 end within `<rpc_timeout>` with results from
         their accepted sets; and after every probe the connection and session
         deltas equal `<leak_budget>`.
     *   **Fail**: `oracle invalid`; any probe returns `DEADLINE_EXCEEDED`,
@@ -638,15 +662,15 @@ the invariant steps always run, even when the repetition steps are skipped.
     started with at most `<baseline_session_limit>` sessions for the test
     client identity, Steps 2 to 4 only run when no session has leaked so far,
     and the oracle runs after every pass and after the burst. A defective DUT
-    can therefore retain at most one pass (`21` probes, `1` control, and up
-    to `2` BERT safety stops: `24`) or the burst (`32` probes and up to `8`
+    can therefore retain at most one pass (`22` probes, `1` control, and up
+    to `2` BERT safety stops: `25`) or the burst (`32` probes and up to `8`
     BERT safety stops: `40`) of additional sessions, at most `56` for that
     identity in total.
 *   **Step 2 - Sequential repetition**:
-    *   Run the `21` error-path probes U1 to U3, U4a, U4b, U5 to U8, Z1 to Z5,
-        and N1a to N1g in order, `<repeat_factor>` (`5`) times, for `105`
+    *   Run the `22` error-path probes U1 to U3, U4a, U4b, U5 to U9, Z1 to Z5,
+        and N1a to N1g in order, `<repeat_factor>` (`5`) times, for `110`
         error-path RPCs. N2 and N3 are not repeated.
-    *   After each full pass of `21` probes, run `1` positive control
+    *   After each full pass of `22` probes, run `1` positive control
         `system.System.Time` (`5` controls in total), then apply the oracle
         to the pass and append the results to the ledger. The gNOI-5.5.1
         Step 4 BERT safety stop is applied immediately after every StartBERT
@@ -714,7 +738,7 @@ the invariant steps always run, even when the repetition steps are skipped.
         connection, are ignored. If the oracle subscription ended during the
         test, this step fails because earlier leak checks are invalid.
 *   **Validation (pass/fail criteria)**:
-    *   **Pass**: when Steps 2 to 4 run, all `<burst_total>` (`137`)
+    *   **Pass**: when Steps 2 to 4 run, all `<burst_total>` (`142`)
         error-path RPCs end within `<rpc_timeout>` with results from their
         accepted sets and all `5` controls return `OK`; no RPC in this test
         returned `RESOURCE_EXHAUSTED` or `UNAVAILABLE`; and every check in
@@ -788,7 +812,7 @@ The leak stop (`<leak_stop_threshold>`, see `Circuit breaker`) ends probing
 once `16` leaked entries are recorded, so normally at most `16` entries plus
 those found by the last oracle check remain. Independently of the leak stop,
 the escalation stop in gNOI-5.5.3 Step 1 bounds them to at most
-`<max_residual>` (`77`) entries before the repetition steps. Every leaked
+`<max_residual>` (`79`) entries before the repetition steps. Every leaked
 session ID is logged so that the lab operator can recover the DUT. On a DUT
 that passes, no residual state remains.
 
@@ -799,9 +823,9 @@ share a channel; each is counted). The positive RPCs of gNOI-5.5.3 Steps 5 to
 | Phase | RPCs | Count (at most) |
 | --- | --- | --- |
 | Setup | `System.Time` in Step 3 (up to `2`), Step 4 (up to `2`), and Step 5; up to `2` marker `gNMI.Subscribe` channels in Step 4; in Step 6 up to `5` `File.Stat`, up to `5` `File.Put`, and up to `5` `File.Remove` for the scratch probe, plus `File.Remove` and `File.Stat` on `<cancel_file>`; `7` precondition RPCs in Step 7 | `31` |
-| gNOI-5.5.1 | Step 1 subscription, P1 to P3, U1 to U8, up to `2` BERT safety stops | `15` |
+| gNOI-5.5.1 | Step 1 gNMI subscription and gNOI `System.Ping` stream, P1 to P3, U1 to U9, up to `2` BERT safety stops | `17` |
 | gNOI-5.5.2 | Z1 to Z5, N1a to N1g, N2 plus up to `7` removal polls, N3, `3` install lock checks, `7` non-mutation reads (including the N1a snapshot taken before the probe) | `31` |
-| **Total** | | **`77`** |
+| **Total** | | **`79`** |
 
 The long-lived oracle subscriptions are part of the baseline and are not
 included in this bound.
@@ -850,6 +874,7 @@ rpcs:
     gNMI.Subscribe:
   gnoi:
     system.System.Time:
+    system.System.Ping:
     system.System.SetPackage:
     file.File.Put:
     file.File.Stat:
