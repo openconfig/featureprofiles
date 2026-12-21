@@ -428,8 +428,12 @@ func testFabricLastRebootTime(t *testing.T, dut *ondatra.DUTDevice, fabrics []st
 		oper, present := v.Val()
 		return present && oper != oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE
 	}).Await(t); !ok {
-		oper, _ := val.Val()
-		t.Errorf("Component %s oper-status did not transition away from ACTIVE after POWER_DISABLED, got: %v", fabric, oper)
+		if val != nil {
+			oper, _ := val.Val()
+			t.Errorf("Component %s oper-status did not transition away from ACTIVE after POWER_DISABLED, got: %v", fabric, oper)
+		} else {
+			t.Errorf("Component %s oper-status did not transition away from ACTIVE after POWER_DISABLED: no value received", fabric)
+		}
 	}
 	// README test 3 requires waiting 60s after powering down the fabric component.
 	t.Logf("Component %s powered down; waiting %v before re-enabling...", fabric, fabricPowerDownWait)
@@ -461,8 +465,12 @@ func testFabricLastRebootTime(t *testing.T, dut *ondatra.DUTDevice, fabrics []st
 		return present && rebootTime > lastRebootTimeBefore
 	}).Await(t)
 	if !ok {
-		lastRebootTimeAfter, _ := watchVal.Val()
-		t.Errorf("Component %s, last-reboot-time did not increase after power cycle, got before: %v, after: %v", fabric, lastRebootTimeBefore, lastRebootTimeAfter)
+		if watchVal != nil {
+			lastRebootTimeAfter, _ := watchVal.Val()
+			t.Errorf("Component %s, last-reboot-time did not increase after power cycle, got before: %v, after: %v", fabric, lastRebootTimeBefore, lastRebootTimeAfter)
+		} else {
+			t.Errorf("Component %s, last-reboot-time did not update within %v (before: %v, no telemetry value received)", fabric, fabricRebootTimeTimeout, lastRebootTimeBefore)
+		}
 	}
 }
 
