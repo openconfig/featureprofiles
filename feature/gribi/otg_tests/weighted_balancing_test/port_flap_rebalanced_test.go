@@ -123,8 +123,6 @@ func TestPortFlap(t *testing.T) {
 		WithPersistence()
 	c.Start(ctx, t)
 	defer c.Stop(t)
-	// Flush all entries after test.
-	defer flushAll(t, c)
 	c.StartSending(ctx, t)
 	if err := awaitTimeout(ctx, c, t, time.Minute); err != nil {
 		t.Fatalf("Await got error during session negotiation: %v", err)
@@ -133,6 +131,8 @@ func TestPortFlap(t *testing.T) {
 
 	// Flush all entries before test.
 	flushAll(t, c)
+	// Flush all entries after test.
+	defer flushAll(t, c)
 
 	ents, wants := buildNextHops(t, dut, nexthops, 1)
 
@@ -211,6 +211,6 @@ func setDUTInterfaceState(t testing.TB, dut *ondatra.DUTDevice, p *ondatra.Port,
 func flushAll(t testing.TB, c *fluent.GRIBIClient) {
 	t.Helper()
 	if err := gribi.FlushAll(c); err != nil {
-		t.Errorf("Cannot flush: %v", err)
+		t.Fatalf("Cannot flush: %v", err)
 	}
 }
