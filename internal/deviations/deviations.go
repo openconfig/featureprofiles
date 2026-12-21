@@ -2581,12 +2581,14 @@ func MountPointStorageComponentUnsupported(dut *ondatra.DUTDevice) bool {
 // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
 // multicast packets at the subinterface state level.
 // Nokia: b/513402739
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 func SubintfCountersInMulticastPktsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubintfCountersInmulticastpktsUnsupported()
 }
 
 // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
 // in-fcs-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
 }
@@ -2654,4 +2656,32 @@ func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
 // Cisco: https://issuetracker.google.com/issues/595888007
 func GNOIRebootInvalidSubcomponentInternalError(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetGnoiRebootInvalidSubcomponentInternalError()
+}
+
+// SubinterfaceCountersInDiscardsUnsupported returns true if the DUT does not support
+// in-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInDiscardsUnsupported()
+}
+
+// SubinterfaceCountersInErrorsUnsupported returns true if the DUT does not support
+// in-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInErrorsUnsupported()
+}
+
+// SubinterfaceCountersOutDiscardsUnsupported returns true if the DUT does not support
+// out-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutDiscardsUnsupported()
+}
+
+// SubinterfaceCountersOutErrorsUnsupported returns true if the DUT does not support
+// out-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
 }
