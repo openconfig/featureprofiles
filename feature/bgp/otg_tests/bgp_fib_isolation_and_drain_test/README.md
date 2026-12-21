@@ -84,6 +84,33 @@ graph LR;
 
 ```json
 {
+  "routing-policy": {
+    "policy-definitions": {
+      "policy-definition": [
+        {
+          "name": "TO_CE_PO1_100",
+          "config": {
+            "name": "TO_CE_PO1_100"
+          },
+          "statements": {
+            "statement": [
+              {
+                "name": "accept",
+                "config": {
+                  "name": "accept"
+                },
+                "actions": {
+                  "config": {
+                    "policy-result": "ACCEPT_ROUTE"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
   "network-instances": {
     "network-instance": [
       {
@@ -127,7 +154,9 @@ graph LR;
                             },
                             "apply-policy": {
                               "config": {
-                                "export-policy": ["TO_CE_PO1_100"]
+                                "export-policy": [
+                                  "TO_CE_PO1_100"
+                                ]
                               }
                             }
                           }
