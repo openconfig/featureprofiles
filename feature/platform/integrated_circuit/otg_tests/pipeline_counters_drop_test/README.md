@@ -1229,9 +1229,10 @@ paths:
     platform_type: ["INTEGRATED_CIRCUIT"]
 
   # Control plane traffic (gNMI-1.29.8 / gNMI-1.29.9.2-9.3 P4 fallback)
+  # The leaves under control-plane-traffic/vendor are defined by each vendor,
+  # so no single leaf path can be listed. The container covered is:
+  # /components/component/integrated-circuit/pipeline-counters/control-plane-traffic/vendor
   /components/component/integrated-circuit/pipeline-counters/control-plane-traffic/state/dropped-aggregate:
-    platform_type: ["INTEGRATED_CIRCUIT"]
-  /components/component/integrated-circuit/pipeline-counters/control-plane-traffic/vendor:
     platform_type: ["INTEGRATED_CIRCUIT"]
 
   # Interface configuration
