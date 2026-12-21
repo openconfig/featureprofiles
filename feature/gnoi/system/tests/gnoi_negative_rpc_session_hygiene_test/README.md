@@ -89,7 +89,7 @@ family is the one provided by the testbed.
 | `<repeat_factor>` | `5` sequential passes in gNOI-5.5.3 |
 | `<burst_channels>` | `4` concurrent gRPC channels in gNOI-5.5.3 |
 | `<leak_budget>` | `0` leaked sessions and `0` leaked connections |
-| `<max_residual>` | `72`: upper bound of sessions a defective DUT can retain when the repetition steps of gNOI-5.5.3 are suppressed; it covers the at most `69` RPCs that each open their own channel before those steps (breakdown under `Residual state on failure`) |
+| `<max_residual>` | `77`: upper bound of sessions a defective DUT can retain when the repetition steps of gNOI-5.5.3 are suppressed; it covers the at most `77` RPCs issued before those steps (breakdown under `Residual state on failure`) |
 | `<baseline_session_limit>` | `16` sessions for the test client identity at the start of the test (headroom guard) |
 | `<burst_total>` | `137` error-path RPCs issued by the repetition steps of gNOI-5.5.3 |
 | `<sentinel_gap>` | `3` x `<effective_interval>` (`15` seconds when the DUT honours the requested `5`-second interval): longest allowed gap between sentinel samples |
@@ -123,7 +123,7 @@ extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
     `<rpc_timeout>`; a liveness signal fails (a positive control
     `system.System.Time` does not return `OK`, the sentinel subscription is
     interrupted, or the oracle subscription ends or delivers no sample for
-    `3` x `<effective_interval>`); the ledger reaches `<leak_stop_threshold>`
+    `3` x `<effective_interval>`, so that a leak verdict cannot be given); the ledger reaches `<leak_stop_threshold>`
     leaked entries; or `<probe_budget>` has elapsed. It records the reason
     (`circuit breaker tripped`, `leak stop threshold reached`, or
     `probe budget exhausted`), skips every remaining probe step, and proceeds
@@ -234,8 +234,8 @@ The same oracle is used after every probe.
     is treated as a list that is not populated. When the list is not
     populated, the test logs `connection-table check NOT RUN: list not
     populated` and still runs every other validation.
-*   **Session set**: the active authenticated management sessions on the
-    selected gRPC server whose username equals the test client identity. The
+*   **Session set**: the active authenticated management sessions reported by the session
+    source (see below) whose username equals the test client identity. The
     test client identity is learned in Setup Step 4 as the username of the
     oracle subscription's own new session. Because other management clients
     can open sessions in the same window, when more than `1` username
@@ -282,7 +282,7 @@ The same oracle is used after every probe.
     and with no gap longer than `<sentinel_gap>`.
 *   **AAA admission counters (optional)**: on platforms that populate
     `/system/grpc-servers/grpc-server/authz-policy-counters/rpcs/rpc/state/access-accepts`
-    for `<gnoi_server>`, the counter for each probed RPC name increases
+    for `<gnoi_server>`, the counter for each gNOI RPC name the test called increases
     between the end of Setup Step 7 and the end of gNOI-5.5.2 by at least the
     number of calls the test made to that RPC in that interval. A larger
     increase is expected, because other management clients can call the same
@@ -306,7 +306,9 @@ baseline.
         invariant check.
     *   Take a `gNMI.Get` snapshot (data type `CONFIG`) of each path in
         `<config_subtrees>`, each bounded by `<gnmi_timeout>`, and store them
-        as `<config_snapshot>`.
+        as `<config_snapshot>`. A subtree for which the DUT returns
+        `NOT_FOUND` is recorded as empty, and an empty `<config_snapshot>` is
+        logged.
 *   **Step 2 - Start the management server sentinel**:
     *   Open the sentinel subscription described in the oracle above on a
         dedicated channel, confirm that the first `2` samples arrive within
@@ -327,13 +329,16 @@ baseline.
         matches, select among the candidates (all instances when none
         matched) the instance whose `state/services` contains `GNMI`;
         OpenConfig has no gNOI service identity, and gNOI is served by the
-        gRPC server that hosts gNMI. This filter is skipped when no
-        candidate reports `state/services`. If more than `1` instance still
-        matches, select the instance whose
+        gRPC server that hosts gNMI. This filter is skipped when it would
+        leave no candidate (for example, when no candidate reports
+        `state/services`). If more than `1` instance still matches, select the
+        instance whose
         `/system/grpc-servers/grpc-server/state/counters/connection-accepts`
-        increases, or whose
-        `/system/grpc-servers/grpc-server/connections/connection` list gains
-        a new entry, while the test holds a newly opened gNOI channel that has
+        increases (watched with `gNMI.Subscribe` in `SAMPLE` mode at
+        `<sample_interval>`, bounded by `<settle_timeout>`), or whose
+        `/system/grpc-servers/grpc-server/connections/connection` list holds
+        more entries than before (read once after that watch), while the test
+        holds a newly opened gNOI channel that has
         completed `gnoi.system.System.Time`. If this does not select exactly
         `1` instance, repeat the observation once with another new channel
         and select the instance common to both observations (or the instance
@@ -352,10 +357,11 @@ baseline.
         `Session set`).
     *   **Client address**: record the connection set for `<gnoi_server>`,
         open a new gNOI channel, complete `gnoi.system.System.Time`, and
-        record the connection set again while the channel is still open. The
-        `state/address` of the single new entry is `<client_address>`, the
-        address at which the DUT sees the test client. If more than `1` entry
-        is new, repeat this observation once with another new channel; then
+        record the connection set again while the channel is still open. When
+        every new entry has the same `state/address`, that address is
+        `<client_address>`, the address at which the DUT sees the test client.
+        If the new entries have different addresses, repeat this observation
+        once with another new channel; then
         `<client_address>` is the address common to the new entries of both
         observations. Close each channel before continuing. If no new entry
         appears, the connection list is not populated and the connection
@@ -379,7 +385,8 @@ baseline.
         baseline session IDs, and sends no probe. A DUT that already
         holds many sessions is therefore never driven further toward lockout,
         and sessions left by an earlier failing run are reported rather than
-        hidden by a skipped test.
+        hidden by a skipped test. When the test client identity is unavailable,
+        every session in the baseline counts toward this limit.
 *   **Step 5 - Confirm gNOI reachability and authorization for
     `system.System`**:
     *   Invoke `gnoi.system.System.Time` with `TimeRequest{}`.
@@ -388,14 +395,16 @@ baseline.
 *   **Step 6 - Discover `<scratch_dir>` and clean up stale test files**:
     *   For each candidate `/tmp`, `/var/tmp`, `/mnt/flash`, `harddisk:`, and
         `harddisk:/` in that order, invoke `file.File.Stat`; if it returns
-        `OK`, write `<probe_file>` with `file.File.Put` (open, contents, and
-        its SHA-256 `hash` message) and remove it with `file.File.Remove`.
+        `OK`, write `<probe_file>` with `file.File.Put` (open with
+        `permissions: 644`, contents, and its SHA-256 `hash` message) and remove it with `file.File.Remove`.
         Select the first candidate for which all three succeed. Some
         platforms accept `file.File.Stat` on a directory that they reject as
         a `file.File.Put` destination, and N2 writes into `<scratch_dir>`. If
-        no candidate qualifies, the test stops with a setup failure.
-    *   Invoke `file.File.Remove` on `<cancel_file>`, ignoring `NOT_FOUND`, and
-        verify that `file.File.Stat` on `<cancel_file>` returns `NOT_FOUND`.
+        no candidate qualifies, the test stops with a setup failure. An
+        authorization denial on any candidate also stops the test with a setup
+        failure (see `Authorization denials are setup failures`).
+    *   Invoke `file.File.Remove` on `<cancel_file>`, ignoring its status (a
+        status other than `NOT_FOUND` is logged), and verify that `file.File.Stat` on `<cancel_file>` returns `NOT_FOUND`.
         This removes any file left by an earlier interrupted run, so that the
         later cancel check cannot fail because of a stale file.
 *   **Step 7 - Per-service authorization precondition and non-mutation
@@ -406,19 +415,25 @@ baseline.
         | --- | --- | --- |
         | `file.File` | `Stat{path: <scratch_dir>}` | Set of entries in `<scratch_dir>` whose name begins with `gnoi_conformance_` |
         | `os.OS` | `Verify{}` | `VerifyResponse.version` as `<running_version>`, and `VerifyResponse.verify_standby` (when present) as `<standby_snapshot>` |
-        | `containerz.Containerz` | `ListImage{}` and `ListContainer{}` | Set of image name and tag pairs, and set of container instance names and states (each only if not `UNIMPLEMENTED`) |
+        | `containerz.Containerz` | `ListImage{}` and `ListContainer{all: true}` | Set of image name and tag pairs, and set of container instance names and states (each only if not `UNIMPLEMENTED`) |
         | `bootconfig.BootConfig` | `GetBootConfig{}` | `GetBootConfigResponse.boot_config` message as `<bootconfig_snapshot>` (if not `UNIMPLEMENTED`) |
         | `certificate.CertificateManagement` | `GetCertificates{}` | Set of certificate IDs (if not `UNIMPLEMENTED`) |
         | `diag.Diag` | `GetBERTResult{bert_operation_id: <bert_op_id>}` | Not recorded |
 
     *   **Optional staging space snapshot**: record
         `/system/mount-points/mount-point/state/available` for every mount
-        point as `<mount_snapshot>`.
+        point as `<mount_snapshot>`. On platforms that report mount-point state
+        only through a functional translator, the deviation
+        `system_mount_point_state_ft` names it.
     *   **Validation**: every precondition RPC returns a status other than
         `PERMISSION_DENIED`, `UNAUTHENTICATED`, `UNAVAILABLE`, and
         `RESOURCE_EXHAUSTED`, and ends within `<rpc_timeout>`; otherwise the
         test stops with a setup failure. Any other status, including
-        `UNIMPLEMENTED`, is acceptable here. This guarantees that every later
+        `UNIMPLEMENTED`, is acceptable here, except for `os.OS.Verify`, which
+        must return `OK` with a non-empty `version`, because P3, N1b, the
+        install lock release check, and gNOI-5.5.3 Step 7 compare against
+        `<running_version>`; otherwise the test stops with a setup failure.
+        This guarantees that every later
         negative result comes from the gNOI service itself rather than from
         authorization performed before a session is created.
 *   **Step 8 - Apply the oracle to the setup RPCs**:
@@ -447,7 +462,10 @@ without ports, and certificate queries do not change state.
         least `1` new session for the test client identity.
     *   Cancel the subscription and close the channel.
     *   **Validation**: within `<settle_timeout>`, that session is no longer
-        present.
+        present. An entry counts as present until it has been missing from the
+        oracle samples for `1.5` x `<effective_interval>` plus `2` seconds, so
+        the test waits up to that much longer. If the oracle subscription
+        stops or stalls during either wait, the step fails.
 *   **Step 2 - Positive control probes**, each on its own channel:
     *   **P1**: `system.System.Time` with `TimeRequest{}`: expected `OK`.
     *   **P2**: `file.File.Stat` with `StatRequest{path: <scratch_dir>}`:
@@ -455,7 +473,8 @@ without ports, and certificate queries do not change state.
     *   **P3**: `os.OS.Verify` with `VerifyRequest{}`: expected `OK` with
         `version` equal to `<running_version>`.
     *   Apply the oracle after each control probe and append the results to the
-        ledger. If Step 1 cannot observe the test's own session, or any control
+        ledger. If Step 1 cannot observe the test's own session appear and then
+        disappear, or any control
         probe fails or shows a non-zero delta, the oracle is invalid and the
         test stops with the error `oracle invalid` (Cleanup still runs) rather
         than continuing with checks that would pass vacuously.
@@ -531,7 +550,7 @@ and connection oracle to these exit paths.
 
     | Probe ID | RPC | First and only message | Accepted result | Explicit failure | Non-mutation check |
     | --- | --- | --- | --- | --- | --- |
-    | N1a | `file.File.Put` | `PutRequest{contents: "contents-before-open"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION` | `OK`; no end within `<rpc_timeout>` | `file.File.Stat` on `<scratch_dir>` lists no `gnoi_conformance_*` entry beyond those recorded in Setup Step 7, and no entry of `20` bytes (the length of `contents-before-open`) that is new or whose `last_modified` changed compared with a `file.File.Stat` snapshot of `<scratch_dir>` taken just before the probe (DUT clock only) |
+    | N1a | `file.File.Put` | `PutRequest{contents: "contents-before-open"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION` | `OK`; no end within `<rpc_timeout>` | `file.File.Stat` on `<scratch_dir>` lists no `gnoi_conformance_*` entry beyond those recorded in Setup Step 7, and no entry of `20` bytes (the length of `contents-before-open`) that is new or whose size or `last_modified` changed compared with a `file.File.Stat` snapshot of `<scratch_dir>` taken just before the probe (DUT clock only) |
     | N1b | `system.System.SetPackage` | `SetPackageRequest{contents: "unexpected-package-bytes"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNIMPLEMENTED` | `OK` | `os.OS.Verify` returns `<running_version>` |
     | N1c | `os.OS.Install` | `InstallRequest{transfer_content: "unexpected-os-content"}` | Non-OK status, or `OK` with an `InstallResponse` carrying `install_error` of any type | `OK` with zero `InstallResponse` messages | Install lock released (Step 4) |
     | N1d | `containerz.Containerz.Deploy` | `DeployRequest{content: "unexpected-image-chunk"}` | `INVALID_ARGUMENT`, or `OK` with `image_transfer_error.code` `3`; `UNIMPLEMENTED` only if Containerz is not supported | `OK` without `image_transfer_error` | `containerz.Containerz.ListImage` returns the same set as Setup Step 7 |
@@ -555,8 +574,10 @@ and connection oracle to these exit paths.
         `InstallRequest{transfer_request: {version: <nonexistent_version>}}`,
         wait for the first `InstallResponse` (`transfer_ready` or
         `install_error`), then cancel the RPC from the client.
-        *   **Accepted**: the client observes `CANCELLED`, or the DUT ends the
-            RPC earlier with `install_error`.
+        *   **Accepted**: the client observes `CANCELLED`; or the DUT answers
+            with `install_error` instead of `transfer_ready` (the test then
+            closes the channel); or the DUT returns `UNIMPLEMENTED` because it
+            does not implement `os.OS.Install` (as Z3 accepts).
         *   **Non-mutation check**: install lock released (Step 4).
         *   **Optional staging space check**: when `<mount_snapshot>` was
             recorded, `/system/mount-points/mount-point/state/available` on
@@ -575,7 +596,14 @@ and connection oracle to these exit paths.
         is already present) or `transfer_ready`; both show that no install is
         in progress. An `install_error` of type `INSTALL_IN_PROGRESS` means
         the install lock is still held and fails the check. Any other
-        `install_error` type is logged and does not fail the check.
+        `install_error` type is logged and does not fail the check. If the DUT
+        ends the RPC with `UNIMPLEMENTED` before answering, it does not
+        implement `os.OS.Install` and therefore holds no install lock, which
+        passes the check; any other status before an answer fails the check.
+        After the answer, the final status of the half-closed RPC is not
+        judged, except that `UNAVAILABLE`, `RESOURCE_EXHAUSTED`,
+        `DEADLINE_EXCEEDED`, or no end within `<rpc_timeout>` fails the
+        check.
 *   **Step 5 - Close each channel and apply the oracle** after every probe in
     Steps 1 to 4, and append the results to the ledger.
 *   **Validation (pass/fail criteria)**:
@@ -610,25 +638,29 @@ the invariant steps always run, even when the repetition steps are skipped.
     started with at most `<baseline_session_limit>` sessions for the test
     client identity, Steps 2 to 4 only run when no session has leaked so far,
     and the oracle runs after every pass and after the burst. A defective DUT
-    can therefore retain at most one pass (`21`) or the burst (`32`) of
-    additional sessions, at most `48` for that identity in total.
+    can therefore retain at most one pass (`21` probes, `1` control, and up
+    to `2` BERT safety stops: `24`) or the burst (`32` probes and up to `8`
+    BERT safety stops: `40`) of additional sessions, at most `56` for that
+    identity in total.
 *   **Step 2 - Sequential repetition**:
     *   Run the `21` error-path probes U1 to U3, U4a, U4b, U5 to U8, Z1 to Z5,
         and N1a to N1g in order, `<repeat_factor>` (`5`) times, for `105`
         error-path RPCs. N2 and N3 are not repeated.
     *   After each full pass of `21` probes, run `1` positive control
         `system.System.Time` (`5` controls in total), then apply the oracle
-        to the pass, apply the gNOI-5.5.1 Step 4 BERT safety stop to every
-        StartBERT probe of the pass, and append the results to the ledger.
+        to the pass and append the results to the ledger. The gNOI-5.5.1
+        Step 4 BERT safety stop is applied immediately after every StartBERT
+        probe that starts a BERT.
         If a pass records any leaked entry or probe failure, the remaining
         passes and Step 3 are skipped with the reason `repetition failure`.
 *   **Step 3 - Concurrent burst** (only when all `5` passes were clean):
     *   Open `<burst_channels>` (`4`) gRPC channels at the same time. On each
         channel, run the `8` unary probes U1 to U3, U4a, U4b, and U5 to U7 in
-        order, for `32` concurrent error-path RPCs.
-*   **Step 4 - Apply the oracle to the burst** after Step 3 completes, apply
-    the gNOI-5.5.1 Step 4 BERT safety stop to every StartBERT probe of the
-    burst, and append the results to the ledger.
+        order, for `32` concurrent error-path RPCs. As in Step 2, the
+        gNOI-5.5.1 Step 4 BERT safety stop is applied immediately after every
+        StartBERT probe that starts a BERT.
+*   **Step 4 - Apply the oracle to the burst** after Step 3 completes and
+    append the results to the ledger.
 *   **Step 5 - Verify no reboot, no management server restart, and no
     configuration change**:
     *   Steps 5 to 8 together are bounded by `<invariant_budget>`; any check
@@ -708,8 +740,10 @@ the invariant steps always run, even when the repetition steps are skipped.
     and the whole procedure is bounded by `<cleanup_budget>`; any step still
     pending when the budget expires is reported as not completed. Cleanup:
     1.  Invokes `diag.Diag.StopBERT` for every request recorded by the BERT
-        safety stop (gNOI-5.5.1 Step 4 and gNOI-5.5.3 Step 4), with its
-        `bert_operation_id` and ports, so no BERT remains running.
+        safety stop (gNOI-5.5.1 Step 4 and gNOI-5.5.3 Steps 2 and 4), with its
+        `bert_operation_id` and ports, so no BERT remains running. A status
+        other than `OK` or `NOT_FOUND` fails the test, because a BERT may
+        still be running.
     2.  If `<bootconfig_snapshot>` was recorded and `GetBootConfig` no longer
         matches it field by field, invokes
         `bootconfig.BootConfig.SetBootConfig` with
@@ -717,12 +751,18 @@ the invariant steps always run, even when the repetition steps are skipped.
         `dynamic_vendor_config` and `dynamic_oc_config` cleared) and verifies
         that `GetBootConfig` then matches `<bootconfig_snapshot>`, with or
         without those two dynamic fields. The test still fails in this case.
+        If `GetBootConfig` fails, the boot configuration is reported as not
+        verified, the test fails, and `SetBootConfig` is not invoked.
     3.  Invokes `file.File.Remove` on `<cancel_file>` and `<probe_file>`,
-        ignoring `NOT_FOUND`, so no partial or probe file remains on the DUT.
+        ignoring `NOT_FOUND`. If `file.File.Remove` returns a status other than
+        `OK` or `NOT_FOUND`,
+        `file.File.Stat` on that file must return `NOT_FOUND`; otherwise the
+        test fails because the file may remain on the DUT.
     4.  If any `os.OS.Install` probe was sent and an install lock release
         check (gNOI-5.5.2 Step 4 or gNOI-5.5.3 Step 7) did not pass or did
-        not run, repeats that check once; the test fails if the DUT's install
-        lock is still held.
+        not run, repeats that check once; the test fails if that check does not
+        pass (the install lock is still held, or the DUT gives no conclusive
+        answer).
     5.  Takes a `gNMI.Get` (data type `CONFIG`) of each path in
         `<config_subtrees>`, bounded by `<gnmi_timeout>`, and compares it
         field by field with `<config_snapshot>`. It never pushes
@@ -748,22 +788,23 @@ The leak stop (`<leak_stop_threshold>`, see `Circuit breaker`) ends probing
 once `16` leaked entries are recorded, so normally at most `16` entries plus
 those found by the last oracle check remain. Independently of the leak stop,
 the escalation stop in gNOI-5.5.3 Step 1 bounds them to at most
-`<max_residual>` (`72`) entries before the repetition steps. Every leaked
+`<max_residual>` (`77`) entries before the repetition steps. Every leaked
 session ID is logged so that the lab operator can recover the DUT. On a DUT
 that passes, no residual state remains.
 
-The bound covers every RPC issued before the repetition steps that opens its
-own channel:
+The bound covers every RPC issued before the repetition steps (some RPCs
+share a channel; each is counted). The positive RPCs of gNOI-5.5.3 Steps 5 to
+8 and of Cleanup are not included:
 
 | Phase | RPCs | Count (at most) |
 | --- | --- | --- |
-| Setup | `System.Time` in Steps 3, 4 (up to `2`), and 5; in Step 6 up to `5` `File.Stat`, up to `5` `File.Put`, and `1` `File.Remove` for the scratch probe, plus `File.Remove` and `File.Stat` on `<cancel_file>`; `7` precondition RPCs in Step 7 | `24` |
+| Setup | `System.Time` in Step 3 (up to `2`), Step 4 (up to `2`), and Step 5; up to `2` marker `gNMI.Subscribe` channels in Step 4; in Step 6 up to `5` `File.Stat`, up to `5` `File.Put`, and up to `5` `File.Remove` for the scratch probe, plus `File.Remove` and `File.Stat` on `<cancel_file>`; `7` precondition RPCs in Step 7 | `31` |
 | gNOI-5.5.1 | Step 1 subscription, P1 to P3, U1 to U8, up to `2` BERT safety stops | `15` |
-| gNOI-5.5.2 | Z1 to Z5, N1a to N1g, N2 plus up to `7` removal polls, N3, `3` install lock checks, `6` non-mutation reads | `30` |
-| **Total** | | **`69`** |
+| gNOI-5.5.2 | Z1 to Z5, N1a to N1g, N2 plus up to `7` removal polls, N3, `3` install lock checks, `7` non-mutation reads (including the N1a snapshot taken before the probe) | `31` |
+| **Total** | | **`77`** |
 
-The long-lived oracle subscription is part of the baseline and is not included
-in this bound.
+The long-lived oracle subscriptions are part of the baseline and are not
+included in this bound.
 
 ## Canonical OC
 
