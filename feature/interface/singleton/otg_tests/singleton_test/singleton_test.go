@@ -130,17 +130,32 @@ func (tc *testCase) configInterfaceDUT(i *oc.Interface, dp *ondatra.Port, a *att
 	s6.Mtu = ygot.Uint32(uint32(tc.mtu))
 }
 
-func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) *oc.Component_Port_BreakoutMode_Group {
-	t.Helper()
-	d := gnmi.OC()
-	var breakoutGroupIndex uint8
-	// Decide which group index to use based on the device vendor
+func breakoutGroupIndex(dut *ondatra.DUTDevice) uint8 {
+	// Decide which group index to use based on the device vendor.
 	switch dut.Vendor() {
 	case ondatra.NOKIA:
-		breakoutGroupIndex = 1
+		return 1
 	default:
-		breakoutGroupIndex = 0
+		return 0
 	}
+}
+
+func lookupNumBreakouts(t *testing.T, dut *ondatra.DUTDevice, physical string, groupIdx uint8) (uint8, bool) {
+	t.Helper()
+	groupPath := gnmi.OC().Component(physical).Port().BreakoutMode().Group(groupIdx)
+	if n, ok := gnmi.Lookup(t, dut, groupPath.NumBreakouts().State()).Val(); ok && n > 0 {
+		return n, true
+	}
+	if n, ok := gnmi.Lookup(t, dut, groupPath.NumBreakouts().Config()).Val(); ok && n > 0 {
+		return n, true
+	}
+	return 0, false
+}
+
+func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) map[string]uint8 {
+	t.Helper()
+	d := gnmi.OC()
+	groupIdx := breakoutGroupIndex(dut)
 	tc.breakoutPorts = make(map[string][]string)
 
 	for _, dp := range tc.dut.Ports() {
@@ -149,23 +164,34 @@ func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) *
 			continue
 		}
 		parent := gnmi.Get(t, tc.dut, gnmi.OC().Interface(dp.Name()).HardwarePort().State())
+		if parent == "" {
+			continue
+		}
 		tc.breakoutPorts[parent] = append(tc.breakoutPorts[parent], dp.Name())
 	}
-	var group *oc.Component_Port_BreakoutMode_Group
+	wantBreakouts := make(map[string]uint8, len(tc.breakoutPorts))
 	for physical := range tc.breakoutPorts {
+		if numBreakouts, ok := lookupNumBreakouts(t, dut, physical, groupIdx); ok {
+			t.Logf("Keeping existing breakout configuration on %s: num-breakouts=%d", physical, numBreakouts)
+			wantBreakouts[physical] = numBreakouts
+			continue
+		}
+
+		const defaultNumBreakouts = 4
 		comp := &oc.Component{
 			Name: ygot.String(physical),
 		}
 		bmode := comp.GetOrCreatePort().GetOrCreateBreakoutMode()
-		group = bmode.GetOrCreateGroup(breakoutGroupIndex)
+		group := bmode.GetOrCreateGroup(groupIdx)
 		// TODO(liulk): use one of the logical port.Speed().
 		group.BreakoutSpeed = oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB
-		group.NumBreakouts = ygot.Uint8(4)
+		group.NumBreakouts = ygot.Uint8(defaultNumBreakouts)
 
 		compPath := d.Component(physical)
 		gnmi.Replace(t, tc.dut, compPath.Config(), comp)
+		wantBreakouts[physical] = defaultNumBreakouts
 	}
-	return group
+	return wantBreakouts
 }
 
 func (tc *testCase) configureDUT(t *testing.T) {
@@ -326,7 +352,7 @@ func (tc *testCase) verifyInterfaceDUT(
 
 // verifyDUT checks the telemetry against the parameters set by
 // configureDUT().
-func (tc *testCase) verifyDUT(t *testing.T, breakoutGroup *oc.Component_Port_BreakoutMode_Group) {
+func (tc *testCase) verifyDUT(t *testing.T, wantBreakouts map[string]uint8) {
 	t.Run("Port1", func(t *testing.T) {
 		tc.verifyInterfaceDUT(t, tc.dut.Port(t, "port1"), tc.duti1, &ateSrc)
 	})
@@ -334,14 +360,19 @@ func (tc *testCase) verifyDUT(t *testing.T, breakoutGroup *oc.Component_Port_Bre
 		tc.verifyInterfaceDUT(t, tc.dut.Port(t, "port2"), tc.duti2, &ateDst)
 	})
 	t.Run("Breakout", func(t *testing.T) {
+		groupIdx := breakoutGroupIndex(tc.dut)
 		for physical := range tc.breakoutPorts {
 			if physical == "" {
 				continue // Not a breakout.
 			}
-			const want = 4
-			got := breakoutGroup.GetNumBreakouts()
+			want := wantBreakouts[physical]
+			got, ok := lookupNumBreakouts(t, tc.dut, physical, groupIdx)
+			if !ok {
+				t.Errorf("component %s breakout num-breakouts not present, want = %v", physical, want)
+				continue
+			}
 			if got != want {
-				t.Errorf("number of brekaoutports  = %v, want = %v", got, want)
+				t.Errorf("component %s number of breakout ports = %v, want = %v", physical, got, want)
 			}
 		}
 	})
@@ -556,9 +587,9 @@ func (tc *testCase) testFlow(t *testing.T, packetSize uint16, configIPHeader otg
 func (tc *testCase) testMTU(t *testing.T) {
 	tc.configureDUT(t)
 	tc.configureATE(t)
-	breakoutGroup := tc.configureDUTBreakout(t, tc.dut)
+	wantBreakouts := tc.configureDUTBreakout(t, tc.dut)
 
-	t.Run("VerifyDUT", func(t *testing.T) { tc.verifyDUT(t, breakoutGroup) })
+	t.Run("VerifyDUT", func(t *testing.T) { tc.verifyDUT(t, wantBreakouts) })
 	t.Run("VerifyATE", func(t *testing.T) { tc.verifyATE(t) })
 
 	for _, c := range []struct {
