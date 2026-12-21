@@ -1572,6 +1572,77 @@ func ResolveOrCreateLoopback(t *testing.T, dut *ondatra.DUTDevice, loopAttrs *at
 	return loopbackIntfName, targetIdx
 }
 
+// TrafficCounters holds flow TX/RX packet counters alongside per-port received
+// frame counters for a 4-link testbed snapshot.
+type TrafficCounters struct {
+	Tx           uint64
+	Rx           uint64
+	PortInFrames []uint64
+}
+
+func saturatingSub(a, b uint64) uint64 {
+	if a >= b {
+		return a - b
+	}
+	return 0
+}
+
+// BurstCounters computes per-burst TX, RX, and per-port received frame deltas
+// from snapshots taken immediately before flow START, shortly after START
+// (early in the burst), and after STOP once metrics stabilize.
+//
+// Some OTG controllers keep cumulative flow and port counters across per-flow
+// FlowTransmit START calls with flow_names, whereas others reset counters to
+// zero on every START. Detecting a reset via a mid-burst or post-burst drop
+// below the pre-burst baseline keeps per-burst loss and port-distribution
+// checks accurate under both behaviors without requiring mid-test PushConfig or
+// StartProtocols calls.
+func BurstCounters(before, mid, after TrafficCounters) TrafficCounters {
+	flowReset := before.Tx > 0 && (mid.Tx < before.Tx || after.Tx < before.Tx)
+	var out TrafficCounters
+	if flowReset {
+		out.Tx = after.Tx
+		out.Rx = after.Rx
+	} else {
+		out.Tx = saturatingSub(after.Tx, before.Tx)
+		out.Rx = saturatingSub(after.Rx, before.Rx)
+	}
+
+	n := len(after.PortInFrames)
+	out.PortInFrames = make([]uint64, n)
+	var beforeSum, midSum, afterSum uint64
+	portDecreased := false
+	for i := 0; i < n; i++ {
+		var b, m uint64
+		if i < len(before.PortInFrames) {
+			b = before.PortInFrames[i]
+		}
+		if i < len(mid.PortInFrames) {
+			m = mid.PortInFrames[i]
+		}
+		a := after.PortInFrames[i]
+		beforeSum += b
+		midSum += m
+		afterSum += a
+		if m < b || a < b {
+			portDecreased = true
+		}
+	}
+	portReset := beforeSum > 0 && (portDecreased || midSum < beforeSum || afterSum < beforeSum)
+	for i := 0; i < n; i++ {
+		var b uint64
+		if i < len(before.PortInFrames) {
+			b = before.PortInFrames[i]
+		}
+		if portReset {
+			out.PortInFrames[i] = after.PortInFrames[i]
+		} else {
+			out.PortInFrames[i] = saturatingSub(after.PortInFrames[i], b)
+		}
+	}
+	return out
+}
+
 // AwaitDefaultVRFIPv4Routes waits for each BGP-advertised prefix to appear in
 // the DEFAULT VRF AFT with a non-zero next-hop group.
 func AwaitDefaultVRFIPv4Routes(t *testing.T, dut *ondatra.DUTDevice, prefixes []string) {

@@ -741,29 +741,40 @@ func flowNameForDest(t *testing.T, trafficDestIP string) string {
 	}
 }
 
-func sendTraffic(t *testing.T, args *testArgs, flowName string, cs gosnappi.ControlState) {
+func readTrafficCounters(t *testing.T, otgDev *otg.OTG, flowName string) baseScenario.TrafficCounters {
+	t.Helper()
+	var c baseScenario.TrafficCounters
+	if fc, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Flow(flowName).Counters().State()).Val(); ok && fc != nil {
+		c.Tx = fc.GetOutPkts()
+		c.Rx = fc.GetInPkts()
+	}
+	c.PortInFrames = make([]uint64, len(atePortNamelist))
+	for i, p := range atePortNamelist {
+		if in, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Port(p).Counters().InFrames().State()).Val(); ok {
+			c.PortInFrames[i] = in
+		}
+	}
+	return c
+}
+
+func sendTraffic(t *testing.T, args *testArgs, flowName string, cs gosnappi.ControlState) (baseScenario.TrafficCounters, baseScenario.TrafficCounters) {
 	t.Helper()
 	defer otgutils.StopCapture(t, args.otg, cs)
 	// Keep parity with otg.StartTraffic's pre-transmit settling delay.
 	time.Sleep(2 * time.Second)
+	before := readTrafficCounters(t, args.otg, flowName)
 	t.Logf("Starting traffic on flow %s", flowName)
 	startState := gosnappi.NewControlState()
 	startState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.START)
 	args.otg.SetControlState(t, startState)
-	time.Sleep(15 * time.Second)
+	time.Sleep(3 * time.Second)
+	mid := readTrafficCounters(t, args.otg, flowName)
+	time.Sleep(12 * time.Second)
 	t.Logf("Stopping traffic on flow %s", flowName)
 	stopState := gosnappi.NewControlState()
 	stopState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
 	args.otg.SetControlState(t, stopState)
-}
-
-func readPortInFrames(t *testing.T, otgDev *otg.OTG) []uint64 {
-	t.Helper()
-	counts := make([]uint64, len(atePortNamelist))
-	for i, p := range atePortNamelist {
-		counts[i] = gnmi.Get(t, otgDev, gnmi.OTG().Port(p).Counters().InFrames().State())
-	}
-	return counts
+	return before, mid
 }
 
 func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp baseScenario.StepExpectation, wantLoss bool) {
@@ -780,15 +791,14 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 			otgutils.StopCapture(t, args.otg, cs)
 		})
 
-		sendTraffic(t, args, flowName, cs)
+		before, mid := sendTraffic(t, args, flowName, cs)
 		waitForFlowMetricsReady(t, args.otg, flowName, 1*time.Minute)
 
 		if idx == 0 {
-			// OTG resets flow counters and port InFrames on every FlowTransmit START.
-			txPkts := gnmi.Get(t, args.otg, gnmi.OTG().Flow(flowName).Counters().OutPkts().State())
-			portInFrames := readPortInFrames(t, args.otg)
-			t.Logf("Port InFrames [port1..port4]: %v (flow %s tx=%d)", portInFrames, flowName, txPkts)
-			verifyTrafficMetrics(t, args, flowName, txPkts, portInFrames, exp.LoadBalancePercent, wantLoss)
+			after := readTrafficCounters(t, args.otg, flowName)
+			burst := baseScenario.BurstCounters(before, mid, after)
+			t.Logf("Port InFrames [port1..port4]: %v (flow %s burst tx=%d rx=%d)", burst.PortInFrames, flowName, burst.Tx, burst.Rx)
+			verifyTrafficMetrics(t, flowName, burst, exp.LoadBalancePercent, wantLoss)
 		}
 
 		check, ok := exp.PortChecks[capturePort]
@@ -803,34 +813,52 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 	}
 }
 
-func verifyTrafficMetrics(t *testing.T, args *testArgs, flowName string, txPkts uint64, portInFrames []uint64, loadBalancePercent []float64, wantLoss bool) {
+func verifyTrafficMetrics(t *testing.T, flowName string, burst baseScenario.TrafficCounters, loadBalancePercent []float64, wantLoss bool) {
 	t.Helper()
+	if burst.Tx == 0 {
+		t.Errorf("Traffic validation failed: burst tx=0 for flow %s (portInFrames=%v)", flowName, burst.PortInFrames)
+		return
+	}
 	if wantLoss {
-		otgutils.ExpectedTrafficLoss(t, args.otg, flowName, float64(100-tolerancePct), 100)
-	} else if loadBalancePercent[0] > 0 {
-		// port1 is excluded from OTG flow RxNames because it is also the Tx port;
-		// account fallback packets via the per-run 4-port InFrames sum against txPkts.
-		if txPkts == 0 {
-			t.Errorf("Fallback traffic validation failed: txPkts=0 for flow %s (portInFrames=%v)", flowName, portInFrames)
+		if burst.Rx > burst.Tx {
+			t.Errorf("Traffic validation anomaly for flow %s: burst rx=%d > tx=%d", flowName, burst.Rx, burst.Tx)
 		} else {
-			var totalRx uint64
-			for _, c := range portInFrames {
-				totalRx += c
-			}
-			var lossPct float64
-			if totalRx < txPkts {
-				lossPct = float64(txPkts-totalRx) * 100.0 / float64(txPkts)
-			}
-			t.Logf("Fallback traffic accounting for flow %s: tx=%d totalRx=%d portInFrames=%v lossPct=%.2f%%", flowName, txPkts, totalRx, portInFrames, lossPct)
-			if lossPct > float64(tolerancePct)+0.99 {
-				t.Errorf("Fallback traffic loss pct got %.2f%%, want <= %.2f%% (txPkts=%d, portInFrames=%v)", lossPct, float64(tolerancePct)+0.99, txPkts, portInFrames)
+			lossPct := float64(burst.Tx-burst.Rx) * 100.0 / float64(burst.Tx)
+			minLossPct := float64(100 - tolerancePct)
+			t.Logf("Flow %s burst loss: %.2f%% (tx=%d rx=%d)", flowName, lossPct, burst.Tx, burst.Rx)
+			if lossPct < minLossPct-0.01 || lossPct > 100.01 {
+				t.Errorf("Flow %s burst loss got %.2f%%, want between %.2f%% and 100%% (tx=%d rx=%d)", flowName, lossPct, minLossPct, burst.Tx, burst.Rx)
 			}
 		}
+	} else if loadBalancePercent[0] > 0 {
+		// port1 is excluded from OTG flow RxNames because it is also the Tx port;
+		// account fallback packets via the per-burst 4-port InFrames sum against burst.Tx.
+		var totalRx uint64
+		for _, c := range burst.PortInFrames {
+			totalRx += c
+		}
+		var lossPct float64
+		if totalRx < burst.Tx {
+			lossPct = float64(burst.Tx-totalRx) * 100.0 / float64(burst.Tx)
+		}
+		t.Logf("Fallback traffic accounting for flow %s: tx=%d totalRx=%d portInFrames=%v lossPct=%.2f%%", flowName, burst.Tx, totalRx, burst.PortInFrames, lossPct)
+		if lossPct > float64(tolerancePct)+0.99 {
+			t.Errorf("Fallback traffic loss pct got %.2f%%, want <= %.2f%% (txPkts=%d, portInFrames=%v)", lossPct, float64(tolerancePct)+0.99, burst.Tx, burst.PortInFrames)
+		}
 	} else {
-		otgutils.ExpectedTrafficLoss(t, args.otg, flowName, 0, float64(tolerancePct)+0.99)
+		if burst.Rx > burst.Tx {
+			t.Errorf("Traffic validation anomaly for flow %s: burst rx=%d > tx=%d", flowName, burst.Rx, burst.Tx)
+		} else {
+			lossPct := float64(burst.Tx-burst.Rx) * 100.0 / float64(burst.Tx)
+			maxLossPct := float64(tolerancePct) + 0.99
+			t.Logf("Flow %s burst loss: %.2f%% (tx=%d rx=%d)", flowName, lossPct, burst.Tx, burst.Rx)
+			if lossPct > maxLossPct+0.01 {
+				t.Errorf("Flow %s burst loss got %.2f%%, want <= %.2f%% (tx=%d rx=%d)", flowName, lossPct, maxLossPct, burst.Tx, burst.Rx)
+			}
+		}
 	}
 	t.Log("Verify packet load balancing as per the programmed weight")
-	gotWeights, err := baseScenario.ValidateTrafficDistribution(portInFrames, loadBalancePercent, tolerance)
+	gotWeights, err := baseScenario.ValidateTrafficDistribution(burst.PortInFrames, loadBalancePercent, tolerance)
 	t.Log("got ratio [port1..port4]:", gotWeights)
 	t.Log("want ratio [port1..port4]:", loadBalancePercent)
 	if err != nil {

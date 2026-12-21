@@ -753,3 +753,58 @@ func TestLoopbackSubifSelectionAndAllocation(t *testing.T) {
 		}
 	})
 }
+
+func TestBurstCounters(t *testing.T) {
+	tests := []struct {
+		name   string
+		before TrafficCounters
+		mid    TrafficCounters
+		after  TrafficCounters
+		want   TrafficCounters
+	}{
+		{
+			name:   "first_burst_subtracts_preexisting_control_frames",
+			before: TrafficCounters{Tx: 0, Rx: 0, PortInFrames: []uint64{3, 0, 0, 0}},
+			mid:    TrafficCounters{Tx: 300, Rx: 300, PortInFrames: []uint64{4, 75, 225, 0}},
+			after:  TrafficCounters{Tx: 1525, Rx: 1525, PortInFrames: []uint64{9, 396, 1130, 0}},
+			want:   TrafficCounters{Tx: 1525, Rx: 1525, PortInFrames: []uint64{6, 396, 1130, 0}},
+		},
+		{
+			name:   "cumulative_counters_across_bursts",
+			before: TrafficCounters{Tx: 1526, Rx: 1526, PortInFrames: []uint64{9, 396, 1130, 0}},
+			mid:    TrafficCounters{Tx: 1826, Rx: 1826, PortInFrames: []uint64{11, 396, 1355, 75}},
+			after:  TrafficCounters{Tx: 3050, Rx: 3050, PortInFrames: []uint64{15, 396, 2274, 380}},
+			want:   TrafficCounters{Tx: 1524, Rx: 1524, PortInFrames: []uint64{6, 0, 1144, 380}},
+		},
+		{
+			name:   "resetting_counters_even_when_after_exceeds_before",
+			before: TrafficCounters{Tx: 1525, Rx: 1525, PortInFrames: []uint64{9, 396, 1130, 0}},
+			mid:    TrafficCounters{Tx: 300, Rx: 300, PortInFrames: []uint64{1, 0, 225, 75}},
+			after:  TrafficCounters{Tx: 1526, Rx: 1526, PortInFrames: []uint64{3, 0, 1145, 381}},
+			want:   TrafficCounters{Tx: 1526, Rx: 1526, PortInFrames: []uint64{3, 0, 1145, 381}},
+		},
+		{
+			name:   "port1_fallback_burst_on_cumulative_counters",
+			before: TrafficCounters{Tx: 13714, Rx: 10000, PortInFrames: []uint64{1600, 796, 9158, 2275}},
+			mid:    TrafficCounters{Tx: 14014, Rx: 10000, PortInFrames: []uint64{1900, 797, 9159, 2275}},
+			after:  TrafficCounters{Tx: 15237, Rx: 10000, PortInFrames: []uint64{3160, 803, 9165, 2275}},
+			want:   TrafficCounters{Tx: 1523, Rx: 0, PortInFrames: []uint64{1560, 7, 7, 0}},
+		},
+		{
+			name:   "second_flow_first_burst_with_cumulative_ports",
+			before: TrafficCounters{Tx: 0, Rx: 0, PortInFrames: []uint64{4696, 806, 9170, 2284}},
+			mid:    TrafficCounters{Tx: 300, Rx: 0, PortInFrames: []uint64{4996, 807, 9171, 2284}},
+			after:  TrafficCounters{Tx: 1524, Rx: 0, PortInFrames: []uint64{6234, 815, 9179, 2284}},
+			want:   TrafficCounters{Tx: 1524, Rx: 0, PortInFrames: []uint64{1538, 9, 9, 0}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := BurstCounters(tc.before, tc.mid, tc.after)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("BurstCounters() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
