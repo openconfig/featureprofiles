@@ -123,6 +123,8 @@ func TestPortFlap(t *testing.T) {
 		WithPersistence()
 	c.Start(ctx, t)
 	defer c.Stop(t)
+	// Flush all entries after test.
+	defer flushAll(t, c)
 	c.StartSending(ctx, t)
 	if err := awaitTimeout(ctx, c, t, time.Minute); err != nil {
 		t.Fatalf("Await got error during session negotiation: %v", err)
@@ -130,9 +132,7 @@ func TestPortFlap(t *testing.T) {
 	gribi.BecomeLeader(t, c)
 
 	// Flush all entries before test.
-	if err := gribi.FlushAll(c); err != nil {
-		t.Errorf("Cannot flush: %v", err)
-	}
+	flushAll(t, c)
 
 	ents, wants := buildNextHops(t, dut, nexthops, 1)
 
@@ -205,4 +205,12 @@ func setDUTInterfaceState(t testing.TB, dut *ondatra.DUTDevice, p *ondatra.Port,
 	i.Type = ethernetCsmacd
 	i.Name = ygot.String(p.Name())
 	gnmi.Update(t, dut, dc.Interface(p.Name()).Config(), i)
+}
+
+// flushAll removes all gRIBI entries across all network instances.
+func flushAll(t testing.TB, c *fluent.GRIBIClient) {
+	t.Helper()
+	if err := gribi.FlushAll(c); err != nil {
+		t.Errorf("Cannot flush: %v", err)
+	}
 }
