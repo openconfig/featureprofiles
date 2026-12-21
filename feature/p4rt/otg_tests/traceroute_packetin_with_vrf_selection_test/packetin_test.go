@@ -18,7 +18,10 @@ package traceroute_packetin_with_vrf_selection_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +30,6 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/open-traffic-generator/snappi/gosnappi"
-	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/featureprofiles/internal/p4rtutils"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
@@ -101,32 +103,40 @@ func decodePacket6(t *testing.T, packetData []byte) uint8 {
 	return 7
 }
 
-// testTraffic sends traffic flow for duration seconds and returns the
-// number of packets sent out.
+const targetPkts = 4000
+
+// testTraffic appends and sends flows without re-pushing the OTG config so IS-IS
+// and iBGP stay up, then removes the flows and returns the number of packets sent.
 func testTraffic(t *testing.T, args *testArgs, flows []gosnappi.Flow, srcEndPoint gosnappi.Port, targetPkts uint64) int {
 	t.Helper()
-	top := args.top
 	ate := args.ate
 	initialOutPkts := make(map[string]uint64, len(flows))
-	top.Flows().Clear()
+	flowNames := make([]string, 0, len(flows))
+	flowAppend := gosnappi.NewConfigAppend()
+	appendFlows := flowAppend.ConfigAppendList().Add().Flows()
 	for _, flow := range flows {
+		args.flowSeq++
+		flow.SetName(fmt.Sprintf("%s-%d", flow.Name(), args.flowSeq))
 		flow.TxRx().Port().SetTxName(srcEndPoint.Name()).SetRxName(srcEndPoint.Name())
 		flow.Metrics().SetEnable(true)
 		flow.Duration().FixedPackets().SetPackets(uint32(targetPkts))
-		top.Flows().Append(flow)
+		appendFlows.Append(flow)
+		flowNames = append(flowNames, flow.Name())
 	}
 
-	prevBGPLastEstablished, prevISISUpTimestamp := getDUTControlPlaneTimestamps(t, args)
-
-	ate.OTG().PushConfig(t, top)
-	ate.OTG().StartProtocols(t)
-	otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
-	otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
-
-	awaitDUTControlPlaneConvergence(t, args, prevBGPLastEstablished, prevISISUpTimestamp)
+	ate.OTG().AppendConfig(t, flowAppend)
+	// Registered before StopTraffic defer so LIFO stops traffic before deleting flows.
+	defer func() {
+		flowDelete := gosnappi.NewConfigDelete()
+		flowDelete.ConfigDeleteList().Add().SetFlows(flowNames)
+		if _, err := ate.RawAPIs().OTG(t).DeleteConfig(flowDelete); err != nil {
+			t.Errorf("DeleteConfig(%v) failed: %v", flowNames, err)
+		}
+	}()
+	verifyBgpTelemetry(t, args.dut)
 
 	for _, flow := range flows {
-		initialOutPkts[flow.Name()] = gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flow.Name()).Counters().OutPkts().State())
+		initialOutPkts[flow.Name()], _ = gnmi.Lookup(t, ate.OTG(), gnmi.OTG().Flow(flow.Name()).Counters().OutPkts().State()).Val()
 	}
 	ate.OTG().StartTraffic(t)
 
@@ -178,7 +188,6 @@ func testTraffic(t *testing.T, args *testArgs, flows []gosnappi.Flow, srcEndPoin
 // testPacketIn programs p4rt table entry and sends traffic related to Traceroute,
 // then validates packetin message metadata and payload.
 func testPacketIn(ctx context.Context, t *testing.T, args *testArgs, isIPv4 bool, flowValues []*flowArgs, EgressPortMap map[string]bool) []float64 {
-	const targetPkts = 4000
 	leader := args.leader
 	if err := programmTableEntry(leader, args.packetIO, false, true); err != nil {
 		t.Fatalf("There is error when programming IPv4 entry")
@@ -205,8 +214,11 @@ func testPacketIn(ctx context.Context, t *testing.T, args *testArgs, isIPv4 bool
 			streamName, qSize, qSizeRead)
 	}
 
-	// Flush any leftover packets from previous tests
-	_, _, _ = args.leader.StreamChannelGetPackets(&streamName, 1000000, 3*time.Second)
+	// Flush leftover packets and record the cumulative RxPktCntr baseline.
+	rxPktsBefore, _, err := args.leader.StreamChannelGetPackets(&streamName, math.MaxUint64, 3*time.Second)
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Pre-burst P4RT PacketIn flush failed: %v", err)
+	}
 
 	// Send Traceroute traffic from ATE
 	srcEndPoint := ateInterface(t, args.top, "port1")
@@ -218,8 +230,10 @@ func testPacketIn(ctx context.Context, t *testing.T, args *testArgs, isIPv4 bool
 	}
 	dstMac, _ := llAddress.Val()
 	var flow []gosnappi.Flow
-	for _, flowValue := range flowValues {
-		flow = append(flow, args.packetIO.GetTrafficFlow(args.ate, dstMac, isIPv4, 1, 300, 100, ipv4InnerDst, flowValue))
+	for i, flowValue := range flowValues {
+		fv := *flowValue
+		fv.entropySeedOffset = int64(i * 8)
+		flow = append(flow, args.packetIO.GetTrafficFlow(args.ate, dstMac, isIPv4, 1, 300, 100, ipv4InnerDst, &fv))
 	}
 	pktOut := testTraffic(t, args, flow, srcEndPoint, targetPkts)
 	if pktOut == 0 {
@@ -241,7 +255,7 @@ func testPacketIn(ctx context.Context, t *testing.T, args *testArgs, isIPv4 bool
 	for _, test := range packetInTests {
 		t.Run(test.desc, func(t *testing.T) {
 			// Extract packets from PacketIn message sent to p4rt client
-			_, packets, _ := test.client.StreamChannelGetPackets(&streamName, uint64(test.wantPkts), 45*time.Second)
+			_, packets, _ := test.client.StreamChannelGetPackets(&streamName, rxPktsBefore+uint64(test.wantPkts), 45*time.Second)
 
 			if test.wantPkts == 0 {
 				return
@@ -277,7 +291,7 @@ func testPacketIn(ctx context.Context, t *testing.T, args *testArgs, isIPv4 bool
 						}
 					}
 
-					// Metadata comparision
+					// Metadata comparison
 					if metaData := packet.Pkt.GetMetadata(); metaData != nil {
 						if got := metaData[0].GetMetadataId(); got == MetadataIngressPort {
 							if gotPortID := string(metaData[0].GetValue()); gotPortID != args.packetIO.GetIngressPort() {
