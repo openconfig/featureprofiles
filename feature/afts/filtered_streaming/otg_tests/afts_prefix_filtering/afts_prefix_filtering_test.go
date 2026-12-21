@@ -58,6 +58,16 @@ const (
 	defaultV6Route       = "::/0"
 )
 
+const aristaRCFValidationConfig = `router general
+   command rcf external reference unconfigured action error
+   command rcf external function-call invalid action error
+`
+
+const aristaNoRCFValidationConfig = `router general
+   no command rcf external reference unconfigured action error
+   no command rcf external function-call invalid action error
+`
+
 var (
 	atePort1           = aftpf.ATEPort1
 	dialGNMI           = aftpf.DialGNMI
@@ -709,6 +719,15 @@ func testPrefixSetPolicySubscription(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 }
 
+// policyReferenceErrorCode returns the status code used by the DUT for an
+// invalid AFT global-filter policy reference.
+func policyReferenceErrorCode(dut *ondatra.DUTDevice) codes.Code {
+	if deviations.AftsGlobalFilterPolicyConfigReferenceInvalidArgument(dut) {
+		return codes.InvalidArgument
+	}
+	return codes.FailedPrecondition
+}
+
 // testNonExistentPolicy implements AFT-6.1.2.
 func testNonExistentPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	if deviations.AftsGlobalFilterPolicyConfigReferenceValidationUnsupported(dut) {
@@ -721,7 +740,7 @@ func testNonExistentPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	matchPrefix := "198.51.100.128/25"
 
 	if err := setGlobalFilterExpectCode(t, dut, ni, policyNotYetExist, policyNotYetExist,
-		codes.FailedPrecondition); err != nil {
+		policyReferenceErrorCode(dut)); err != nil {
 		t.Errorf("Non-existent policy check: %v", err)
 	}
 
@@ -796,7 +815,7 @@ func testPolicyDeletion(t *testing.T, dut *ondatra.DUTDevice) {
 		Timeout: subscriptionWait,
 	}, nil, nil)
 
-	if err := deletePolicyExpectCode(t, dut, policyPfxSetA, codes.FailedPrecondition); err != nil {
+	if err := deletePolicyExpectCode(t, dut, policyPfxSetA, policyReferenceErrorCode(dut)); err != nil {
 		t.Errorf("Policy-still-referenced check: %v", err)
 	}
 
@@ -1052,6 +1071,13 @@ func TestMain(m *testing.M) {
 func TestAFTPrefixFiltering(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 
+	// TODO: https://issuetracker.google.com/594250122 - Add a formal deviation for Arista RCF validation config.
+	if dut.Vendor() == ondatra.ARISTA {
+		t.Cleanup(func() {
+			dut.Config().New().WithAristaText(aristaNoRCFValidationConfig).Append(t)
+		})
+		dut.Config().New().WithAristaText(aristaRCFValidationConfig).Append(t)
+	}
 	if deviations.AftsGlobalFilterPolicyOCUnsupported(dut) {
 		switch dut.Vendor() {
 		case ondatra.ARISTA:
