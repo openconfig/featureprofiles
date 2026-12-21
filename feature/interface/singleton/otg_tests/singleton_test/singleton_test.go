@@ -158,16 +158,26 @@ func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) m
 	groupIdx := breakoutGroupIndex(dut)
 	tc.breakoutPorts = make(map[string][]string)
 
+	batch := gnmi.OCBatch()
+	var breakoutCandidatePorts []*ondatra.Port
 	for _, dp := range tc.dut.Ports() {
 		// TODO(liulk): figure out a better way to detect breakout port.
 		if dp.PMD() != ondatra.PMD100GBASEFR {
 			continue
 		}
-		parent := gnmi.Get(t, tc.dut, gnmi.OC().Interface(dp.Name()).HardwarePort().State())
-		if parent == "" {
-			continue
+		batch.AddPaths(d.Interface(dp.Name()).HardwarePort())
+		breakoutCandidatePorts = append(breakoutCandidatePorts, dp)
+	}
+	if len(breakoutCandidatePorts) > 0 {
+		if results, ok := gnmi.Lookup(t, tc.dut, batch.State()).Val(); ok && results != nil {
+			for _, dp := range breakoutCandidatePorts {
+				parent := results.GetInterface(dp.Name()).GetHardwarePort()
+				if parent == "" {
+					continue
+				}
+				tc.breakoutPorts[parent] = append(tc.breakoutPorts[parent], dp.Name())
+			}
 		}
-		tc.breakoutPorts[parent] = append(tc.breakoutPorts[parent], dp.Name())
 	}
 	wantBreakouts := make(map[string]uint8, len(tc.breakoutPorts))
 	for physical := range tc.breakoutPorts {
