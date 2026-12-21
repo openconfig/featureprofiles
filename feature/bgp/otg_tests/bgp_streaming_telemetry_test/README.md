@@ -82,6 +82,75 @@ graph LR;
 
 ```json
 {
+  "routing-policy": {
+    "policy-definitions": {
+      "policy-definition": [
+        {
+          "name": "TAG_CE_PO1_100_V4",
+          "config": {
+            "name": "TAG_CE_PO1_100_V4"
+          },
+          "statements": {
+            "statement": [
+              {
+                "name": "accept",
+                "config": {
+                  "name": "accept"
+                },
+                "actions": {
+                  "config": {
+                    "policy-result": "ACCEPT_ROUTE"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "name": "TAG_CE_PO1_100_V6",
+          "config": {
+            "name": "TAG_CE_PO1_100_V6"
+          },
+          "statements": {
+            "statement": [
+              {
+                "name": "accept",
+                "config": {
+                  "name": "accept"
+                },
+                "actions": {
+                  "config": {
+                    "policy-result": "ACCEPT_ROUTE"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "name": "TO_CE_PO1_100",
+          "config": {
+            "name": "TO_CE_PO1_100"
+          },
+          "statements": {
+            "statement": [
+              {
+                "name": "accept",
+                "config": {
+                  "name": "accept"
+                },
+                "actions": {
+                  "config": {
+                    "policy-result": "ACCEPT_ROUTE"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
   "network-instances": {
     "network-instance": [
       {
@@ -105,7 +174,10 @@ graph LR;
                         "neighbor-address": "192.0.2.2",
                         "peer-as": 65001,
                         "local-as": 64510,
-                        "send-community-type": ["STANDARD", "EXTENDED"]
+                        "send-community-type": [
+                          "STANDARD",
+                          "EXTENDED"
+                        ]
                       },
                       "afi-safis": {
                         "afi-safi": [
@@ -117,8 +189,12 @@ graph LR;
                             },
                             "apply-policy": {
                               "config": {
-                                "import-policy": ["TAG_CE_PO1_100_V4"],
-                                "export-policy": ["TO_CE_PO1_100"]
+                                "import-policy": [
+                                  "TAG_CE_PO1_100_V4"
+                                ],
+                                "export-policy": [
+                                  "TO_CE_PO1_100"
+                                ]
                               }
                             },
                             "ipv4-unicast": {
@@ -138,7 +214,10 @@ graph LR;
                         "neighbor-address": "2001:db8:1::2",
                         "peer-as": 65001,
                         "local-as": 64510,
-                        "send-community-type": ["STANDARD", "EXTENDED"]
+                        "send-community-type": [
+                          "STANDARD",
+                          "EXTENDED"
+                        ]
                       },
                       "afi-safis": {
                         "afi-safi": [
@@ -150,8 +229,12 @@ graph LR;
                             },
                             "apply-policy": {
                               "config": {
-                                "import-policy": ["TAG_CE_PO1_100_V6"],
-                                "export-policy": ["TO_CE_PO1_100"]
+                                "import-policy": [
+                                  "TAG_CE_PO1_100_V6"
+                                ],
+                                "export-policy": [
+                                  "TO_CE_PO1_100"
+                                ]
                               }
                             },
                             "ipv6-unicast": {
