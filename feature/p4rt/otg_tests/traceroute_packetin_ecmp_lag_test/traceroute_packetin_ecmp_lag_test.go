@@ -194,8 +194,13 @@ const (
 	maxReportedFailures = 20
 
 	// Timeouts.
-	operStatusTimeout     = 3 * time.Minute
-	lacpTimeout           = 3 * time.Minute
+	operStatusTimeout = 3 * time.Minute
+	lacpTimeout       = 3 * time.Minute
+	// arpAttempts is the number of times the OTG protocols are started after a
+	// configuration push until ARP and ND resolve the DUT gateways, each time
+	// waiting arpAttemptTimeout once the ATE links and LAGs are up.
+	arpAttempts           = 3
+	arpAttemptTimeout     = time.Minute
 	protocolTimeout       = 3 * time.Minute
 	stateTimeout          = time.Minute
 	aftConvergenceTimeout = 10 * time.Minute
@@ -752,23 +757,30 @@ func TestTraceroutePacketInECMPLAG(t *testing.T) {
 	tests := []struct {
 		id   string
 		desc string
-		run  func(t *testing.T)
+		// group is the probe group whose flows are sent one at a time for the
+		// egress ground truth when the ATE cannot capture on LAG members.
+		group *probeGroup
+		run   func(t *testing.T)
 	}{{
-		id:   "P4RT-5.4.1",
-		desc: "Per-Flow Traceroute PacketIn Egress Port Validation for Normal Routed IPv4 ECMP over LAGs",
-		run:  func(t *testing.T) { e.testEgressPortPerFlow(t, e.groups.ipv4Routed) },
+		id:    "P4RT-5.4.1",
+		desc:  "Per-Flow Traceroute PacketIn Egress Port Validation for Normal Routed IPv4 ECMP over LAGs",
+		group: e.groups.ipv4Routed,
+		run:   func(t *testing.T) { e.testEgressPortPerFlow(t, e.groups.ipv4Routed) },
 	}, {
-		id:   "P4RT-5.4.2",
-		desc: "Per-Flow Traceroute PacketIn Egress Port Validation for Normal Routed IPv6 ECMP over LAGs",
-		run:  func(t *testing.T) { e.testEgressPortPerFlow(t, e.groups.ipv6Routed) },
+		id:    "P4RT-5.4.2",
+		desc:  "Per-Flow Traceroute PacketIn Egress Port Validation for Normal Routed IPv6 ECMP over LAGs",
+		group: e.groups.ipv6Routed,
+		run:   func(t *testing.T) { e.testEgressPortPerFlow(t, e.groups.ipv6Routed) },
 	}, {
-		id:   "P4RT-5.4.3",
-		desc: "Per-Flow Traceroute PacketIn Egress Port Validation for Tunneled 4in4 Transit Traffic via gRIBI Recursive NHG over LAGs",
-		run:  func(t *testing.T) { e.testTunneledTransit(t, e.groups.tunnel4in4) },
+		id:    "P4RT-5.4.3",
+		desc:  "Per-Flow Traceroute PacketIn Egress Port Validation for Tunneled 4in4 Transit Traffic via gRIBI Recursive NHG over LAGs",
+		group: e.groups.tunnel4in4,
+		run:   func(t *testing.T) { e.testTunneledTransit(t, e.groups.tunnel4in4) },
 	}, {
-		id:   "P4RT-5.4.4",
-		desc: "Per-Flow Traceroute PacketIn Egress Port Validation for Tunneled 6in4 Transit Traffic via gRIBI Recursive NHG over LAGs",
-		run:  func(t *testing.T) { e.testTunneledTransit(t, e.groups.tunnel6in4) },
+		id:    "P4RT-5.4.4",
+		desc:  "Per-Flow Traceroute PacketIn Egress Port Validation for Tunneled 6in4 Transit Traffic via gRIBI Recursive NHG over LAGs",
+		group: e.groups.tunnel6in4,
+		run:   func(t *testing.T) { e.testTunneledTransit(t, e.groups.tunnel6in4) },
 	}, {
 		id:   "P4RT-5.4.5",
 		desc: "Traceroute PacketIn Ingress Port Validation for Traffic Arriving on LAG Members",
@@ -776,6 +788,10 @@ func TestTraceroutePacketInECMPLAG(t *testing.T) {
 	}}
 	for _, tc := range tests {
 		t.Run(tc.id+" "+tc.desc, func(t *testing.T) {
+			if tc.group != nil && !e.captureLAGMembers {
+				t.Logf("%s: configure the OTG flows that send the %s flows one at a time (egress ground truth without capture)", tc.id, tc.group.readmeName)
+				e.configureSingleFlows(t, tc.group)
+			}
 			// Test environment setup, step 7: the trap rules must not disturb the
 			// DUT control plane. Re-confirm it at the start of every subtest.
 			t.Logf("%s: confirm that both BGP sessions are ESTABLISHED and both IS-IS adjacencies are UP", tc.id)
@@ -806,6 +822,13 @@ func setupEnvironment(t *testing.T) *testEnv {
 	e.groups = newProbeGroups(e)
 
 	t.Log("Test environment setup, step 1 - Configure interfaces, LACP bundles and P4RT port IDs on the DUT, and disable LLDP")
+	// The VRF selection policy of P4RT-5.4.3 and P4RT-5.4.4 needs a hardware
+	// (TCAM) profile on some platforms. It is pushed before any other
+	// configuration, so that a profile change cannot disturb the setup.
+	if hwInit := cfgplugins.NewDUTHardwareInit(t, dut, cfgplugins.FeatureVrfSelectionExtended); hwInit != "" {
+		t.Log("Pushing the hardware init configuration for VRF selection policies")
+		cfgplugins.PushDUTHardwareInitConfig(t, dut, hwInit)
+	}
 	e.disableLLDP(t)
 	e.configureDUTInterfaces(t)
 
@@ -872,20 +895,22 @@ func (e *testEnv) configureDUTInterfaces(t *testing.T) {
 	p := e.dutPortNames
 	snapshot := cfgplugins.SnapshotInterfacesConfig(t, dut, []string{p["port1"], p["port2"], p["port3"], p["port4"]})
 	t.Cleanup(func() {
-		t.Log("Cleanup, step 4.5 - Remove the aggregate-id from the LAG members and restore the DUT port configuration")
+		// Cleanup steps 4.5 and 4.6 are sent in one SetRequest. Devices that
+		// validate min-links at commit (e.g. Junos) reject removing the last
+		// member of an aggregate interface that still exists, so the members
+		// cannot be restored before the aggregate interfaces are removed.
 		sb := &gnmi.SetBatch{}
+		t.Log("Cleanup, step 4.5 - Remove the aggregate-id from the LAG members and restore the DUT port configuration")
 		cfgplugins.RestoreInterfacesConfig(t, dut, sb, snapshot)
-		sb.Set(t, dut)
 		t.Log("Cleanup, step 4.6 - Remove the LACP configuration and the aggregate interfaces")
-		db := &gnmi.SetBatch{}
 		for _, lag := range []string{e.lag1, e.lag2} {
 			if lag == "" {
 				continue
 			}
-			gnmi.BatchDelete(db, gnmi.OC().Lacp().Interface(lag).Config())
-			gnmi.BatchDelete(db, gnmi.OC().Interface(lag).Config())
+			gnmi.BatchDelete(sb, gnmi.OC().Lacp().Interface(lag).Config())
+			gnmi.BatchDelete(sb, gnmi.OC().Interface(lag).Config())
 		}
-		db.Set(t, dut)
+		sb.Set(t, dut)
 	})
 
 	// port1, subinterface 0: 192.0.2.1/30, 2001:db8:1::1/126, P4RT port ID 10.
@@ -970,7 +995,8 @@ func (e *testEnv) configureLAG(t *testing.T, a attrs.Attributes, memberIDs []str
 //
 // The probe flows need the MAC addresses that OTG resolves for DUT port1 and
 // LAG-1, so the configuration is pushed twice: first without flows, to learn
-// the MAC addresses after ARP and ND complete, and then with the flows.
+// the MAC addresses after ARP and ND complete, and then with the flows. After
+// each push, startProtocols waits for ATE port 1, both ATE LAGs and ARP and ND.
 func (e *testEnv) configureATE(t *testing.T) {
 	t.Helper()
 	otg := e.ate.OTG()
@@ -1007,9 +1033,7 @@ func (e *testEnv) configureATE(t *testing.T) {
 	cfg.Captures().Add().SetName("probe_capture").SetPortNames(capturePorts).SetFormat(gosnappi.CaptureFormat.PCAP)
 
 	otg.PushConfig(t, cfg)
-	otg.StartProtocols(t)
-	otgutils.WaitForARP(t, otg, cfg, "IPv4")
-	otgutils.WaitForARP(t, otg, cfg, "IPv6")
+	e.startProtocols(t, cfg)
 
 	e.dutPort1MACv4 = neighborMAC(t, e.ate, atePort1.Name+".Eth", dutPort1.IPv4, false)
 	e.dutPort1MACv6 = neighborMAC(t, e.ate, atePort1.Name+".Eth", dutPort1.IPv6, true)
@@ -1019,10 +1043,115 @@ func (e *testEnv) configureATE(t *testing.T) {
 
 	e.addProbeFlows(cfg)
 	otg.PushConfig(t, cfg)
-	otg.StartProtocols(t)
-	otgutils.WaitForARP(t, otg, cfg, "IPv4")
-	otgutils.WaitForARP(t, otg, cfg, "IPv6")
+	e.startProtocols(t, cfg)
 	e.otgConfig = cfg
+}
+
+// startProtocols starts the OTG protocols after a configuration push and waits
+// until ATE port 1 and both ATE LAGs are UP and ARP and ND have resolved the
+// DUT gateways on all ATE interfaces. An ATE LAG device can send its ARP and
+// ND requests before LACP has converged and then not resolve the gateway, so
+// if the gateways are not resolved within arpAttemptTimeout once the links are
+// up, the protocols are stopped and started again, up to arpAttempts times.
+func (e *testEnv) startProtocols(t *testing.T, cfg gosnappi.Config) {
+	t.Helper()
+	otg := e.ate.OTG()
+	for attempt := 1; ; attempt++ {
+		otg.StartProtocols(t)
+		e.awaitATELinksUp(t, cfg)
+		unresolved := unresolvedNeighbors(t, e.ate, cfg, arpAttemptTimeout)
+		if len(unresolved) == 0 {
+			return
+		}
+		if attempt == arpAttempts {
+			t.Fatalf("ARP/ND did not resolve the DUT gateways on OTG interfaces %v in %d attempts", unresolved, arpAttempts)
+		}
+		t.Logf("ARP/ND did not resolve the DUT gateways on OTG interfaces %v within %v (attempt %d of %d); restarting the OTG protocols", unresolved, arpAttemptTimeout, attempt, arpAttempts)
+		otg.StopProtocols(t)
+	}
+}
+
+// unresolvedNeighbors waits until every OTG Ethernet interface of cfg has an
+// IPv4 and an IPv6 neighbor entry, for at most timeout in total, and returns
+// the interfaces and address families that have none.
+func unresolvedNeighbors(t *testing.T, ate *ondatra.ATEDevice, cfg gosnappi.Config, timeout time.Duration) []string {
+	t.Helper()
+	otg := ate.OTG()
+	deadline := time.Now().Add(timeout)
+	var unresolved []string
+	for _, d := range cfg.Devices().Items() {
+		eth := d.Ethernets().Items()[0]
+		queries := map[string]ygnmi.WildcardQuery[string]{
+			"IPv4": gnmi.OTG().Interface(eth.Name()).Ipv4NeighborAny().LinkLayerAddress().State(),
+			"IPv6": gnmi.OTG().Interface(eth.Name()).Ipv6NeighborAny().LinkLayerAddress().State(),
+		}
+		for _, family := range []string{"IPv4", "IPv6"} {
+			wait := max(time.Until(deadline), time.Second)
+			if _, ok := gnmi.WatchAll(t, otg, queries[family], wait, func(v *ygnmi.Value[string]) bool {
+				return v.IsPresent()
+			}).Await(t); !ok {
+				unresolved = append(unresolved, fmt.Sprintf("%s (%s)", eth.Name(), family))
+			}
+		}
+	}
+	return unresolved
+}
+
+// awaitATELinksUp waits until the link of ATE port 1 is UP and ATE LAG-1 and
+// LAG-2 are UP after an OTG configuration push (setup step 2). The ATE devices
+// resolve the DUT gateways (ARP and ND) only over links that are up, and the
+// LAG devices only after LACP has converged, so this wait runs before
+// otgutils.WaitForARP. If a link or LAG does not come up, the OTG port, LAG and
+// LACP metrics and the DUT port and LACP state are logged, to show which side
+// did not come up.
+func (e *testEnv) awaitATELinksUp(t *testing.T, cfg gosnappi.Config) {
+	t.Helper()
+	otg := e.ate.OTG()
+	fail := func(format string, args ...any) {
+		t.Helper()
+		t.Errorf(format, args...)
+		otgutils.LogPortMetrics(t, otg, cfg)
+		otgutils.LogLAGMetrics(t, otg, cfg)
+		otgutils.LogLACPMetrics(t, otg, cfg)
+		e.logDUTLinkState(t)
+		t.FailNow()
+	}
+	if _, ok := gnmi.Watch(t, otg, gnmi.OTG().Port("port1").Link().State(), operStatusTimeout, func(v *ygnmi.Value[otgtelemetry.E_Port_Link]) bool {
+		link, present := v.Val()
+		return present && link == otgtelemetry.Port_Link_UP
+	}).Await(t); !ok {
+		fail("ATE port1 link is not UP within %v after the OTG configuration push", operStatusTimeout)
+	}
+	for _, lag := range []string{ateLAG1.Name, ateLAG2.Name} {
+		if _, ok := gnmi.Watch(t, otg, gnmi.OTG().Lag(lag).OperStatus().State(), lacpTimeout, func(v *ygnmi.Value[otgtelemetry.E_Lag_OperStatus]) bool {
+			status, present := v.Val()
+			return present && status == otgtelemetry.Lag_OperStatus_UP
+		}).Await(t); !ok {
+			fail("ATE %s is not UP within %v after the OTG configuration push", lag, lacpTimeout)
+		}
+	}
+}
+
+// logDUTLinkState logs the oper-status of the DUT ports and the LACP member
+// state of the DUT LAGs, to diagnose an ATE link or LAG that does not come up.
+func (e *testEnv) logDUTLinkState(t *testing.T) {
+	t.Helper()
+	for _, id := range dutPortIDs {
+		name := e.dutPortNames[id]
+		status, ok := gnmi.Lookup(t, e.dut, gnmi.OC().Interface(name).OperStatus().State()).Val()
+		t.Logf("DUT %s (%s): oper-status %v (present: %t)", id, name, status, ok)
+	}
+	for _, lag := range []string{e.lag1, e.lag2} {
+		lacp, ok := gnmi.Lookup(t, e.dut, gnmi.OC().Lacp().Interface(lag).State()).Val()
+		if !ok {
+			t.Logf("DUT %s: no LACP state", lag)
+			continue
+		}
+		for _, name := range slices.Sorted(maps.Keys(lacp.Member)) {
+			m := lacp.Member[name]
+			t.Logf("DUT %s LACP member %s: synchronization %v, collecting %t, distributing %t", lag, name, m.GetSynchronization(), m.GetCollecting(), m.GetDistributing())
+		}
+	}
 }
 
 // addOTGLAG adds to cfg an LACP LAG a with the member ports memberIDs and a
@@ -1092,23 +1221,15 @@ func addOTGBGP(dev gosnappi.Device) {
 // group, one OTG flow with TTL/HopLimit 64 (egress ground truth or forwarding
 // check) and one with TTL/HopLimit 1 (traceroute probes). Each flow lists as
 // receive ports the ATE ports that the forwarded or leaked packets reach, so
-// that its receive counter serves the leak checks.
+// that its receive counter serves the leak checks. The flows that send one
+// flow at a time (egress ground truth without capture) are added per subtest
+// by configureSingleFlows.
 func (e *testEnv) addProbeFlows(cfg gosnappi.Config) {
 	g := e.groups
 	for _, grp := range []*probeGroup{g.ipv4Routed, g.ipv6Routed, g.tunnel4in4, g.tunnel6in4} {
-		dstMAC := e.dutPort1MACv4
-		if grp.kind == ipv6TCP {
-			dstMAC = e.dutPort1MACv6
-		}
+		dstMAC := e.port1DstMAC(grp)
 		grp.addOTGFlow(cfg, grp.flowName(64), dstMAC, 64, grp.firstIndex, grp.count, groundTruthPacketsPerFlow, groundTruthPPS)
 		grp.addOTGFlow(cfg, grp.flowName(1), dstMAC, 1, grp.firstIndex, grp.count, probePacketsPerFlow, probePPS)
-		if !e.captureLAGMembers {
-			// Egress ground truth without capture: one flow at a time, with
-			// counterGroundTruthPackets packets per flow.
-			for _, i := range grp.indexes() {
-				grp.addOTGFlow(cfg, grp.singleFlowName(i), dstMAC, 64, i, 1, counterGroundTruthPackets, counterGroundTruthPPS)
-			}
-		}
 	}
 	for _, grp := range []*probeGroup{g.phaseAIPv4, g.phaseAIPv6, g.phaseBIPv4, g.phaseBIPv6} {
 		dstMAC := e.lag1MACv4
@@ -1118,6 +1239,41 @@ func (e *testEnv) addProbeFlows(cfg gosnappi.Config) {
 		grp.addOTGFlow(cfg, grp.flowName(64), dstMAC, 64, grp.firstIndex, grp.count, groundTruthPacketsPerFlow, phaseGroundTruthPPS)
 		grp.addOTGFlow(cfg, grp.flowName(1), dstMAC, 1, grp.firstIndex, grp.count, probePacketsPerFlow, phaseProbePPS)
 	}
+}
+
+// port1DstMAC returns the destination MAC address of the flows of probe group
+// g that ATE port 1 sends: the DUT port1 MAC address resolved by ND for IPv6
+// flows, and by ARP for IPv4 flows (including the outer IPv4 header of
+// tunneled flows).
+func (e *testEnv) port1DstMAC(g *probeGroup) string {
+	if g.kind == ipv6TCP {
+		return e.dutPort1MACv6
+	}
+	return e.dutPort1MACv4
+}
+
+// configureSingleFlows configures the OTG flows that send the flows of probe
+// group g one at a time, each with counterGroundTruthPackets packets and
+// TTL/HopLimit 64, for the egress ground truth without capture (README "Egress
+// ground truth without capture"). An ATE port supports a limited number of OTG
+// flows (64 on some ATEs), fewer than the single flows of all subtests, so the
+// OTG configuration is rebuilt with the probe flows of all subtests and the
+// single flows of g only, and pushed again. The push restarts the ATE protocols,
+// so the ATE links, ARP and ND, the control plane and the DEFAULT network
+// instance AFT are verified again, as in setup steps 2 and 5.
+func (e *testEnv) configureSingleFlows(t *testing.T, g *probeGroup) {
+	t.Helper()
+	otg := e.ate.OTG()
+	cfg := e.otgConfig
+	cfg.Flows().Clear()
+	e.addProbeFlows(cfg)
+	dstMAC := e.port1DstMAC(g)
+	for _, i := range g.indexes() {
+		g.addOTGFlow(cfg, g.singleFlowName(i), dstMAC, 64, i, 1, counterGroundTruthPackets, counterGroundTruthPPS)
+	}
+	otg.PushConfig(t, cfg)
+	e.startProtocols(t, cfg)
+	e.verifyRouting(t)
 }
 
 // neighborMAC waits until the OTG Ethernet interface ethName has resolved the
@@ -1231,7 +1387,7 @@ func (e *testEnv) awaitDUTLACPMember(t *testing.T, lag, portID string, active bo
 	member := e.dutPortNames[portID]
 	path := gnmi.OC().Lacp().Interface(lag).Member(member)
 	batch := gnmi.OCBatch()
-	batch.AddPaths(path.Interface(), path.Collecting(), path.Distributing(), path.Synchronization())
+	batch.AddPaths(path.Collecting(), path.Distributing(), path.Synchronization())
 	_, ok := gnmi.Watch(t, e.onChange(), batch.State(), lacpTimeout, func(v *ygnmi.Value[*oc.Root]) bool {
 		root, present := v.Val()
 		m := root.GetLacp().GetInterface(lag).GetMember(member)
@@ -1246,6 +1402,12 @@ func (e *testEnv) awaitDUTLACPMember(t *testing.T, lag, portID string, active bo
 			want = "not collecting and not distributing"
 		}
 		t.Fatalf("DUT LACP member %s (%s) of %s is not %s within %v", portID, member, lag, want, lacpTimeout)
+	}
+	// /lacp/interfaces/interface/members/member/state/interface is read with its
+	// own state query: a batch of member leaves subscribes to it with a wildcard
+	// for the config/state container, which some devices reject.
+	if active && !deviations.LACPInterfaceMemberStateInterfaceUnsupported(e.dut) {
+		gnmi.Await(t, e.onChange(), path.Interface().State(), lacpTimeout, member)
 	}
 }
 
@@ -2004,6 +2166,12 @@ func flowPortCounts(t *testing.T, ate *ondatra.ATEDevice, ports []string, flowKe
 	counts := make(map[string]map[string]int)
 	for _, port := range ports {
 		capture := ate.OTG().GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(port))
+		if len(capture) == 0 {
+			// Some ATEs return an empty file, without a PCAP header, for a
+			// capture that holds no packets.
+			t.Logf("The capture of ATE %s holds no packets", port)
+			continue
+		}
 		r, err := pcapgo.NewReader(bytes.NewReader(capture))
 		if err != nil {
 			t.Fatalf("Could not read the capture of ATE %s: %v", port, err)
@@ -2233,12 +2401,18 @@ func (e *testEnv) egressGroundTruthFromCounters(t *testing.T, g *probeGroup) map
 	}
 	egress := make(map[flowKey]string)
 	var flowFailures failures
+	// Tunneled transit traffic that is not forwarded is diagnosed with the VRF
+	// selection policy counters.
+	var diag func(*testing.T)
+	if g.tunneled() {
+		diag = e.logTransitDiagnostics
+	}
 	for _, i := range g.indexes() {
 		name := g.singleFlowName(i)
 		before := e.outPkts(t, g.rxPorts)
 		runFlows(t, e.ate, map[string]uint64{name: counterGroundTruthPackets})
 		verifyFlowNoLoss(t, e.ate, name, counterGroundTruthPackets)
-		after := e.awaitOutPktsIncrease(t, g.rxPorts, before, counterGroundTruthPackets)
+		after := e.awaitOutPktsIncrease(t, g.rxPorts, before, counterGroundTruthPackets, diag)
 		var hit []string
 		var others []string
 		for _, p := range g.rxPorts {
@@ -2304,7 +2478,7 @@ func (e *testEnv) outPkts(t *testing.T, portIDs []string) map[string]uint64 {
 
 // awaitOutPktsIncrease waits until the out-pkts counter of one of the DUT
 // ports portIDs has increased by at least want, and returns the counters.
-func (e *testEnv) awaitOutPktsIncrease(t *testing.T, portIDs []string, before map[string]uint64, want uint64) map[string]uint64 {
+func (e *testEnv) awaitOutPktsIncrease(t *testing.T, portIDs []string, before map[string]uint64, want uint64, diag func(*testing.T)) map[string]uint64 {
 	t.Helper()
 	after := make(map[string]uint64)
 	_, ok := gnmi.Watch(t, e.counterOpts(), e.outPktsQuery(portIDs), counterTimeout, func(v *ygnmi.Value[*oc.Root]) bool {
@@ -2322,9 +2496,40 @@ func (e *testEnv) awaitOutPktsIncrease(t *testing.T, portIDs []string, before ma
 		return done
 	}).Await(t)
 	if !ok {
-		t.Fatalf("No DUT egress port among %v forwarded %d packets within %v (before: %v, after: %v)", portIDs, want, counterTimeout, before, after)
+		t.Errorf("No DUT egress port among %v forwarded %d packets within %v (before: %v, after: %v)", portIDs, want, counterTimeout, before, after)
+		if diag != nil {
+			diag(t)
+		}
+		t.FailNow()
 	}
 	return after
+}
+
+// logTransitDiagnostics logs the in-pkts counter of DUT port1 and the
+// matched-pkts counters of the rules of the VRF selection policy, to show
+// whether tunneled transit traffic that was not forwarded reached the DUT and
+// was classified into TE_VRF_111.
+func (e *testEnv) logTransitDiagnostics(t *testing.T) {
+	t.Helper()
+	dut := e.dut
+	port1 := e.dutPortNames["port1"]
+	in, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(port1).Counters().InPkts().State()).Val()
+	t.Logf("DUT port1 (%s) in-pkts: %d", port1, in)
+	dni := deviations.DefaultNetworkInstance(dut)
+	rules := gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstance(dni).PolicyForwarding().Policy(vrfSelectionPolicy).RuleAny().MatchedPkts().State())
+	if len(rules) == 0 {
+		t.Logf("%s: no rule matched-pkts counters reported", vrfSelectionPolicy)
+	}
+	for _, v := range rules {
+		n, _ := v.Val()
+		seq := "?"
+		for _, elem := range v.Path.GetElem() {
+			if elem.GetName() == "rule" {
+				seq = elem.GetKey()["sequence-id"]
+			}
+		}
+		t.Logf("%s rule %s: matched-pkts %d", vrfSelectionPolicy, seq, n)
+	}
 }
 
 // testTunneledTransit runs P4RT-5.4.3 and P4RT-5.4.4 for the tunneled probe
@@ -2418,9 +2623,26 @@ func (e *testEnv) applyTunneledTransitPrerequisites(t *testing.T) {
 	t.Logf("Prerequisite 1 - Configure %s and apply it to %s.0", vrfSelectionPolicy, e.dutPortNames["port1"])
 	e.configureVRFSelectionPolicy(t)
 	applied := gnmi.OC().NetworkInstance(dni).PolicyForwarding().Interface(e.policyForwardingInterfaceID()).ApplyVrfSelectionPolicy().State()
-	gnmi.Await(t, e.onChange(), applied, stateTimeout, vrfSelectionPolicy)
-	if got := gnmi.Get(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithUseGet()), applied); got != vrfSelectionPolicy {
-		t.Fatalf("Applied VRF selection policy: got %q, want %q", got, vrfSelectionPolicy)
+	getOpts := dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithUseGet())
+	if deviations.StatePathsUnsupported(dut) {
+		// The device answers gNMI Get only for configuration data, so the
+		// binding is verified with a gNMI Get of the config leaf.
+		configured := gnmi.OC().NetworkInstance(dni).PolicyForwarding().Interface(e.policyForwardingInterfaceID()).ApplyVrfSelectionPolicy().Config()
+		if got := gnmi.Get(t, getOpts, configured); got != vrfSelectionPolicy {
+			t.Fatalf("Configured VRF selection policy: got %q, want %q", got, vrfSelectionPolicy)
+		}
+	} else {
+		// The state is read with a gNMI Get first. Only if it has not
+		// converged yet is it awaited with a target-defined subscription and
+		// read again: some devices cannot stream this leaf with ON_CHANGE.
+		got, _ := gnmi.Lookup(t, getOpts, applied).Val()
+		if got != vrfSelectionPolicy {
+			gnmi.Await(t, dut, applied, stateTimeout, vrfSelectionPolicy)
+			got = gnmi.Get(t, getOpts, applied)
+		}
+		if got != vrfSelectionPolicy {
+			t.Fatalf("Applied VRF selection policy: got %q, want %q", got, vrfSelectionPolicy)
+		}
 	}
 
 	// 2. Program the hierarchical gRIBI chain bottom-up.
@@ -2707,16 +2929,25 @@ func awaitNHG(t *testing.T, dev gnmi.DeviceOrOpts, ni string, id uint64, desc st
 // returns the next hop.
 func awaitNH(t *testing.T, dev gnmi.DeviceOrOpts, ni string, index uint64, wantIntf bool) *oc.NetworkInstance_Afts_NextHop {
 	t.Helper()
+	var last *oc.NetworkInstance_Afts_NextHop
 	v, ok := gnmi.Watch(t, dev, gnmi.OC().NetworkInstance(ni).Afts().NextHop(index).State(), aftTimeout, func(v *ygnmi.Value[*oc.NetworkInstance_Afts_NextHop]) bool {
 		nh, present := v.Val()
-		return present && nh.GetIpAddress() != "" && (!wantIntf || nh.GetInterfaceRef().GetInterface() != "")
+		if !present {
+			return false
+		}
+		last = nh
+		return nh.GetIpAddress() != "" && (!wantIntf || nh.GetInterfaceRef().GetInterface() != "")
 	}).Await(t)
 	if !ok {
 		want := "an IP address"
 		if wantIntf {
 			want = "an IP address and an interface"
 		}
-		t.Fatalf("AFT next-hop %d of network instance %s does not report %s within %v", index, ni, want, aftTimeout)
+		got := "absent"
+		if last != nil {
+			got = fmt.Sprintf("ip-address %q, interface %q", last.GetIpAddress(), last.GetInterfaceRef().GetInterface())
+		}
+		t.Fatalf("AFT next-hop %d of network instance %s does not report %s within %v (got %s)", index, ni, want, aftTimeout, got)
 	}
 	nh, _ := v.Val()
 	return nh
