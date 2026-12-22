@@ -219,10 +219,12 @@ func setupP4RTLeaderAndFollower(ctx context.Context, t *testing.T, dut *ondatra.
 	if err := leader.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
 		return nil, nil, fmt.Errorf("could not initialize p4rt client: %v", err)
 	}
+	p4rtutils.RegisterClientCleanup(t, leader, streamName)
 	follower := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
 	if err := follower.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
 		return nil, nil, fmt.Errorf("could not initialize p4rt client: %v", err)
 	}
+	p4rtutils.RegisterClientCleanup(t, follower, streamName)
 	// Send ClientArbitration message on both p4rt leader and follower clients.
 	clients := []*p4rt_client.P4RTClient{leader, follower}
 	for index, client := range clients {
