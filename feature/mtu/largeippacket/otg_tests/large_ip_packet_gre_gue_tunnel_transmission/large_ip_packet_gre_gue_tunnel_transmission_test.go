@@ -44,7 +44,7 @@ const (
 	ipv6PrefixLen                                   = 126
 	mtu                                             = 9216
 	trafficRunDuration                              = 15 * time.Second
-	trafficStopWaitDuration                         = 10 * time.Second
+	trafficStopWaitDuration                         = 15 * time.Second
 	acceptablePacketSizeDelta                       = 0.5
 	acceptablePacketSizeDeltaForEncapsulatedPackets = 2.0
 	acceptableLossPercent                           = 0.5
@@ -237,7 +237,7 @@ func runTest(t *testing.T, tt testDefinition, td testData) {
 	controlState.Traffic().FlowTransmit().SetState(gosnappi.StateTrafficFlowTransmitState.STOP).SetFlowNames([]string{flowName})
 	td.otg.SetControlState(t, controlState)
 
-	time.Sleep(trafficStopWaitDuration)
+	gnmi.Await(t, td.otg, gnmi.OTG().Flow(flowName).Transmit().State(), trafficStopWaitDuration, false)
 
 	logConfig := gosnappi.NewConfig()
 	logConfig.Flows().Append(gosnappi.NewFlow().SetName(flowName))
