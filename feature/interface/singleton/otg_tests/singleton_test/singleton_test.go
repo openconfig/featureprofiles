@@ -17,6 +17,7 @@ package singleton_test
 import (
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -130,37 +131,107 @@ func (tc *testCase) configInterfaceDUT(i *oc.Interface, dp *ondatra.Port, a *att
 	s6.Mtu = ygot.Uint32(uint32(tc.mtu))
 }
 
-func breakoutGroupIndex(dut *ondatra.DUTDevice) uint8 {
+type breakoutGroup struct {
+	index        uint8
+	numBreakouts uint8
+}
+
+func defaultBreakoutGroupIndex(dut *ondatra.DUTDevice) uint8 {
 	// Decide which group index to use based on the device vendor.
 	switch dut.Vendor() {
-	case ondatra.NOKIA:
+	case ondatra.ARISTA, ondatra.NOKIA:
 		return 1
 	default:
 		return 0
 	}
 }
 
-func lookupNumBreakouts(t *testing.T, dut *ondatra.DUTDevice, physical string, groupIdx uint8) (uint8, bool) {
-	t.Helper()
-	groupPath := gnmi.OC().Component(physical).Port().BreakoutMode().Group(groupIdx)
-	if n, ok := gnmi.Lookup(t, dut, groupPath.NumBreakouts().State()).Val(); ok && n > 0 {
-		return n, true
+func sortedBreakoutPhysicals(breakoutPorts map[string][]string) []string {
+	physicals := make([]string, 0, len(breakoutPorts))
+	for physical := range breakoutPorts {
+		if physical != "" {
+			physicals = append(physicals, physical)
+		}
 	}
-	if n, ok := gnmi.Lookup(t, dut, groupPath.NumBreakouts().Config()).Val(); ok && n > 0 {
-		return n, true
+	slices.Sort(physicals)
+	return physicals
+}
+
+func groupNumBreakouts(bm *oc.Component_Port_BreakoutMode, groupIdx uint8) (uint8, bool) {
+	if bm == nil {
+		return 0, false
+	}
+	if g := bm.GetGroup(groupIdx); g != nil && g.GetNumBreakouts() > 0 {
+		return g.GetNumBreakouts(), true
 	}
 	return 0, false
 }
 
-func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) map[string]uint8 {
+func selectBreakoutGroup(bm *oc.Component_Port_BreakoutMode, preferredIdx uint8) (breakoutGroup, bool) {
+	if bm == nil || len(bm.Group) == 0 {
+		return breakoutGroup{}, false
+	}
+	if n, ok := groupNumBreakouts(bm, preferredIdx); ok {
+		return breakoutGroup{index: preferredIdx, numBreakouts: n}, true
+	}
+	var (
+		found bool
+		best  breakoutGroup
+	)
+	for idx, g := range bm.Group {
+		if g == nil || g.GetNumBreakouts() == 0 {
+			continue
+		}
+		if !found || idx < best.index {
+			found = true
+			best = breakoutGroup{index: idx, numBreakouts: g.GetNumBreakouts()}
+		}
+	}
+	return best, found
+}
+
+func lookupBreakoutModesState(t *testing.T, dut *ondatra.DUTDevice, physicals []string) map[string]*oc.Component_Port_BreakoutMode {
+	t.Helper()
+	res := make(map[string]*oc.Component_Port_BreakoutMode, len(physicals))
+	if len(physicals) == 0 {
+		return res
+	}
+	d := gnmi.OC()
+	batch := gnmi.OCBatch()
+	for _, physical := range physicals {
+		batch.AddPaths(d.Component(physical).Port().BreakoutMode())
+	}
+	if root, ok := gnmi.Lookup(t, dut, batch.State()).Val(); ok && root != nil {
+		for _, physical := range physicals {
+			if bm := root.GetComponent(physical).GetPort().GetBreakoutMode(); bm != nil {
+				res[physical] = bm
+			}
+		}
+	}
+	return res
+}
+
+func lookupBreakoutWithFallback(t *testing.T, dut *ondatra.DUTDevice, physical string, stateBM *oc.Component_Port_BreakoutMode, match func(*oc.Component_Port_BreakoutMode) (breakoutGroup, bool)) (breakoutGroup, bool) {
+	t.Helper()
+	if grp, ok := match(stateBM); ok {
+		return grp, true
+	}
+	cfgBM, ok := gnmi.Lookup(t, dut, gnmi.OC().Component(physical).Port().BreakoutMode().Config()).Val()
+	if !ok {
+		return breakoutGroup{}, false
+	}
+	return match(cfgBM)
+}
+
+func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) map[string]breakoutGroup {
 	t.Helper()
 	d := gnmi.OC()
-	groupIdx := breakoutGroupIndex(dut)
+	defaultIdx := defaultBreakoutGroupIndex(dut)
 	tc.breakoutPorts = make(map[string][]string)
 
 	batch := gnmi.OCBatch()
 	var breakoutCandidatePorts []*ondatra.Port
-	for _, dp := range tc.dut.Ports() {
+	for _, dp := range dut.Ports() {
 		// TODO(liulk): figure out a better way to detect breakout port.
 		if dp.PMD() != ondatra.PMD100GBASEFR {
 			continue
@@ -169,7 +240,7 @@ func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) m
 		breakoutCandidatePorts = append(breakoutCandidatePorts, dp)
 	}
 	if len(breakoutCandidatePorts) > 0 {
-		if results, ok := gnmi.Lookup(t, tc.dut, batch.State()).Val(); ok && results != nil {
+		if results, ok := gnmi.Lookup(t, dut, batch.State()).Val(); ok && results != nil {
 			for _, dp := range breakoutCandidatePorts {
 				parent := results.GetInterface(dp.Name()).GetHardwarePort()
 				if parent == "" {
@@ -179,11 +250,17 @@ func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) m
 			}
 		}
 	}
-	wantBreakouts := make(map[string]uint8, len(tc.breakoutPorts))
-	for physical := range tc.breakoutPorts {
-		if numBreakouts, ok := lookupNumBreakouts(t, dut, physical, groupIdx); ok {
-			t.Logf("Keeping existing breakout configuration on %s: num-breakouts=%d", physical, numBreakouts)
-			wantBreakouts[physical] = numBreakouts
+
+	physicals := sortedBreakoutPhysicals(tc.breakoutPorts)
+	stateBMs := lookupBreakoutModesState(t, dut, physicals)
+	wantBreakouts := make(map[string]breakoutGroup, len(physicals))
+	for _, physical := range physicals {
+		grp, ok := lookupBreakoutWithFallback(t, dut, physical, stateBMs[physical], func(bm *oc.Component_Port_BreakoutMode) (breakoutGroup, bool) {
+			return selectBreakoutGroup(bm, defaultIdx)
+		})
+		if ok {
+			t.Logf("Keeping existing breakout configuration on %s: group=%d num-breakouts=%d", physical, grp.index, grp.numBreakouts)
+			wantBreakouts[physical] = grp
 			continue
 		}
 
@@ -192,14 +269,14 @@ func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) m
 			Name: ygot.String(physical),
 		}
 		bmode := comp.GetOrCreatePort().GetOrCreateBreakoutMode()
-		group := bmode.GetOrCreateGroup(groupIdx)
+		group := bmode.GetOrCreateGroup(defaultIdx)
 		// TODO(liulk): use one of the logical port.Speed().
 		group.BreakoutSpeed = oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB
 		group.NumBreakouts = ygot.Uint8(defaultNumBreakouts)
 
 		compPath := d.Component(physical)
-		gnmi.Replace(t, tc.dut, compPath.Config(), comp)
-		wantBreakouts[physical] = defaultNumBreakouts
+		gnmi.Replace(t, dut, compPath.Config(), comp)
+		wantBreakouts[physical] = breakoutGroup{index: defaultIdx, numBreakouts: defaultNumBreakouts}
 	}
 	return wantBreakouts
 }
@@ -408,7 +485,7 @@ func (tc *testCase) verifyInterfaceDUT(
 
 // verifyDUT checks the telemetry against the parameters set by
 // configureDUT().
-func (tc *testCase) verifyDUT(t *testing.T, wantBreakouts map[string]uint8) {
+func (tc *testCase) verifyDUT(t *testing.T, wantBreakouts map[string]breakoutGroup) {
 	t.Run("Port1", func(t *testing.T) {
 		tc.verifyInterfaceDUT(t, tc.dut.Port(t, "port1"), tc.duti1, &ateSrc)
 	})
@@ -416,19 +493,23 @@ func (tc *testCase) verifyDUT(t *testing.T, wantBreakouts map[string]uint8) {
 		tc.verifyInterfaceDUT(t, tc.dut.Port(t, "port2"), tc.duti2, &ateDst)
 	})
 	t.Run("Breakout", func(t *testing.T) {
-		groupIdx := breakoutGroupIndex(tc.dut)
-		for physical := range tc.breakoutPorts {
-			if physical == "" {
-				continue // Not a breakout.
-			}
+		physicals := sortedBreakoutPhysicals(tc.breakoutPorts)
+		stateBMs := lookupBreakoutModesState(t, tc.dut, physicals)
+		for _, physical := range physicals {
 			want := wantBreakouts[physical]
-			got, ok := lookupNumBreakouts(t, tc.dut, physical, groupIdx)
+			got, ok := lookupBreakoutWithFallback(t, tc.dut, physical, stateBMs[physical], func(bm *oc.Component_Port_BreakoutMode) (breakoutGroup, bool) {
+				n, ok := groupNumBreakouts(bm, want.index)
+				if !ok {
+					return breakoutGroup{}, false
+				}
+				return breakoutGroup{index: want.index, numBreakouts: n}, true
+			})
 			if !ok {
-				t.Errorf("component %s breakout num-breakouts not present, want = %v", physical, want)
+				t.Errorf("component %s breakout group %d num-breakouts not present, want = %v", physical, want.index, want.numBreakouts)
 				continue
 			}
-			if got != want {
-				t.Errorf("component %s number of breakout ports = %v, want = %v", physical, got, want)
+			if got.numBreakouts != want.numBreakouts {
+				t.Errorf("component %s breakout group %d num-breakouts = %v, want = %v", physical, want.index, got.numBreakouts, want.numBreakouts)
 			}
 		}
 	})
