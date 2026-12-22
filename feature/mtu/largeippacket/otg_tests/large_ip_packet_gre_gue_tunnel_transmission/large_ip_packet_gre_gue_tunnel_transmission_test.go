@@ -28,8 +28,10 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
 	"github.com/openconfig/ondatra/netutil"
 	"github.com/openconfig/ondatra/otg"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -44,7 +46,7 @@ const (
 	ipv6PrefixLen                                   = 126
 	mtu                                             = 9216
 	trafficRunDuration                              = 15 * time.Second
-	trafficStopWaitDuration                         = 15 * time.Second
+	trafficStopWaitDuration                         = 30 * time.Second
 	acceptablePacketSizeDelta                       = 0.5
 	acceptablePacketSizeDeltaForEncapsulatedPackets = 2.0
 	acceptableLossPercent                           = 0.5
@@ -237,18 +239,28 @@ func runTest(t *testing.T, tt testDefinition, td testData) {
 	controlState.Traffic().FlowTransmit().SetState(gosnappi.StateTrafficFlowTransmitState.STOP).SetFlowNames([]string{flowName})
 	td.otg.SetControlState(t, controlState)
 
-	gnmi.Await(t, td.otg, gnmi.OTG().Flow(flowName).Transmit().State(), trafficStopWaitDuration, false)
+	flow := gnmi.OTG().Flow(flowName)
+	if _, ok := gnmi.Watch(t, td.otg, flow.State(), trafficStopWaitDuration, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
+		fs, present := val.Val()
+		if !present || fs.GetTransmit() {
+			return false
+		}
+		outRate := fs.GetOutFrameRate()
+		inRate := fs.GetInFrameRate()
+		return len(outRate) == 4 && len(inRate) == 4 &&
+			ygot.BinaryToFloat32(outRate) == 0 && ygot.BinaryToFloat32(inRate) == 0
+	}).Await(t); !ok {
+		t.Fatalf("Flow %s did not finish stopping (transmit=false and tx/rx frame rates=0) within %v", flowName, trafficStopWaitDuration)
+	}
 
 	logConfig := gosnappi.NewConfig()
 	logConfig.Flows().Append(gosnappi.NewFlow().SetName(flowName))
 	otgutils.LogFlowMetrics(t, td.otg, logConfig)
 
-	flow := gnmi.OTG().Flow(flowName)
-	flowCounters := flow.Counters()
-
-	outPkts := gnmi.Get(t, td.otg, flowCounters.OutPkts().State())
-	inPkts := gnmi.Get(t, td.otg, flowCounters.InPkts().State())
-	inOctets := gnmi.Get(t, td.otg, flowCounters.InOctets().State())
+	flowCounters := gnmi.Get(t, td.otg, flow.Counters().State())
+	outPkts := flowCounters.GetOutPkts()
+	inPkts := flowCounters.GetInPkts()
+	inOctets := flowCounters.GetInOctets()
 
 	if tt.flowSize > mtu {
 		if inPkts == 0 {
@@ -274,7 +286,10 @@ func runTest(t *testing.T, tt testDefinition, td testData) {
 		return
 	}
 
-	lossPercent := (float32(outPkts-inPkts) / float32(outPkts)) * 100
+	var lossPercent float32
+	if outPkts > inPkts {
+		lossPercent = (float32(outPkts-inPkts) / float32(outPkts)) * 100
+	}
 
 	if lossPercent > acceptableLossPercent {
 		t.Errorf(
