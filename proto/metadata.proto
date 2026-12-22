@@ -1659,12 +1659,10 @@ message Metadata {
     // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
     // multicast packets at the subinterface state level.
     // Nokia: b/513402739
-    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subintf_counters_inmulticastpkts_unsupported = 494;
 
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
-    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
 
     // Device maps BGP external/internal route-distance to its route preference
@@ -1698,6 +1696,16 @@ message Metadata {
     // Device does not support subinterface counters OutErrors
     // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subinterface_counters_out_errors_unsupported = 502;
+
+    // GribiGetMplsAftUnsupported returns true if the device responds to a
+    // gRIBI Get with aft=MPLS with gRPC status UNIMPLEMENTED.
+    // Arista: https://partnerissuetracker.corp.google.com/issues/598040893
+    bool gribi_get_mpls_aft_unsupported = 503;
+
+    // GribiGetMacAftUnsupported returns true if the device responds to a
+    // gRIBI Get with aft=MAC with gRPC status UNIMPLEMENTED.
+    // Arista: https://partnerissuetracker.corp.google.com/issues/598040893
+    bool gribi_get_mac_aft_unsupported = 504;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
