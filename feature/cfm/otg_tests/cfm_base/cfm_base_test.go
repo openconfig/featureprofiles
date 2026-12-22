@@ -1,3 +1,19 @@
+// Package cfmbase_test verifies IEEE 802.1ag CFM UP MEPs and Y.1731 PM over
+// EthoCWoMPLSoGRE (CFM-1.1) using a 4-ATE-link + 1 DUT-DUT transit link
+// topology (TESTBED_DUT_DUT_1LINK_ATE_4LINKS):
+//   - dut1:port1 <-> ate:port1: DUT1 customer static LAG (1 member)
+//   - dut2:port1 <-> ate:port2: DUT2 customer static LAG (1 member)
+//   - dut1:port2 <-> dut2:port2: DUT1-DUT2 transit LACP LAG (1 member)
+//   - dut1:port3 <-> ate:port3: DUT1 transit LAG SPAN capture
+//   - dut2:port3 <-> ate:port4: DUT2 transit LAG SPAN capture
+//
+// Triage guide:
+//   - Customer link / pseudowire failures: inspect dut1:port1/dut2:port1 static
+//     LAGs and ate:port1/ate:port2 OTG LAG states.
+//   - Transit or PE-PE fault failures: inspect dut1:port2 <-> dut2:port2 LACP
+//     bundle and GRE tunnel reachability.
+//   - Capture / CCM PDU failures: inspect monitor sessions on dut1:port3 ->
+//     ate:port3 and dut2:port3 -> ate:port4.
 package cfmbase_test
 
 import (
@@ -20,7 +36,6 @@ import (
 	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/iputil"
 	otgconfighelpers "github.com/openconfig/featureprofiles/internal/otg_helpers/otg_config_helpers"
-	otgvalidationhelpers "github.com/openconfig/featureprofiles/internal/otg_helpers/otg_validation_helpers"
 	packetvalidationhelpers "github.com/openconfig/featureprofiles/internal/otg_helpers/packetvalidationhelpers"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/ondatra"
@@ -125,13 +140,13 @@ var (
 	transitLagData = []*cfgplugins.DUTAggData{
 		{
 			Attributes:  dut1TransitIntf,
-			DutPortsIdx: []int{3},
+			DutPortsIdx: []int{1},
 			LacpParams:  lacpParams,
 			AggType:     oc.IfAggregate_AggregationType_LACP,
 		},
 		{
 			Attributes:  dut2TransitIntf,
-			DutPortsIdx: []int{3},
+			DutPortsIdx: []int{1},
 			LacpParams:  lacpParams,
 			AggType:     oc.IfAggregate_AggregationType_LACP,
 		},
@@ -140,7 +155,7 @@ var (
 	custLagData = []*cfgplugins.DUTAggData{
 		{
 			Attributes:      dut1custIntf,
-			OndatraPortsIdx: []int{0, 1},
+			OndatraPortsIdx: []int{0},
 			LacpParams:      lacpParams,
 			AggType:         oc.IfAggregate_AggregationType_STATIC,
 			SubInterfaces: []*cfgplugins.DUTSubInterfaceData{
@@ -155,7 +170,7 @@ var (
 		},
 		{
 			Attributes:      dut2custIntf,
-			OndatraPortsIdx: []int{0, 1},
+			OndatraPortsIdx: []int{0},
 			LacpParams:      lacpParams,
 			AggType:         oc.IfAggregate_AggregationType_STATIC,
 			SubInterfaces: []*cfgplugins.DUTSubInterfaceData{
@@ -205,7 +220,7 @@ var (
 	agg1 = &otgconfighelpers.Port{
 		Name:        "Port-Channel1",
 		AggMAC:      "02:00:01:01:01:02",
-		MemberPorts: []string{"port1", "port2"},
+		MemberPorts: []string{"port1"},
 		Interfaces:  []*otgconfighelpers.InterfaceProperties{otgIntf1},
 		LagID:       1,
 		IsLag:       true,
@@ -214,7 +229,7 @@ var (
 	agg2 = &otgconfighelpers.Port{
 		Name:        "Port-Channel3",
 		AggMAC:      "02:00:01:01:01:02",
-		MemberPorts: []string{"port5", "port6"},
+		MemberPorts: []string{"port2"},
 		Interfaces:  []*otgconfighelpers.InterfaceProperties{otgIntf2},
 		LagID:       2,
 		IsLag:       true,
@@ -236,10 +251,6 @@ var (
 		{Size: 256, Weight: 20},
 		{Size: 512, Weight: 18},
 		{Size: 1024, Weight: 18},
-	}
-
-	FlowIPv4Validation = &otgvalidationhelpers.OTGValidation{
-		Flow: &otgvalidationhelpers.FlowParams{TolerancePct: 0.5},
 	}
 
 	// The MPLS layer is validated on CCM PDUs by validateCCMEncap, because the
@@ -283,7 +294,7 @@ var (
 			MPLSLayer:   controlWordMPLS,
 		},
 		{
-			PortName:    "port7",
+			PortName:    "port4",
 			Validations: Validations,
 			IPv4Layer:   OuterGREIPLayerIPv4DUT2,
 			MPLSLayer:   controlWordMPLS,
@@ -292,8 +303,8 @@ var (
 
 	dutTestData = []dutData{
 		{
-			custPort:         []string{"port1", "port2"},
-			transitPort:      []string{"port4"},
+			custPort:         []string{"port1"},
+			transitPort:      []string{"port2"},
 			neighborPortIPv4: "192.168.20.2",
 			subinterface:     10,
 			tunnelDst:        tunnelDestination1,
@@ -323,8 +334,8 @@ var (
 			},
 		},
 		{
-			custPort:         []string{"port1", "port2"},
-			transitPort:      []string{"port4"},
+			custPort:         []string{"port1"},
+			transitPort:      []string{"port2"},
 			neighborPortIPv4: "192.168.20.1",
 			subinterface:     10,
 			tunnelDst:        tunnelDestination2,
@@ -523,8 +534,9 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 		otgconfighelpers.ConfigureNetworkInterface(t, otgConfig, ate, agg)
 	}
 
-	// Configuring dummy ports for monitor session to capture packets of DUT interfaces
-	for _, port := range []string{"port3", "port7"} {
+	// Configuring dummy ports for monitor session to capture packets of DUT interfaces.
+	for _, v := range encapValidation {
+		port := v.PortName
 		portObj := otgConfig.Ports().Add().SetName(port)
 		port1Dev := otgConfig.Devices().Add().SetName(port + ".dev")
 		port1Eth := port1Dev.Ethernets().Add().SetName(port + ".Eth")
@@ -871,7 +883,7 @@ func TestCFMBase(t *testing.T) {
 		},
 		{
 			name:        "CFM-1.1.5.1: Verify TX actuation on a remote defect or a CCM timeout",
-			description: "Verify RDI bit set for CCM PDUs on a PE-PE fault",
+			description: "Verify TX actuation on a remote defect or a CCM timeout",
 			testFunc:    testCFMAlarmOnPEPortMode,
 			mode:        []string{"port"},
 		},
@@ -1027,8 +1039,12 @@ func validateNoAlarmsWithin(t *testing.T, timeout time.Duration) {
 // restarted so that the ATE LAG comes back up.
 func setATECustomerLinks(t *testing.T, ate *ondatra.ATEDevice, state gosnappi.StatePortLinkStateEnum) {
 	t.Helper()
+	portNames := make([]string, 0, len(agg1.MemberPorts))
+	for _, p := range agg1.MemberPorts {
+		portNames = append(portNames, ate.Port(t, p).ID())
+	}
 	portStateAction := gosnappi.NewControlState()
-	portStateAction.Port().Link().SetPortNames([]string{ate.Port(t, agg1.MemberPorts[0]).ID(), ate.Port(t, agg1.MemberPorts[1]).ID()}).SetState(state)
+	portStateAction.Port().Link().SetPortNames(portNames).SetState(state)
 	ate.OTG().SetControlState(t, portStateAction)
 	if state == gosnappi.StatePortLinkState.UP {
 		ate.OTG().StartProtocols(t)
@@ -1162,7 +1178,9 @@ func testCFMLossThreshold(t *testing.T, ate *ondatra.ATEDevice, otg *otg.OTG, ot
 			t.Log("Re-enable DUT1 port 2 and verify the alarm clears")
 			setDUTPortEnabled(t, dut1.dut, dutPort, true)
 			b := &gnmi.SetBatch{}
-			cfgplugins.NewAggregateInterface(t, dut1.dut, b, transitLagData[0])
+			transitLag := *transitLagData[0]
+			transitLag.DutPorts = nil
+			cfgplugins.NewAggregateInterface(t, dut1.dut, b, &transitLag)
 			b.Set(t, dut1.dut)
 			cfgplugins.ValidateAlarmCleared(t, dut1.dut, dut1.cfmCfg[0], 4*interval+alarmMargin)
 		})
