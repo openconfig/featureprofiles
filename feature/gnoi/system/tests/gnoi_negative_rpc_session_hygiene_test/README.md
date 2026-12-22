@@ -94,11 +94,12 @@ family is the one provided by the testbed.
 | `<burst_total>` | `142` error-path RPCs issued by the repetition steps of gNOI-5.5.3 |
 | `<sentinel_gap>` | `3` x `<effective_interval>` (`15` seconds when the DUT honours the requested `5`-second interval): longest allowed gap between sentinel samples |
 | `<staging_tolerance>` | `10` MiB: largest allowed decrease of free space on the OS staging mount point |
-| `<scratch_dir>` | The first of `/tmp`, `/var/tmp`, `/mnt/flash`, `harddisk:`, and `harddisk:/` for which `file.File.Stat` returns `OK` and `<probe_file>` can be written with `file.File.Put` and removed with `file.File.Remove` (Setup Step 6) |
+| `<scratch_dir>` | The first of `/tmp`, `/var/tmp`, `/mnt/flash`, `harddisk:`, and `harddisk:/` to which `<probe_file>` can be written with `file.File.Put`, in which `file.File.Stat` then lists it, and from which it can be removed with `file.File.Remove` (Setup Step 6) |
 | `<probe_file>` | `<scratch_dir>/gnoi_conformance_scratch_probe.txt` with contents `"scratch-probe"` |
 | `<bert_op_id>` | `"gnoi-conformance-nonexistent-bert-op"` |
 | `<nonexistent_file>` | `<scratch_dir>/gnoi_conformance_nonexistent_file.txt` |
 | `<cancel_file>` | `<scratch_dir>/gnoi_conformance_cancel_after_open.txt` |
+| File absence rule | A file in `<scratch_dir>` is absent when `file.File.Stat` on `<scratch_dir>` returns `OK` and does not list it. The status and message that `file.File.Stat` returns for the missing file itself are not used, because `gnoi/file/file.proto` only requires an error and DUTs report it with different status codes |
 | `<nonexistent_version>` | `"0.0.0-gnoi-conformance-nonexistent"` |
 | `<undefined_method>` | `/gnoi.system.System/GnoiConformanceUndefinedMethod`: a method that no gNOI service defines (U9) |
 | `<ping_destination>` | `192.0.2.1` (RFC 5737 documentation address) |
@@ -172,9 +173,9 @@ extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
     `gNMI.Subscribe` watches with a predicate and an explicit timeout. A
     convergence check that only a gNOI RPC can answer (the `<cancel_file>`
     removal check of N2) uses a bounded poll instead: the RPC is issued every
-    `<poll_interval>` until it returns the expected result or
-    `<settle_timeout>` expires, which is at most `7` calls. No static sleep or
-    fixed wait is used anywhere else in the test.
+    `<poll_interval>` until `<cancel_file>` is absent under the file absence
+    rule or `<settle_timeout>` expires, which is at most `7` calls. No static
+    sleep or fixed wait is used anywhere else in the test.
 *   **Expected runtime**: on a DUT that passes, at an `<effective_interval>`
     of `5` seconds, Setup takes about `1` minute, gNOI-5.5.1 about `2`
     minutes, gNOI-5.5.2 about `3` minutes, gNOI-5.5.3 about `3` minutes, and
@@ -402,17 +403,21 @@ baseline.
         since the Unix epoch).
 *   **Step 6 - Discover `<scratch_dir>` and clean up stale test files**:
     *   For each candidate `/tmp`, `/var/tmp`, `/mnt/flash`, `harddisk:`, and
-        `harddisk:/` in that order, invoke `file.File.Stat`; if it returns
-        `OK`, write `<probe_file>` with `file.File.Put` (open with
-        `permissions: 644`, contents, and its SHA-256 `hash` message) and remove it with `file.File.Remove`.
-        Select the first candidate for which all three succeed. Some
+        `harddisk:/` in that order, write `<probe_file>` with `file.File.Put`
+        (open with `permissions: 644`, contents, and its SHA-256 `hash`
+        message); if it returns `OK`, invoke `file.File.Stat` on the
+        candidate, then remove `<probe_file>` with `file.File.Remove`.
+        Select the first candidate for which all three succeed and
+        `file.File.Stat` lists `<probe_file>`, which shows that the file
+        absence rule can be trusted there. Some
         platforms accept `file.File.Stat` on a directory that they reject as
         a `file.File.Put` destination, and N2 writes into `<scratch_dir>`. If
         no candidate qualifies, the test stops with a setup failure. An
         authorization denial on any candidate also stops the test with a setup
         failure (see `Authorization denials are setup failures`).
     *   Invoke `file.File.Remove` on `<cancel_file>`, ignoring its status (a
-        status other than `NOT_FOUND` is logged), and verify that `file.File.Stat` on `<cancel_file>` returns `NOT_FOUND`.
+        status other than `OK` or `NOT_FOUND` is logged), and verify with the
+        file absence rule that `<cancel_file>` is absent.
         This removes any file left by an earlier interrupted run, so that the
         later cancel check cannot fail because of a stale file.
 *   **Step 7 - Per-service authorization precondition and non-mutation
@@ -597,8 +602,8 @@ and connection oracle to these exit paths.
         then cancel the RPC from the client (`RST_STREAM CANCEL`) without
         sending `PutRequest{hash}`.
         *   **Accepted**: the client observes `CANCELLED`.
-        *   **Non-mutation check**: `file.File.Stat` on `<cancel_file>` returns
-            `NOT_FOUND` within `<settle_timeout>` (bounded poll every
+        *   **Non-mutation check**: `<cancel_file>` is absent under the file
+            absence rule within `<settle_timeout>` (bounded poll every
             `<poll_interval>`), because
             `gnoi/file/file.proto` requires the target to remove a partially
             transmitted file when no checksum is received.
@@ -735,9 +740,9 @@ the invariant steps always run, even when the repetition steps are skipped.
     *   The `ListImage` set, the `ListContainer` set, and the
         `GetCertificates` set equal the Setup Step 7 snapshots (each only if it
         was recorded).
-    *   `file.File.Stat` on `<cancel_file>` returns `NOT_FOUND`, and no
-        `gnoi_conformance_*` entry beyond those recorded in Setup Step 7 exists
-        in `<scratch_dir>`.
+    *   `file.File.Stat` on `<scratch_dir>` returns `OK`, does not list
+        `<cancel_file>` (file absence rule), and lists no `gnoi_conformance_*`
+        entry beyond those recorded in Setup Step 7.
     *   Optional: `/system/mount-points/mount-point/state/available` has not
         decreased by more than `<staging_tolerance>` on any mount point
         compared with `<mount_snapshot>`.
@@ -802,8 +807,8 @@ the invariant steps always run, even when the repetition steps are skipped.
         verified, the test fails, and `SetBootConfig` is not invoked.
     3.  Invokes `file.File.Remove` on `<cancel_file>` and `<probe_file>`,
         ignoring `NOT_FOUND`. If `file.File.Remove` returns a status other than
-        `OK` or `NOT_FOUND`,
-        `file.File.Stat` on that file must return `NOT_FOUND`; otherwise the
+        `OK` or `NOT_FOUND`, that file must be absent under the file absence
+        rule; otherwise the
         test fails because the file may remain on the DUT.
     4.  If any `os.OS.Install` probe was sent and an install lock release
         check (gNOI-5.5.2 Step 4 or gNOI-5.5.3 Step 7) did not pass or did
@@ -845,7 +850,7 @@ share a channel; each is counted). The positive RPCs of gNOI-5.5.3 Steps 5 to
 
 | Phase | RPCs | Count (at most) |
 | --- | --- | --- |
-| Setup | `System.Time` in Step 3 (up to `2`), Step 4 (up to `2`), and Step 5; up to `2` marker `gNMI.Subscribe` channels in Step 4; in Step 6 up to `5` `File.Stat`, up to `5` `File.Put`, and up to `5` `File.Remove` for the scratch probe, plus `File.Remove` and `File.Stat` on `<cancel_file>`; `7` precondition RPCs in Step 7 | `31` |
+| Setup | `System.Time` in Step 3 (up to `2`), Step 4 (up to `2`), and Step 5; up to `2` marker `gNMI.Subscribe` channels in Step 4; in Step 6 up to `5` `File.Put`, up to `5` `File.Stat`, and up to `5` `File.Remove` for the scratch probe, plus `File.Remove` on `<cancel_file>` and `File.Stat` on `<scratch_dir>`; `7` precondition RPCs in Step 7 | `31` |
 | gNOI-5.5.1 | Step 1 gNMI subscription and gNOI `System.Ping` stream, P1 to P3, U1 to U9, up to `2` BERT safety stops | `17` |
 | gNOI-5.5.2 | Z1 to Z5, N1a to N1g, N2 plus up to `7` removal polls, N3, `3` install lock checks, `7` non-mutation reads (including the N1a snapshot taken before the probe) | `31` |
 | **Total** | | **`79`** |
