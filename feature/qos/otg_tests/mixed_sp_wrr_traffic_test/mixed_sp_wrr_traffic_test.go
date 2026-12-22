@@ -379,11 +379,11 @@ var dutPorts = []struct {
 // vendor-specific values on breakout ports) are kept as configured.
 func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
+	batch := &gnmi.SetBatch{}
 	for _, p := range dutPorts {
 		dp := dut.Port(t, p.port)
 		intf := p.attrs.NewOCInterface(dp.Name(), dut)
 		intfPath := gnmi.OC().Interface(dp.Name())
-		batch := &gnmi.SetBatch{}
 		gnmi.BatchReplace(batch, intfPath.Name().Config(), intf.GetName())
 		gnmi.BatchReplace(batch, intfPath.Type().Config(), intf.GetType())
 		gnmi.BatchReplace(batch, intfPath.Description().Config(), intf.GetDescription())
@@ -391,7 +391,12 @@ func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice) {
 			gnmi.BatchReplace(batch, intfPath.Enabled().Config(), intf.GetEnabled())
 		}
 		gnmi.BatchReplace(batch, intfPath.Subinterface(0).Config(), intf.GetSubinterface(0))
-		batch.Set(t, dut)
+	}
+	batch.Set(t, dut)
+
+	// Apply platform-specific settings after the subinterfaces exist.
+	for _, p := range dutPorts {
+		dp := dut.Port(t, p.port)
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			fptest.AssignToNetworkInstance(t, dut, dp.Name(), deviations.DefaultNetworkInstance(dut), 0)
 		}
