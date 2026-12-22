@@ -27,6 +27,7 @@ import (
 	"flag"
 
 	"github.com/openconfig/featureprofiles/internal/attrs"
+	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/ondatra"
@@ -707,109 +708,6 @@ const (
 
 var numRE = regexp.MustCompile(`(\d+)`)
 
-// runJuniperCLI runs Junos CLI commands over SSH and returns the output.
-//
-// Configuration pushed with gNMI (including origin "cli") is stored in the Junos dynamic
-// config-namespace, which cannot read or remove statements of the committed (static)
-// configuration, so the CLI is used instead.  Commands run by root over SSH start in the
-// shell, so they are wrapped with "cli -c".
-func runJuniperCLI(t *testing.T, dut *ondatra.DUTDevice, cmds ...string) string {
-	t.Helper()
-	cmd := "cli -c '" + strings.ReplaceAll(strings.Join(cmds, "; "), "'", `'\''`) + "'"
-	t.Logf("Running CLI command: %s", cmd)
-	res, err := dut.RawAPIs().CLI(t).RunCommand(context.Background(), cmd)
-	if err != nil {
-		t.Fatalf("CLI command %q failed: %v", cmd, err)
-	}
-	if res.Error() != "" {
-		t.Fatalf("CLI command %q failed: %s, output:\n%s", cmd, res.Error(), res.Output())
-	}
-	return res.Output()
-}
-
-// runJuniperConfigCLI applies Junos configuration-mode commands and commits them.  The commit
-// is retried while the configuration database is locked, for example by a gNMI commit that is
-// still in progress.
-func runJuniperConfigCLI(t *testing.T, dut *ondatra.DUTDevice, cmds ...string) {
-	t.Helper()
-	const attempts = 12
-	for i := 1; ; i++ {
-		out := runJuniperCLI(t, dut, append(append([]string{"configure private"}, cmds...), "commit and-quit")...)
-		t.Logf("CLI output:\n%s", out)
-		if strings.Contains(out, "commit complete") && !strings.Contains(out, "error:") {
-			return
-		}
-		if i == attempts || !strings.Contains(out, "configuration database locked") {
-			t.Fatalf("CLI config %q did not commit, output:\n%s", cmds, out)
-		}
-		t.Logf("Configuration database locked, retrying in 10s (attempt %d of %d)", i, attempts)
-		time.Sleep(10 * time.Second)
-	}
-}
-
-// juniperDescription is a committed CLI description of an interface: the configuration path
-// of the statement (for example "interfaces et-0/0/1 description" or
-// "groups <group> interfaces et-0/0/1 description") and its value as shown by "display set".
-type juniperDescription struct {
-	path  string
-	value string
-}
-
-// juniperInterfaceDescriptions returns the committed CLI descriptions of the given interfaces,
-// whether configured directly or inherited from a configuration group, using one CLI command.
-func juniperInterfaceDescriptions(t *testing.T, dut *ondatra.DUTDevice, intfs ...string) []juniperDescription {
-	t.Helper()
-	wanted := map[string]bool{}
-	for _, intf := range intfs {
-		wanted[intf] = true
-	}
-	var descs []juniperDescription
-	for _, line := range strings.Split(runJuniperCLI(t, dut, "show configuration | display set | match description"), "\n") {
-		f := strings.Fields(line)
-		i := 1 // set interfaces <intf> description <value>
-		if len(f) > 3 && f[1] == "groups" {
-			i = 3 // set groups <group> interfaces <intf> description <value>
-		}
-		if len(f) < i+4 || f[0] != "set" || f[i] != "interfaces" || !wanted[f[i+1]] || f[i+2] != "description" {
-			continue
-		}
-		path := strings.Join(f[1:i+3], " ")
-		descs = append(descs, juniperDescription{
-			path:  path,
-			value: strings.TrimPrefix(strings.TrimSpace(line), "set "+path+" "),
-		})
-	}
-	return descs
-}
-
-// removeJuniperInterfaceDescriptions deletes the committed CLI descriptions of the given
-// interfaces on Junos and restores them when the test finishes.
-//
-// On Junos, the committed CLI configuration (including configuration inherited from groups)
-// takes precedence over OpenConfig configuration pushed through gNMI.  A baseline description
-// would therefore mask the description set by the test and would remain in state after the
-// test deletes the interface config.
-func removeJuniperInterfaceDescriptions(t *testing.T, dut *ondatra.DUTDevice, intfs ...string) {
-	t.Helper()
-	descs := juniperInterfaceDescriptions(t, dut, intfs...)
-	if len(descs) == 0 {
-		t.Logf("No CLI configured description found on %v", intfs)
-		return
-	}
-	var delCmds, restoreCmds []string
-	for _, d := range descs {
-		t.Logf("Removing CLI configured description: %s %s", d.path, d.value)
-		delCmds = append(delCmds, "delete "+d.path)
-		restoreCmds = append(restoreCmds, "set "+d.path+" "+d.value)
-	}
-	// Registered before the change so the original descriptions are restored even if it fails.
-	t.Cleanup(func() {
-		t.Logf("Restoring CLI configured descriptions: %v", restoreCmds)
-		runJuniperConfigCLI(t, dut, restoreCmds...)
-	})
-	runJuniperConfigCLI(t, dut, delCmds...)
-}
-
 // nextAggregates is like netutil.NextAggregateInterface but obtains multiple
 // aggregate interfaces.
 func nextAggregates(t *testing.T, dut *ondatra.DUTDevice, n int) []string {
@@ -949,12 +847,14 @@ func forEachPushOp(
 	dut *ondatra.DUTDevice,
 	f func(t *testing.T, op pushOp, config *oc.Root),
 ) {
-	if dut.Vendor() == ondatra.JUNIPER {
+	if deviations.CLITakesPrecedenceOverOC(dut) {
+		// CLI configured interface descriptions would mask the descriptions pushed by
+		// this test, so they are removed for the duration of the test.
 		var intfs []string
 		for _, p := range dut.Ports() {
 			intfs = append(intfs, p.Name())
 		}
-		removeJuniperInterfaceDescriptions(t, dut, intfs...)
+		cfgplugins.RemoveCLIInterfaceDescriptions(t, dut, intfs...)
 	}
 	baselineConfigOnce.Do(func() {
 		baselineConfig = fptest.GetDeviceConfig(t, dut)
