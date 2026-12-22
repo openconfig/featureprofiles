@@ -61,6 +61,21 @@ func AwaitOutputQueueCounters(t testing.TB, dut *ondatra.DUTDevice, intfID, queu
 	}
 }
 
+// awaitCounterAtLeast watches q for up to timeout until it reaches at least
+// minVal. It returns the last value received and whether minVal was reached.
+func awaitCounterAtLeast(t testing.TB, dut *ondatra.DUTDevice, q ygnmi.SingletonQuery[uint64], minVal uint64, timeout time.Duration) (uint64, bool) {
+	t.Helper()
+	got, ok := gnmi.Watch(t, dut, q, timeout, func(v *ygnmi.Value[uint64]) bool {
+		val, present := v.Val()
+		return present && val >= minVal
+	}).Await(t)
+	var val uint64
+	if got != nil {
+		val, _ = got.Val()
+	}
+	return val, ok
+}
+
 // AwaitOutputQueueTransmitPkts waits up to timeout for transmit-pkts of egress
 // queue queue on QoS interface intfID to reach at least minPkts. It returns the
 // last value received and whether minPkts was reached. Use it after traffic
@@ -68,13 +83,16 @@ func AwaitOutputQueueCounters(t testing.TB, dut *ondatra.DUTDevice, intfID, queu
 func AwaitOutputQueueTransmitPkts(t testing.TB, dut *ondatra.DUTDevice, intfID, queue string, minPkts uint64, timeout time.Duration) (uint64, bool) {
 	t.Helper()
 	q := gnmi.OC().Qos().Interface(intfID).Output().Queue(queue).TransmitPkts().State()
-	got, ok := gnmi.Watch(t, dut, q, timeout, func(v *ygnmi.Value[uint64]) bool {
-		val, present := v.Val()
-		return present && val >= minPkts
-	}).Await(t)
-	var val uint64
-	if got != nil {
-		val, _ = got.Val()
-	}
-	return val, ok
+	return awaitCounterAtLeast(t, dut, q, minPkts, timeout)
+}
+
+// AwaitOutputQueueDroppedPkts waits up to timeout for dropped-pkts of egress
+// queue queue on QoS interface intfID to reach at least minPkts. It returns the
+// last value received and whether minPkts was reached. Use it after traffic
+// stops when packet loss is expected, because drop counters can be updated
+// later than transmit counters.
+func AwaitOutputQueueDroppedPkts(t testing.TB, dut *ondatra.DUTDevice, intfID, queue string, minPkts uint64, timeout time.Duration) (uint64, bool) {
+	t.Helper()
+	q := gnmi.OC().Qos().Interface(intfID).Output().Queue(queue).DroppedPkts().State()
+	return awaitCounterAtLeast(t, dut, q, minPkts, timeout)
 }

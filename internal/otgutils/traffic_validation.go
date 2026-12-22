@@ -223,20 +223,36 @@ func AwaitFlowCountersStable(t testing.TB, otg *otg.OTG, flowName string, timeou
 }
 
 // VerifyFlowMaxLatency checks that the maximum latency reported for flowName
-// (/flows/flow/state/maximum-latency, in nanoseconds) is less than maxNs.
-// Latency metrics must be enabled on the flow (flow.Metrics().Latency()).
-// It returns the maximum latency reported.
+// (/flows/flow/state/maximum-latency, in nanoseconds) is greater than 0 and
+// less than maxNs. Latency metrics must be enabled on the flow
+// (flow.Metrics().Latency()). It returns the maximum latency reported.
 func VerifyFlowMaxLatency(t testing.TB, otg *otg.OTG, flowName string, maxNs uint64) uint64 {
 	t.Helper()
-	val := gnmi.Lookup(t, otg, gnmi.OTG().Flow(flowName).MaximumLatency().State())
-	gotNs, present := val.Val()
+	return verifyFlowLatency(t, otg, flowName, "maximum", gnmi.OTG().Flow(flowName).MaximumLatency().State(), maxNs)
+}
+
+// VerifyFlowAvgLatency checks that the average latency reported for flowName
+// (/flows/flow/state/average-latency, in nanoseconds) is greater than 0 and
+// less than maxNs. Latency metrics must be enabled on the flow
+// (flow.Metrics().Latency()). It returns the average latency reported.
+func VerifyFlowAvgLatency(t testing.TB, otg *otg.OTG, flowName string, maxNs uint64) uint64 {
+	t.Helper()
+	return verifyFlowLatency(t, otg, flowName, "average", gnmi.OTG().Flow(flowName).AverageLatency().State(), maxNs)
+}
+
+// verifyFlowLatency checks that the latency leaf q of flowName is reported and
+// is in the range (0, maxNs). A latency of 0 means that latency was not
+// measured, so it fails the check. kind names the leaf in messages.
+func verifyFlowLatency(t testing.TB, otg *otg.OTG, flowName, kind string, q ygnmi.SingletonQuery[uint64], maxNs uint64) uint64 {
+	t.Helper()
+	gotNs, present := gnmi.Lookup(t, otg, q).Val()
 	if !present {
-		t.Errorf("Flow %s: maximum-latency not reported; is latency measurement enabled?", flowName)
+		t.Errorf("Flow %s: %s-latency not reported; is latency measurement enabled?", flowName, kind)
 		return 0
 	}
-	t.Logf("Flow %s: maximum latency %d ns", flowName, gotNs)
-	if gotNs >= maxNs {
-		t.Errorf("Flow %s: maximum latency got %d ns, want < %d ns", flowName, gotNs, maxNs)
+	t.Logf("Flow %s: %s latency %d ns", flowName, kind, gotNs)
+	if gotNs == 0 || gotNs >= maxNs {
+		t.Errorf("Flow %s: %s latency got %d ns, want in (0, %d) ns", flowName, kind, gotNs, maxNs)
 	}
 	return gotNs
 }

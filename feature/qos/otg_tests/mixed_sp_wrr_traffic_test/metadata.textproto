@@ -11,9 +11,8 @@ platform_exceptions: {
   }
   deviations: {
     ipv4_missing_enabled: true
-    # IOS-XR rejects the input classifier ("Policymap is empty") unless queues
-    # have a queue-id: https://partnerissuetracker.corp.google.com/issues/504498018
     qos_queue_requires_id: true
+    qos_scheduler_config_required: true
   }
 }
 platform_exceptions: {

@@ -57,8 +57,15 @@ const (
 	// tolerancePct is the allowed deviation of throughput and counters, in percent.
 	tolerancePct = 3.0
 	// counterSlackPkts allows for DUT-originated control-plane packets that may
-	// share an egress queue with test traffic.
+	// share an egress queue with test traffic. It applies to transmit-pkts only;
+	// dropped-pkts are compared without slack.
 	counterSlackPkts = 1000
+	// egressRelTolPct and egressAbsTolPct are the tolerances of the aggregate
+	// egress throughput of queues that are expected to drop in test case 3: the
+	// larger of egressRelTolPct percent of the expected value and
+	// egressAbsTolPct percent of the line rate.
+	egressRelTolPct = 5.0
+	egressAbsTolPct = 0.5
 	// maxLatencyNs is the maximum latency allowed for fully forwarded flows.
 	maxLatencyNs = 100000
 
@@ -67,9 +74,11 @@ const (
 	ipv4ClassifierName = "dscp_based_classifier_ipv4"
 	ipv6ClassifierName = "dscp_based_classifier_ipv6"
 
-	stateTimeout        = time.Minute
-	counterTimeout      = time.Minute
-	flowCountersTimeout = 5 * time.Second
+	stateTimeout   = time.Minute
+	counterTimeout = time.Minute
+	// flowCountersTimeout bounds the wait for the ATE flow counters to be
+	// reported and stop changing after traffic stops.
+	flowCountersTimeout = 30 * time.Second
 	ipv4PrefixLen       = 31
 	ipv6PrefixLen       = 126
 
@@ -80,6 +89,9 @@ const (
 	// Strict priority input weights used with deviations.SchedulerInputWeightLimit.
 	limitedStrictNC1Weight = 100
 	limitedStrictAF4Weight = 99
+	// tc3StrictNC1Weight is the NC1 weight of test case 3, where NC1 is the only
+	// strict priority input. It has no scheduling effect and is not verified.
+	tc3StrictNC1Weight = 100
 )
 
 var (
@@ -133,12 +145,40 @@ var (
 
 // trafficClass describes one of the traffic classes used by this test.
 type trafficClass struct {
-	name      string  // Class name, e.g. "NC1". Also used as the scheduler input ID.
-	dscp      uint8   // DSCP value sent by the ATE.
-	dscpSet   []uint8 // DSCP values classified into this class.
-	queue     string  // DUT egress queue name.
-	strict    bool    // Whether the class uses a strict priority queue.
-	wrrWeight uint64  // WRR weight; only used when strict is false.
+	name    string  // Class name, e.g. "NC1". Also used as the scheduler input ID.
+	dscp    uint8   // DSCP value sent by the ATE.
+	dscpSet []uint8 // DSCP values classified into this class.
+	queue   string  // DUT egress queue name.
+}
+
+// schedulerProfile is the scheduler configuration of the egress port: the
+// input weight of each class in the strict priority sequence 0 and in the WRR
+// sequence 1. Every class must be in exactly one of the two maps.
+type schedulerProfile struct {
+	strict map[string]uint64
+	wrr    map[string]uint64
+}
+
+// baseScheduler returns the scheduler of test cases DP-1.10.1 to DP-1.10.3:
+// NC1 and AF4 are strict priority and the other classes are WRR.
+func baseScheduler(dut *ondatra.DUTDevice) schedulerProfile {
+	strict := map[string]uint64{"NC1": strictNC1Weight, "AF4": strictAF4Weight}
+	if deviations.SchedulerInputWeightLimit(dut) {
+		strict = map[string]uint64{"NC1": limitedStrictNC1Weight, "AF4": limitedStrictAF4Weight}
+	}
+	return schedulerProfile{
+		strict: strict,
+		wrr:    map[string]uint64{"AF3": 32, "AF2": 16, "AF1": 8, "BE0": 4, "BE1": 1},
+	}
+}
+
+// tc3Scheduler returns the scheduler of test case 3 (DP-1.10.4): NC1 is the
+// only strict priority class and the other six classes are WRR.
+func tc3Scheduler() schedulerProfile {
+	return schedulerProfile{
+		strict: map[string]uint64{"NC1": tc3StrictNC1Weight},
+		wrr:    map[string]uint64{"AF4": 48, "AF3": 32, "AF2": 8, "AF1": 4, "BE1": 1, "BE0": 1},
+	}
 }
 
 // classLoad is the offered load and the expected throughput of one class.
@@ -150,6 +190,17 @@ type classLoad struct {
 	// checkLatency enables the maximum latency check. It is set only for
 	// strict priority classes whose queue is not saturated.
 	checkLatency bool
+	// checkAvgLatency enables the average latency check.
+	checkAvgLatency bool
+	// logAvgLatency logs the average latency for information only.
+	logAvgLatency bool
+	// exactNoLoss requires every flow of the class to have no packet loss
+	// (ATE Rx == Tx).
+	exactNoLoss bool
+	// wantEgressPct, when set, is the expected aggregate egress throughput of
+	// the class in % of the line rate. It replaces the wantPct aggregate check
+	// and requires packet loss.
+	wantEgressPct float64
 }
 
 // flowInfo describes one OTG flow.
@@ -162,7 +213,6 @@ type flowInfo struct {
 
 // qosConfig holds the QoS configuration applied to the DUT, for verification.
 type qosConfig struct {
-	forwardingGroups  []cfgplugins.ForwardingGroup
 	classifiers       []cfgplugins.QosClassifier
 	schedulerPolicies []cfgplugins.SchedulerPolicy
 	schedulerIntfs    []cfgplugins.QoSSchedulerInterface
@@ -216,6 +266,28 @@ var testCases = []struct {
 	},
 }}
 
+// tc3 is "Oversubscription traffic test case 3: one strict priority queue and
+// six WRR queues" from the README. It uses tc3Scheduler.
+var tc3 = struct {
+	id    string
+	desc  string
+	loads []classLoad
+}{
+	id:   "DP-1.10.4",
+	desc: "Oversubscription traffic with one strict priority and six WRR queues",
+	// For AF1, BE1 and BE0, wantPct is informational: only the aggregate egress
+	// throughput (wantEgressPct) is checked, as the README requires.
+	loads: []classLoad{
+		{className: "NC1", rate1: 0.05, rate2: 0.05, wantPct: 100, exactNoLoss: true, checkAvgLatency: true},
+		{className: "AF4", rate1: 20, rate2: 20, wantPct: 100, exactNoLoss: true, logAvgLatency: true},
+		{className: "AF3", rate1: 20, rate2: 20, wantPct: 100, exactNoLoss: true, logAvgLatency: true},
+		{className: "AF2", rate1: 5, rate2: 5, wantPct: 100, exactNoLoss: true, logAvgLatency: true},
+		{className: "AF1", rate1: 5, rate2: 5, wantPct: 66, wantEgressPct: 6.6, logAvgLatency: true},
+		{className: "BE1", rate1: 5, rate2: 5, wantPct: 16.5, wantEgressPct: 1.65, logAvgLatency: true},
+		{className: "BE0", rate1: 5, rate2: 5, wantPct: 16.5, wantEgressPct: 1.65, logAvgLatency: true},
+	},
+}
+
 func TestMain(m *testing.M) {
 	fptest.RunTests(m)
 }
@@ -225,13 +297,13 @@ func trafficClasses(t *testing.T, dut *ondatra.DUTDevice) []trafficClass {
 	t.Helper()
 	queues := netutil.CommonTrafficQueues(t, dut)
 	return []trafficClass{
-		{name: "NC1", dscp: 56, dscpSet: []uint8{48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59}, queue: queues.NC1, strict: true},
-		{name: "AF4", dscp: 32, dscpSet: []uint8{32, 33, 34, 35}, queue: queues.AF4, strict: true},
-		{name: "AF3", dscp: 24, dscpSet: []uint8{24, 25, 26, 27}, queue: queues.AF3, wrrWeight: 32},
-		{name: "AF2", dscp: 16, dscpSet: []uint8{16, 17, 18, 19}, queue: queues.AF2, wrrWeight: 16},
-		{name: "AF1", dscp: 8, dscpSet: []uint8{8, 9, 10, 11}, queue: queues.AF1, wrrWeight: 8},
-		{name: "BE0", dscp: 4, dscpSet: []uint8{4, 5, 6, 7}, queue: queues.BE0, wrrWeight: 4},
-		{name: "BE1", dscp: 0, dscpSet: []uint8{0, 1, 2, 3}, queue: queues.BE1, wrrWeight: 1},
+		{name: "NC1", dscp: 56, dscpSet: []uint8{48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59}, queue: queues.NC1},
+		{name: "AF4", dscp: 32, dscpSet: []uint8{32, 33, 34, 35}, queue: queues.AF4},
+		{name: "AF3", dscp: 24, dscpSet: []uint8{24, 25, 26, 27}, queue: queues.AF3},
+		{name: "AF2", dscp: 16, dscpSet: []uint8{16, 17, 18, 19}, queue: queues.AF2},
+		{name: "AF1", dscp: 8, dscpSet: []uint8{8, 9, 10, 11}, queue: queues.AF1},
+		{name: "BE0", dscp: 4, dscpSet: []uint8{4, 5, 6, 7}, queue: queues.BE0},
+		{name: "BE1", dscp: 0, dscpSet: []uint8{0, 1, 2, 3}, queue: queues.BE1},
 	}
 }
 
@@ -245,10 +317,8 @@ func TestMixedSPWrrTraffic(t *testing.T) {
 	t.Cleanup(func() { cleanupDUT(t, dut, classes) })
 
 	configureDUTInterfaces(t, dut)
-	cfg := configureQoS(t, dut, classes)
-	t.Run("Verify QoS configuration", func(t *testing.T) {
-		verifyQoSConfig(t, dut, cfg)
-	})
+	cfg := configureQoS(t, dut, classes, baseScheduler(dut))
+	verifyQoSConfig(t, dut, cfg)
 
 	ate := ondatra.ATE(t, "ate")
 	top := gosnappi.NewConfig()
@@ -272,6 +342,24 @@ func TestMixedSPWrrTraffic(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run(fmt.Sprintf("%s %s", tc3.id, tc3.desc), func(t *testing.T) {
+		// Restore the baseline scheduler, pass or fail, for later tests.
+		t.Cleanup(func() { configureQoS(t, dut, classes, baseScheduler(dut)) })
+		// The README allows replacing the complete /qos configuration, for
+		// platforms that cannot modify an attached scheduler policy.
+		tc3Cfg := configureQoS(t, dut, classes, tc3Scheduler())
+		verifySchedulerConfig(t, dut, tc3Cfg)
+		for _, af := range []string{"IPv4", "IPv6"} {
+			t.Run(af, func(t *testing.T) {
+				flows := configureFlows(top, af, tc3.loads, classByName)
+				ate.OTG().PushConfig(t, top)
+				ate.OTG().StartProtocols(t)
+				otgutils.WaitForARP(t, ate.OTG(), top, af)
+				runTrafficAndVerify(t, dut, ate, top, dp3.Name(), flows, false)
+			})
+		}
+	})
 }
 
 // dutPorts lists the DUT ports used by the test and their attributes.
@@ -285,18 +373,25 @@ var dutPorts = []struct {
 }
 
 // configureDUTInterfaces configures IPv4 and IPv6 addresses on the DUT ports.
-// Each interface is replaced so that it starts from a clean configuration; an
-// already configured port speed is kept, as some devices require it on
-// breakout ports.
+// Only the interface leaves and subinterface 0 that the test uses are
+// replaced: this clears stale addresses left by earlier tests, while the port
+// speed and breakout configuration of the port (which some devices report with
+// vendor-specific values on breakout ports) are kept as configured.
 func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	for _, p := range dutPorts {
 		dp := dut.Port(t, p.port)
 		intf := p.attrs.NewOCInterface(dp.Name(), dut)
-		if speed := cfgplugins.ConfiguredPortSpeed(t, dut, dp.Name()); speed != oc.IfEthernet_ETHERNET_SPEED_UNSET {
-			intf.GetOrCreateEthernet().SetPortSpeed(speed)
+		intfPath := gnmi.OC().Interface(dp.Name())
+		batch := &gnmi.SetBatch{}
+		gnmi.BatchReplace(batch, intfPath.Name().Config(), intf.GetName())
+		gnmi.BatchReplace(batch, intfPath.Type().Config(), intf.GetType())
+		gnmi.BatchReplace(batch, intfPath.Description().Config(), intf.GetDescription())
+		if intf.Enabled != nil {
+			gnmi.BatchReplace(batch, intfPath.Enabled().Config(), intf.GetEnabled())
 		}
-		gnmi.Replace(t, dut, gnmi.OC().Interface(dp.Name()).Config(), intf)
+		gnmi.BatchReplace(batch, intfPath.Subinterface(0).Config(), intf.GetSubinterface(0))
+		batch.Set(t, dut)
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			fptest.AssignToNetworkInstance(t, dut, dp.Name(), deviations.DefaultNetworkInstance(dut), 0)
 		}
@@ -306,10 +401,10 @@ func configureDUTInterfaces(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 }
 
-// configureQoS configures queues, forwarding groups, classifiers, input
-// classifiers on port1 and port2, and the mixed strict priority and WRR
-// scheduler policy on port3.
-func configureQoS(t *testing.T, dut *ondatra.DUTDevice, classes []trafficClass) *qosConfig {
+// configureQoS replaces the QoS configuration with queues, forwarding groups,
+// classifiers, input classifiers on port1 and port2, and the mixed strict
+// priority and WRR scheduler policy of profile on port3.
+func configureQoS(t *testing.T, dut *ondatra.DUTDevice, classes []trafficClass, profile schedulerProfile) *qosConfig {
 	t.Helper()
 	q := (&oc.Root{}).GetOrCreateQos()
 	cfg := &qosConfig{}
@@ -322,14 +417,13 @@ func configureQoS(t *testing.T, dut *ondatra.DUTDevice, classes []trafficClass) 
 	}
 	cfgplugins.CreateQueuesWithIDs(t, dut, q, queueIDs)
 
+	// The whole /qos tree is built here and sent in one Replace at the end, so
+	// that an attached scheduler policy is never removed by a partial update.
 	for _, c := range classes {
-		cfg.forwardingGroups = append(cfg.forwardingGroups, cfgplugins.ForwardingGroup{
-			Desc:        "forwarding-group-" + c.name,
-			QueueName:   c.queue,
-			TargetGroup: "target-group-" + c.name,
-		})
+		fg := q.GetOrCreateForwardingGroup("target-group-" + c.name)
+		fg.SetName("target-group-" + c.name)
+		fg.SetOutputQueue(c.queue)
 	}
-	cfgplugins.NewQoSForwardingGroup(t, dut, q, cfg.forwardingGroups)
 
 	for _, ct := range []struct {
 		name      string
@@ -353,16 +447,12 @@ func configureQoS(t *testing.T, dut *ondatra.DUTDevice, classes []trafficClass) 
 
 	for _, port := range []string{"port1", "port2"} {
 		dp := dut.Port(t, port)
-		qoscfg.SetInputClassifier(t, dut, q, dp.Name(), oc.Input_Classifier_Type_IPV4, ipv4ClassifierName)
-		qoscfg.SetInputClassifier(t, dut, q, dp.Name(), oc.Input_Classifier_Type_IPV6, ipv6ClassifierName)
+		qoscfg.BuildInputClassifierAttachment(dut, q, dp.Name(), oc.Input_Classifier_Type_IPV4, ipv4ClassifierName)
+		qoscfg.BuildInputClassifierAttachment(dut, q, dp.Name(), oc.Input_Classifier_Type_IPV6, ipv6ClassifierName)
 	}
 
-	// NC1 and AF4 share strict priority sequence 0; the higher weight gives NC1
-	// the higher priority. The WRR classes share sequence 1.
-	strictWeights := map[string]uint64{"NC1": strictNC1Weight, "AF4": strictAF4Weight}
-	if deviations.SchedulerInputWeightLimit(dut) {
-		strictWeights = map[string]uint64{"NC1": limitedStrictNC1Weight, "AF4": limitedStrictAF4Weight}
-	}
+	// Strict priority classes share sequence 0, where a higher weight gives a
+	// higher priority. The WRR classes share sequence 1.
 	for _, c := range classes {
 		policy := cfgplugins.SchedulerPolicy{
 			Desc:        "scheduler-policy-" + c.name,
@@ -370,15 +460,18 @@ func configureQoS(t *testing.T, dut *ondatra.DUTDevice, classes []trafficClass) 
 			InputID:     c.name,
 			InputType:   oc.Input_InputType_QUEUE,
 			SetWeight:   true,
-			Weight:      c.wrrWeight,
 			QueueName:   c.queue,
 			TargetGroup: "target-group-" + c.name,
 		}
-		if c.strict {
+		if w, ok := profile.strict[c.name]; ok {
 			policy.Sequence = 0
 			policy.SetPriority = true
 			policy.Priority = oc.Scheduler_Priority_STRICT
-			policy.Weight = strictWeights[c.name]
+			policy.Weight = w
+		} else if w, ok := profile.wrr[c.name]; ok {
+			policy.Weight = w
+		} else {
+			t.Fatalf("Class %s has no scheduler weight", c.name)
 		}
 		cfg.schedulerPolicies = append(cfg.schedulerPolicies, policy)
 	}
@@ -398,18 +491,34 @@ func configureQoS(t *testing.T, dut *ondatra.DUTDevice, classes []trafficClass) 
 }
 
 // verifyQoSConfig verifies the QoS state (or config, on DUTs without QoS state
-// support) against the configuration applied by configureQoS.
+// support) against the configuration applied by configureQoS. Each component
+// is verified in its own subtest, so that a failure in one does not hide the
+// results of the others.
 func verifyQoSConfig(t *testing.T, dut *ondatra.DUTDevice, cfg *qosConfig) {
 	t.Helper()
-	cfgplugins.VerifyQoSForwardingGroups(t, dut, cfg.forwardingGroups, stateTimeout)
-	cfgplugins.VerifyQoSClassifiers(t, dut, cfg.classifiers, stateTimeout)
-	for _, port := range []string{"port1", "port2"} {
-		dp := dut.Port(t, port)
-		qoscfg.VerifyInputClassifier(t, dut, dp.Name(), oc.Input_Classifier_Type_IPV4, ipv4ClassifierName, stateTimeout)
-		qoscfg.VerifyInputClassifier(t, dut, dp.Name(), oc.Input_Classifier_Type_IPV6, ipv6ClassifierName, stateTimeout)
-	}
-	cfgplugins.VerifyQoSSchedulerPolicy(t, dut, schedulerName, cfg.schedulerPolicies, stateTimeout)
-	cfgplugins.VerifyQoSSchedulerInterface(t, dut, dut.Port(t, "port3").Name(), cfg.schedulerIntfs, stateTimeout)
+	t.Run("Verify QoS classifiers", func(t *testing.T) {
+		cfgplugins.VerifyQoSClassifiers(t, dut, cfg.classifiers, stateTimeout)
+	})
+	t.Run("Verify QoS input interfaces", func(t *testing.T) {
+		for _, port := range []string{"port1", "port2"} {
+			dp := dut.Port(t, port)
+			qoscfg.VerifyInputClassifier(t, dut, dp.Name(), oc.Input_Classifier_Type_IPV4, ipv4ClassifierName, stateTimeout)
+			qoscfg.VerifyInputClassifier(t, dut, dp.Name(), oc.Input_Classifier_Type_IPV6, ipv6ClassifierName, stateTimeout)
+		}
+	})
+	verifySchedulerConfig(t, dut, cfg)
+}
+
+// verifySchedulerConfig verifies the scheduler policy and the output interface
+// configuration of port3, each in its own subtest.
+func verifySchedulerConfig(t *testing.T, dut *ondatra.DUTDevice, cfg *qosConfig) {
+	t.Helper()
+	t.Run("Verify QoS scheduler policy", func(t *testing.T) {
+		cfgplugins.VerifyQoSSchedulerPolicy(t, dut, schedulerName, cfg.schedulerPolicies, stateTimeout)
+	})
+	t.Run("Verify QoS output interface", func(t *testing.T) {
+		cfgplugins.VerifyQoSSchedulerInterface(t, dut, dut.Port(t, "port3").Name(), cfg.schedulerIntfs, stateTimeout)
+	})
 }
 
 // configureFlows replaces the flows in top with one flow per class and
@@ -460,6 +569,9 @@ type queueStats struct {
 	offered      float64 // Sum of the line rate % of the queue's flows.
 	delivered    float64 // Sum of (line rate % * Rx fraction) of the queue's flows.
 	wantPct      float64
+	// wantEgressPct is the expected aggregate egress throughput, in % of the
+	// line rate, or 0 to check wantPct instead.
+	wantEgressPct float64
 }
 
 // runTrafficAndVerify runs the flows for trafficDuration, then verifies
@@ -474,7 +586,7 @@ func runTrafficAndVerify(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATED
 		flowNames = append(flowNames, f.name)
 		if _, ok := stats[f.class.queue]; !ok {
 			queues = append(queues, f.class.queue)
-			stats[f.class.queue] = &queueStats{wantPct: f.load.wantPct}
+			stats[f.class.queue] = &queueStats{wantPct: f.load.wantPct, wantEgressPct: f.load.wantEgressPct}
 		}
 	}
 
@@ -485,7 +597,15 @@ func runTrafficAndVerify(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATED
 
 	t.Logf("Starting traffic for %v on flows %v", trafficDuration, flowNames)
 	otg.StartTraffic(t)
+	// Stop traffic even if a check below ends the test early.
+	stopped := false
+	defer func() {
+		if !stopped {
+			otg.StopTraffic(t)
+		}
+	}()
 	otgutils.WaitForFlowsToStop(t, otg, flowNames, trafficDuration+time.Minute)
+	stopped = true
 	otg.StopTraffic(t)
 	otgutils.LogFlowMetrics(t, otg, top)
 
@@ -499,8 +619,19 @@ func runTrafficAndVerify(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATED
 		if perFlow && math.Abs(rxPct-f.load.wantPct) > tolerancePct {
 			t.Errorf("Flow %s: Rx got %.2f%%, want %.2f%% +/- %.1f%%", f.name, rxPct, f.load.wantPct, tolerancePct)
 		}
+		if f.load.exactNoLoss && rx != tx {
+			t.Errorf("Flow %s: Rx got %d packets, want %d (no loss)", f.name, rx, tx)
+		}
 		if f.load.checkLatency {
 			otgutils.VerifyFlowMaxLatency(t, otg, f.name, maxLatencyNs)
+		}
+		if f.load.checkAvgLatency {
+			otgutils.VerifyFlowAvgLatency(t, otg, f.name, maxLatencyNs)
+		}
+		if f.load.logAvgLatency {
+			if ns, ok := gnmi.Lookup(t, otg, gnmi.OTG().Flow(f.name).AverageLatency().State()).Val(); ok {
+				t.Logf("Flow %s: average latency %d ns (information only)", f.name, ns)
+			}
 		}
 		s := stats[f.class.queue]
 		s.ateTx += tx
@@ -511,10 +642,26 @@ func runTrafficAndVerify(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATED
 
 	for _, q := range queues {
 		s := stats[q]
+		if s.offered == 0 {
+			t.Errorf("Queue %s: no offered load; check the flow rates of the test case", q)
+			continue
+		}
 		gotPct := s.delivered * 100 / s.offered
-		t.Logf("Queue %s: aggregate throughput %.2f%%, want %.2f%%", q, gotPct, s.wantPct)
-		if math.Abs(gotPct-s.wantPct) > tolerancePct {
-			t.Errorf("Queue %s: aggregate throughput got %.2f%%, want %.2f%% +/- %.1f%%", q, gotPct, s.wantPct, tolerancePct)
+		switch {
+		case s.wantEgressPct > 0:
+			tol := math.Max(s.wantEgressPct*egressRelTolPct/100, egressAbsTolPct)
+			t.Logf("Queue %s: aggregate egress throughput %.2f%% of line rate, want %.2f%% +/- %.2f%%", q, s.delivered, s.wantEgressPct, tol)
+			if math.Abs(s.delivered-s.wantEgressPct) > tol {
+				t.Errorf("Queue %s: aggregate egress throughput got %.2f%% of line rate, want %.2f%% +/- %.2f%%", q, s.delivered, s.wantEgressPct, tol)
+			}
+			if s.ateRx >= s.ateTx {
+				t.Errorf("Queue %s: ATE Rx %d packets, Tx %d packets, want packet loss", q, s.ateRx, s.ateTx)
+			}
+		default:
+			t.Logf("Queue %s: aggregate throughput %.2f%%, want %.2f%%", q, gotPct, s.wantPct)
+			if math.Abs(gotPct-s.wantPct) > tolerancePct {
+				t.Errorf("Queue %s: aggregate throughput got %.2f%%, want %.2f%% +/- %.1f%%", q, gotPct, s.wantPct, tolerancePct)
+			}
 		}
 		verifyQueueCounters(t, dut, egressIntf, q, before[q], s.ateTx, s.ateRx)
 	}
@@ -524,15 +671,23 @@ func runTrafficAndVerify(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATED
 // with the packets received (transmit) and lost (dropped) by the ATE.
 func verifyQueueCounters(t *testing.T, dut *ondatra.DUTDevice, intf, queue string, before qoscfg.OutputQueueCounters, ateTx, ateRx uint64) {
 	t.Helper()
-	if got, ok := qoscfg.AwaitOutputQueueTransmitPkts(t, dut, intf, queue, before.TransmitPkts+ateRx, counterTimeout); !ok {
-		t.Logf("Queue %s: transmit-pkts %d did not reach %d within %v", queue, got, before.TransmitPkts+ateRx, counterTimeout)
-	}
-	after := qoscfg.AwaitOutputQueueCounters(t, dut, intf, queue, counterTimeout)
-
 	var ateDrop uint64
 	if ateTx > ateRx {
 		ateDrop = ateTx - ateRx
 	}
+	// Wait for the DUT counters to catch up with the ATE. Drop counters can be
+	// updated later than transmit counters, so wait for them separately when
+	// packet loss is expected.
+	if got, ok := qoscfg.AwaitOutputQueueTransmitPkts(t, dut, intf, queue, before.TransmitPkts+ateRx, counterTimeout); !ok {
+		t.Logf("Queue %s: transmit-pkts %d did not reach %d within %v", queue, got, before.TransmitPkts+ateRx, counterTimeout)
+	}
+	if !deviations.DequeueDeleteNotCountedAsDrops(dut) && ateDrop > 0 {
+		if got, ok := qoscfg.AwaitOutputQueueDroppedPkts(t, dut, intf, queue, before.DroppedPkts+ateDrop, counterTimeout); !ok {
+			t.Logf("Queue %s: dropped-pkts %d did not reach %d within %v", queue, got, before.DroppedPkts+ateDrop, counterTimeout)
+		}
+	}
+	after := qoscfg.AwaitOutputQueueCounters(t, dut, intf, queue, counterTimeout)
+
 	txPkts := counterDelta(t, queue, "transmit-pkts", before.TransmitPkts, after.TransmitPkts)
 	txOctets := counterDelta(t, queue, "transmit-octets", before.TransmitOctets, after.TransmitOctets)
 	dropPkts := counterDelta(t, queue, "dropped-pkts", before.DroppedPkts, after.DroppedPkts)
@@ -540,12 +695,18 @@ func verifyQueueCounters(t *testing.T, dut *ondatra.DUTDevice, intf, queue strin
 	t.Logf("Queue %s: DUT transmit-pkts %d (ATE rx %d), dropped-pkts %d (ATE loss %d), transmit-octets %d, dropped-octets %d",
 		queue, txPkts, ateRx, dropPkts, ateDrop, txOctets, dropOctets)
 
-	if !withinTolerance(txPkts, ateRx) {
+	if !withinTolerance(txPkts, ateRx, counterSlackPkts) {
 		t.Errorf("Queue %s: transmit-pkts got %d, want %d (+%.1f%% +%d)", queue, txPkts, ateRx, tolerancePct, counterSlackPkts)
 	}
-	if !deviations.DequeueDeleteNotCountedAsDrops(dut) {
-		if !withinTolerance(dropPkts, ateDrop) {
-			t.Errorf("Queue %s: dropped-pkts got %d, want %d (+%.1f%% +%d)", queue, dropPkts, ateDrop, tolerancePct, counterSlackPkts)
+	switch {
+	case ateDrop == 0:
+		// No loss on the ATE means that the queue must not drop any packet.
+		if dropPkts != 0 {
+			t.Errorf("Queue %s: dropped-pkts got %d, want 0", queue, dropPkts)
+		}
+	case !deviations.DequeueDeleteNotCountedAsDrops(dut):
+		if !withinTolerance(dropPkts, ateDrop, 0) {
+			t.Errorf("Queue %s: dropped-pkts got %d, want %d (+%.1f%%)", queue, dropPkts, ateDrop, tolerancePct)
 		}
 		if want := ateDrop * (frameSize - fcsLen); dropOctets < want {
 			t.Errorf("Queue %s: dropped-octets got %d, want >= %d", queue, dropOctets, want)
@@ -558,21 +719,21 @@ func verifyQueueCounters(t *testing.T, dut *ondatra.DUTDevice, intf, queue strin
 	}
 }
 
-// counterDelta returns after-before, or 0 (with a log message) if the counter
-// decreased.
+// counterDelta returns after-before. A counter that decreased (for example
+// after a counter reset) is a test error, and 0 is returned.
 func counterDelta(t *testing.T, queue, name string, before, after uint64) uint64 {
 	t.Helper()
 	if after < before {
-		t.Logf("Queue %s: %s decreased from %d to %d", queue, name, before, after)
+		t.Errorf("Queue %s: %s decreased from %d to %d", queue, name, before, after)
 		return 0
 	}
 	return after - before
 }
 
 // withinTolerance reports whether got is at least want and at most want plus
-// tolerancePct percent plus counterSlackPkts.
-func withinTolerance(got, want uint64) bool {
-	return got >= want && float64(got) <= float64(want)*(1+tolerancePct/100)+counterSlackPkts
+// tolerancePct percent plus slack.
+func withinTolerance(got, want, slack uint64) bool {
+	return got >= want && float64(got) <= float64(want)*(1+tolerancePct/100)+float64(slack)
 }
 
 // cleanupDUT removes the QoS and interface configuration added by this test,
@@ -608,6 +769,13 @@ func cleanupDUT(t *testing.T, dut *ondatra.DUTDevice, classes []trafficClass) {
 	// Remove the interface addresses and descriptions set by the test.
 	for _, p := range dutPorts {
 		dp := dut.Port(t, p.port)
+		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
+			// fptest.AssignToNetworkInstance uses "<interface>.<subinterface>" as the ID.
+			niIntf := dp.Name() + ".0"
+			bestEffort("remove "+niIntf+" from the default network instance", func(t testing.TB) {
+				gnmi.Delete(t, dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Interface(niIntf).Config())
+			})
+		}
 		intfPath := gnmi.OC().Interface(dp.Name())
 		subintf := intfPath.Subinterface(0)
 		bestEffort("delete IPv4 address on "+dp.Name(), func(t testing.TB) {

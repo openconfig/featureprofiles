@@ -640,6 +640,7 @@ type Metadata_Deviations struct {
 	// remaining-lifetime.
 	IsisLspMetadataLeafsUnsupported bool `protobuf:"varint,111,opt,name=isis_lsp_metadata_leafs_unsupported,json=isisLspMetadataLeafsUnsupported,proto3" json:"isis_lsp_metadata_leafs_unsupported,omitempty"`
 	// QOS queue requires configuration with queue-id
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/599267078
 	QosQueueRequiresId bool `protobuf:"varint,112,opt,name=qos_queue_requires_id,json=qosQueueRequiresId,proto3" json:"qos_queue_requires_id,omitempty"`
 	// QOS requires buffer-allocation-profile configuration
 	QosBufferAllocationConfigRequired bool `protobuf:"varint,114,opt,name=qos_buffer_allocation_config_required,json=qosBufferAllocationConfigRequired,proto3" json:"qos_buffer_allocation_config_required,omitempty"`
@@ -660,6 +661,8 @@ type Metadata_Deviations struct {
 	// in QOS ECN config.
 	EcnSameMinMaxThresholdUnsupported bool `protobuf:"varint,119,opt,name=ecn_same_min_max_threshold_unsupported,json=ecnSameMinMaxThresholdUnsupported,proto3" json:"ecn_same_min_max_threshold_unsupported,omitempty"`
 	// Cisco: QOS requires scheduler configuration.
+	// Omit interface-ref/config/subinterface for QoS input classifiers:
+	// https://partnerissuetracker.corp.google.com/issues/599412439
 	QosSchedulerConfigRequired bool `protobuf:"varint,120,opt,name=qos_scheduler_config_required,json=qosSchedulerConfigRequired,proto3" json:"qos_scheduler_config_required,omitempty"`
 	// Cisco: Device does not support set weight config under QOS ECN
 	// configuration.

@@ -333,7 +333,7 @@ message Metadata {
     // remaining-lifetime.
     bool isis_lsp_metadata_leafs_unsupported = 111;
     // QOS queue requires configuration with queue-id
-    // Cisco: https://partnerissuetracker.corp.google.com/issues/504498018
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/599267078
     bool qos_queue_requires_id = 112;
     // QOS requires buffer-allocation-profile configuration
     bool qos_buffer_allocation_config_required = 114;
@@ -354,6 +354,8 @@ message Metadata {
     // in QOS ECN config.
     bool ecn_same_min_max_threshold_unsupported = 119;
     // Cisco: QOS requires scheduler configuration.
+    // Omit interface-ref/config/subinterface for QoS input classifiers:
+    // https://partnerissuetracker.corp.google.com/issues/599412439
     bool qos_scheduler_config_required = 120;
     // Cisco: Device does not support set weight config under QOS ECN
     // configuration.
