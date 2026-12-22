@@ -3,6 +3,7 @@ package p4rt_election_test
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,10 +107,12 @@ func clientConnection(t *testing.T, dut *ondatra.DUTDevice) *p4rt_client.P4RTCli
 		t.Fatalf("Could not initialize p4rt client: %v", err)
 	}
 	t.Cleanup(func() {
-		if !closedClients[clientHandle] {
-			closedClients[clientHandle] = true
+		if markClientClosed(clientHandle) {
 			p4rtutils.CleanupClient(t, clientHandle, streamName)
 		}
+		closedClientsMu.Lock()
+		delete(closedClients, clientHandle)
+		closedClientsMu.Unlock()
 	})
 	return clientHandle
 }
@@ -326,13 +329,30 @@ func readWriteTableEntryForStatus(t *testing.T, dut *ondatra.DUTDevice, args *te
 	}
 }
 
-var closedClients = make(map[*p4rt_client.P4RTClient]bool)
+var (
+	closedClientsMu sync.Mutex
+	closedClients   = make(map[*p4rt_client.P4RTClient]bool)
+)
 
-func removeClient(handle *p4rt_client.P4RTClient) {
+// markClientClosed records handle as closed and reports whether this call should
+// perform teardown.
+func markClientClosed(handle *p4rt_client.P4RTClient) bool {
+	if handle == nil {
+		return false
+	}
+	closedClientsMu.Lock()
+	defer closedClientsMu.Unlock()
 	if closedClients[handle] {
-		return
+		return false
 	}
 	closedClients[handle] = true
+	return true
+}
+
+func removeClient(handle *p4rt_client.P4RTClient) {
+	if !markClientClosed(handle) {
+		return
+	}
 	handle.StreamChannelDestroy(&streamName)
 	handle.ServerDisconnect()
 	// Give some time for the client to disconnect
@@ -690,7 +710,9 @@ func TestReplacePrimary(t *testing.T) {
 		})
 		// Teardown clients
 		for _, item := range test.Items {
-			closedClients[item.handle] = true
+			if !markClientClosed(item.handle) {
+				continue
+			}
 			item.handle.StreamChannelDestroy(&streamName)
 			item.handle.ServerDisconnect()
 		}
