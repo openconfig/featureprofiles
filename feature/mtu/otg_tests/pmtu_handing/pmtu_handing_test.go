@@ -16,7 +16,6 @@ package pmtu_handing_test
 
 import (
 	"fmt"
-	"log"
 	"net"
 	"os"
 	"regexp"
@@ -157,7 +156,7 @@ var (
 
 	icPattern = map[ondatra.Vendor]string{
 		ondatra.ARISTA:  "^SwitchChip",
-		ondatra.CISCO:   "^[0-9]/[0-9]/CPU[0-9]-NPU[0-9]",
+		ondatra.CISCO:   "^[0-9]/([0-9]+|RP[0-9]+)/CPU[0-9]-NPU[0-9]",
 		ondatra.JUNIPER: "NPU[0-9]$",
 		ondatra.NOKIA:   "^SwitchChip",
 	}
@@ -271,6 +270,9 @@ func createFlow(flowName string, flowSize uint32, ipv string) gosnappi.Flow {
 		v6 := flow.Packet().Add().Ipv6()
 		v6.Src().SetValue(ateSrc.IPv6)
 		v6.Dst().SetValue(ateDst.IPv6)
+		// Give the PMTU probe a defined upper-layer header instead of the
+		// generator's default IPv6 No Next Header payload.
+		flow.Packet().Add().Udp()
 	}
 	flow.EgressPacket().Add().Ethernet()
 	return flow
@@ -301,17 +303,30 @@ func captureAndValidateICMPPacketsReceived(t *testing.T, td testData, packetVal 
 	td.otgConfig.Captures().Clear()
 	bytes := td.otg.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(packetVal.portName))
 	t.Logf("Captured PCAP size on %s: %d bytes (%.2f MiB)", packetVal.portName, len(bytes), float64(len(bytes))/(1024*1024))
+	if len(bytes) == 0 {
+		t.Errorf("captureAndValidateICMPPacketsReceived(%s, %s): OTG returned an empty capture (0 bytes)", packetVal.portName, td.flowProto)
+		return
+	}
 	f, err := os.CreateTemp("", "pcap")
 	if err != nil {
-		t.Fatalf("ERROR: Could not create temporary pcap file: %v\n", err)
+		t.Errorf("Could not create temporary pcap file: %v", err)
+		return
 	}
-	if _, err := f.Write(bytes); err != nil {
-		t.Fatalf("ERROR: Could not write bytes to pcap file: %v\n", err)
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(bytes)
+	closeErr := f.Close()
+	if writeErr != nil {
+		t.Errorf("Could not write bytes to pcap file: %v", writeErr)
+		return
 	}
-	f.Close()
+	if closeErr != nil {
+		t.Errorf("Could not close pcap file %s: %v", f.Name(), closeErr)
+		return
+	}
 	handle, err := pcap.OpenOffline(f.Name())
 	if err != nil {
-		log.Fatal(err)
+		t.Errorf("Could not open pcap file %s: %v", f.Name(), err)
+		return
 	}
 	defer handle.Close()
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
