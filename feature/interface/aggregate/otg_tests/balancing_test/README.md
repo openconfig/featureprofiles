@@ -6,21 +6,21 @@ Load balancing across members of a LACP-controlled LAG
 
 ## Testbed type
 
-*   [`featureprofiles/topologies/atedut_9.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_9.testbed)
+*   [`featureprofiles/topologies/atedut_4.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_4.testbed)
 
 ## Topology
 
 ```mermaid
 graph LR;
 A[ATE] <-- (Port 1) --> B[DUT];
-B[DUT] <-- LACP LAG (Port 2-8) --> C[ATE];
+B[DUT] <-- LACP LAG (Port 2-4) --> C[ATE];
 ```
 
 ## Procedure
 
 *   Connect ATE port-1 to DUT port-1
-*   Connect ATE ports 2 through 8 to DUT ports 2-8
-*   Configure ATE and DUT ports 2-8 to be part of a LACP-controlled LAG
+*   Connect ATE ports 2 through 4 to DUT ports 2-4
+*   Configure ATE and DUT ports 2-4 to be part of a LACP-controlled LAG
 *   Configure a default static route on DUT with the next hop to ATE LAG
 *   Send at least 1000 flows from ATE port-1 towards the DUT with the following
     parameters

@@ -20,10 +20,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +38,8 @@ import (
 	"github.com/openconfig/ondatra/binding"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -49,6 +54,8 @@ const (
 	minPasswordLength = 24
 	maxPasswordLength = 32
 	defaultSSHPort    = 22
+	// removePrincipalsTimeout bounds the RemoveAuthorizedPrincipals rotation.
+	removePrincipalsTimeout = 2 * time.Minute
 )
 
 var (
@@ -63,6 +70,9 @@ func PrettyPrint(i interface{}) string {
 
 // SetupUser setup user for credentialz tests.
 func SetupUser(t *testing.T, dut *ondatra.DUTDevice, username string) {
+	t.Cleanup(func() {
+		gnmi.Delete(t, dut, gnmi.OC().System().Aaa().Authentication().User(username).Config())
+	})
 	auth := &oc.System_Aaa_Authentication{}
 	user := auth.GetOrCreateUser(username)
 	user.SetRole(oc.AaaTypes_SYSTEM_DEFINED_ROLES_SYSTEM_ROLE_ADMIN)
@@ -124,7 +134,7 @@ func sendHostParametersRequest(t *testing.T, dut *ondatra.DUTDevice, request *cp
 		t.Fatalf("Failed sending credentialz rotate host parameters finalize request, error: %s", err)
 	}
 	// Brief sleep for finalize to get processed.
-	time.Sleep(time.Second)
+	time.Sleep(2 * time.Second)
 }
 
 func sendAccountCredentialsRequest(t *testing.T, dut *ondatra.DUTDevice, request *cpb.RotateAccountCredentialsRequest) {
@@ -207,6 +217,69 @@ func RotateAuthorizedPrincipal(t *testing.T, dut *ondatra.DUTDevice, username, u
 	}
 
 	sendAccountCredentialsRequest(t, dut, request)
+}
+
+// RemoveAuthorizedPrincipals removes the authorized principals of the specified username on the dut.
+// As defined by gNSI credentialz, a user policy without authorized principals clears the ones
+// currently configured. A NotFound response, returned when there is nothing to remove, is not
+// treated as a failure.
+func RemoveAuthorizedPrincipals(t *testing.T, dut *ondatra.DUTDevice, username string) {
+	t.Helper()
+	// t.Context() is canceled before cleanup functions run and this helper is also called from
+	// t.Cleanup, so a bounded background context is used to keep the rotation from blocking forever.
+	ctx, cancel := context.WithTimeout(context.Background(), removePrincipalsTimeout)
+	defer cancel()
+	credzClient := dut.RawAPIs().GNSI(t).Credentialz()
+	credzRotateClient, err := credzClient.RotateAccountCredentials(ctx)
+	if err != nil {
+		t.Fatalf("Failed fetching credentialz rotate account credentials client, error: %s", err)
+	}
+	request := &cpb.RotateAccountCredentialsRequest{
+		Request: &cpb.RotateAccountCredentialsRequest_User{
+			User: &cpb.AuthorizedUsersRequest{
+				Policies: []*cpb.UserPolicy{
+					{
+						Account: username,
+					},
+				},
+			},
+		},
+	}
+	t.Logf("Sending credentialz rotate account request: %s", PrettyPrint(request))
+	err = credzRotateClient.Send(request)
+	if err != nil {
+		t.Fatalf("Failed sending credentialz rotate account credentials request, error: %s", err)
+	}
+	_, err = credzRotateClient.Recv()
+	if status.Code(err) == codes.NotFound {
+		t.Logf("No authorized principals to remove for user %s: %v", username, err)
+		return
+	}
+	if err != nil {
+		t.Fatalf("Failed receiving credentialz rotate account credentials response, error: %s", err)
+	}
+	err = credzRotateClient.Send(&cpb.RotateAccountCredentialsRequest{
+		Request: &cpb.RotateAccountCredentialsRequest_Finalize{
+			Finalize: &cpb.FinalizeRequest{},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Failed sending credentialz rotate account credentials finalize request, error: %s", err)
+	}
+	err = credzRotateClient.CloseSend()
+	if err != nil {
+		t.Fatalf("Failed closing credentialz rotate account credentials stream, error: %s", err)
+	}
+	// Wait for the dut to complete finalize so that canceling the context does not interrupt it.
+	for {
+		_, err = credzRotateClient.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Failed finalizing credentialz rotate account credentials request, error: %s", err)
+		}
+	}
 }
 
 // RotateAuthorizedKey read user key contents from the specified directory & apply it as authorized key on the dut.
@@ -497,7 +570,7 @@ func CreateHostCertificate(t *testing.T, dut *ondatra.DUTDevice, dir string, dut
 	}
 }
 
-func createHibaKeysCopy(t *testing.T, keysDir string) {
+func createHibaKeysCopy(t *testing.T, certsDir, keysDir string) {
 	keyFiles := []string{
 		"ca",
 		"ca.pub",
@@ -508,23 +581,23 @@ func createHibaKeysCopy(t *testing.T, keysDir string) {
 		"users/testuser.pub",
 		"users/testuser-cert.pub",
 	}
-	err := os.Mkdir(fmt.Sprintf("%s/hosts", keysDir), 0o700)
+	err := os.Mkdir(filepath.Join(keysDir, "hosts"), 0o700)
 	if err != nil {
 		t.Fatalf("Failed ensuring hosts dir in temp dir, error: %s", err)
 	}
-	err = os.Mkdir(fmt.Sprintf("%s/users", keysDir), 0o700)
+	err = os.Mkdir(filepath.Join(keysDir, "users"), 0o700)
 	if err != nil {
 		t.Fatalf("Failed ensuring users dir in temp dir, error: %s", err)
 	}
 
 	for _, keyFile := range keyFiles {
 		var input []byte
-		input, err = os.ReadFile(keyFile)
+		srcPath := filepath.Join(certsDir, keyFile)
+		input, err = os.ReadFile(srcPath)
 		if err != nil {
-			t.Errorf("Error reading file %v, error: %s", keyFile, err)
-			return
+			t.Fatalf("Error reading file %v, error: %s", srcPath, err)
 		}
-		err = os.WriteFile(fmt.Sprintf("%s/%s", keysDir, keyFile), input, 0o600)
+		err = os.WriteFile(filepath.Join(keysDir, keyFile), input, 0o600)
 		if err != nil {
 			t.Fatalf("Failed copying key file %s to temp test dir, error: %s", keyFile, err)
 		}
@@ -634,21 +707,15 @@ func createHibaKeysGen(t *testing.T, hibaCa, hibaGen, keysDir string) {
 
 // CreateHibaKeys creates/copies hiba granted keys/certificates in the specified directory.
 // If hiba tool is not installed on the testbed, ensure following files (generated after executing steps
-// from https://github.com/google/hiba/blob/main/CA.md) are present in the test directory :
-// feature/security/gnsi/credentialz/tests/hiba_authentication/ca,
-// feature/security/gnsi/credentialz/tests/hiba_authentication/ca.pub,
-// feature/security/gnsi/credentialz/tests/hiba_authentication/hosts/dut,
-// feature/security/gnsi/credentialz/tests/hiba_authentication/hosts/dut.pub,
-// feature/security/gnsi/credentialz/tests/hiba_authentication/hosts/dut-cert.pub,
-// feature/security/gnsi/credentialz/tests/hiba_authentication/users/testuser,
-// feature/security/gnsi/credentialz/tests/hiba_authentication/users/testuser.pub,
-// feature/security/gnsi/credentialz/tests/hiba_authentication/users/testuser-cert.pub,
-func CreateHibaKeys(t *testing.T, dut *ondatra.DUTDevice, keysDir string) {
+// from https://github.com/google/hiba/blob/main/CA.md) are present in certsDir :
+// ca, ca.pub, hosts/dut, hosts/dut.pub, hosts/dut-cert.pub,
+// users/testuser, users/testuser.pub, users/testuser-cert.pub
+func CreateHibaKeys(t *testing.T, dut *ondatra.DUTDevice, certsDir, keysDir string) {
 	hibaCa, _ := exec.LookPath("hiba-ca.sh")
 	hibaGen, _ := exec.LookPath("hiba-gen")
 	if hibaCa == "" || hibaGen == "" {
-		t.Log("hiba-ca and/or hiba-gen not found on path, will try to use certs in local test dir if present.")
-		createHibaKeysCopy(t, keysDir)
+		t.Logf("hiba-ca and/or hiba-gen not found on path, will try to use certs in %q if present.", certsDir)
+		createHibaKeysCopy(t, certsDir, keysDir)
 	} else {
 		createHibaKeysGen(t, hibaCa, hibaGen, keysDir)
 	}
