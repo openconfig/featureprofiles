@@ -32,6 +32,7 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ondatra/otg"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -609,6 +610,10 @@ func validateDUTPkts(t *testing.T, dut *ondatra.DUTDevice, otgConfig *otg.OTG, f
 	if deviations.GreDecapsulationOCUnsupported(dut) {
 		switch dut.Vendor() {
 		case ondatra.ARISTA:
+			if finalInUnicastPkts < initialInUnicastPkts || finalOutUnicastPkts < initialOutUnicastPkts {
+				t.Errorf("Interface counters decreased: in %d->%d, out %d->%d", initialInUnicastPkts, finalInUnicastPkts, initialOutUnicastPkts, finalOutUnicastPkts)
+				return
+			}
 			ingressPkt := finalInUnicastPkts - initialInUnicastPkts
 			ingressAtePkts := gnmi.Get(t, otgConfig, gnmi.OTG().Flow(flow.Name()).Counters().OutPkts().State())
 
@@ -622,7 +627,7 @@ func validateDUTPkts(t *testing.T, dut *ondatra.DUTDevice, otgConfig *otg.OTG, f
 			if ingressPkt >= ingressAtePkts && egressPkt >= egressAtePkts {
 				t.Logf("Interface counters reflect decapsulated packets: InUnicastPkts : %d OutUnicastPkts : %d", ingressPkt, egressPkt)
 			} else {
-				t.Errorf("Error: Interface counters didn't reflect decapsulated packets.")
+				t.Errorf("Error: Interface counters didn't reflect decapsulated packets: InUnicastPkts=%d (want >= %d), OutUnicastPkts=%d (want >= %d)", ingressPkt, ingressAtePkts, egressPkt, egressAtePkts)
 			}
 		default:
 			t.Errorf("Deviation GreDecapsulationUnsupported is not handled for the dut: %v", dut.Vendor())
@@ -664,8 +669,39 @@ func otgOperation(t *testing.T, dut *ondatra.DUTDevice, otgConfig *otg.OTG, conf
 	otgConfig.StopTraffic(t)
 
 	otgutils.StopCapture(t, otgConfig, cs)
-	finalInUnicastPkts := gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port1").Name()).Counters().InUnicastPkts().State())
-	finalOutUnicastPkts := gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port2").Name()).Counters().OutUnicastPkts().State())
+	var finalInUnicastPkts, finalOutUnicastPkts uint64
+	if deviations.GreDecapsulationOCUnsupported(dut) && dut.Vendor() == ondatra.ARISTA {
+		const counterTimeout = time.Minute
+		ingressAtePkts := gnmi.Get(t, otgConfig, gnmi.OTG().Flow(flow.Name()).Counters().OutPkts().State())
+		egressAtePkts := gnmi.Get(t, otgConfig, gnmi.OTG().Flow(flow.Name()).Counters().InPkts().State())
+		wantIn := initialInUnicastPkts + ingressAtePkts
+		wantOut := initialOutUnicastPkts + egressAtePkts
+
+		inVal, inOK := gnmi.Watch(t, dut, gnmi.OC().Interface(dut.Port(t, "port1").Name()).Counters().InUnicastPkts().State(), counterTimeout, func(v *ygnmi.Value[uint64]) bool {
+			pkts, present := v.Val()
+			return present && pkts >= wantIn
+		}).Await(t)
+		if inVal != nil && inVal.IsPresent() {
+			finalInUnicastPkts, _ = inVal.Val()
+		}
+		if !inOK {
+			t.Logf("Warning: port1 InUnicastPkts did not reach %d within %v (last got %d)", wantIn, counterTimeout, finalInUnicastPkts)
+		}
+
+		outVal, outOK := gnmi.Watch(t, dut, gnmi.OC().Interface(dut.Port(t, "port2").Name()).Counters().OutUnicastPkts().State(), counterTimeout, func(v *ygnmi.Value[uint64]) bool {
+			pkts, present := v.Val()
+			return present && pkts >= wantOut
+		}).Await(t)
+		if outVal != nil && outVal.IsPresent() {
+			finalOutUnicastPkts, _ = outVal.Val()
+		}
+		if !outOK {
+			t.Logf("Warning: port2 OutUnicastPkts did not reach %d within %v (last got %d)", wantOut, counterTimeout, finalOutUnicastPkts)
+		}
+	} else {
+		finalInUnicastPkts = gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port1").Name()).Counters().InUnicastPkts().State())
+		finalOutUnicastPkts = gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port2").Name()).Counters().OutUnicastPkts().State())
+	}
 	validateDUTPkts(t, dut, otgConfig, flow, initialInUnicastPkts, initialOutUnicastPkts, finalInUnicastPkts, finalOutUnicastPkts)
 	if ok := verifyTrafficFlow(t, otgConfig, config, flow); !ok {
 		t.Fatal("Packets Dropped, LossPct for flow ")
