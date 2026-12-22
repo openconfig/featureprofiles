@@ -296,6 +296,14 @@ mpls static top-label 99993 169.254.0.26 pop payload-type ipv4 access-list bypas
 mpls static top-label 99994 2600:2d00:0:1:7000:10:0:ca32 pop payload-type ipv6 access-list bypass
 `
 
+	staticLSPAristaJ3 = `
+mpls tunnel termination php model ttl pipe dscp pipe
+mpls static top-label 99991 169.254.0.12 pop
+mpls static top-label 99992 2600:2d00:0:1:8000:10:0:ca32 pop
+mpls static top-label 99993 169.254.0.26 pop
+mpls static top-label 99994 2600:2d00:0:1:7000:10:0:ca32 pop
+`
+
 	decapGroupGREAristaMPLSTemplate = `
 ip decap-group %s
   tunnel type gre
@@ -1680,25 +1688,40 @@ func restartSandL3Unicast(t *testing.T, dut *ondatra.DUTDevice) {
 		return
 	}
 
-	const processName = "SandL3Unicast"
-	pid := system.FindProcessIDByName(t, dut, processName)
-	if pid == 0 {
-		t.Logf("%s is not running; skipping restart", processName)
-		return
-	}
+	const (
+		processName  = "SandL3Unicast"
+		maxAttempts  = 4
+		retryBackoff = 5 * time.Second
+	)
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		pid := system.FindProcessIDByName(t, dut, processName)
+		if pid == 0 {
+			t.Logf("%s is not running; skipping restart", processName)
+			return
+		}
 
-	t.Logf("Restarting %s", processName)
-	ctx, cancel := context.WithTimeout(context.Background(), agentRestartTimeout)
-	defer cancel()
-	_, err := dut.RawAPIs().GNOI(t).System().KillProcess(ctx, &spb.KillProcessRequest{
-		Signal:  spb.KillProcessRequest_SIGNAL_TERM,
-		Name:    processName,
-		Pid:     uint32(pid),
-		Restart: true,
-	})
-	if err != nil {
-		t.Fatalf("Failed to restart %s: %v", processName, err)
+		t.Logf("Restarting %s (pid=%d, attempt %d/%d)", processName, pid, attempt, maxAttempts)
+		ctx, cancel := context.WithTimeout(context.Background(), agentRestartTimeout)
+		_, err := dut.RawAPIs().GNOI(t).System().KillProcess(ctx, &spb.KillProcessRequest{
+			Signal:  spb.KillProcessRequest_SIGNAL_TERM,
+			Name:    processName,
+			Pid:     uint32(pid),
+			Restart: true,
+		})
+		cancel()
+		if err == nil {
+			return
+		}
+		lastErr = err
+		// Telemetry may briefly report the pre-testbed-reset PID right after startup;
+		// wait for process state telemetry to refresh before retrying.
+		if attempt < maxAttempts {
+			t.Logf("KillProcess for %s (pid=%d) failed: %v; retrying in %v", processName, pid, err, retryBackoff)
+			time.Sleep(retryBackoff)
+		}
 	}
+	t.Fatalf("Failed to restart %s after %d attempts: %v", processName, maxAttempts, lastErr)
 }
 
 // GueDecapIPv6ScaleParams holds the parameters used to program a scaled MPLSoGUE
