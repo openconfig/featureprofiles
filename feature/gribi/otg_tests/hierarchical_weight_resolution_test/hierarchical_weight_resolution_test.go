@@ -124,9 +124,6 @@ var (
 		2: cidr(nhEntryIP1, 32),
 		3: cidr(nhEntryIP2, 32),
 	}
-	// 'tolerance' is the maximum difference that is allowed between the observed
-	// traffic distribution and the required traffic distribution.
-	tolerance = 0.2
 )
 
 func TestMain(m *testing.M) {
