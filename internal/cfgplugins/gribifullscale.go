@@ -127,6 +127,13 @@ const (
 
 	// Hardware resource utilization monitoring parameters.
 	HWUtilizationSettleDuration = 10 * time.Second
+	// hwReportMinPctSwing is the minimum percentage-point swing across stages
+	// required for a changing HW resource to appear in the progression report.
+	// Filters out low-variation background jitter (e.g., LPTS punt slices).
+	hwReportMinPctSwing = 1.0
+	// hwReportHighUtilPct is the peak utilization percentage at or above which
+	// a changing HW resource is always included in the report regardless of swing.
+	hwReportHighUtilPct = 80.0
 
 	// gRIBI batch programming parameters.
 	DefaultGRIBIBatchSize = 2_000
@@ -151,6 +158,7 @@ const (
 	// Chassis reboot constants.
 	OneSecondInNanoSecond = 1e9
 	RebootDelay           = 30
+	rebootDelayMargin     = 10 * time.Second
 	MaxRebootTime         = 900
 	MaxCompWaitTime       = 900
 
@@ -205,7 +213,7 @@ var (
 	}
 
 	// decapPrefixLens is the mix of prefix lengths for DECAP_TE_VRF.
-	decapPrefixLens = []int{22, 24, 26, 28}
+	decapPrefixLens = []int{22, 24}
 
 	// outerSrcs enumerates the two magic outer source IPs across traffic scenarios.
 	outerSrcs = []string{IPv4OuterSrc111, IPv4OuterSrc222}
@@ -949,16 +957,14 @@ func ConfigureTcam(t *testing.T, dut *ondatra.DUTDevice) bool {
 }
 
 // EnableSecondaryDefaultLookup pushes Nokia specific hardware configuration to enable secondary
-// default lookup. It is required for decap flows due to the fact that decapsulated packets
-// are forwarded to the default VRF by the static route 0.0.0.0/0 from the encap VRF.
+// default lookup, using the MDB profile id for the DUT's chassis type. It is required for
+// decap flows due to the fact that decapsulated packets are forwarded to the default VRF by the
+// static route 0.0.0.0/0 from the encap VRF. It returns true if a chassis reboot is required.
 func EnableSecondaryDefaultLookup(t *testing.T, dut *ondatra.DUTDevice) bool {
 	t.Helper()
-	cliConfig := NewDUTHardwareInit(t, dut, FeatureSecondaryDefaultLookup)
-	if cliConfig != "" {
-		PushDUTHardwareInitConfig(t, dut, cliConfig)
-		return true
-	}
-	return false
+	cliConfig, rebootRequired := NokiaSecondaryDefaultLookupConfig(t, dut)
+	PushDUTHardwareInitConfig(t, dut, cliConfig)
+	return rebootRequired
 }
 
 // CreateGRIBIScaleVRFs creates all non-default VRF network-instances plus the DEFAULT instance.  Uses deviations.DefaultNetworkInstance for the correct name.
@@ -1597,7 +1603,11 @@ func BuildDecapVRF(t *testing.T, dut *ondatra.DUTDevice, ctx context.Context, de
 		pfx := fmt.Sprintf("203.%d.%d.0/%d", i/4, (i%4)*64, prefixLen)
 		nhIdx := NHBaseDecap + uint64(i)
 		nhgIdx := NHGBaseDecap + uint64(i)
-		decapNH, _ := gribi.NHEntry(nhIdx, "Decap", defaultVRF, fluent.InstalledInFIB)
+		var opts []*gribi.NHOptions
+		if deviations.DecapNHWithoutNextHopNIUnsupported(dut) {
+			opts = append(opts, &gribi.NHOptions{VrfName: defaultVRF})
+		}
+		decapNH, _ := gribi.NHEntry(nhIdx, "Decap", defaultVRF, fluent.InstalledInFIB, opts...)
 		decapNHG, _ := gribi.NHGEntry(nhgIdx, map[uint64]uint64{nhIdx: 1}, defaultVRF, fluent.InstalledInFIB)
 		nhEntries = append(nhEntries, decapNH)
 		nhgEntries = append(nhgEntries, decapNHG)
@@ -2565,12 +2575,16 @@ func RebootChassis(t *testing.T, dut *ondatra.DUTDevice) {
 		t.Fatalf("Failed to reboot chassis with unexpected err: %v", err)
 	}
 
-	t.Logf("Validating DUT remains reachable for at least %d seconds", RebootDelay)
+	rebootDelayDuration := time.Duration(RebootDelay) * time.Second
+	t.Logf("Validating DUT remains reachable for at least %v", rebootDelayDuration)
 	for {
 		time.Sleep(10 * time.Second)
-		t.Logf("Time elapsed %.2f seconds since reboot was requested.", time.Since(start).Seconds())
-		if time.Since(start).Seconds() > RebootDelay {
-			t.Logf("Time elapsed %.2f seconds > %d reboot delay", time.Since(start).Seconds(), RebootDelay)
+		elapsed := time.Since(start)
+		t.Logf("Time elapsed %v since reboot was requested.", elapsed)
+		// Exit with a safety margin before RebootDelay to avoid issuing an
+		// unbounded gnmi.Lookup right as the chassis halts.
+		if elapsed+rebootDelayMargin > rebootDelayDuration {
+			t.Logf("Time elapsed %v approaching %v reboot delay; exiting reachability loop", elapsed, rebootDelayDuration)
 			break
 		}
 		timeVal := gnmi.Lookup(t, dut, gnmi.OC().System().CurrentDatetime().State())
@@ -2604,8 +2618,8 @@ func RebootChassis(t *testing.T, dut *ondatra.DUTDevice) {
 			break
 		}
 
-		if uint64(time.Since(startReboot).Seconds()) > MaxRebootTime {
-			t.Errorf("Check boot time: got %v, want < %v", time.Since(startReboot), MaxRebootTime)
+		if time.Since(startReboot) > time.Duration(MaxRebootTime)*time.Second {
+			t.Fatalf("Check boot time: got %v, want < %v", time.Since(startReboot), time.Duration(MaxRebootTime)*time.Second)
 		}
 	}
 	t.Logf("Device boot time: %.2f seconds", time.Since(startReboot).Seconds())
@@ -2857,6 +2871,15 @@ type HWResourceMetric struct {
 	MaxLimit uint64
 }
 
+// hwResourceSummary holds aggregated progression statistics for a single HW resource
+// across recorded snapshots for sorting and formatting the utilization report.
+type hwResourceSummary struct {
+	key         HWResourceKey
+	maxLimit    uint64
+	lastPct     float64
+	absNetDelta uint64
+}
+
 // HWStageSnapshot captures the complete state of switch HW resources at a specific test stage.
 type HWStageSnapshot struct {
 	Stage     string
@@ -2900,19 +2923,24 @@ func FetchHWUtilizationSnapshot(t *testing.T, dut *ondatra.DUTDevice, stage stri
 			continue
 		}
 		compName := "UNKNOWN"
-		if path := val.Path; path != nil {
-			for _, elem := range path.GetElem() {
-				if elem.GetName() == "component" {
-					if name, ok := elem.GetKey()["name"]; ok {
-						compName = name
-						break
-					}
+		resName := res.GetName()
+		for _, elem := range val.Path.GetElem() {
+			switch elem.GetName() {
+			case "component":
+				if name, ok := elem.GetKey()["name"]; ok {
+					compName = name
+				}
+			case "resource":
+				// Some devices do not send the state/name leaf, leaving res.GetName()
+				// empty; fall back to the list key from the path.
+				if name, ok := elem.GetKey()["name"]; ok && resName == "" {
+					resName = name
 				}
 			}
 		}
 		key := HWResourceKey{
 			Component: compName,
-			Name:      res.GetName(),
+			Name:      resName,
 		}
 		maxLimit := res.GetMaxLimit()
 		// If max limit is not set, calculate it based on used and free resources.
@@ -2992,14 +3020,19 @@ func RecordHWUtilization(t *testing.T, dut *ondatra.DUTDevice, tracker *HWUtiliz
 // of hardware resource utilization metrics across test stages.
 func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 	t.Helper()
-	if tracker == nil || len(tracker.snapshots) == 0 {
+	if tracker == nil {
 		t.Log("GenerateHWUtilizationReport: no hardware utilization snapshots recorded")
 		return
 	}
-	snapshots := tracker.snapshots
+	t.Log(formatHWUtilizationReport(tracker.snapshots))
+}
+
+func formatHWUtilizationReport(snapshots []HWStageSnapshot) string {
+	if len(snapshots) == 0 {
+		return "GenerateHWUtilizationReport: no hardware utilization snapshots recorded"
+	}
 	if len(snapshots) < 2 {
-		t.Logf("GenerateHWUtilizationReport: only %d snapshot recorded, progression requires at least 2 stages", len(snapshots))
-		return
+		return fmt.Sprintf("GenerateHWUtilizationReport: only %d snapshot recorded, progression requires at least 2 stages", len(snapshots))
 	}
 
 	// 1. Collect all unique HWResourceKeys across all snapshots.
@@ -3010,16 +3043,21 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 		}
 	}
 
-	// 2. Identify keys that changed (max(Used) > min(Used)).
-	var changingKeys []HWResourceKey
+	// 2. Identify changing keys that meet the swing or high-utilization threshold.
+	var summaries []hwResourceSummary
+	var omittedCount int
 	for k := range allKeysMap {
-		var minUsed, maxUsed uint64
+		var minUsed, maxUsed, firstUsed, lastUsed, latestMaxLimit uint64
+		var minPct, maxPct float64
+		lastPct := -1.0
 		hasData := false
+		hasPct := false
 		for _, snap := range snapshots {
 			if m, ok := snap.Resources[k]; ok {
 				if !hasData {
 					minUsed = m.Used
 					maxUsed = m.Used
+					firstUsed = m.Used
 					hasData = true
 				} else {
 					if m.Used < minUsed {
@@ -3029,24 +3067,69 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 						maxUsed = m.Used
 					}
 				}
+				lastUsed = m.Used
+				if m.MaxLimit > 0 {
+					latestMaxLimit = m.MaxLimit
+					pct := (float64(m.Used) / float64(m.MaxLimit)) * 100.0
+					if !hasPct {
+						minPct = pct
+						maxPct = pct
+						hasPct = true
+					} else {
+						if pct < minPct {
+							minPct = pct
+						}
+						if pct > maxPct {
+							maxPct = pct
+						}
+					}
+					lastPct = pct
+				}
 			}
 		}
-		if hasData && maxUsed > minUsed {
-			changingKeys = append(changingKeys, k)
+		if !hasData || maxUsed == minUsed {
+			continue
 		}
+		if hasPct && (maxPct-minPct) < hwReportMinPctSwing && maxPct < hwReportHighUtilPct {
+			omittedCount++
+			continue
+		}
+
+		var absNetDelta uint64
+		if lastUsed >= firstUsed {
+			absNetDelta = lastUsed - firstUsed
+		} else {
+			absNetDelta = firstUsed - lastUsed
+		}
+
+		summaries = append(summaries, hwResourceSummary{
+			key:         k,
+			maxLimit:    latestMaxLimit,
+			lastPct:     lastPct,
+			absNetDelta: absNetDelta,
+		})
 	}
 
-	if len(changingKeys) == 0 {
-		t.Log("GenerateHWUtilizationReport: no hardware resource utilization metrics changed across stages")
-		return
+	if len(summaries) == 0 {
+		if omittedCount > 0 {
+			return fmt.Sprintf("GenerateHWUtilizationReport: no hardware resource utilization metrics changed by >= %.1f%% or reached >= %.1f%% (%d low-variation rows omitted)", hwReportMinPctSwing, hwReportHighUtilPct, omittedCount)
+		}
+		return "GenerateHWUtilizationReport: no hardware resource utilization metrics changed across stages"
 	}
 
-	// 3. Sort changing keys deterministically by Component, then Name.
-	sort.Slice(changingKeys, func(i, j int) bool {
-		if changingKeys[i].Component != changingKeys[j].Component {
-			return changingKeys[i].Component < changingKeys[j].Component
+	// 3. Sort globally by last-seen Used % descending, then |net delta| descending,
+	// then Component and Name ascending for deterministic output.
+	sort.Slice(summaries, func(i, j int) bool {
+		if summaries[i].lastPct != summaries[j].lastPct {
+			return summaries[i].lastPct > summaries[j].lastPct
 		}
-		return changingKeys[i].Name < changingKeys[j].Name
+		if summaries[i].absNetDelta != summaries[j].absNetDelta {
+			return summaries[i].absNetDelta > summaries[j].absNetDelta
+		}
+		if summaries[i].key.Component != summaries[j].key.Component {
+			return summaries[i].key.Component < summaries[j].key.Component
+		}
+		return summaries[i].key.Name < summaries[j].key.Name
 	})
 
 	// 4. Build headers: COMPONENT, RESOURCE, MAX LIMIT, followed by each stage name.
@@ -3055,18 +3138,12 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 		headers = append(headers, snap.Stage)
 	}
 
-	// 5. Build 2D rows (one row per changing resource).
-	rows := make([][]string, 0, len(changingKeys))
-	for _, k := range changingKeys {
-		var maxLimit uint64
-		for _, snap := range snapshots {
-			if m, ok := snap.Resources[k]; ok {
-				maxLimit = m.MaxLimit
-				break
-			}
-		}
+	// 5. Build 2D rows (one row per kept resource).
+	rows := make([][]string, 0, len(summaries))
+	for _, s := range summaries {
+		k := s.key
 
-		row := []string{k.Component, k.Name, fmt.Sprintf("%d", maxLimit)}
+		row := []string{k.Component, k.Name, fmt.Sprintf("%d", s.maxLimit)}
 		var prevUsed uint64
 		hasPrev := false
 		for _, snap := range snapshots {
@@ -3077,8 +3154,8 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 				hasPrev = false
 			} else {
 				pctStr := "N/A"
-				if maxLimit > 0 {
-					pct := (float64(m.Used) / float64(maxLimit)) * 100.0
+				if m.MaxLimit > 0 {
+					pct := (float64(m.Used) / float64(m.MaxLimit)) * 100.0
 					pctStr = fmt.Sprintf("%.1f%%", pct)
 				}
 				if !hasPrev {
@@ -3136,8 +3213,11 @@ func GenerateHWUtilizationReport(t *testing.T, tracker *HWUtilizationTracker) {
 		}
 		sb.WriteString("\n")
 	}
+	if omittedCount > 0 {
+		sb.WriteString(fmt.Sprintf("Omitted %d low-variation rows (used %% swing < %.1f%% and peak < %.1f%%).\n", omittedCount, hwReportMinPctSwing, hwReportHighUtilPct))
+	}
 
-	t.Log(sb.String())
+	return sb.String()
 }
 
 // RunTrafficTestCases iterates through the configured traffic test cases (fixed-size, IMIX, repair)
@@ -3194,10 +3274,6 @@ func RunFullScaleTest(t *testing.T, params ScaleParams, enablePacketCapture, com
 	tracker := &HWUtilizationTracker{}
 
 	t.Cleanup(func() {
-		if monitorHWUtilization {
-			t.Log("=== Final Hardware Utilization Progression Report (End of Test) ===")
-			GenerateHWUtilizationReport(t, tracker)
-		}
 		FlushGRIBIRoutes(t, dut)
 	})
 

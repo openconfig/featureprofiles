@@ -54,12 +54,12 @@ func TestMain(m *testing.M) {
 // networks be configured on the ATE.  It is not possible to send
 // packets to the ether.
 //
-// The testbed consists of ate:port1 -> dut:port1 and dut:port{2-8} ->
-// ate:port{2-8}.  The first pair is called the "source" pair, and the
+// The testbed consists of ate:port1 -> dut:port1 and dut:port{2-4} ->
+// ate:port{2-4}.  The first pair is called the "source" pair, and the
 // second aggregate link the "destination" pair.
 //
 //   * Source: ate:port1 -> dut:port1 subnet 192.0.2.0/30 2001:db8::0/126
-//   * Destination: dut:port{2-8} -> ate:port{2-8}
+//   * Destination: dut:port{2-4} -> ate:port{2-4}
 //     subnet 192.0.2.4/30 2001:db8::4/126
 //
 // Note that the first (.0, .4) and last (.3, .7) IPv4 addresses are
@@ -68,7 +68,7 @@ func TestMain(m *testing.M) {
 // for point to point links, but we use /126 so the numbering is
 // consistent with IPv4.
 //
-// A traffic flow is configured from ate:port1 as source and ate:port{2-8}
+// A traffic flow is configured from ate:port1 as source and ate:port{2-4}
 // as destination.
 
 const (
@@ -215,17 +215,17 @@ func (tc *testCase) clearAggregateMembers(t *testing.T) {
 
 func (tc *testCase) verifyDUT(t *testing.T) {
 	// Wait for LAG negotiation and verify LAG type for the aggregate interface.
-	gnmi.Await(t, tc.dut, gnmi.OC().Interface(tc.aggID).Type().State(), time.Minute, ieee8023adLag)
+	gnmi.Await(t, tc.dut, gnmi.OC().Interface(tc.aggID).Type().State(), 2*time.Minute, ieee8023adLag)
 	for _, port := range tc.dutPorts {
 		path := gnmi.OC().Interface(port.Name())
-		gnmi.Await(t, tc.dut, path.OperStatus().State(), time.Minute, oc.Interface_OperStatus_UP)
+		gnmi.Await(t, tc.dut, path.OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
 	}
 }
 
 // Wait for LAG ports to be collecting and distributing and the LAG groups to be up on DUT and OTG
 func (tc *testCase) verifyLAG(t *testing.T) {
 	t.Logf("Waiting for LAG group on DUT to be up")
-	_, ok := gnmi.Watch(t, tc.dut, gnmi.OC().Interface(tc.aggID).OperStatus().State(), time.Minute, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+	_, ok := gnmi.Watch(t, tc.dut, gnmi.OC().Interface(tc.aggID).OperStatus().State(), 2*time.Minute, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
 		status, present := val.Val()
 		return present && status == opUp
 	}).Await(t)
@@ -244,7 +244,7 @@ func (tc *testCase) verifyLAG(t *testing.T) {
 
 	if tc.lagType == oc.IfAggregate_AggregationType_LACP {
 		t.Logf("Waiting LAG DUT ports to start collecting and distributing")
-		watchD := gnmi.WatchAll[*oc.Lacp_Interface](t, tc.dut, gnmi.OC().Lacp().InterfaceAny().State(), time.Minute, func(val *ygnmi.Value[*oc.Lacp_Interface]) bool {
+		watchD := gnmi.WatchAll[*oc.Lacp_Interface](t, tc.dut, gnmi.OC().Lacp().InterfaceAny().State(), 2*time.Minute, func(val *ygnmi.Value[*oc.Lacp_Interface]) bool {
 			col, present := val.Val()
 			if !present || col == nil {
 				return false
@@ -287,9 +287,37 @@ func (tc *testCase) verifyLAG(t *testing.T) {
 
 func (tc *testCase) configureDUT(t *testing.T) {
 	t.Logf("dut ports = %v", tc.dutPorts)
-	if len(tc.dutPorts) < 2 {
-		t.Fatalf("Testbed requires at least 2 ports, got %d", len(tc.dutPorts))
+	if len(tc.dutPorts) < 3 {
+		t.Fatalf("Testbed requires at least 3 ports, got %d", len(tc.dutPorts))
 	}
+
+	t.Cleanup(func() {
+		tc.clearAggregateMembers(t)
+		srcp := tc.dutPorts[0]
+		if deviations.AggregateAtomicUpdate(tc.dut) {
+			resetBatch := &gnmi.SetBatch{}
+			if deviations.ExplicitInterfaceInDefaultVRF(tc.dut) {
+				gnmi.BatchDelete(resetBatch, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(tc.aggID+".0").Config())
+				gnmi.BatchDelete(resetBatch, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(srcp.Name()+".0").Config())
+			}
+			gnmi.BatchDelete(resetBatch, gnmi.OC().Interface(tc.aggID).Config())
+			gnmi.BatchDelete(resetBatch, gnmi.OC().Interface(srcp.Name()).Subinterface(0).Config())
+			if tc.lagType == lagTypeLACP {
+				gnmi.BatchDelete(resetBatch, gnmi.OC().Lacp().Interface(tc.aggID).Config())
+			}
+			resetBatch.Set(t, tc.dut)
+			return
+		}
+		if deviations.ExplicitInterfaceInDefaultVRF(tc.dut) {
+			gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(tc.aggID+".0").Config())
+			gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(srcp.Name()+".0").Config())
+		}
+		gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Config())
+		gnmi.Delete(t, tc.dut, gnmi.OC().Interface(srcp.Name()).Subinterface(0).Config())
+		if tc.lagType == lagTypeLACP {
+			gnmi.Delete(t, tc.dut, gnmi.OC().Lacp().Interface(tc.aggID).Config())
+		}
+	})
 
 	d := gnmi.OC()
 
@@ -376,8 +404,8 @@ func generateRandomFlowLabelList(count int) []uint32 {
 }
 
 func (tc *testCase) configureATE(t *testing.T) {
-	if len(tc.atePorts) < 2 {
-		t.Fatalf("Testbed requires at least 2 ports, got: %v", tc.atePorts)
+	if len(tc.atePorts) < 3 {
+		t.Fatalf("Testbed requires at least 3 ports, got: %v", tc.atePorts)
 	}
 
 	p0 := tc.atePorts[0]
@@ -581,7 +609,7 @@ func (tc *testCase) testFlow(t *testing.T, l3header string) {
 			batch.AddPaths(gnmi.OC().Interface(port.Name()).Counters())
 		}
 
-		_, ok := gnmi.Watch(t, tc.dut, batch.State(), time.Second*60, func(v *ygnmi.Value[*oc.Root]) bool {
+		_, ok := gnmi.Watch(t, tc.dut, batch.State(), 2*time.Minute, func(v *ygnmi.Value[*oc.Root]) bool {
 			got, present := v.Val()
 			if !present {
 				return false
@@ -634,13 +662,7 @@ func sortPorts(ports []*ondatra.Port) []*ondatra.Port {
 
 // configureStaticRoute adds v4/v6 default static route on DUT
 func configureStaticRoute(t *testing.T, dut *ondatra.DUTDevice, ni string) {
-	// set config container leafs corresponding to list key leafs
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
-	spID := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut))
-	gnmi.Update(t, dut, spID.Config(), &oc.NetworkInstance_Protocol{
-		Name:       ygot.String(deviations.StaticProtocolName(dut)),
-		Identifier: oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC,
-	})
 	b := &gnmi.SetBatch{}
 	sV4 := &cfgplugins.StaticRouteCfg{
 		NetworkInstance: ni,

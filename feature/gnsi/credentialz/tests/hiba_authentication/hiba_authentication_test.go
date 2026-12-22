@@ -16,6 +16,7 @@ package hibaauthentication_test
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"testing"
 	"time"
@@ -31,13 +32,14 @@ import (
 )
 
 const (
-	username               = "testuser"
-	maxSSHRetryTime        = 30 // Unit is seconds.
-	hostCertificateVersion = "v1.0"
+	username        = "testuser"
+	maxSSHRetryTime = 30 // Unit is seconds.
 )
 
 var (
+	hostCertificateVersion   = "v1.0"
 	hostCertificateCreatedOn = time.Now().Unix()
+	hibaCertsDir             = flag.String("hiba_certs_dir", ".", "directory containing pre-generated HIBA CA keys and certificates")
 )
 
 func TestMain(m *testing.M) {
@@ -47,8 +49,26 @@ func TestMain(m *testing.M) {
 func TestCredentialz(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	dir := t.TempDir()
-	credz.CreateHibaKeys(t, dut, dir)
+	credz.CreateHibaKeys(t, dut, *hibaCertsDir, dir)
 	credz.SetupUser(t, dut, username)
+
+	t.Cleanup(func() {
+		// Cleanup to remove previous policy which only allowed key auth to make sure we don't leave dut in a
+		// state where we can't reset config for further tests.
+		credz.RotateAuthenticationTypes(t, dut, []cpb.AuthenticationType{
+			cpb.AuthenticationType_AUTHENTICATION_TYPE_PASSWORD,
+			cpb.AuthenticationType_AUTHENTICATION_TYPE_PUBKEY,
+			cpb.AuthenticationType_AUTHENTICATION_TYPE_KBDINTERACTIVE,
+		})
+
+		// Remove user ca so subsequent fail cases work.
+		// credz.RotateTrustedUserCA(t, dut, "")
+
+		// Remove host artifacts from the dut.
+		// credz.RotateAuthenticationArtifacts(t, dut, "", "", "", 0)
+		// SSH configuration cleanup on DUT
+		// credz.SSHCleanup(t, dut)
+	})
 
 	// Set only public key authentication for our test.
 	credz.RotateAuthenticationTypes(t, dut, []cpb.AuthenticationType{
@@ -87,6 +107,20 @@ func TestCredentialz(t *testing.T) {
 	})
 
 	t.Run("auth should succeed ssh public key authorized for user with hiba granted certificate", func(t *testing.T) {
+		switch dut.Vendor() {
+		case ondatra.JUNIPER:
+			// Junos rejects a ServerKeys rotation whose version is already active (AlreadyExists) and
+			// the active version persists across test runs, so a fixed version fails on a re-run.
+			hostCertificateVersion = credz.GenerateVersion()
+			t.Logf("Juniper vendor, using unique host certificate version %s", hostCertificateVersion)
+
+			// On Junos the HIBA authorized principals command is mutually exclusive with per-user
+			// authorized principals (configured by ssh_password_login_disallowed). Remove any
+			// principals left behind for the test user before enabling HIBA.
+			t.Logf("Juniper vendor, removing residual authorized principals of user %s before enabling HIBA", username)
+			credz.RemoveAuthorizedPrincipals(t, dut, username)
+		}
+
 		// Push host key/certificate to the dut.
 		credz.RotateAuthenticationArtifacts(t,
 			dut,
@@ -100,6 +134,10 @@ func TestCredentialz(t *testing.T) {
 		credz.RotateTrustedUserCA(t, dut, dir)
 
 		// Setup hiba for authorized principals command.
+		t.Cleanup(func() {
+			// Clear hiba for authorized principals command.
+			credz.RotateAuthorizedPrincipalCheck(t, dut, cpb.AuthorizedPrincipalCheckRequest_TOOL_UNSPECIFIED)
+		})
 		credz.RotateAuthorizedPrincipalCheck(t, dut, cpb.AuthorizedPrincipalCheckRequest_TOOL_HIBA_DEFAULT)
 
 		var startingAcceptCounter, startingLastAcceptTime uint64
@@ -155,26 +193,5 @@ func TestCredentialz(t *testing.T) {
 				gotHostCertificateCreatedOn, hostCertificateCreatedOn,
 			)
 		}
-	})
-
-	t.Cleanup(func() {
-		// Cleanup to remove previous policy which only allowed key auth to make sure we don't leave dut in a
-		// state where we can't reset config for further tests.
-		credz.RotateAuthenticationTypes(t, dut, []cpb.AuthenticationType{
-			cpb.AuthenticationType_AUTHENTICATION_TYPE_PASSWORD,
-			cpb.AuthenticationType_AUTHENTICATION_TYPE_PUBKEY,
-			cpb.AuthenticationType_AUTHENTICATION_TYPE_KBDINTERACTIVE,
-		})
-
-		// Remove user ca so subsequent fail cases work.
-		// credz.RotateTrustedUserCA(t, dut, "")
-
-		// Clear hiba for authorized principals command.
-		credz.RotateAuthorizedPrincipalCheck(t, dut, cpb.AuthorizedPrincipalCheckRequest_TOOL_UNSPECIFIED)
-
-		// Remove host artifacts from the dut.
-		// credz.RotateAuthenticationArtifacts(t, dut, "", "", "", 0)
-		// SSH configuration cleanup on DUT
-		// credz.SSHCleanup(t, dut)
 	})
 }
