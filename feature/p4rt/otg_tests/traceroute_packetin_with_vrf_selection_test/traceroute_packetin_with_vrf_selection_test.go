@@ -34,6 +34,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gribi"
 	"github.com/openconfig/featureprofiles/internal/helpers"
+	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/featureprofiles/internal/vrfpolicy"
 	"github.com/openconfig/gribigo/chk"
 	"github.com/openconfig/gribigo/constants"
@@ -274,6 +275,7 @@ type testArgs struct {
 	leader     *p4rt_client.P4RTClient
 	follower   *p4rt_client.P4RTClient
 	packetIO   PacketIO
+	flowSeq    int
 }
 
 type flowArgs struct {
@@ -285,6 +287,7 @@ type flowArgs struct {
 	outHdrDscp                   []uint32
 	innHdrDscp                   uint32
 	proto                        uint32
+	entropySeedOffset            int64
 }
 
 func TestMain(m *testing.M) {
@@ -985,74 +988,8 @@ func verifyBgpTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 }
 
-func getDUTControlPlaneTimestamps(t *testing.T, args *testArgs) (prevBGPLastEstablished, prevISISUpTimestamp uint64) {
-	t.Helper()
-	dut := args.dut
-	bgpNbr := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
-		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(otgIsisPort4LoopV4)
-	if val, present := gnmi.Lookup(t, dut, bgpNbr.LastEstablished().State()).Val(); present {
-		prevBGPLastEstablished = val
-	}
-
-	dutISISIntf := dut.Port(t, "port4").Name()
-	if deviations.InterfaceRefInterfaceIDFormat(dut) {
-		dutISISIntf += ".0"
-	}
-	isisIntf := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
-		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isisInstance).Isis().Interface(dutISISIntf)
-	isisAdj := isisIntf.LevelAny().AdjacencyAny().State()
-	for _, adj := range gnmi.GetAll(t, dut, isisAdj) {
-		if adj.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UP {
-			prevISISUpTimestamp = adj.GetUpTimestamp()
-			break
-		}
-	}
-	t.Logf("Before OTG push: BGP last-established=%d, ISIS up-timestamp=%d on %s",
-		prevBGPLastEstablished, prevISISUpTimestamp, dutISISIntf)
-	return prevBGPLastEstablished, prevISISUpTimestamp
-}
-
-// awaitDUTControlPlaneConvergence waits for DUT BGP and IS-IS sessions to reconverge after OTG protocols are restarted.
-func awaitDUTControlPlaneConvergence(t *testing.T, args *testArgs, prevBGPLastEstablished, prevISISUpTimestamp uint64) {
-	t.Helper()
-	dut := args.dut
-
-	t.Log("Verify BGP telemetry")
-	bgpNbr := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
-		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(otgIsisPort4LoopV4)
-	_, ok := gnmi.Watch(t, dut, bgpNbr.State(), time.Minute,
-		func(val *ygnmi.Value[*oc.NetworkInstance_Protocol_Bgp_Neighbor]) bool {
-			nbrState, present := val.Val()
-			return present && nbrState.GetSessionState() == oc.Bgp_Neighbor_SessionState_ESTABLISHED &&
-				nbrState.GetLastEstablished() > prevBGPLastEstablished
-		}).Await(t)
-	if !ok {
-		fptest.LogQuery(t, "BGP reported state", bgpNbr.State(), gnmi.Get(t, dut, bgpNbr.State()))
-		t.Fatal("BGP session did not reconverge")
-	}
-
-	t.Log("Verify ISIS telemetry")
-	dutISISIntf := dut.Port(t, "port4").Name()
-	if deviations.InterfaceRefInterfaceIDFormat(dut) {
-		dutISISIntf += ".0"
-	}
-	isisIntf := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
-		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isisInstance).Isis().Interface(dutISISIntf)
-	isisAdj := isisIntf.LevelAny().AdjacencyAny().State()
-	_, ok = gnmi.WatchAll(t, dut, isisAdj, time.Minute,
-		func(val *ygnmi.Value[*oc.NetworkInstance_Protocol_Isis_Interface_Level_Adjacency]) bool {
-			adjState, present := val.Val()
-			return present && adjState.GetAdjacencyState() == oc.Isis_IsisInterfaceAdjState_UP &&
-				adjState.GetUpTimestamp() > prevISISUpTimestamp
-		}).Await(t)
-	if !ok {
-		t.Logf("IS-IS adjacency state on %s: %v", dutISISIntf, gnmi.GetAll(t, dut, isisAdj))
-		t.Fatal("IS-IS adjacency did not reconverge")
-	}
-}
-
 // configureOTG configures the 4-link topology of the ATE (IS-IS + iBGP on port4).
-func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
+func configureOTG(t *testing.T, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
 	t.Helper()
 	t.Logf("configureOTG")
 	config := gosnappi.NewConfig()
@@ -1135,7 +1072,8 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 	otg.PushConfig(t, config)
 	time.Sleep(30 * time.Second)
 	otg.StartProtocols(t)
-	time.Sleep(30 * time.Second)
+	otgutils.WaitForARP(t, otg, config, "IPv4")
+	otgutils.WaitForARP(t, otg, config, "IPv6")
 	return config
 }
 
@@ -1429,6 +1367,13 @@ func TestTraceRoute(t *testing.T) {
 	verifyISISTelemetry(t, dut, dut.Port(t, "port4").Name())
 	t.Log("Verify BGP telemetry")
 	verifyBgpTelemetry(t, dut)
+	defaultNI := deviations.DefaultNetworkInstance(dut)
+	cfgplugins.VerifyRoutes(t, dut, map[string]cfgplugins.RouteInfo{
+		ipv4InnerDst + "/32":         {VRF: defaultNI, IPType: cfgplugins.IPv4, DefaultName: defaultNI},
+		noMatchEncapDest + "/32":     {VRF: defaultNI, IPType: cfgplugins.IPv4, DefaultName: defaultNI},
+		ipv6InnerDst + "/128":        {VRF: defaultNI, IPType: cfgplugins.IPv6, DefaultName: defaultNI},
+		ipv6InnerDstNoEncap + "/128": {VRF: defaultNI, IPType: cfgplugins.IPv6, DefaultName: defaultNI},
+	})
 
 	t.Run("Test-1: Match on DSCP, no Source and no Protocol", func(t *testing.T) {
 		testGribiMatchNoSourceNoProtocolMacthDSCP(ctx, t, dut, args)
