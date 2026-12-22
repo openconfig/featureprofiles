@@ -355,21 +355,6 @@ func enableCapture(t *testing.T, config gosnappi.Config, port string) {
 
 }
 
-func startCapture(t *testing.T, otg *otg.OTG) gosnappi.ControlState {
-	t.Helper()
-	cs := gosnappi.NewControlState()
-	cs.Port().Capture().SetState(gosnappi.StatePortCaptureState.START)
-	otg.SetControlState(t, cs)
-
-	return cs
-}
-
-func stopCapture(t *testing.T, otg *otg.OTG, cs gosnappi.ControlState) {
-	t.Helper()
-	cs.Port().Capture().SetState(gosnappi.StatePortCaptureState.STOP)
-	otg.SetControlState(t, cs)
-}
-
 func mustProcessCapture(t *testing.T, otg *otg.OTG, port string) string {
 	bytes := otg.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(port))
 	time.Sleep(30 * time.Second)
@@ -396,15 +381,18 @@ func validatePackets(t *testing.T, filename string, protocolType protocolType) e
 	defer handle.Close()
 
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
+	foundDataPacket := false
 
 	for packet := range packetSource.Packets() {
 		if protocolType.String() == "ipv4" {
 			if ipLayer := packet.Layer(layers.LayerTypeIPv4); ipLayer != nil {
 				ip, _ := ipLayer.(*layers.IPv4)
-				if ip.DstIP.Equal(net.ParseIP(ateTrafficDstIPv4)) {
-					if mplsLayer := packet.Layer(layers.LayerTypeMPLS); mplsLayer != nil {
-						mplsPacketCount++
-					}
+				if !ip.DstIP.Equal(net.ParseIP(ateTrafficDstIPv4)) {
+					continue
+				}
+				foundDataPacket = true
+				if mplsLayer := packet.Layer(layers.LayerTypeMPLS); mplsLayer != nil {
+					mplsPacketCount++
 				}
 				if ip.TTL == mplsOuterTTL-1 {
 					t.Logf("TTL decremented by 1")
@@ -415,10 +403,12 @@ func validatePackets(t *testing.T, filename string, protocolType protocolType) e
 		} else {
 			if ipLayer := packet.Layer(layers.LayerTypeIPv6); ipLayer != nil {
 				ip, _ := ipLayer.(*layers.IPv6)
-				if ip.DstIP.Equal(net.ParseIP(ateTrafficDstIPv6)) {
-					if mplsLayer := packet.Layer(layers.LayerTypeMPLS); mplsLayer != nil {
-						mplsPacketCount++
-					}
+				if !ip.DstIP.Equal(net.ParseIP(ateTrafficDstIPv6)) {
+					continue
+				}
+				foundDataPacket = true
+				if mplsLayer := packet.Layer(layers.LayerTypeMPLS); mplsLayer != nil {
+					mplsPacketCount++
 				}
 				if ip.HopLimit == mplsOuterTTL-1 {
 					t.Logf("TTL decremented by 1")
@@ -429,6 +419,9 @@ func validatePackets(t *testing.T, filename string, protocolType protocolType) e
 		}
 	}
 
+	if !foundDataPacket {
+		return fmt.Errorf("no %s test traffic packets found in capture", protocolType.String())
+	}
 	if mplsPacketCount != 0 {
 		return fmt.Errorf("mpls label is not popped by the DUT")
 	}
@@ -469,7 +462,11 @@ func verifyTrafficValidations(t *testing.T, ate *ondatra.ATEDevice, flowName str
 
 func sendTrafficCapture(t *testing.T, ate *ondatra.ATEDevice) {
 	t.Logf("Starting capture")
-	cs := startCapture(t, ate.OTG())
+	cs := otgutils.StartCapture(t, ate.OTG())
+	defer func() {
+		t.Logf("Stop Capture")
+		otgutils.StopCapture(t, ate.OTG(), cs)
+	}()
 
 	t.Logf("Starting traffic on ATE...")
 	ate.OTG().StartTraffic(t)
@@ -477,9 +474,6 @@ func sendTrafficCapture(t *testing.T, ate *ondatra.ATEDevice) {
 	time.Sleep(trafficTimeout)
 	ate.OTG().StopTraffic(t)
 	t.Logf("Traffic stopped.")
-
-	t.Logf("Stop Capture")
-	stopCapture(t, ate.OTG(), cs)
 }
 
 func captureDUTCounters(t *testing.T, dut *ondatra.DUTDevice) (uint64, uint64) {
