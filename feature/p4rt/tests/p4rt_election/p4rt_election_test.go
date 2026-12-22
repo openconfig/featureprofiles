@@ -78,6 +78,7 @@ func configureDeviceID(t *testing.T, dut *ondatra.DUTDevice) {
 		t.Fatal("Couldn't find P4RT Node for port: port1")
 	}
 	t.Logf("Configuring P4RT Node: %s", p4rtNode)
+	p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
 	c := oc.Component{}
 	c.Name = ygot.String(p4rtNode)
 	c.IntegratedCircuit = &oc.Component_IntegratedCircuit{}
@@ -104,6 +105,12 @@ func clientConnection(t *testing.T, dut *ondatra.DUTDevice) *p4rt_client.P4RTCli
 	if err := clientHandle.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
 		t.Fatalf("Could not initialize p4rt client: %v", err)
 	}
+	t.Cleanup(func() {
+		if !closedClients[clientHandle] {
+			closedClients[clientHandle] = true
+			p4rtutils.CleanupClient(t, clientHandle, streamName)
+		}
+	})
 	return clientHandle
 }
 
@@ -319,7 +326,13 @@ func readWriteTableEntryForStatus(t *testing.T, dut *ondatra.DUTDevice, args *te
 	}
 }
 
+var closedClients = make(map[*p4rt_client.P4RTClient]bool)
+
 func removeClient(handle *p4rt_client.P4RTClient) {
+	if closedClients[handle] {
+		return
+	}
+	closedClients[handle] = true
 	handle.StreamChannelDestroy(&streamName)
 	handle.ServerDisconnect()
 	// Give some time for the client to disconnect
@@ -677,6 +690,7 @@ func TestReplacePrimary(t *testing.T) {
 		})
 		// Teardown clients
 		for _, item := range test.Items {
+			closedClients[item.handle] = true
 			item.handle.StreamChannelDestroy(&streamName)
 			item.handle.ServerDisconnect()
 		}

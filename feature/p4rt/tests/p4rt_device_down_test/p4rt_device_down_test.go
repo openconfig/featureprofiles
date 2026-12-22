@@ -628,6 +628,7 @@ func (e *testEnv) cleanup(t *testing.T) {
 	t.Log("Cleanup: restoring DUT state")
 	e.enableLinecardIfDisabled(t)
 	e.destroyStreams()
+	p4rtutils.ResetP4RTState(t, e.dut)
 }
 
 // deleteLLDPEntryIfPresent deletes the LLDP table entry from deviceID if a Read
