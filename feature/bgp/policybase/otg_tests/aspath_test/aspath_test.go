@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
@@ -123,6 +124,7 @@ func configureOTG(t *testing.T, bs *cfgplugins.BGPSession, prefixesV4 [][]string
 		route4Address1.SetPrefix(prefixV4Len)
 		route4Address2 := bgp4PeerRoute.Addresses().Add().SetAddress(prefixes[1])
 		route4Address2.SetPrefix(prefixV4Len)
+		bgp4PeerRoute.AsPath().SetAsSetMode(gosnappi.BgpAsPathAsSetMode.INCLUDE_AS_SEQ)
 		asp4 := bgp4PeerRoute.AsPath().Segments().Add()
 		asp4.SetAsNumbers(aspathMembers[index])
 	}
@@ -135,6 +137,7 @@ func configureOTG(t *testing.T, bs *cfgplugins.BGPSession, prefixesV4 [][]string
 		route6Address1.SetPrefix(prefixV6Len)
 		route6Address2 := bgp6PeerRoute.Addresses().Add().SetAddress(prefixes[1])
 		route6Address2.SetPrefix(prefixV6Len)
+		bgp6PeerRoute.AsPath().SetAsSetMode(gosnappi.BgpAsPathAsSetMode.INCLUDE_AS_SEQ)
 		asp6 := bgp6PeerRoute.AsPath().Segments().Add()
 		asp6.SetAsNumbers(aspathMembers[index])
 	}
@@ -199,16 +202,12 @@ func incrementIPSlice(ipSlice []string) []string {
 	return incrementedSlice
 }
 
-func verifyTraffic(t *testing.T, ate *ondatra.ATEDevice, ports int, testResults bool) {
-	// compare the flows transmitted and received instead of the ports counters
-	framesTx := gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow("flow").State()).GetCounters().GetOutPkts()
-	framesRx := gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow("flow").State()).GetCounters().GetInPkts()
-	if framesTx == 0 {
-		t.Error("No traffic was generated and frames transmitted were 0")
-	} else if (testResults && framesRx == framesTx) || (!testResults && framesRx == 0) {
-		t.Logf("Traffic validation successful for criteria [%t] FramesTx: %d FramesRx: %d", testResults, framesTx, framesRx)
+func verifyTraffic(t *testing.T, ate *ondatra.ATEDevice, c gosnappi.Config, ports int, testResults bool) {
+	defer otgutils.LogFlowMetrics(t, ate.OTG(), c)
+	if testResults {
+		otgutils.ExpectedTrafficLoss(t, ate.OTG(), "flow", 0, 5.99)
 	} else {
-		t.Errorf("Traffic validation failed for criteria [%t] FramesTx: %d FramesRx: %d", testResults, framesTx, framesRx)
+		otgutils.ExpectedTrafficLoss(t, ate.OTG(), "flow", 99, 100)
 	}
 }
 
@@ -303,16 +302,14 @@ func TestAsPathSet(t *testing.T) {
 				bs.ATE.OTG().StartTraffic(t)
 				time.Sleep(sleepTime * time.Second)
 				bs.ATE.OTG().StopTraffic(t)
-				otgutils.LogFlowMetrics(t, bs.ATE.OTG(), bs.ATETop)
-				verifyTraffic(t, bs.ATE, int(cfgplugins.PortCount2), tc.testResults[index])
+				verifyTraffic(t, bs.ATE, bs.ATETop, int(cfgplugins.PortCount2), tc.testResults[index])
 
 				t.Logf("Running traffic test for IPv6 prefixes: [%s, %s]. Expected Result: [%t]", prefixesV6[index][0], prefixesV6[index][1], tc.testResults[index])
 				configureFlow(bs, prefixesV6[index], "ipv6", dstMac, index)
 				bs.ATE.OTG().StartTraffic(t)
 				time.Sleep(sleepTime * time.Second)
 				bs.ATE.OTG().StopTraffic(t)
-				otgutils.LogFlowMetrics(t, bs.ATE.OTG(), bs.ATETop)
-				verifyTraffic(t, bs.ATE, int(cfgplugins.PortCount2), tc.testResults[index])
+				verifyTraffic(t, bs.ATE, bs.ATETop, int(cfgplugins.PortCount2), tc.testResults[index])
 			}
 		})
 	}

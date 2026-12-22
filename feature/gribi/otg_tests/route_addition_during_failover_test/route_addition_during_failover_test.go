@@ -142,11 +142,11 @@ func coreFileCheck(t *testing.T, dut *ondatra.DUTDevice, gnoiClient gnoigo.Clien
 		Path: vendorCoreFilePath[dut.Vendor()],
 	}
 	validResponse, err := gnoiClient.File().Stat(context.Background(), in)
-	if err != nil {
-		if retry {
-			t.Logf("Retry GNOI request to check %v for core files on DUT", vendorCoreFilePath[dut.Vendor()])
-			validResponse, err = gnoiClient.File().Stat(context.Background(), in)
-		}
+	if err != nil && retry {
+		t.Logf("Retry GNOI request to check %v for core files on DUT after error: %v", vendorCoreFilePath[dut.Vendor()], err)
+		time.Sleep(5 * time.Second)
+		gnoiClient = dut.RawAPIs().GNOI(t)
+		validResponse, err = gnoiClient.File().Stat(context.Background(), in)
 	}
 	if err != nil {
 		t.Fatalf("Unable to stat path %v for core files on DUT, %v", vendorCoreFilePath[dut.Vendor()], err)
@@ -459,18 +459,7 @@ func testTraffic(t *testing.T, args testArgs, flow gosnappi.Flow) {
 	args.ate.OTG().StopTraffic(t)
 
 	otgutils.LogFlowMetrics(t, args.ate.OTG(), args.top)
-	txPkts := float32(gnmi.Get(t, args.ate.OTG(), gnmi.OTG().Flow("Flow").Counters().OutPkts().State()))
-	rxPkts := float32(gnmi.Get(t, args.ate.OTG(), gnmi.OTG().Flow("Flow").Counters().InPkts().State()))
-	if txPkts == 0 {
-		t.Fatalf("Tx packets should be higher than 0")
-	}
-
-	if got := (txPkts - rxPkts) * 100 / txPkts; got > 0 {
-		t.Errorf("LossPct for flow %s got %g, want 0", flow.Name(), got)
-	} else {
-		t.Logf("Traffic flows fine from ATE-port1 to ATE-port2.")
-	}
-
+	otgutils.ExpectedTrafficLoss(t, args.ate.OTG(), flow.Name(), 0, 0)
 }
 
 // validateSwitchoverStatus is to validate switchover status.
@@ -520,6 +509,7 @@ func incrementMAC(mac string, i int) (string, error) {
 // TestRouteAdditionDuringFailover is to test gRIBI route addition and slave switchover
 // concurrently, validate reinject of gRIBI programmed routes and traffic.
 func TestRouteAdditionDuringFailover(t *testing.T) {
+	fibProgrammedEntries = nil
 	d := &oc.Root{}
 	dut := ondatra.DUT(t, "dut")
 	ate := ondatra.ATE(t, "ate")
@@ -559,18 +549,25 @@ func TestRouteAdditionDuringFailover(t *testing.T) {
 	client := fluent.NewClient()
 	client.Connection().WithStub(gribic).WithPersistence().WithInitialElectionID(1, 0).
 		WithFIBACK().WithRedundancyMode(fluent.ElectedPrimaryClient)
-	client.Start(ctx, t)
-	defer client.Stop(t)
-
-	defer func() {
-		// Flush all entries after test.
-		if err := gribi.FlushAll(client); err != nil {
-			t.Error(err)
+	initialCtx, cancelStream := context.WithCancel(ctx)
+	client.Start(initialCtx, t)
+	t.Cleanup(func() {
+		if client != nil {
+			// Flush all entries after test.
+			if err := gribi.FlushAll(client); err != nil {
+				t.Error(err)
+			}
 		}
-	}()
+		if cancelStream != nil {
+			cancelStream()
+		}
+		if client != nil {
+			client.Stop(t)
+		}
+	})
 
-	client.StartSending(ctx, t)
-	if err := awaitTimeout(ctx, client, t, time.Minute); err != nil {
+	client.StartSending(initialCtx, t)
+	if err := awaitTimeout(initialCtx, client, t, time.Minute); err != nil {
 		t.Fatalf("Await got error during session negotiation for clientA: %v", err)
 	}
 	eID := gribi.BecomeLeader(t, client)
@@ -662,15 +659,10 @@ func TestRouteAdditionDuringFailover(t *testing.T) {
 	// SINGLE_PRIMARY mode, with FIB ACK requested. Specify gRIBI as the leader.
 	// Check vars for WithInitialElectionID.
 
+	cancelStream()
+	cancelStream = nil
 	client.Stop(t)
-
-	defer client.Stop(t)
-	defer func() {
-		// Flush all entries after test.
-		if err := gribi.FlushAll(client); err != nil {
-			t.Error(err)
-		}
-	}()
+	client = nil
 
 	t.Log("Reconnect gRIBi client after switchover on new master.")
 
@@ -679,19 +671,36 @@ func TestRouteAdditionDuringFailover(t *testing.T) {
 	startTime := time.Now()
 
 	for {
-		client.Connection().WithStub(gribic).WithPersistence().WithInitialElectionID(eID.Low, eID.High).
-			WithFIBACK().WithRedundancyMode(fluent.ElectedPrimaryClient)
-		client.Start(ctx, t)
-		client.StartSending(ctx, t)
-		if err := awaitTimeout(ctx, client, t, time.Minute); err != nil {
-			if time.Since(startTime) > retryDuration {
-				t.Fatalf("gRIBI Connection for clientA could not be re-established after multiple attempts")
-			}
-			t.Logf("Retrying gRIBI client connection in %v...", retryInterval)
-			time.Sleep(retryInterval)
-		} else {
+		reconnectClient := fluent.NewClient()
+		attemptCtx, cancelAttempt := context.WithCancel(ctx)
+		var awaitErr error
+		fatalMsg := testt.CaptureFatal(t, func(ft testing.TB) {
+			gribic = dut.RawAPIs().GRIBI(ft)
+			reconnectClient.Connection().WithStub(gribic).WithPersistence().WithInitialElectionID(eID.Low, eID.High).
+				WithFIBACK().WithRedundancyMode(fluent.ElectedPrimaryClient)
+			reconnectClient.Start(attemptCtx, ft)
+			reconnectClient.StartSending(attemptCtx, ft)
+			awaitErr = awaitTimeout(attemptCtx, reconnectClient, ft, time.Minute)
+		})
+		if fatalMsg == nil && awaitErr == nil {
+			client = reconnectClient
+			args.client = reconnectClient
+			cancelStream = cancelAttempt
 			break
 		}
+		cancelAttempt()
+		testt.CaptureFatal(t, func(ft testing.TB) {
+			reconnectClient.Stop(ft)
+		})
+		reconnectErr := awaitErr
+		if fatalMsg != nil {
+			reconnectErr = fmt.Errorf("%s", *fatalMsg)
+		}
+		if time.Since(startTime) > retryDuration {
+			t.Fatalf("gRIBI Connection for clientA could not be re-established after multiple attempts: %v", reconnectErr)
+		}
+		t.Logf("Retrying gRIBI client connection in %v: %v", retryInterval, reconnectErr)
+		time.Sleep(retryInterval)
 	}
 
 	t.Log("Validate if partially ACKed entries of IPBlock2 are present as FIB_PROGRAMMED using a get RPC.")
@@ -717,7 +726,8 @@ func TestRouteAdditionDuringFailover(t *testing.T) {
 	}
 
 	// Check for coredumps in the DUT and validate that none are present post failover.
-	// Set retry to true since gnoi connection may be broken after switchover.
+	// Refresh GNOI client and set retry to true since the pre-switchover connection may be broken.
+	gnoiClient = dut.RawAPIs().GNOI(t)
 	coreFileCheck(t, dut, gnoiClient, sysConfigTime, true)
 
 	t.Log("Re-inject routes from ipBlock2 in default VRF with NHGID: #1.")

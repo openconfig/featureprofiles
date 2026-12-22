@@ -30,6 +30,7 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -71,6 +72,9 @@ func configureISIS(t *testing.T, ts *isissession.TestSession) {
 	globalIsis.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV6, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = ygot.Bool(true)
 	globalIsis.LevelCapability = oc.Isis_LevelType_LEVEL_2
 	globalIsis.AuthenticationCheck = ygot.Bool(true)
+	if deviations.ISISGlobalAuthenticationNotRequired(ts.DUT) {
+		globalIsis.AuthenticationCheck = nil
+	}
 	globalIsis.HelloPadding = oc.Isis_HelloPaddingType_ADAPTIVE
 
 	// Level configs.
@@ -83,6 +87,11 @@ func configureISIS(t *testing.T, ts *isissession.TestSession) {
 	auth.AuthMode = oc.IsisTypes_AUTH_MODE_MD5
 	auth.AuthType = oc.KeychainTypes_AUTH_TYPE_SIMPLE_KEY
 	auth.AuthPassword = ygot.String(password)
+	if deviations.ISISExplicitLevelAuthenticationConfig(ts.DUT) {
+		auth.DisableCsnp = ygot.Bool(false)
+		auth.DisableLsp = ygot.Bool(false)
+		auth.DisablePsnp = ygot.Bool(false)
+	}
 
 	// Interface configs.
 	intfName := ts.DUTPort1.Name()
@@ -104,11 +113,19 @@ func configureISIS(t *testing.T, ts *isissession.TestSession) {
 	isisIntfLevel2.LevelNumber = ygot.Uint8(2)
 	isisIntfLevel2.SetEnabled(true)
 	isisIntfLevel2.Enabled = ygot.Bool(true)
-
-	isisIntfLevel2.GetOrCreateHelloAuthentication().Enabled = ygot.Bool(true)
-	isisIntfLevel2.GetHelloAuthentication().AuthPassword = ygot.String(password)
-	isisIntfLevel2.GetHelloAuthentication().AuthType = oc.KeychainTypes_AUTH_TYPE_SIMPLE_KEY
-	isisIntfLevel2.GetHelloAuthentication().AuthMode = oc.IsisTypes_AUTH_MODE_MD5
+	if deviations.ISISInterfaceAuthenticationContainerUnsupported(ts.DUT) {
+		helloAuth := isisIntfLevel2.GetOrCreateHelloAuthentication()
+		helloAuth.Enabled = ygot.Bool(true)
+		helloAuth.AuthPassword = ygot.String(password)
+		helloAuth.AuthType = oc.KeychainTypes_AUTH_TYPE_SIMPLE_KEY
+		helloAuth.AuthMode = oc.IsisTypes_AUTH_MODE_MD5
+	} else {
+		intfAuth := intf.GetOrCreateAuthentication()
+		intfAuth.Enabled = ygot.Bool(true)
+		intfAuth.AuthPassword = ygot.String(password)
+		intfAuth.AuthType = oc.KeychainTypes_AUTH_TYPE_SIMPLE_KEY
+		intfAuth.AuthMode = oc.IsisTypes_AUTH_MODE_MD5
+	}
 
 	isisIntfLevel2.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV4, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = ygot.Bool(true)
 	isisIntfLevel2.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV4, oc.IsisTypes_SAFI_TYPE_UNICAST).Metric = ygot.Uint32(v4Metric)
@@ -118,6 +135,17 @@ func configureISIS(t *testing.T, ts *isissession.TestSession) {
 		isisIntfLevel2.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV4, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = nil
 		isisIntfLevel2.GetOrCreateAf(oc.IsisTypes_AFI_TYPE_IPV6, oc.IsisTypes_SAFI_TYPE_UNICAST).Enabled = nil
 	}
+}
+
+// counterValue returns the counter value. Devices with MissingValueForDefaults
+// omit counters that are zero, so an absent value is returned as 0 for them.
+func counterValue(t *testing.T, dut *ondatra.DUTDevice, q ygnmi.SingletonQuery[uint32]) uint32 {
+	t.Helper()
+	if deviations.MissingValueForDefaults(dut) {
+		v, _ := gnmi.Lookup(t, dut, q).Val()
+		return v
+	}
+	return gnmi.Get(t, dut, q)
 }
 
 // configureOTG configures isis and traffic on OTG.
@@ -184,8 +212,10 @@ func TestISISLevelPassive(t *testing.T) {
 	pcl := ts.DUTConf.GetNetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).GetProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, isissession.ISISName)
 	fptest.LogQuery(t, "Protocol ISIS", isissession.ProtocolPath(ts.DUT).Config(), pcl)
 
-	ts.PushAndStart(t)
-	time.Sleep(time.Minute * 2)
+	if err := ts.PushAndStart(t); err != nil {
+		t.Fatalf("PushAndStart failed: %v", err)
+	}
+	otgutils.WaitForARP(t, otg, ts.ATETop, "IPv4")
 
 	statePath := isissession.ISISPath(ts.DUT)
 	intfName := ts.DUTPort1.Name()
@@ -193,9 +223,33 @@ func TestISISLevelPassive(t *testing.T) {
 		intfName += ".0"
 	}
 	t.Run("Isis telemetry", func(t *testing.T) {
-		time.Sleep(time.Minute * 1)
+		ateSysID, err := ts.AwaitAdjacency()
+		if err != nil {
+			t.Fatalf("Adjacency state invalid: %v", err)
+		}
 		var isispassiveconfig string
 		t.Run("Passive checks", func(t *testing.T) {
+			resetPassive := func() {
+				if deviations.IsisInterfaceLevelPassiveUnsupported(ts.DUT) {
+					switch dut.Vendor() {
+					case ondatra.CISCO:
+						isispassiveconfig = fmt.Sprintf("router isis DEFAULT\n interface %s\n no passive\n", intfName)
+						helpers.GnmiCLIConfig(t, dut, isispassiveconfig)
+					case ondatra.ARISTA:
+						gnmi.Update(t, ts.DUT, statePath.Interface(intfName).Passive().Config(), false)
+					default:
+						t.Fatalf("Unsupported vendor %s for deviation 'IsisInterfaceLevelPassiveUnsupported'", dut.Vendor())
+					}
+				} else {
+					gnmi.Update(t, ts.DUT, statePath.Interface(intfName).Level(2).Passive().Config(), false)
+				}
+			}
+			passiveReset := false
+			t.Cleanup(func() {
+				if !passiveReset {
+					resetPassive()
+				}
+			})
 			if deviations.IsisInterfaceLevelPassiveUnsupported(ts.DUT) {
 				switch dut.Vendor() {
 				case ondatra.CISCO:
@@ -215,27 +269,16 @@ func TestISISLevelPassive(t *testing.T) {
 					t.Errorf("FAIL- Expected level 2 passive state not found, got %t, want %t", got, true)
 				}
 			}
-			t.Logf("Adjacency state after passive update is %s", statePath.Interface(intfName).Level(2).AdjacencyAny().AdjacencyState().State())
-			// Adjacency should be down.
-			for _, val := range gnmi.LookupAll(t, ts.DUT, statePath.Interface(intfName).LevelAny().AdjacencyAny().AdjacencyState().State()) {
-				if v, _ := val.Val(); v == oc.Isis_IsisInterfaceAdjState_UP {
-					t.Fatalf("Adjacency should not be up as level 2 is passive")
-				}
+			adjState := statePath.Interface(intfName).Level(2).Adjacency(ateSysID).AdjacencyState().State()
+			if _, ok := gnmi.Watch(t, ts.DUT, adjState, time.Minute, func(val *ygnmi.Value[oc.E_Isis_IsisInterfaceAdjState]) bool {
+				state, present := val.Val()
+				return !present || state != oc.Isis_IsisInterfaceAdjState_UP
+			}).Await(t); !ok {
+				t.Fatalf("ISIS adjacency %s on %s with level 2 is still up", ateSysID, intfName)
 			}
 			// Updating passive config to false on dut.
-			if deviations.IsisInterfaceLevelPassiveUnsupported(ts.DUT) {
-				switch dut.Vendor() {
-				case ondatra.CISCO:
-					isispassiveconfig = fmt.Sprintf("router isis DEFAULT\n interface %s\n no passive\n", intfName)
-					helpers.GnmiCLIConfig(t, dut, isispassiveconfig)
-				case ondatra.ARISTA:
-					gnmi.Update(t, ts.DUT, statePath.Interface(intfName).Passive().Config(), false)
-				default:
-					t.Fatalf("Unsupported vendor %s for deviation 'IsisInterfaceLevelPassiveUnsupported'", dut.Vendor())
-				}
-			} else {
-				gnmi.Update(t, ts.DUT, statePath.Interface(intfName).Level(2).Passive().Config(), false)
-			}
+			resetPassive()
+			passiveReset = true
 			if !deviations.IsisInterfaceLevelPassiveUnsupported(ts.DUT) {
 				if got := gnmi.Get(t, ts.DUT, statePath.Interface(intfName).Level(2).Passive().State()); got != false {
 					t.Errorf("FAIL- Expected level 2 passive state not found, got %t, want %t", got, true)
@@ -250,7 +293,7 @@ func TestISISLevelPassive(t *testing.T) {
 		})
 		// Getting neighbors sysid.
 		sysid := gnmi.GetAll(t, ts.DUT, statePath.Interface(intfName).Level(2).AdjacencyAny().SystemId().State())
-		ateSysID := sysid[0]
+		ateSysID = sysid[0]
 		ateLspID := ateSysID + ".00-00"
 
 		t.Run("Afi-Safi checks", func(t *testing.T) {
@@ -291,8 +334,10 @@ func TestISISLevelPassive(t *testing.T) {
 			if got := gnmi.Get(t, ts.DUT, adjPath.LocalExtendedCircuitId().State()); got == 0 {
 				t.Errorf("FAIL- Expected local extended circuit id not found,expected non-zero value, got %d", got)
 			}
-			if got := gnmi.Get(t, ts.DUT, adjPath.MultiTopology().State()); got != false {
-				t.Errorf("FAIL- Expected value for multi topology not found, got %t, want %t", got, false)
+			if !deviations.ISISMultiTopologyUnsupported(ts.DUT) {
+				if got := gnmi.Get(t, ts.DUT, adjPath.MultiTopology().State()); got != false {
+					t.Errorf("FAIL- Expected value for multi topology not found, got %t, want %t", got, false)
+				}
 			}
 			if got := gnmi.Get(t, ts.DUT, adjPath.NeighborCircuitType().State()); got != oc.Isis_LevelType_LEVEL_2 {
 				t.Errorf("FAIL- Expected value for circuit type not found, got %s, want %s", got, oc.Isis_LevelType_LEVEL_2)
@@ -330,45 +375,45 @@ func TestISISLevelPassive(t *testing.T) {
 			}
 		})
 		t.Run("System level counter checks", func(t *testing.T) {
-			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().AuthFails().State()); got != 0 {
+			if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().AuthFails().State()); got != 0 {
 				t.Errorf("FAIL- Not expecting any authentication key failure, got %d, want %d", got, 0)
 			}
-			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().AuthTypeFails().State()); got != 0 {
+			if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().AuthTypeFails().State()); got != 0 {
 				t.Errorf("FAIL- Not expecting any authentication type mismatches, got %d, want %d", got, 0)
 			}
-			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().CorruptedLsps().State()); got != 0 {
+			if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().CorruptedLsps().State()); got != 0 {
 				t.Errorf("FAIL- Not expecting any corrupted lsps, got %d, want %d", got, 0)
 			}
 			if !deviations.IsisDatabaseOverloadsUnsupported(ts.DUT) {
-				if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().DatabaseOverloads().State()); got != 0 {
+				if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().DatabaseOverloads().State()); got != 0 {
 					t.Errorf("FAIL- Not expecting non zero database_overloads, got %d, want %d", got, 0)
 				}
 			}
-			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().ExceedMaxSeqNums().State()); got != 0 {
+			if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().ExceedMaxSeqNums().State()); got != 0 {
 				t.Errorf("FAIL- Not expecting non zero max_seqnum counter, got %d, want %d", got, 0)
 			}
-			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().IdLenMismatch().State()); got != 0 {
+			if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().IdLenMismatch().State()); got != 0 {
 				t.Errorf("FAIL- Not expecting non zero IdLen_Mismatch counter, got %d, want %d", got, 0)
 			}
-			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().LspErrors().State()); got != 0 {
+			if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().LspErrors().State()); got != 0 {
 				t.Errorf("FAIL- Not expecting any lsp errors, got %d, want %d", got, 0)
 			}
-			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().MaxAreaAddressMismatches().State()); got != 0 {
+			if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().MaxAreaAddressMismatches().State()); got != 0 {
 				t.Errorf("FAIL- Not expecting non zero MaxAreaAddressMismatches counter, got %d, want %d", got, 0)
 			}
-			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().OwnLspPurges().State()); got != 0 {
+			if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().OwnLspPurges().State()); got != 0 {
 				t.Errorf("FAIL- Not expecting non zero OwnLspPurges counter, got %d, want %d", got, 0)
 			}
-			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().SeqNumSkips().State()); got != 0 {
+			if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().SeqNumSkips().State()); got != 0 {
 				t.Errorf("FAIL- Not expecting non zero SeqNumber skips, got %d, want %d", got, 0)
 			}
 			if !deviations.ISISCounterManualAddressDropFromAreasUnsupported(ts.DUT) {
-				if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().ManualAddressDropFromAreas().State()); got != 0 {
+				if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().ManualAddressDropFromAreas().State()); got != 0 {
 					t.Errorf("FAIL- Not expecting non zero ManualAddressDropFromAreas counter, got %d, want %d", got, 0)
 				}
 			}
 			if !deviations.ISISCounterPartChangesUnsupported(ts.DUT) {
-				if got := gnmi.Get(t, ts.DUT, statePath.Level(2).SystemLevelCounters().PartChanges().State()); got != 0 {
+				if got := counterValue(t, ts.DUT, statePath.Level(2).SystemLevelCounters().PartChanges().State()); got != 0 {
 					t.Errorf("FAIL- Not expecting partition changes, got %d, want %d", got, 0)
 				}
 			}
@@ -377,17 +422,25 @@ func TestISISLevelPassive(t *testing.T) {
 			}
 		})
 		t.Run("Route checks", func(t *testing.T) {
+			ipv4Path := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).Afts().Ipv4Entry(v4Route)
+			if _, ok := gnmi.Watch(t, ts.DUT, ipv4Path.State(), time.Second*30, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+				ipv4Entry, present := val.Val()
+				return present && ipv4Entry.GetPrefix() == v4Route
+			}).Await(t); !ok {
+				t.Errorf("FAIL- Expected v4 route %v not found in aft", v4Route)
+			}
+			ipv6Path := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).Afts().Ipv6Entry(v6Route)
+			if _, ok := gnmi.Watch(t, ts.DUT, ipv6Path.State(), time.Second*30, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv6Entry]) bool {
+				ipv6Entry, present := val.Val()
+				return present && ipv6Entry.GetPrefix() == v6Route
+			}).Await(t); !ok {
+				t.Errorf("FAIL- Expected v6 route %v not found in aft", v6Route)
+			}
 			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).Lsp(ateLspID).Tlv(oc.IsisLsdbTypes_ISIS_TLV_TYPE_EXTENDED_IPV4_REACHABILITY).ExtendedIpv4Reachability().Prefix(v4Route).Prefix().State()); got != v4Route {
 				t.Errorf("FAIL- Expected v4 route not found in isis, got %v, want %v", got, v4Route)
 			}
 			if got := gnmi.Get(t, ts.DUT, statePath.Level(2).Lsp(ateLspID).Tlv(oc.IsisLsdbTypes_ISIS_TLV_TYPE_IPV6_REACHABILITY).Ipv6Reachability().Prefix(v6Route).Prefix().State()); got != v6Route {
 				t.Errorf("FAIL- Expected v6 route not found in isis, got %v, want %v", got, v6Route)
-			}
-			if got := gnmi.Get(t, ts.DUT, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).Afts().Ipv4Entry(v4Route).State()).GetPrefix(); got != v4Route {
-				t.Errorf("FAIL- Expected v4 route not found in aft, got %v, want %v", got, v4Route)
-			}
-			if got := gnmi.Get(t, ts.DUT, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(ts.DUT)).Afts().Ipv6Entry(v6Route).State()).GetPrefix(); got != v6Route {
-				t.Errorf("FAIL- Expected v6 route not found in aft, got %v, want %v", got, v6Route)
 			}
 		})
 		t.Run("Traffic checks", func(t *testing.T) {
@@ -401,16 +454,7 @@ func TestISISLevelPassive(t *testing.T) {
 			otgutils.LogPortMetrics(t, otg, ts.ATETop)
 
 			for _, flow := range []string{v4FlowName, v6FlowName} {
-				t.Log("Checking flow telemetry...")
-				recvMetric := gnmi.Get(t, otg, gnmi.OTG().Flow(flow).State())
-				txPackets := recvMetric.GetCounters().GetOutPkts()
-				rxPackets := recvMetric.GetCounters().GetInPkts()
-				lostPackets := txPackets - rxPackets
-				lossPct := lostPackets * 100 / txPackets
-
-				if lossPct > 1 {
-					t.Errorf("FAIL- Got %v%% packet loss for %s ; expected < 1%%", lossPct, flow)
-				}
+				otgutils.ExpectedTrafficLoss(t, otg, flow, 0, 1)
 			}
 		})
 	})

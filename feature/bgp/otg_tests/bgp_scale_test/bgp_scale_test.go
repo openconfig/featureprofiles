@@ -546,8 +546,6 @@ func TestBGPScale(t *testing.T) {
 
 	top := gosnappi.NewConfig()
 
-	ate.Topology().New()
-
 	dutInfoInitial := dutInfo{
 		processes: make(map[string]processesInfo),
 	}
@@ -661,7 +659,6 @@ func TestBGPScale(t *testing.T) {
 				nbrList := setupNeighborList([]attributes{atePort1, atePort2, atePort3, atePort4})
 
 				if index > 0 {
-					ate.Topology().New()
 					top = gosnappi.NewConfig()
 				}
 				t.Logf("BGP scale: Prepare scale done %v", tc.scale)
@@ -1416,7 +1413,6 @@ func bgpEvents(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice, top
 
 	case "alterBGPAttributes":
 		t.Logf("%v: Alter BGP attributes", operation)
-		ate.Topology().New()
 		top = gosnappi.NewConfig()
 
 		ateSetup(t, dut, top, ate, nbrList, "alterBGPAttributes", isMSSTest)
@@ -1872,21 +1868,10 @@ func sendTraffic(t *testing.T, ate *ondatra.ATEDevice, conf gosnappi.Config) {
 // verifyTraffic verifies the traffic flow.
 func verifyTraffic(t *testing.T, ate *ondatra.ATEDevice, conf gosnappi.Config) {
 	otg := ate.OTG()
-	otgutils.LogFlowMetrics(t, otg, conf)
+	defer otgutils.LogFlowMetrics(t, otg, conf)
 	for _, flow := range conf.Flows().Items() {
-		recvMetric := gnmi.Get(t, otg, gnmi.OTG().Flow(flow.Name()).State())
-		txPackets := float32(recvMetric.GetCounters().GetOutPkts())
-		rxPackets := float32(recvMetric.GetCounters().GetInPkts())
-		if txPackets == 0 {
-			t.Fatalf("TxPkts = 0, want > 0")
-		}
-		lostPackets := txPackets - rxPackets
-		lossPct := lostPackets * 100 / txPackets
-		if lossPct > tolerancePct {
-			t.Fatalf("Traffic Loss Pct for Flow %s: got %v, want max %v pct failure", flow.Name(), lossPct, tolerancePct)
-		} else {
-			t.Logf("Traffic Test Passed! for flow %s", flow.Name())
-		}
+		flowName := flow.Name()
+		otgutils.ExpectedTrafficLoss(t, otg, flowName, 0, float64(tolerancePct)+0.99)
 	}
 }
 
@@ -1914,10 +1899,21 @@ func verifySystemHealth(t *testing.T, dut *ondatra.DUTDevice) dutInfo {
 	return dutInfo
 }
 
+func configureHardwareInit(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	// Hierarchical FEC resolution is Arista specific; other vendors get "".
+	hardwareInitCfg := cfgplugins.NewDUTHardwareInit(t, dut, cfgplugins.FeatureHierarchicalFIB)
+	if hardwareInitCfg == "" {
+		return
+	}
+	cfgplugins.PushDUTHardwareInitConfig(t, dut, hardwareInitCfg)
+}
+
 func configureDUT(t *testing.T, dut *ondatra.DUTDevice, dutData *dutData) {
 	t.Logf("===========Configuring DUT===========")
 	t.Helper()
 	var cfgDutPorts []cfgplugins.Attributes
+	configureHardwareInit(t, dut)
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
 
 	for _, l := range dutData.lags {

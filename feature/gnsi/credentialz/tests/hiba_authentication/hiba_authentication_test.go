@@ -16,6 +16,7 @@ package hibaauthentication_test
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"testing"
 	"time"
@@ -36,7 +37,9 @@ const (
 )
 
 var (
+	hostCertificateVersion   = "v1.0"
 	hostCertificateCreatedOn = time.Now().Unix()
+	hibaCertsDir             = flag.String("hiba_certs_dir", ".", "directory containing pre-generated HIBA CA keys and certificates")
 )
 
 func TestMain(m *testing.M) {
@@ -44,19 +47,33 @@ func TestMain(m *testing.M) {
 }
 
 func TestCredentialz(t *testing.T) {
-	hostCertificateVersion := fmt.Sprintf("v1.0-%d", time.Now().Unix())
-
 	dut := ondatra.DUT(t, "dut")
 	dir := t.TempDir()
-	credz.CreateHibaKeys(t, dut, dir)
+	credz.CreateHibaKeys(t, dut, *hibaCertsDir, dir)
 	credz.SetupUser(t, dut, username)
+
+	t.Cleanup(func() {
+		// Cleanup to remove previous policy which only allowed key auth to make sure we don't leave dut in a
+		// state where we can't reset config for further tests.
+		credz.RotateAuthenticationTypes(t, dut, []cpb.AuthenticationType{
+			cpb.AuthenticationType_AUTHENTICATION_TYPE_PASSWORD,
+			cpb.AuthenticationType_AUTHENTICATION_TYPE_PUBKEY,
+			cpb.AuthenticationType_AUTHENTICATION_TYPE_KBDINTERACTIVE,
+		})
+
+		// Remove user ca so subsequent fail cases work.
+		// credz.RotateTrustedUserCA(t, dut, "")
+
+		// Remove host artifacts from the dut.
+		// credz.RotateAuthenticationArtifacts(t, dut, "", "", "", 0)
+		// SSH configuration cleanup on DUT
+		// credz.SSHCleanup(t, dut)
+	})
 
 	// Set only public key authentication for our test.
 	credz.RotateAuthenticationTypes(t, dut, []cpb.AuthenticationType{
 		cpb.AuthenticationType_AUTHENTICATION_TYPE_PUBKEY,
 	})
-
-	credz.RotateAuthorizedPrincipalCheck(t, dut, cpb.AuthorizedPrincipalCheckRequest_TOOL_HIBA_DEFAULT)
 
 	t.Run("auth should fail hiba host certificate not present", func(t *testing.T) {
 		var startingRejectCounter uint64
@@ -64,7 +81,7 @@ func TestCredentialz(t *testing.T) {
 			startingRejectCounter, _ = credz.GetRejectTelemetry(t, dut)
 		}
 
-		// Verify ssh with hiba fails as expected (no host cert pushed yet).
+		// Verify ssh with hiba fails as expected.
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 		startTime := time.Now()
@@ -90,6 +107,20 @@ func TestCredentialz(t *testing.T) {
 	})
 
 	t.Run("auth should succeed ssh public key authorized for user with hiba granted certificate", func(t *testing.T) {
+		switch dut.Vendor() {
+		case ondatra.JUNIPER:
+			// Junos rejects a ServerKeys rotation whose version is already active (AlreadyExists) and
+			// the active version persists across test runs, so a fixed version fails on a re-run.
+			hostCertificateVersion = credz.GenerateVersion()
+			t.Logf("Juniper vendor, using unique host certificate version %s", hostCertificateVersion)
+
+			// On Junos the HIBA authorized principals command is mutually exclusive with per-user
+			// authorized principals (configured by ssh_password_login_disallowed). Remove any
+			// principals left behind for the test user before enabling HIBA.
+			t.Logf("Juniper vendor, removing residual authorized principals of user %s before enabling HIBA", username)
+			credz.RemoveAuthorizedPrincipals(t, dut, username)
+		}
+
 		// Push host key/certificate to the dut.
 		credz.RotateAuthenticationArtifacts(t,
 			dut,
@@ -99,7 +130,15 @@ func TestCredentialz(t *testing.T) {
 			uint64(hostCertificateCreatedOn),
 		)
 
-		credz.RotateTrustedUserCA(t, dut, dir, hostCertificateVersion, uint64(hostCertificateCreatedOn))
+		// Setup trusted user ca on the dut.
+		credz.RotateTrustedUserCA(t, dut, dir)
+
+		// Setup hiba for authorized principals command.
+		t.Cleanup(func() {
+			// Clear hiba for authorized principals command.
+			credz.RotateAuthorizedPrincipalCheck(t, dut, cpb.AuthorizedPrincipalCheckRequest_TOOL_UNSPECIFIED)
+		})
+		credz.RotateAuthorizedPrincipalCheck(t, dut, cpb.AuthorizedPrincipalCheckRequest_TOOL_HIBA_DEFAULT)
 
 		var startingAcceptCounter, startingLastAcceptTime uint64
 		if !deviations.SSHServerCountersUnsupported(dut) {
@@ -147,31 +186,12 @@ func TestCredentialz(t *testing.T) {
 		case ondatra.NOKIA:
 			wantHostCertificateCreatedOn *= 1e9
 		}
+		// if !cmp.Equal(time.Unix(0, int64(gotHostCertificateCreatedOn)), time.Unix(hostCertificateCreatedOn, 0)) {
 		if got, want := int64(gotHostCertificateCreatedOn), wantHostCertificateCreatedOn; got != want {
 			t.Fatalf(
 				"Telemetry reports host certificate created on is not correct\n\tgot: %d\n\twant: %d",
-				got, want,
+				gotHostCertificateCreatedOn, hostCertificateCreatedOn,
 			)
 		}
-	})
-
-	t.Cleanup(func() {
-		// Cleanup to remove previous policy which only allowed key auth to make sure
-		// we don't leave dut in a state where we can't reset config for further tests.
-		credz.RotateAuthenticationTypes(t, dut, []cpb.AuthenticationType{
-			cpb.AuthenticationType_AUTHENTICATION_TYPE_PASSWORD,
-			cpb.AuthenticationType_AUTHENTICATION_TYPE_PUBKEY,
-			cpb.AuthenticationType_AUTHENTICATION_TYPE_KBDINTERACTIVE,
-		})
-
-		credz.RotateTrustedUserCA(t, dut, "", "", 0)
-
-		// Clear hiba for authorized principals command.
-		credz.RotateAuthorizedPrincipalCheck(t, dut, cpb.AuthorizedPrincipalCheckRequest_TOOL_UNSPECIFIED)
-
-		// Remove host artifacts from the dut.
-		// credz.RotateAuthenticationArtifacts(t, dut, "", "", "", 0)
-		// SSH configuration cleanup on DUT
-		// credz.SSHCleanup(t, dut)
 	})
 }
