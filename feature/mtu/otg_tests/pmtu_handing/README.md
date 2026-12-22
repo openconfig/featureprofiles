@@ -50,7 +50,7 @@ Verify:
 
 ### MTU-1.5.2 IPv6 Path MTU 
 
-Run traffic flows to IPV6-DST with the sizes at 50% linerate for 30 seconds:
+Run UDP/IPv6 traffic flows to IPV6-DST with the sizes at 50% linerate for 30 seconds:
 - 2000 Bytes
 - 4000 Bytes
 - 9000 Bytes
@@ -76,6 +76,7 @@ paths:
     # tunnel interfaces
     /interfaces/interface/config/mtu:
     # telemetry
+    /interfaces/interface/state/mtu:
     /components/component/integrated-circuit/pipeline-counters/drop/state/packet-processing-aggregate:
       platform_type: [ "INTEGRATED_CIRCUIT" ]
     /components/component/integrated-circuit/pipeline-counters/drop/lookup-block/state/fragment-total-drops:
