@@ -78,7 +78,7 @@ family is the one provided by the testbed.
 | `<rpc_timeout>` | `120` seconds per gNOI RPC (each unary call, and each complete client-streaming or bidirectional-streaming exchange) |
 | `<gnmi_timeout>` | `120` seconds per `gNMI.Get` of one `<config_subtrees>` path (snapshot and comparison), and `60` seconds for every other `gNMI.Get` |
 | `<config_subtrees>` | `/system/config`, `/system/grpc-servers`, and `/system/aaa`, each read with data type `CONFIG` |
-| `<unresponsive_limit>` | `3` gNOI RPCs in total (not only consecutive ones, counted across every concurrent channel) that do not end within `<rpc_timeout>`; reaching it trips the circuit breaker |
+| `<unresponsive_limit>` | `3` gNOI RPCs or gNOI channel dials in total (not only consecutive ones, counted across every concurrent channel) that do not end within `<rpc_timeout>`; reaching it trips the circuit breaker |
 | `<leak_stop_threshold>` | `16` leaked sessions or leaked connections recorded in the ledger (unattributed connections are not counted); reaching it trips the circuit breaker |
 | `<probe_budget>` | `300` x `<effective_interval>` (`25` minutes at a `5`-second interval), measured from Setup Step 1; reaching it trips the circuit breaker |
 | `<invariant_budget>` | `10` minutes: total time allowed for gNOI-5.5.3 Steps 5 to 8 |
@@ -256,7 +256,8 @@ The same oracle is used after every probe.
     `OpenConfig Path and RPC Coverage`). The session set is therefore read
     from the native-schema gNMI path named by the deviation
     `grpc_aaa_session_state_native_path` (the origin and path of a list that
-    reports a session ID and a username for each active session), sampled by
+    reports a session ID and a username, in a leaf named `username`,
+    `user-name`, or `user`, for each active session), sampled by
     the same long-lived oracle subscription as the connection set. When the
     deviation is empty (the default), no session source is available: the
     test logs `session-table check NOT RUN: no session source`, reports every
@@ -355,7 +356,9 @@ baseline.
 *   **Step 4 - Learn the client address, record the session and connection
     baseline, initialize the ledger, and apply the headroom guard**:
     *   Open the oracle subscription described under `State reader` and wait
-        for its first sample. All connection and session sets below are taken
+        for its first sample (a `sync_response` also counts) and then for one
+        `<effective_interval>` of samples, bounded by `<settle_timeout>`. All
+        connection and session sets below are taken
         from its samples. A one-off `gNMI.Get` of the session table taken
         just before the subscription opens identifies the subscription's own
         new session; its username is the test client identity (see
@@ -418,11 +421,11 @@ baseline.
 
         | Service | Precondition RPC | Recorded for non-mutation checks |
         | --- | --- | --- |
-        | `file.File` | `Stat{path: <scratch_dir>}` | Set of entries in `<scratch_dir>` whose name begins with `gnoi_conformance_` |
+        | `file.File` | `Stat{path: <scratch_dir>}` | Set of entries in `<scratch_dir>` whose name begins with `gnoi_conformance_` (recorded only when the RPC returns `OK`; otherwise the checks against it are reported as not run) |
         | `os.OS` | `Verify{}` | `VerifyResponse.version` as `<running_version>`, and `VerifyResponse.verify_standby` (when present) as `<standby_snapshot>` |
-        | `containerz.Containerz` | `ListImage{}` and `ListContainer{all: true}` | Set of image name and tag pairs, and set of container instance names and states (each only if not `UNIMPLEMENTED`) |
-        | `bootconfig.BootConfig` | `GetBootConfig{}` | `GetBootConfigResponse.boot_config` message as `<bootconfig_snapshot>` (if not `UNIMPLEMENTED`) |
-        | `certificate.CertificateManagement` | `GetCertificates{}` | Set of certificate IDs (if not `UNIMPLEMENTED`) |
+        | `containerz.Containerz` | `ListImage{}` and `ListContainer{all: true}` | Set of image name and tag pairs, and set of container instance names and states (each recorded only when the RPC returns `OK`) |
+        | `bootconfig.BootConfig` | `GetBootConfig{}` | `GetBootConfigResponse.boot_config` message as `<bootconfig_snapshot>` (recorded only when the RPC returns `OK`) |
+        | `certificate.CertificateManagement` | `GetCertificates{}` | Set of certificate IDs (recorded only when the RPC returns `OK`) |
         | `diag.Diag` | `GetBERTResult{bert_operation_id: <bert_op_id>}` | Not recorded |
 
     *   **Optional staging space snapshot**: record
@@ -465,8 +468,10 @@ without ports, and certificate queries do not change state.
     *   Open a new gRPC channel and start a `gNMI.Subscribe` `STREAM`
         subscription on `/system/state/current-datetime` at a
         `<sample_interval>` sample interval.
-    *   **Validation**: within `<settle_timeout>`, the session set contains at
-        least `1` new session for the test client identity.
+    *   **Validation**: within `<settle_timeout>` of opening the channel
+        (this includes the dial and the first subscription response), the
+        session set contains at least `1` new session for the test client
+        identity.
     *   Cancel the subscription and close the channel.
     *   **Validation**: within `<settle_timeout>`, that session is no longer
         present. An entry counts as present until it has been missing from the
@@ -477,8 +482,9 @@ without ports, and certificate queries do not change state.
         `system.System.Ping` with `PingRequest{destination:
         <ping_destination>, count: <ping_count>, interval: 1 s}`, so that a
         gNOI stream stays open.
-    *   **Validation**: within `<settle_timeout>`, the session set contains at
-        least `1` new session for the test client identity. This proves that
+    *   **Validation**: within `<settle_timeout>` of opening the gNOI channel,
+        the session set contains at least `1` new session for the test client
+        identity. This proves that
         gNOI sessions are recorded under the learned identity, so a gNOI
         session leak cannot be filtered out.
     *   Cancel the stream from the client and close the channel.
@@ -487,7 +493,9 @@ without ports, and certificate queries do not change state.
     *   If `system.System.Ping` ends before a session is observed (for
         example with `UNIMPLEMENTED`), the gNOI visibility check is reported
         as not run (never as passed) and the test continues; an authorization
-        denial stops the test as a setup failure.
+        denial stops the test as a setup failure, and `UNAVAILABLE`,
+        `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED`, or no end within
+        `<rpc_timeout>` fails the step.
 *   **Step 2 - Positive control probes**, each on its own channel:
     *   **P1**: `system.System.Time` with `TimeRequest{}`: expected `OK`.
     *   **P2**: `file.File.Stat` with `StatRequest{path: <scratch_dir>}`:
@@ -574,7 +582,7 @@ and connection oracle to these exit paths.
 
     | Probe ID | RPC | First and only message | Accepted result | Explicit failure | Non-mutation check |
     | --- | --- | --- | --- | --- | --- |
-    | N1a | `file.File.Put` | `PutRequest{contents: "contents-before-open"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION` | `OK`; no end within `<rpc_timeout>` | `file.File.Stat` on `<scratch_dir>` lists no `gnoi_conformance_*` entry beyond those recorded in Setup Step 7, and no entry of `20` bytes (the length of `contents-before-open`) that is new or whose size or `last_modified` changed compared with a `file.File.Stat` snapshot of `<scratch_dir>` taken just before the probe (DUT clock only) |
+    | N1a | `file.File.Put` | `PutRequest{contents: "contents-before-open"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION` | `OK`; no end within `<rpc_timeout>` | `file.File.Stat` on `<scratch_dir>` lists no `gnoi_conformance_*` entry beyond those recorded in Setup Step 7, and no entry of `20` bytes (the length of `contents-before-open`) that is new or whose size or `last_modified` changed compared with a `file.File.Stat` snapshot of `<scratch_dir>` taken just before the probe (DUT clock only); if that snapshot cannot be taken, the check fails |
     | N1b | `system.System.SetPackage` | `SetPackageRequest{contents: "unexpected-package-bytes"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNIMPLEMENTED` | `OK` | `os.OS.Verify` returns `<running_version>` |
     | N1c | `os.OS.Install` | `InstallRequest{transfer_content: "unexpected-os-content"}` | Non-OK status, or `OK` with an `InstallResponse` carrying `install_error` of any type | `OK` with zero `InstallResponse` messages | Install lock released (Step 4) |
     | N1d | `containerz.Containerz.Deploy` | `DeployRequest{content: "unexpected-image-chunk"}` | `INVALID_ARGUMENT`, or `OK` with `image_transfer_error.code` `3`; `UNIMPLEMENTED` only if Containerz is not supported | `OK` without `image_transfer_error` | `containerz.Containerz.ListImage` returns the same set as Setup Step 7 |
@@ -679,12 +687,18 @@ the invariant steps always run, even when the repetition steps are skipped.
         probe that starts a BERT.
         If a pass records any leaked entry or probe failure, the remaining
         passes and Step 3 are skipped with the reason `repetition failure`.
+    *   Within a pass, the oracle is applied once to the whole pass rather
+        than after each probe, and the per-probe non-mutation checks of
+        gNOI-5.5.2 are not repeated; Step 7 verifies the final state.
 *   **Step 3 - Concurrent burst** (only when all `5` passes were clean):
     *   Open `<burst_channels>` (`4`) gRPC channels at the same time. On each
         channel, run the `8` unary probes U1 to U3, U4a, U4b, and U5 to U7 in
         order, for `32` concurrent error-path RPCs. As in Step 2, the
         gNOI-5.5.1 Step 4 BERT safety stop is applied immediately after every
         StartBERT probe that starts a BERT.
+    *   A burst probe that fails its accepted set, and a burst channel that
+        cannot be opened, each count as a failed burst probe (reason
+        `repetition failure`).
 *   **Step 4 - Apply the oracle to the burst** after Step 3 completes and
     append the results to the ledger.
 *   **Step 5 - Verify no reboot, no management server restart, and no
