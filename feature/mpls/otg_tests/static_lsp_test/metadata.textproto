@@ -16,6 +16,7 @@ platform_exceptions:  {
     mpls_unsupported:  true
     gue_gre_decap_unsupported:  true
     aggregate_atomic_update:  true
+    omit_l2_mtu:  true
   }
 }
 platform_exceptions:  {

@@ -275,13 +275,13 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) string {
 	}
 
 	t.Cleanup(func() {
+		// Remove the members first, then the aggregate and its LACP config in one
+		// Set. EOS rejects deleting either one while the other still refers to it.
 		cfgplugins.DeleteAggregate(t, dut, aggID, aggPorts)
-	})
-	t.Cleanup(func() {
-		gnmi.Delete(t, dut, d.Interface(aggID).Config())
-	})
-	t.Cleanup(func() {
-		gnmi.Delete(t, dut, d.Lacp().Interface(aggID).Config())
+		batch := &gnmi.SetBatch{}
+		gnmi.BatchDelete(batch, d.Lacp().Interface(aggID).Config())
+		gnmi.BatchDelete(batch, d.Interface(aggID).Config())
+		batch.Set(t, dut)
 	})
 	for _, cs := range custSubinterfaces {
 		t.Cleanup(func() {
@@ -381,8 +381,10 @@ func clearNeighbors(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	var commands []string
 	switch dut.Vendor() {
-	case ondatra.ARISTA, ondatra.CISCO:
+	case ondatra.ARISTA:
 		commands = []string{"clear arp-cache", "clear ipv6 neighbors"}
+	case ondatra.CISCO:
+		commands = []string{"clear arp-cache location all", "clear ipv6 neighbors"}
 	case ondatra.JUNIPER:
 		commands = []string{"clear arp", "clear ipv6 neighbors"}
 	default:
@@ -391,6 +393,12 @@ func clearNeighbors(t *testing.T, dut *ondatra.DUTDevice) {
 	cli := dut.RawAPIs().CLI(t)
 	for _, command := range commands {
 		result, err := cli.RunCommand(context.Background(), command)
+		if err != nil {
+			// The first command after a long idle period can fail on a stale CLI
+			// session. Clearing neighbors is idempotent, so retry once.
+			t.Logf("%s failed, retrying once: %v", command, err)
+			result, err = cli.RunCommand(context.Background(), command)
+		}
 		if err != nil {
 			t.Fatalf("%s: %v", command, err)
 		}

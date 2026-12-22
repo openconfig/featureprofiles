@@ -17,3 +17,11 @@ platform_exceptions: {
     decapsulate_gue_oc_unsupported: true
   }
 }
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    use_old_oc_path_static_lsp_nh: true
+  }
+}
