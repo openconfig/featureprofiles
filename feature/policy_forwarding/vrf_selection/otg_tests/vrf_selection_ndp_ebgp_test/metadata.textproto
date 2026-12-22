@@ -15,8 +15,6 @@ platform_exceptions: {
     interface_config_vrf_before_address: true
     interface_enabled: true
     interface_ref_config_unsupported: true
-    pf_require_match_default_rule: true
-    pf_require_sequential_order_pbr_rules: true
     policy_rule_counters_oc_unsupported: true
     static_protocol_name: "STATIC"
   }
@@ -26,11 +24,9 @@ platform_exceptions: {
     vendor: CISCO
   }
   deviations: {
-    aggregate_atomic_update: true
     interface_config_vrf_before_address: true
     interface_id_format_required_for_policy_forwarding: true
     ipv4_missing_enabled: true
-    lacp_config_after_aggregate_replace: true
     pf_require_match_default_rule: true
     policy_rule_counters_oc_unsupported: true
   }
@@ -44,7 +40,6 @@ platform_exceptions: {
     interface_ref_interface_id_format: true
     policy_rule_counters_oc_unsupported: true
     route_policy_under_afi_unsupported: true
-    state_path_unsupported: true
   }
 }
 platform_exceptions: {
@@ -55,8 +50,6 @@ platform_exceptions: {
     aggregate_atomic_update: true
     explicit_interface_in_default_vrf: true
     interface_enabled: true
-    policy_rule_counters_oc_unsupported: true
     static_protocol_name: "static"
-    vrf_selection_policy_ipv6_unsupported: true
   }
 }

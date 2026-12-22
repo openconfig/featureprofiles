@@ -146,13 +146,20 @@ graph LR
     = `192.0.2.1`) with an unconditional `ACCEPT_ROUTE` import and export
     routing policy.
   * Configure IPv4 eBGP neighbor `192.0.2.2` and IPv6 eBGP neighbor
-    `2001:db8::2` over `Port-Channel1` with
+    `2001:db8::2` over `Port-Channel1`, and IPv4 eBGP neighbor `192.0.2.6` and
+    IPv6 eBGP neighbor `2001:db8::6` over **DUT port 3**, with
     `/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/peer-as`
-    = `64501`, enabling `IPV4_UNICAST` and `IPV6_UNICAST` AFI-SAFIs
-    (`/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/enabled`
+    = `64501`. Each neighbor references an address-family specific peer group
+    (`/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/peer-group`)
+    and enables only its own AFI-SAFI (`IPV4_UNICAST` or `IPV6_UNICAST`,
+    `/network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/enabled`
     = `true`).
-  * Configure IPv4 eBGP neighbor `192.0.2.6` and IPv6 eBGP neighbor
-    `2001:db8::6` over **DUT port 3** with `peer-as` = `64501`.
+  * Configure the peer groups
+    (`/network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/config/peer-group-name`)
+    with `peer-as` = `64501` and the `ALLOW` import and export policy under
+    their AFI-SAFI
+    (`/network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/apply-policy/config/import-policy`
+    and `export-policy`).
   * Start protocols on the ATE and wait for IPv4 ARP and IPv6 Neighbor
     Discovery resolution to complete.
 
@@ -249,10 +256,11 @@ graph LR
 ### Cleanup
 
 * Stop all active OTG traffic flows and protocols on the ATE.
-* Remove the policy-forwarding configuration (`VRF-SELECT-POLICY`), non-default
-  network instance (`VRF-10`), BGP neighbors, and aggregate interface
-  configuration added during the test, restoring the DUT and ATE interfaces to
-  their baseline operational state.
+* Using `gNMI.Set` delete operations, remove the policy-forwarding
+  configuration (`VRF-SELECT-POLICY`), non-default network instance (`VRF-10`),
+  BGP configuration, and aggregate interface configuration added during the
+  test, restoring the DUT and ATE interfaces to their baseline operational
+  state.
 
 ## Canonical OC
 
@@ -652,6 +660,90 @@ graph LR
                         "afi-safi": [
                           {
                             "afi-safi-name": "openconfig-bgp-types:IPV4_UNICAST",
+                            "config": {
+                              "afi-safi-name": "openconfig-bgp-types:IPV4_UNICAST",
+                              "enabled": true
+                            }
+                          }
+                        ]
+                      },
+                      "config": {
+                        "enabled": true,
+                        "neighbor-address": "192.0.2.2",
+                        "peer-as": 64501,
+                        "peer-group": "LAG1-BGP-PEER-GROUP-V4"
+                      },
+                      "neighbor-address": "192.0.2.2"
+                    },
+                    {
+                      "afi-safis": {
+                        "afi-safi": [
+                          {
+                            "afi-safi-name": "openconfig-bgp-types:IPV6_UNICAST",
+                            "config": {
+                              "afi-safi-name": "openconfig-bgp-types:IPV6_UNICAST",
+                              "enabled": true
+                            }
+                          }
+                        ]
+                      },
+                      "config": {
+                        "enabled": true,
+                        "neighbor-address": "2001:db8::2",
+                        "peer-as": 64501,
+                        "peer-group": "LAG1-BGP-PEER-GROUP-V6"
+                      },
+                      "neighbor-address": "2001:db8::2"
+                    },
+                    {
+                      "afi-safis": {
+                        "afi-safi": [
+                          {
+                            "afi-safi-name": "openconfig-bgp-types:IPV4_UNICAST",
+                            "config": {
+                              "afi-safi-name": "openconfig-bgp-types:IPV4_UNICAST",
+                              "enabled": true
+                            }
+                          }
+                        ]
+                      },
+                      "config": {
+                        "enabled": true,
+                        "neighbor-address": "192.0.2.6",
+                        "peer-as": 64501,
+                        "peer-group": "PORT3-BGP-PEER-GROUP-V4"
+                      },
+                      "neighbor-address": "192.0.2.6"
+                    },
+                    {
+                      "afi-safis": {
+                        "afi-safi": [
+                          {
+                            "afi-safi-name": "openconfig-bgp-types:IPV6_UNICAST",
+                            "config": {
+                              "afi-safi-name": "openconfig-bgp-types:IPV6_UNICAST",
+                              "enabled": true
+                            }
+                          }
+                        ]
+                      },
+                      "config": {
+                        "enabled": true,
+                        "neighbor-address": "2001:db8::6",
+                        "peer-as": 64501,
+                        "peer-group": "PORT3-BGP-PEER-GROUP-V6"
+                      },
+                      "neighbor-address": "2001:db8::6"
+                    }
+                  ]
+                },
+                "peer-groups": {
+                  "peer-group": [
+                    {
+                      "afi-safis": {
+                        "afi-safi": [
+                          {
+                            "afi-safi-name": "openconfig-bgp-types:IPV4_UNICAST",
                             "apply-policy": {
                               "config": {
                                 "export-policy": [
@@ -670,11 +762,10 @@ graph LR
                         ]
                       },
                       "config": {
-                        "enabled": true,
-                        "neighbor-address": "192.0.2.2",
-                        "peer-as": 64501
+                        "peer-as": 64501,
+                        "peer-group-name": "LAG1-BGP-PEER-GROUP-V4"
                       },
-                      "neighbor-address": "192.0.2.2"
+                      "peer-group-name": "LAG1-BGP-PEER-GROUP-V4"
                     },
                     {
                       "afi-safis": {
@@ -699,11 +790,10 @@ graph LR
                         ]
                       },
                       "config": {
-                        "enabled": true,
-                        "neighbor-address": "2001:db8::2",
-                        "peer-as": 64501
+                        "peer-as": 64501,
+                        "peer-group-name": "LAG1-BGP-PEER-GROUP-V6"
                       },
-                      "neighbor-address": "2001:db8::2"
+                      "peer-group-name": "LAG1-BGP-PEER-GROUP-V6"
                     },
                     {
                       "afi-safis": {
@@ -728,11 +818,10 @@ graph LR
                         ]
                       },
                       "config": {
-                        "enabled": true,
-                        "neighbor-address": "192.0.2.6",
-                        "peer-as": 64501
+                        "peer-as": 64501,
+                        "peer-group-name": "PORT3-BGP-PEER-GROUP-V4"
                       },
-                      "neighbor-address": "192.0.2.6"
+                      "peer-group-name": "PORT3-BGP-PEER-GROUP-V4"
                     },
                     {
                       "afi-safis": {
@@ -757,11 +846,10 @@ graph LR
                         ]
                       },
                       "config": {
-                        "enabled": true,
-                        "neighbor-address": "2001:db8::6",
-                        "peer-as": 64501
+                        "peer-as": 64501,
+                        "peer-group-name": "PORT3-BGP-PEER-GROUP-V6"
                       },
-                      "neighbor-address": "2001:db8::6"
+                      "peer-group-name": "PORT3-BGP-PEER-GROUP-V6"
                     }
                   ]
                 }
@@ -871,15 +959,20 @@ paths:
   /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/enabled:
   /network-instances/network-instance/protocols/protocol/bgp/global/config/as:
   /network-instances/network-instance/protocols/protocol/bgp/global/config/router-id:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/apply-policy/config/export-policy:
-  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/apply-policy/config/import-policy:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/afi-safi-name:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/enabled:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/state/active:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/enabled:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/neighbor-address:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/peer-as:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/peer-group:
   /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/apply-policy/config/export-policy:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/apply-policy/config/import-policy:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/config/afi-safi-name:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/config/peer-as:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/config/peer-group-name:
   /network-instances/network-instance/protocols/protocol/config/identifier:
   /network-instances/network-instance/protocols/protocol/config/name:
   /network-instances/network-instance/protocols/protocol/static-routes/static/config/prefix:
@@ -890,6 +983,7 @@ rpcs:
   gnmi:
     gNMI.Get:
     gNMI.Set:
+      delete: true
       replace: true
       update: true
     gNMI.Subscribe:

@@ -80,6 +80,9 @@ const (
 	// controlPlaneSlackPkts bounds the non-test packets (BGP keepalives/updates and IPv6 ND) that
 	// may egress DUT Port3/Port4 during a traffic pass. A misrouted 10,000-packet flow exceeds it.
 	controlPlaneSlackPkts = 500
+	// warmupLossMarginPkts bounds the warm-up burst packets that may be lost (e.g. while egress ARP/NDP
+	// resolves) when waiting for the DUT counters to include the warm-up burst.
+	warmupLossMarginPkts = 100
 
 	flow1IPv4DefaultVRF = "Flow-1-Default-IPv4"
 	flow2IPv6DefaultVRF = "Flow-2-Default-IPv6"
@@ -356,14 +359,6 @@ func configureDUTNetworkInstancesAndInterfaces(t *testing.T, env *testEnv) {
 		agg.GetOrCreateSubinterface(0).GetOrCreateIpv4().Enabled = nil
 	}
 	aggBatch.Set(t, dut)
-	if deviations.LacpConfigAfterAggregateReplace(dut) {
-		lacpPath := gnmi.OC().Lacp().Interface(env.aggID)
-		gnmi.Update(t, dut, lacpPath.Config(), &oc.Lacp_Interface{
-			Name:     &env.aggID,
-			LacpMode: activity,
-			Interval: period,
-		})
-	}
 
 	// Configure DUT Port3 (DEFAULT VRF egress) and DUT Port4 (VRF-10 egress).
 	p3 := dut.Port(t, "port3")
@@ -650,48 +645,42 @@ func configureATE(t *testing.T, env *testEnv) {
 	)
 }
 
-// seqIDOffset returns seq offset by 10 when PfRequireSequentialOrderPbrRules is enabled on dut.
-func seqIDOffset(dut *ondatra.DUTDevice, seq uint32) uint32 {
-	if deviations.PfRequireSequentialOrderPbrRules(dut) {
-		return seq + 10
-	}
-	return seq
-}
-
 // buildVRFSelectionPolicy constructs VRF-SELECT-POLICY with the IPv4 (Rule 10) and IPv6 (Rule 20)
-// DSCP [0, 10] VRF-10 steering rules and the trailing DEFAULT catch-all rule(s). Rule 20 is omitted
-// when the VRFSelectionPolicyIPv6Unsupported deviation is set.
+// DSCP [0, 10] VRF-10 steering rules and the trailing DEFAULT catch-all rule(s).
 func buildVRFSelectionPolicy(dut *ondatra.DUTDevice) *oc.NetworkInstance_PolicyForwarding {
 	defNI := deviations.DefaultNetworkInstance(dut)
-	includeIPv6 := !deviations.VRFSelectionPolicyIPv6Unsupported(dut)
 	pf := &oc.NetworkInstance_PolicyForwarding{}
 	policy := pf.GetOrCreatePolicy(vrfSelectionPolicyName)
 	policy.SetType(oc.Policy_Type_VRF_SELECTION_POLICY)
 
-	r10 := policy.GetOrCreateRule(seqIDOffset(dut, rule10SeqID))
+	r10 := policy.GetOrCreateRule(rule10SeqID)
 	r10.GetOrCreateIpv4().SetDscpSet([]uint8{dscpSteered0, dscpVRF10})
 	r10.GetOrCreateAction().SetNetworkInstance(vrf10Name)
 
-	if includeIPv6 {
-		r20 := policy.GetOrCreateRule(seqIDOffset(dut, rule20SeqID))
-		r20.GetOrCreateIpv6().SetDscpSet([]uint8{dscpSteered0, dscpVRF10})
-		r20.GetOrCreateAction().SetNetworkInstance(vrf10Name)
-	}
+	r20 := policy.GetOrCreateRule(rule20SeqID)
+	r20.GetOrCreateIpv6().SetDscpSet([]uint8{dscpSteered0, dscpVRF10})
+	r20.GetOrCreateAction().SetNetworkInstance(vrf10Name)
 
 	if deviations.PfRequireMatchDefaultRule(dut) {
-		defV4Rule := policy.GetOrCreateRule(seqIDOffset(dut, rule30SeqID))
+		defV4Rule := policy.GetOrCreateRule(rule30SeqID)
 		defV4Rule.GetOrCreateL2().SetEthertype(oc.PacketMatchTypes_ETHERTYPE_ETHERTYPE_IPV4)
 		defV4Rule.GetOrCreateAction().SetNetworkInstance(defNI)
-		if includeIPv6 {
-			defV6Rule := policy.GetOrCreateRule(seqIDOffset(dut, rule30SeqID+10))
-			defV6Rule.GetOrCreateL2().SetEthertype(oc.PacketMatchTypes_ETHERTYPE_ETHERTYPE_IPV6)
-			defV6Rule.GetOrCreateAction().SetNetworkInstance(defNI)
-		}
+		defV6Rule := policy.GetOrCreateRule(rule30SeqID + 10)
+		defV6Rule.GetOrCreateL2().SetEthertype(oc.PacketMatchTypes_ETHERTYPE_ETHERTYPE_IPV6)
+		defV6Rule.GetOrCreateAction().SetNetworkInstance(defNI)
 	} else {
-		defRule := policy.GetOrCreateRule(seqIDOffset(dut, rule30SeqID))
+		defRule := policy.GetOrCreateRule(rule30SeqID)
 		defRule.GetOrCreateAction().SetNetworkInstance(defNI)
 	}
 	return pf
+}
+
+// pfInterfaceID returns the policy-forwarding interface-id of the DUT's ingress LAG subinterface 0.
+func pfInterfaceID(dut *ondatra.DUTDevice, aggID string) string {
+	if deviations.InterfaceIDFormatRequiredForPolicyForwarding(dut) || deviations.InterfaceRefInterfaceIDFormat(dut) {
+		return aggID + ".0"
+	}
+	return aggID
 }
 
 // bindVRFSelectionPolicyToIngressLAG attaches VRF-SELECT-POLICY to the DUT's ingress LAG subinterface 0.
@@ -699,10 +688,7 @@ func bindVRFSelectionPolicyToIngressLAG(t testing.TB, env *testEnv) {
 	t.Helper()
 	dut := env.dut
 	defNI := deviations.DefaultNetworkInstance(dut)
-	interfaceID := env.aggID
-	if deviations.InterfaceIDFormatRequiredForPolicyForwarding(dut) {
-		interfaceID = fmt.Sprintf("%s.%d", env.aggID, 0)
-	}
+	interfaceID := pfInterfaceID(dut, env.aggID)
 	d := &oc.Root{}
 	iface := d.GetOrCreateNetworkInstance(defNI).GetOrCreatePolicyForwarding().GetOrCreateInterface(interfaceID)
 	iface.SetApplyVrfSelectionPolicy(vrfSelectionPolicyName)
@@ -717,8 +703,7 @@ func bindVRFSelectionPolicyToIngressLAG(t testing.TB, env *testEnv) {
 // configureDUTVRFSelectionPolicy implements RT-3.5.1 Step 2:
 //   - Configures VRF-SELECT-POLICY under the DEFAULT network instance:
 //   - Rule 10: IPv4 dscp-set [0, 10] -> action network-instance VRF-10.
-//   - Rule 20: IPv6 dscp-set [0, 10] -> action network-instance VRF-10 (omitted when the
-//     VRFSelectionPolicyIPv6Unsupported deviation is set).
+//   - Rule 20: IPv6 dscp-set [0, 10] -> action network-instance VRF-10.
 //   - Rule 30: Default catch-all rule -> action network-instance DEFAULT (or L2 ethertype IPv4/IPv6 rules when PfRequireMatchDefaultRule is enabled).
 //   - Binds VRF-SELECT-POLICY to the ingress LAG interface (aggID) subinterface 0.
 func configureDUTVRFSelectionPolicy(t *testing.T, env *testEnv) {
@@ -727,9 +712,6 @@ func configureDUTVRFSelectionPolicy(t *testing.T, env *testEnv) {
 	defNI := deviations.DefaultNetworkInstance(dut)
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
 
-	if deviations.VRFSelectionPolicyIPv6Unsupported(dut) {
-		t.Logf("VRFSelectionPolicyIPv6Unsupported deviation is set on %s: configuring %s without Rule 20 (IPv6); Flow 4 and Rule 20 counters are not verified", dut.Vendor(), vrfSelectionPolicyName)
-	}
 	gnmi.Update(t, dut, gnmi.OC().NetworkInstance(defNI).PolicyForwarding().Config(), buildVRFSelectionPolicy(dut))
 	bindVRFSelectionPolicyToIngressLAG(t, env)
 }
@@ -792,10 +774,7 @@ func verifyControlPlaneState(t *testing.T, env *testEnv) {
 	// 7. Verify VRF selection policy interface binding on DUT.
 	if !deviations.PolicyForwardingOCUnsupported(dut) && !deviations.StatePathsUnsupported(dut) {
 		pfStatePath := gnmi.OC().NetworkInstance(defNI).PolicyForwarding()
-		interfaceID := env.aggID
-		if deviations.InterfaceIDFormatRequiredForPolicyForwarding(dut) {
-			interfaceID = fmt.Sprintf("%s.0", env.aggID)
-		}
+		interfaceID := pfInterfaceID(dut, env.aggID)
 		gnmi.Await(t, dut, pfStatePath.Interface(interfaceID).ApplyVrfSelectionPolicy().State(), controlTimeout, vrfSelectionPolicyName)
 	}
 }
@@ -1005,15 +984,6 @@ func configureOTGTrafficFlows(t *testing.T, env *testEnv) []string {
 	flow3.AddEthHeader()
 	flow3.AddIPv4Header()
 
-	if deviations.VRFSelectionPolicyIPv6Unsupported(env.dut) {
-		t.Logf("VRFSelectionPolicyIPv6Unsupported deviation is set on %s: not configuring %s (no IPv6 VRF selection rule)", env.dut.Vendor(), flow4IPv6VRF10)
-		return []string{
-			flow1IPv4DefaultVRF,
-			flow2IPv6DefaultVRF,
-			flow3IPv4VRF10,
-		}
-	}
-
 	// Flow 4: IPv6 VRF-10 Steered (matching Rule 20: DSCP 10 -> VRF-10 -> ATE:Port4).
 	flow4 := &otgconfighelpers.Flow{
 		FlowName:      flow4IPv6VRF10,
@@ -1044,11 +1014,12 @@ func configureOTGTrafficFlows(t *testing.T, env *testEnv) []string {
 // runAndVerifyTraffic implements RT-3.5.2 Step 2 & Step 3:
 //   - Verifies ARP/NDP and eBGP readiness prior to traffic injection.
 //   - Sends a warm-up burst, then the measured burst, waiting on each flow's OTG state until it has
-//     stopped transmitting and sent all trafficPackets (no time.Sleep). Baseline Port3/Port4
-//     counters are captured only after the DUT out-pkts include the warm-up burst.
+//     stopped transmitting and sent all trafficPackets (no time.Sleep). The measured-burst baselines
+//     are captured only after the DUT LAG1, Port3/Port4 and rule counters include the warm-up burst
+//     (less warmupLossMarginPkts).
 //   - Verifies every flow transmitted and received exactly trafficPackets (0% loss).
-//   - Verifies VRF-SELECT-POLICY Rule 10 (and Rule 20, unless VRFSelectionPolicyIPv6Unsupported)
-//     matched-pkts and matched-octets counters increment, unless PolicyRuleCountersOCUnsupported.
+//   - Verifies VRF-SELECT-POLICY Rule 10 and Rule 20 matched-pkts and matched-octets counters
+//     increment, unless PolicyRuleCountersOCUnsupported.
 //   - Verifies DUT LAG1 in-pkts and Port3/Port4 out-pkts increments, with an upper bound on Port3
 //     and Port4 so that steered traffic does not leak to Port3 and default traffic does not leak to Port4.
 //   - Re-verifies that dual-stack eBGP sessions remain ESTABLISHED and IPv6 NDP remains resolved.
@@ -1059,36 +1030,54 @@ func runAndVerifyTraffic(t *testing.T, env *testEnv, flowNames []string) {
 	}
 	dut := env.dut
 	otg := env.ate.OTG()
-	steeredRules := []uint32{seqIDOffset(dut, rule10SeqID)}
-	steeredFlows := uint64(1)
-	if !deviations.VRFSelectionPolicyIPv6Unsupported(dut) {
-		steeredRules = append(steeredRules, seqIDOffset(dut, rule20SeqID))
-		steeredFlows = 2
+	// Flow 1 and Flow 2 are forwarded via DEFAULT to Port3; Flow 3 and Flow 4 are steered by Rule 10
+	// and Rule 20 to VRF-10 and Port4.
+	const defaultFlows, steeredFlows = 2, 2
+	steeredRules := []uint32{rule10SeqID, rule20SeqID}
+	p3Name := dut.Port(t, "port3").Name()
+	p4Name := dut.Port(t, "port4").Name()
+	p3Path := gnmi.OC().Interface(p3Name).Counters().OutPkts().State()
+	p4Path := gnmi.OC().Interface(p4Name).Counters().OutPkts().State()
+	policyPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).PolicyForwarding().Policy(vrfSelectionPolicyName)
+	verifyRuleCounters := !deviations.PolicyRuleCountersOCUnsupported(dut) && !deviations.PolicyForwardingOCUnsupported(dut)
+	if !verifyRuleCounters {
+		t.Logf("Skipping %s rule matched-pkts/matched-octets verification on %s (PolicyRuleCountersOCUnsupported)", vrfSelectionPolicyName, dut.Vendor())
 	}
-	const defaultFlows = 2 // Flow 1 (IPv4) and Flow 2 (IPv6) are always forwarded via DEFAULT to Port3.
+
+	// DUT counters that each burst increments by a known number of packets.
+	burstCounters := []burstCounter{
+		{desc: "DUT interface " + p3Name + " out-pkts", query: p3Path, pkts: defaultFlows * trafficPackets},
+		{desc: "DUT interface " + p4Name + " out-pkts", query: p4Path, pkts: steeredFlows * trafficPackets},
+	}
+	if verifyRuleCounters {
+		for _, seqID := range steeredRules {
+			burstCounters = append(burstCounters, burstCounter{
+				desc:  fmt.Sprintf("Policy %s rule %d matched-pkts", vrfSelectionPolicyName, seqID),
+				query: policyPath.Rule(seqID).MatchedPkts().State(),
+				pkts:  trafficPackets,
+			})
+		}
+	}
 
 	otgutils.WaitForARP(t, otg, env.top, "IPv4")
 	otgutils.WaitForARP(t, otg, env.top, "IPv6")
 	verifyBGPSessionsEstablished(t, env)
 
-	p3Name := dut.Port(t, "port3").Name()
-	p4Name := dut.Port(t, "port4").Name()
-	p3OutPktsPreWarmup, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(p3Name).Counters().OutPkts().State()).Val()
-	p4OutPktsPreWarmup, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(p4Name).Counters().OutPkts().State()).Val()
-
 	// Warm up hardware FIBs and egress ARP/NDP with one full burst; its results are not verified.
+	preWarmup := readBurstCounters(t, dut, burstCounters)
+	lagPreWarmup := readLAGInPkts(t, env)
 	t.Log("Warming up hardware FIBs and egress ARP/NDP with an initial fixed-packet burst")
 	sendTrafficToCompletion(t, env, flowNames)
 	otgutils.WaitForARP(t, otg, env.top, "IPv4")
 	otgutils.WaitForARP(t, otg, env.top, "IPv6")
-	// Some platforms refresh interface counters periodically. Wait until the Port3/Port4 out-pkts
-	// include the warm-up burst, so that the baselines below are not stale.
-	waitForOutPkts(t, dut, p3Name, p3OutPktsPreWarmup+defaultFlows*trafficPackets)
-	waitForOutPkts(t, dut, p4Name, p4OutPktsPreWarmup+steeredFlows*trafficPackets)
+	// Some platforms refresh counters periodically. Wait until the DUT counters include the warm-up
+	// burst (less a small loss margin), so that the baselines below are not stale.
+	for i, c := range burstCounters {
+		waitForCounter(t, dut, c.desc, c.query, preWarmup[i]+c.pkts-warmupLossMarginPkts)
+	}
+	waitForLAGInPkts(t, env, lagPreWarmup+uint64(len(flowNames))*trafficPackets-warmupLossMarginPkts)
 
-	// Capture baseline counters. An absent pre-traffic rule counter is treated as 0.
-	verifyRuleCounters := !deviations.PolicyRuleCountersOCUnsupported(dut) && !deviations.PolicyForwardingOCUnsupported(dut)
-	policyPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).PolicyForwarding().Policy(vrfSelectionPolicyName)
+	// Capture the measured-burst baselines. Absent counters are treated as 0.
 	type ruleCounters struct{ pkts, octets uint64 }
 	ruleBefore := map[uint32]ruleCounters{}
 	if verifyRuleCounters {
@@ -1097,12 +1086,10 @@ func runAndVerifyTraffic(t *testing.T, env *testEnv, flowNames []string) {
 			octets, _ := gnmi.Lookup(t, dut, policyPath.Rule(seqID).MatchedOctets().State()).Val()
 			ruleBefore[seqID] = ruleCounters{pkts: pkts, octets: octets}
 		}
-	} else {
-		t.Logf("Skipping %s rule matched-pkts/matched-octets verification on %s (PolicyRuleCountersOCUnsupported)", vrfSelectionPolicyName, dut.Vendor())
 	}
-	lagInPktsBefore := lagInPkts(env, gnmi.Get(t, dut, lagCountersBatch(env).State()))
-	p3OutPktsBefore, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(p3Name).Counters().OutPkts().State()).Val()
-	p4OutPktsBefore, _ := gnmi.Lookup(t, dut, gnmi.OC().Interface(p4Name).Counters().OutPkts().State()).Val()
+	lagInPktsBefore := readLAGInPkts(t, env)
+	p3OutPktsBefore, _ := gnmi.Lookup(t, dut, p3Path).Val()
+	p4OutPktsBefore, _ := gnmi.Lookup(t, dut, p4Path).Val()
 
 	// Send the measured burst and verify every flow transmitted and received all trafficPackets.
 	sendTrafficToCompletion(t, env, flowNames)
@@ -1137,34 +1124,33 @@ func runAndVerifyTraffic(t *testing.T, env *testEnv, flowNames []string) {
 	// Verify DUT LAG1 in-pkts. The batch watch evaluates the aggregate and member counters from a
 	// single subscription, so the predicate makes no RPCs.
 	wantLagInPkts := lagInPktsBefore + uint64(len(flowNames))*trafficPackets
-	if last, ok := gnmi.Watch(t, dut, lagCountersBatch(env).State(), trafficTimeout, func(val *ygnmi.Value[*oc.Root]) bool {
+	if _, ok := gnmi.Watch(t, dut, lagCountersBatch(env).State(), trafficTimeout, func(val *ygnmi.Value[*oc.Root]) bool {
 		root, present := val.Val()
 		return present && lagInPkts(env, root) >= wantLagInPkts
 	}).Await(t); !ok {
-		root, _ := last.Val()
-		t.Errorf("DUT LAG %s in-pkts did not increment as expected: got %d, want >= %d", env.aggID, lagInPkts(env, root), wantLagInPkts)
+		t.Errorf("DUT LAG %s in-pkts did not increment as expected: got %d, want >= %d", env.aggID, readLAGInPkts(t, env), wantLagInPkts)
 	}
 
 	// Verify Port3 carries exactly the DEFAULT-VRF flows and Port4 exactly the steered flows. The
 	// upper bound (plus control-plane slack) catches steered flows leaking to Port3 and vice versa.
 	for _, pc := range []struct {
 		name        string
+		query       ygnmi.SingletonQuery[uint64]
 		before, pkt uint64
 	}{
-		{name: p3Name, before: p3OutPktsBefore, pkt: defaultFlows * trafficPackets},
-		{name: p4Name, before: p4OutPktsBefore, pkt: steeredFlows * trafficPackets},
+		{name: p3Name, query: p3Path, before: p3OutPktsBefore, pkt: defaultFlows * trafficPackets},
+		{name: p4Name, query: p4Path, before: p4OutPktsBefore, pkt: steeredFlows * trafficPackets},
 	} {
-		countersPath := gnmi.OC().Interface(pc.name).Counters().OutPkts().State()
 		minWant := pc.before + pc.pkt
-		if _, ok := gnmi.Watch(t, dut, countersPath, trafficTimeout, func(val *ygnmi.Value[uint64]) bool {
+		if _, ok := gnmi.Watch(t, dut, pc.query, trafficTimeout, func(val *ygnmi.Value[uint64]) bool {
 			pkts, present := val.Val()
 			return present && pkts >= minWant
 		}).Await(t); !ok {
-			got, _ := gnmi.Lookup(t, dut, countersPath).Val()
+			got, _ := gnmi.Lookup(t, dut, pc.query).Val()
 			t.Errorf("DUT interface %s out-pkts did not increment as expected: got %d, want >= %d", pc.name, got, minWant)
 			continue
 		}
-		got, _ := gnmi.Lookup(t, dut, countersPath).Val()
+		got, _ := gnmi.Lookup(t, dut, pc.query).Val()
 		if maxWant := minWant + controlPlaneSlackPkts; got > maxWant {
 			t.Errorf("DUT interface %s out-pkts increased by %d, want <= %d (%d test packets + %d control-plane slack): traffic leaked to the wrong egress port",
 				pc.name, got-pc.before, maxWant-pc.before, pc.pkt, controlPlaneSlackPkts)
@@ -1174,6 +1160,55 @@ func runAndVerifyTraffic(t *testing.T, env *testEnv, flowNames []string) {
 	// Verify eBGP sessions remain ESTABLISHED and IPv6 NDP neighbor cache remains resolved after traffic.
 	verifyBGPSessionsEstablished(t, env)
 	verifyDUTIPv6NDPNeighborState(t, env)
+}
+
+// burstCounter is a DUT counter that each traffic burst increments by pkts packets.
+type burstCounter struct {
+	desc  string
+	query ygnmi.SingletonQuery[uint64]
+	pkts  uint64
+}
+
+// readBurstCounters returns the current value of each counter. Absent counters read as 0.
+func readBurstCounters(t *testing.T, dut *ondatra.DUTDevice, counters []burstCounter) []uint64 {
+	t.Helper()
+	vals := make([]uint64, len(counters))
+	for i, c := range counters {
+		vals[i], _ = gnmi.Lookup(t, dut, c.query).Val()
+	}
+	return vals
+}
+
+// waitForCounter waits until the DUT counter at query reaches want. On timeout it only logs, because
+// the post-traffic checks report any real counter mismatch.
+func waitForCounter(t *testing.T, dut *ondatra.DUTDevice, desc string, query ygnmi.SingletonQuery[uint64], want uint64) {
+	t.Helper()
+	if _, ok := gnmi.Watch(t, dut, query, trafficTimeout, func(val *ygnmi.Value[uint64]) bool {
+		v, present := val.Val()
+		return present && v >= want
+	}).Await(t); !ok {
+		got, _ := gnmi.Lookup(t, dut, query).Val()
+		t.Logf("%s is %d after the warm-up burst, want >= %d; its baseline may be stale", desc, got, want)
+	}
+}
+
+// readLAGInPkts returns the current LAG1 in-pkts (see lagInPkts). Absent counters read as 0.
+func readLAGInPkts(t *testing.T, env *testEnv) uint64 {
+	t.Helper()
+	root, _ := gnmi.Lookup(t, env.dut, lagCountersBatch(env).State()).Val()
+	return lagInPkts(env, root)
+}
+
+// waitForLAGInPkts waits until the LAG1 in-pkts reach want. On timeout it only logs, because the
+// post-traffic check reports any real counter mismatch.
+func waitForLAGInPkts(t *testing.T, env *testEnv, want uint64) {
+	t.Helper()
+	if _, ok := gnmi.Watch(t, env.dut, lagCountersBatch(env).State(), trafficTimeout, func(val *ygnmi.Value[*oc.Root]) bool {
+		root, present := val.Val()
+		return present && lagInPkts(env, root) >= want
+	}).Await(t); !ok {
+		t.Logf("DUT LAG %s in-pkts is %d after the warm-up burst, want >= %d; its baseline may be stale", env.aggID, readLAGInPkts(t, env), want)
+	}
 }
 
 // sendTrafficToCompletion starts all OTG flows and waits until every flow in flowNames has finished
@@ -1186,37 +1221,25 @@ func sendTrafficToCompletion(t *testing.T, env *testEnv, flowNames []string) {
 	otg.StartTraffic(t)
 	defer otg.StopTraffic(t)
 	for _, flowName := range flowNames {
-		if last, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow(flowName).Counters().OutPkts().State(), trafficTimeout, func(val *ygnmi.Value[uint64]) bool {
+		txPath := gnmi.OTG().Flow(flowName).Counters().OutPkts().State()
+		if _, ok := gnmi.Watch(t, otg, txPath, trafficTimeout, func(val *ygnmi.Value[uint64]) bool {
 			pkts, present := val.Val()
 			return present && pkts < trafficPackets
 		}).Await(t); !ok {
-			pkts, _ := last.Val()
+			pkts, _ := gnmi.Lookup(t, otg, txPath).Val()
 			t.Fatalf("Flow %s tx counter did not reset after StartTraffic within %v (last tx=%d)", flowName, trafficTimeout, pkts)
 		}
 	}
 	for _, flowName := range flowNames {
-		if last, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow(flowName).State(), trafficTimeout, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
+		flowPath := gnmi.OTG().Flow(flowName).State()
+		if _, ok := gnmi.Watch(t, otg, flowPath, trafficTimeout, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
 			flow, present := val.Val()
 			return present && !flow.GetTransmit() && flow.GetCounters().GetOutPkts() >= trafficPackets
 		}).Await(t); !ok {
-			flow, _ := last.Val()
+			flow, _ := gnmi.Lookup(t, otg, flowPath).Val()
 			t.Errorf("Flow %s did not finish transmitting %d packets within %v (transmit=%v, tx=%d)",
 				flowName, trafficPackets, trafficTimeout, flow.GetTransmit(), flow.GetCounters().GetOutPkts())
 		}
-	}
-}
-
-// waitForOutPkts waits until the out-pkts counter of DUT interface name reaches want. On timeout it
-// only logs, because the post-traffic Port3/Port4 checks report any real counter mismatch.
-func waitForOutPkts(t *testing.T, dut *ondatra.DUTDevice, name string, want uint64) {
-	t.Helper()
-	path := gnmi.OC().Interface(name).Counters().OutPkts().State()
-	if _, ok := gnmi.Watch(t, dut, path, trafficTimeout, func(val *ygnmi.Value[uint64]) bool {
-		pkts, present := val.Val()
-		return present && pkts >= want
-	}).Await(t); !ok {
-		got, _ := gnmi.Lookup(t, dut, path).Val()
-		t.Logf("DUT interface %s out-pkts is %d after the warm-up burst, want >= %d; its baseline may be stale", name, got, want)
 	}
 }
 
@@ -1224,11 +1247,12 @@ func waitForOutPkts(t *testing.T, dut *ondatra.DUTDevice, name string, want uint
 // trafficPackets were transmitted and received.
 func verifyFlowReceivedAll(t *testing.T, env *testEnv, flowName string) {
 	t.Helper()
-	last, _ := gnmi.Watch(t, env.ate.OTG(), gnmi.OTG().Flow(flowName).Counters().State(), trafficTimeout, func(val *ygnmi.Value[*otgtelemetry.Flow_Counters]) bool {
+	countersPath := gnmi.OTG().Flow(flowName).Counters().State()
+	gnmi.Watch(t, env.ate.OTG(), countersPath, trafficTimeout, func(val *ygnmi.Value[*otgtelemetry.Flow_Counters]) bool {
 		c, present := val.Val()
 		return present && c.GetOutPkts() == trafficPackets && c.GetInPkts() == trafficPackets
 	}).Await(t)
-	c, _ := last.Val()
+	c, _ := gnmi.Lookup(t, env.ate.OTG(), countersPath).Val()
 	if c.GetOutPkts() != trafficPackets || c.GetInPkts() != trafficPackets {
 		t.Errorf("RT-3.5.2 flow %s: got tx=%d rx=%d, want tx=rx=%d (0%% loss)", flowName, c.GetOutPkts(), c.GetInPkts(), trafficPackets)
 		return
