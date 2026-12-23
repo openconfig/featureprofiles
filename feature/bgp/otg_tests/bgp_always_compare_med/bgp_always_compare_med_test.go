@@ -27,6 +27,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
@@ -838,18 +839,68 @@ func setImportPolicies(t *testing.T, dut *ondatra.DUTDevice, pg2Policy, pg3Polic
 	}
 }
 
-// setMEDValue returns the OpenConfig set-med value for spec. DUTs without set-med-action support
-// express ADD and SUBTRACT as a signed string in set-med instead, for example "+50" or "-20".
-func setMEDValue(dut *ondatra.DUTDevice, spec medPolicySpec) oc.RoutingPolicy_PolicyDefinition_Statement_Actions_BgpActions_SetMed_Union {
-	if deviations.BGPSetMedActionUnsupported(dut) {
-		switch spec.action {
-		case oc.BgpPolicy_BgpSetMedAction_ADD:
-			return oc.UnionString(fmt.Sprintf("+%d", spec.med))
-		case oc.BgpPolicy_BgpSetMedAction_SUBTRACT:
-			return oc.UnionString(fmt.Sprintf("-%d", spec.med))
-		}
+// signedSetMED returns the signed set-med value, for example "+50" or "-20", that expresses an ADD or
+// SUBTRACT policy on DUTs without set-med-action support. It returns "" for every other policy.
+func signedSetMED(dut *ondatra.DUTDevice, spec medPolicySpec) string {
+	if !deviations.BGPSetMedActionUnsupported(dut) {
+		return ""
 	}
-	return oc.UnionUint32(spec.med)
+	switch spec.action {
+	case oc.BgpPolicy_BgpSetMedAction_ADD:
+		return fmt.Sprintf("+%d", spec.med)
+	case oc.BgpPolicy_BgpSetMedAction_SUBTRACT:
+		return fmt.Sprintf("-%d", spec.med)
+	}
+	return ""
+}
+
+// signedMEDPolicyJSON is a policy definition whose only statement applies a signed set-med value. Its
+// arguments are the policy name, the statement name and the value.
+const signedMEDPolicyJSON = `{
+  "openconfig-routing-policy:name": %[1]q,
+  "openconfig-routing-policy:config": {"name": %[1]q},
+  "openconfig-routing-policy:statements": {
+    "statement": [{
+      "name": %[2]q,
+      "config": {"name": %[2]q},
+      "actions": {
+        "config": {"policy-result": "ACCEPT_ROUTE"},
+        "openconfig-bgp-policy:bgp-actions": {"config": {"set-med": %[3]q}}
+      }
+    }]
+  }
+}`
+
+// configSignedMEDPolicies configures the signed set-med policies with a raw gNMI Set, because the
+// generated set-med type cannot hold a string.
+func configSignedMEDPolicies(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	req := &gpb.SetRequest{}
+	for _, spec := range medPolicySpecs {
+		value := signedSetMED(dut, spec)
+		if value == "" {
+			continue
+		}
+		req.Replace = append(req.Replace, &gpb.Update{
+			Path: &gpb.Path{
+				Origin: "openconfig",
+				Elem: []*gpb.PathElem{
+					{Name: "routing-policy"},
+					{Name: "policy-definitions"},
+					{Name: "policy-definition", Key: map[string]string{"name": spec.name}},
+				},
+			},
+			Val: &gpb.TypedValue{Value: &gpb.TypedValue_JsonIetfVal{
+				JsonIetfVal: fmt.Appendf(nil, signedMEDPolicyJSON, spec.name, aclStatement20, value),
+			}},
+		})
+	}
+	if len(req.Replace) == 0 {
+		return
+	}
+	if _, err := dut.RawAPIs().GNMI(t).Set(t.Context(), req); err != nil {
+		t.Fatalf("Set of signed MED policies failed: %v", err)
+	}
 }
 
 // configPolicy configures all routing policies required by RT-1.12.1 through RT-1.12.6 on the DUT.
@@ -858,6 +909,9 @@ func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	rp := (&oc.Root{}).GetOrCreateRoutingPolicy()
 	bPolicy := &gnmi.SetBatch{}
 	for _, spec := range medPolicySpecs {
+		if signedSetMED(dut, spec) != "" {
+			continue
+		}
 		pdef := rp.GetOrCreatePolicyDefinition(spec.name)
 		stmtName := allowStatementID
 		if spec.hasMED {
@@ -871,7 +925,7 @@ func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 		actions.PolicyResult = oc.RoutingPolicy_PolicyResultType_ACCEPT_ROUTE
 		if spec.hasMED {
 			bgpActions := actions.GetOrCreateBgpActions()
-			bgpActions.SetMed = setMEDValue(dut, spec)
+			bgpActions.SetMed = oc.UnionUint32(spec.med)
 			if !deviations.BGPSetMedActionUnsupported(dut) {
 				bgpActions.SetMedAction = spec.action
 			}
@@ -883,6 +937,7 @@ func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 
 	bPolicy.Set(t, dut)
+	configSignedMEDPolicies(t, dut)
 }
 
 // verifyPolicyTelemetry validates set-med and set-med-action state leaves on configured MED policies.
@@ -890,10 +945,10 @@ func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	rpPath := gnmi.OC().RoutingPolicy()
 	for _, spec := range medPolicySpecs {
-		if !spec.hasMED {
+		// The generated set-med type cannot represent signed values. verifySetMed checks their effect.
+		if !spec.hasMED || signedSetMED(dut, spec) != "" {
 			continue
 		}
-		wantMED := setMEDValue(dut, spec)
 		checkAction := !deviations.BGPSetMedActionUnsupported(dut)
 		val, ok := gnmi.Watch(t, dut, rpPath.PolicyDefinition(spec.name).State(), 2*time.Minute, func(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) bool {
 			pd, present := v.Val()
@@ -906,7 +961,7 @@ func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 			}
 			ba := st.GetActions().GetBgpActions()
 			// Compare the value only: some devices encode the numeric set-med as a string.
-			return fmt.Sprint(ba.GetSetMed()) == fmt.Sprint(wantMED) && (!checkAction || ba.GetSetMedAction() == spec.action)
+			return fmt.Sprint(ba.GetSetMed()) == fmt.Sprint(spec.med) && (!checkAction || ba.GetSetMedAction() == spec.action)
 		}).Await(t)
 		if !ok {
 			var gotMED oc.RoutingPolicy_PolicyDefinition_Statement_Actions_BgpActions_SetMed_Union
@@ -917,7 +972,7 @@ func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 					gotAction = st.GetActions().GetBgpActions().GetSetMedAction()
 				}
 			}
-			t.Errorf("Policy(%q) bgp-actions state = (set-med=%v, set-med-action=%v), want (%v, %v), set-med-action checked: %v", spec.name, gotMED, gotAction, wantMED, spec.action, checkAction)
+			t.Errorf("Policy(%q) bgp-actions state = (set-med=%v, set-med-action=%v), want (%d, %v), set-med-action checked: %v", spec.name, gotMED, gotAction, spec.med, spec.action, checkAction)
 		}
 	}
 }
