@@ -24,6 +24,7 @@ import (
 
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
+	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/confirm"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
@@ -765,6 +766,12 @@ func (tc *testCase) testMTU(t *testing.T) {
 func TestMTUs(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	ate := ondatra.ATE(t, "ate")
+
+	if deviations.CLITakesPrecedenceOverOC(dut) {
+		// CLI configured interface descriptions would mask the descriptions configured by
+		// this test, so they are removed for the duration of the test.
+		cfgplugins.RemoveCLIInterfaceDescriptions(t, dut, dut.Port(t, "port1").Name(), dut.Port(t, "port2").Name())
+	}
 
 	// These are the L3 MTUs, i.e. the payload portion of an Ethernet frame.
 	mtus := []uint16{1500, 5000, 9236}
