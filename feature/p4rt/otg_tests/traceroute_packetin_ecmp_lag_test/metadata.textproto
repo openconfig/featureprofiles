@@ -1,0 +1,7 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "e5eb1829-9860-4493-a211-ec9b62d558bd"
+plan_id: "P4RT-5.4"
+description: "Traceroute: PacketIn Egress Port Validation over ECMP and LAG"
+testbed: TESTBED_DUT_ATE_4LINKS

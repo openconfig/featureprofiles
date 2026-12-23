@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/components"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
@@ -31,6 +32,7 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ygnmi/ygnmi"
+	"github.com/openconfig/ygot/ygot"
 	"golang.org/x/exp/slices"
 
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
@@ -78,6 +80,25 @@ const (
 	// fanSampleWindow is how long fan speed is streamed.
 	fanSampleWindow = 30 * time.Second
 )
+
+var dutPorts = map[string]attrs.Attributes{
+	"port1": {
+		Desc:         "Health-1.1 dutPort1",
+		Subinterface: 0,
+		IPv4:         "198.51.100.1",
+		IPv4Len:      30,
+		IPv6:         "2001:db8:1::1",
+		IPv6Len:      126,
+	},
+	"port2": {
+		Desc:         "Health-1.1 dutPort2",
+		Subinterface: 0,
+		IPv4:         "198.51.100.5",
+		IPv4Len:      30,
+		IPv6:         "2001:db8:1::5",
+		IPv6Len:      126,
+	},
+}
 
 // coreFileCheck function is used to check if cores are found on the DUT.
 func coreFileCheck(t *testing.T, dut *ondatra.DUTDevice, gnoiClient gnoigo.Clients, sysConfigTime uint64, retry bool) {
@@ -140,6 +161,26 @@ func sortedInterfaces(ports []*ondatra.Port) []string {
 	}
 	slices.Sort(interfaces)
 	return interfaces
+}
+
+// configureSubinterfaces configures the untagged subinterface on every DUT port so that
+// the subinterface health checks have something to verify.
+func configureSubinterfaces(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+
+	for _, port := range dut.Ports() {
+		a, ok := dutPorts[port.ID()]
+		if !ok {
+			t.Fatalf("ERROR: No attributes defined for testbed port %s, add an entry to dutPorts", port.ID())
+		}
+
+		intf := a.NewOCInterface(port.Name(), dut)
+		intf.GetOrCreateSubinterface(a.Subinterface).Description = ygot.String(a.Desc)
+		gnmi.Update(t, dut, gnmi.OC().Interface(port.Name()).Config(), intf)
+		t.Cleanup(func() {
+			gnmi.Delete(t, dut, gnmi.OC().Interface(port.Name()).Subinterface(a.Subinterface).Config())
+		})
+	}
 }
 
 func removeElement(list []string, element string) []string {
@@ -228,6 +269,11 @@ func TestComponentStatus(t *testing.T) {
 			} else {
 				t.Logf("INFO: Component %s Healthz Check Status: %s", component, checkResponse.GetStatus().GetStatus())
 			}
+			if checkResponse != nil && checkResponse.GetStatus() != nil {
+				t.Cleanup(func() {
+					acknowledgeHealthzEvent(t, dut, healthPath, checkResponse)
+				})
+			}
 
 			getReq := &hpb.GetRequest{
 				Path: healthPath,
@@ -312,7 +358,6 @@ func TestControllerCardsNoHighCPUSpike(t *testing.T) {
 					}
 				}
 			})
-
 		}
 		if fixedChassis && fixedChassisCPUsChecked == 0 {
 			t.Errorf("ERROR: Fixed form factor device: no CPU parented by a chassis component (%v) was found among CPUs %v", chassisCards, cpuCards)
@@ -812,7 +857,9 @@ func TestInterfaceStatus(t *testing.T) {
 			} else {
 				t.Logf("INFO: Counter OutOctets: %d", root.GetCounters().GetOutOctets())
 			}
-			if root.GetCounters().InMulticastPkts == nil {
+			if deviations.SubintfCountersInMulticastPktsUnsupported(dut) {
+				t.Skip("INFO: Skipping test due to deviation subintf_counters_inmulticastpkts_unsupported")
+			} else if root.GetCounters().InMulticastPkts == nil {
 				t.Errorf("ERROR: Counter InMulticastPkts is not present")
 			} else {
 				t.Logf("INFO: Counter InMulticastPkts: %d", root.GetCounters().GetInMulticastPkts())
@@ -857,6 +904,8 @@ func TestInterfaceStatus(t *testing.T) {
 
 func TestInterfacesubIntfs(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
+
+	configureSubinterfaces(t, dut)
 
 	interfaces := sortedInterfaces(dut.Ports())
 	t.Logf("Interfaces: %s", interfaces)
@@ -964,8 +1013,18 @@ func TestInterfacesubIntfs(t *testing.T) {
 						t.Run(c.desc, func(t *testing.T) {
 							if c.desc == "InUnknownProtos" && deviations.InterfaceCountersInUnknownProtosUnsupported(dut) {
 								t.Skipf("INFO: Skipping test due to deviation interface_counters_in_unknown_protos_unsupported")
-							} else if c.desc == "InFcsErrors" && deviations.InterfaceCountersInFcsErrorsUnsupported(dut) {
-								t.Skipf("INFO: Skipping test due to deviation interface_counters_in_fcs_errors_unsupported")
+							} else if c.desc == "InFcsErrors" && deviations.SubinterfaceCountersInFcsErrorsUnsupported(dut) {
+								t.Skipf("INFO: Skipping test due to deviation subinterface_counters_in_fcs_errors_unsupported")
+							} else if c.desc == "InMulticastPkts" && deviations.SubintfCountersInMulticastPktsUnsupported(dut) {
+								t.Skipf("INFO: Skipping test due to deviation subintf_counters_inmulticastpkts_unsupported")
+							} else if c.desc == "InDiscards" && deviations.SubinterfaceCountersInDiscardsUnsupported(dut) {
+								t.Skip("INFO: Skipping test due to deviation subinterface_counters_in_discards_unsupported")
+							} else if c.desc == "InErrors" && deviations.SubinterfaceCountersInErrorsUnsupported(dut) {
+								t.Skip("INFO: Skipping test due to deviation subinterface_counters_in_errors_unsupported")
+							} else if c.desc == "OutDiscards" && deviations.SubinterfaceCountersOutDiscardsUnsupported(dut) {
+								t.Skip("INFO: Skipping test due to deviation subinterface_counters_out_discards_unsupported")
+							} else if c.desc == "OutErrors" && deviations.SubinterfaceCountersOutErrorsUnsupported(dut) {
+								t.Skip("INFO: Skipping test due to deviation subinterface_counters_out_errors_unsupported")
 							}
 							if val, present := gnmi.Lookup(t, dut, c.counter).Val(); present {
 								t.Logf("INFO: %s: %d", c.counter, val)
@@ -1246,5 +1305,27 @@ func validateNoHighCPUSpike(t *testing.T, dut *ondatra.DUTDevice, component stri
 		if longest > c.maxConsecutive {
 			t.Errorf("ERROR: %s high CPU utilization: %s exceeded threshold %d%% for %d consecutive samples (peak %d%%), want at most %d", component, c.name, *cpuUtilizationThreshold, longest, peak, c.maxConsecutive)
 		}
+	}
+}
+
+func acknowledgeHealthzEvent(t *testing.T, dut *ondatra.DUTDevice, healthPath *tpb.Path, chkRes *hpb.CheckResponse) {
+	t.Helper()
+	if chkRes == nil || chkRes.GetStatus() == nil {
+		return
+	}
+	eventID := strings.TrimSpace(chkRes.GetStatus().GetId())
+	if eventID == "" {
+		t.Logf("Healthz Check response has empty event ID; skipping Acknowledge RPC")
+		return
+	}
+	t.Logf("Acknowledging Healthz event %v to release generated artifacts", eventID)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	ackReq := &hpb.AcknowledgeRequest{
+		Path: healthPath,
+		Id:   eventID,
+	}
+	if _, err := dut.RawAPIs().GNOI(t).Healthz().Acknowledge(ctx, ackReq); err != nil {
+		t.Logf("Warning: Failed to acknowledge Healthz event %v: %v", eventID, err)
 	}
 }

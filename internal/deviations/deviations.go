@@ -258,6 +258,7 @@ func Ipv6DiscardedPktsUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // LinkQualWaitAfterDeleteRequired returns whether the device requires additional time to complete post delete link qualification cleanup.
+// Juniper: https://issuetracker.google.com/587248907
 func LinkQualWaitAfterDeleteRequired(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetLinkQualWaitAfterDeleteRequired()
 }
@@ -2105,7 +2106,7 @@ func AcctzRecordFailCommandUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAcctzRecordFailCommandUnsupported()
 }
 
-// AcctzRecordFailGrpcUnsupported returns true if the device does not support Acctz record for fail user
+// AcctzRecordFailGrpcUnsupported returns true if the device does not support Acctz record for fail user.
 // Juniper: https://partnerissuetracker.corp.google.com/issues/500627000
 func AcctzRecordFailGrpcUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAcctzRecordFailGrpcUnsupported()
@@ -2222,6 +2223,7 @@ func PerFlowLoadBalancingUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // BgpMultipathPathsUnderPeerGroupUnsupported returns true if the device does not support BGP multipath paths under peer group
+// Nokia: https://issuetracker.google.com/issues/598388673
 func BgpMultipathPathsUnderPeerGroupUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpMultipathPathsUnderPeerGroupUnsupported()
 }
@@ -2577,6 +2579,21 @@ func MountPointStorageComponentUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetMountPointStorageComponentUnsupported()
 }
 
+// SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
+// multicast packets at the subinterface state level.
+// Nokia: b/513402739
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubintfCountersInMulticastPktsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubintfCountersInmulticastpktsUnsupported()
+}
+
+// SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
+// in-fcs-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInFcsErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInFcsErrorsUnsupported()
+}
+
 // BgpGrHelperHoldTimerExpiryRequiresStalePolicy returns true if the device requires
 // explicit GR helper stale-route policy configuration for hold-timer-expiry to trigger
 // GR helper mode (RFC 8538 Section 4).
@@ -2589,4 +2606,92 @@ func BgpGrHelperHoldTimerExpiryRequiresStalePolicy(dut *ondatra.DUTDevice) bool 
 // Nokia: https://partnerissuetracker.corp.google.com/issues/529388485
 func DecapNHWithoutNextHopNIUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetDecapNhWithoutNexthopNiUnsupported()
+}
+
+// ControllerCardPrimaryPowerDisableUnsupported returns true if the device
+// rejects setting controller-card power-admin-state to POWER_DISABLED on the
+// PRIMARY controller card and only accepts it on the SECONDARY. Rule 1 of
+// https://github.com/openconfig/public/blob/master/doc/controller-card_poweroff.md
+// instead requires the configuration to be accepted on the PRIMARY and the
+// power-off to be deferred until the card is SECONDARY or reboots.
+// Arista: https://issuetracker.google.com/issues/582304398
+// Cisco: https://issuetracker.google.com/issues/372605838
+func ControllerCardPrimaryPowerDisableUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetControllerCardPrimaryPowerDisableUnsupported()
+}
+
+// PLQGeneratorCapabilitiesMaxBPS returns supported max_bps for devices that do not support packet link qualification(PLQ) Generator max_bps at the port line rate (https://issuetracker.google.com/issues/508691244).
+func PLQGeneratorCapabilitiesMaxBPS(dut *ondatra.DUTDevice) uint64 {
+	return lookupDUTDeviations(dut).GetPlqGeneratorCapabilitiesMaxBps()
+}
+
+// P4rtDeviceDownRpcNotFoundUnsupported returns true if the device does not
+// return NOT_FOUND for P4RT MasterArbitrationUpdate, SetForwardingPipelineConfig,
+// Write and Read RPCs targeting a device_id whose integrated circuit/linecard is
+// powered down, nor for Write and Read RPCs targeting an unconfigured device_id.
+// Arista: https://issuetracker.google.com/573499782
+func P4rtDeviceDownRpcNotFoundUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetP4RtDeviceDownRpcNotFoundUnsupported()
+}
+
+// BgpDistancePreemptsBgpBestPath returns true if the device maps BGP
+// external/internal route-distance to its route preference and evaluates it as
+// the first BGP best-path selection criterion, before local preference and
+// AS-path length.
+// Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+func BgpDistancePreemptsBgpBestPath(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpDistancePreemptsBgpBestPath()
+}
+
+// SflowIPv4CollectorUnsupported returns true if the device does not support
+// IPv4 sFlow collector or source addresses.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+func SflowIPv4CollectorUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSflowIpv4CollectorUnsupported()
+}
+
+// GNOIRebootInvalidSubcomponentInternalError returns true if the device
+// rejects a gNOI System.Reboot request for a non-existent subcomponent with
+// gRPC status INTERNAL instead of INVALID_ARGUMENT or NOT_FOUND. The device
+// still reboots nothing; only the status code differs.
+// Cisco: https://issuetracker.google.com/issues/595888007
+func GNOIRebootInvalidSubcomponentInternalError(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGnoiRebootInvalidSubcomponentInternalError()
+}
+
+// SubinterfaceCountersInDiscardsUnsupported returns true if the DUT does not support
+// in-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInDiscardsUnsupported()
+}
+
+// SubinterfaceCountersInErrorsUnsupported returns true if the DUT does not support
+// in-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersInErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersInErrorsUnsupported()
+}
+
+// SubinterfaceCountersOutDiscardsUnsupported returns true if the DUT does not support
+// out-discards counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutDiscardsUnsupported()
+}
+
+// SubinterfaceCountersOutErrorsUnsupported returns true if the DUT does not support
+// out-errors counters at the subinterface state level.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
+}
+
+// AFTOriginProtocolStaleOnSharedNHPrefChange returns true if the device leaves
+// AFT origin-protocol as BGP instead of updating it to STATIC when a floating
+// static route sharing the exact same next-hops as an eBGP route becomes
+// preferred via a static preference update or deletion.
+// Juniper: https://issuetracker.google.com/issues/596908291
+func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
 }
