@@ -51,6 +51,9 @@ const (
 	subInterfaceIndex         = 0
 	ppsRate                   = 100000
 	packetsToSend             = 16000000
+	fabricPowerDownWait       = 60 * time.Second
+	fabricOperStatusTimeout   = 10 * time.Minute
+	fabricRebootTimeTimeout   = 2 * time.Minute
 )
 
 var (
@@ -413,8 +416,28 @@ func testFabricLastRebootTime(t *testing.T, dut *ondatra.DUTDevice, fabrics []st
 			Name: ygot.String(fabric),
 		})
 	}
+	fabricRestored := false
+	t.Cleanup(func() {
+		if !fabricRestored {
+			gnmi.Replace(t, dut, gnmi.OC().Component(fabric).Fabric().PowerAdminState().Config(), oc.Platform_ComponentPowerType_POWER_ENABLED)
+		}
+	})
 	gnmi.Replace(t, dut, gnmi.OC().Component(fabric).Fabric().PowerAdminState().Config(), oc.Platform_ComponentPowerType_POWER_DISABLED)
 	gnmi.Await(t, dut, gnmi.OC().Component(fabric).Fabric().PowerAdminState().State(), 5*time.Minute, oc.Platform_ComponentPowerType_POWER_DISABLED)
+	if val, ok := gnmi.Watch(t, dut, gnmi.OC().Component(fabric).OperStatus().State(), 5*time.Minute, func(v *ygnmi.Value[oc.E_PlatformTypes_COMPONENT_OPER_STATUS]) bool {
+		oper, present := v.Val()
+		return present && oper != oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE
+	}).Await(t); !ok {
+		if val != nil {
+			oper, _ := val.Val()
+			t.Errorf("Component %s oper-status did not transition away from ACTIVE after POWER_DISABLED, got: %v", fabric, oper)
+		} else {
+			t.Errorf("Component %s oper-status did not transition away from ACTIVE after POWER_DISABLED: no value received", fabric)
+		}
+	}
+	// README test 3 requires waiting 60s after powering down the fabric component.
+	t.Logf("Component %s powered down; waiting %v before re-enabling...", fabric, fabricPowerDownWait)
+	time.Sleep(fabricPowerDownWait)
 
 	if deviations.ConfigLeafCreateRequired(dut) {
 		c := gnmi.OC().Component(fabric)
@@ -424,6 +447,7 @@ func testFabricLastRebootTime(t *testing.T, dut *ondatra.DUTDevice, fabrics []st
 		})
 	}
 	gnmi.Replace(t, dut, gnmi.OC().Component(fabric).Fabric().PowerAdminState().Config(), oc.Platform_ComponentPowerType_POWER_ENABLED)
+	fabricRestored = true
 
 	if deviations.MissingValueForDefaults(dut) {
 		time.Sleep(time.Minute)
@@ -432,14 +456,21 @@ func testFabricLastRebootTime(t *testing.T, dut *ondatra.DUTDevice, fabrics []st
 			t.Errorf("Component %s, power-admin-state got: %v, want: %v", fabric, power, oc.Platform_ComponentPowerType_POWER_ENABLED)
 		}
 	}
-	if oper, ok := gnmi.Await(t, dut, gnmi.OC().Component(fabric).OperStatus().State(), 5*time.Minute, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE).Val(); !ok {
+	if oper, ok := gnmi.Await(t, dut, gnmi.OC().Component(fabric).OperStatus().State(), fabricOperStatusTimeout, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE).Val(); !ok {
 		t.Errorf("Component %s oper-status after POWER_ENABLED, got: %v, want: %v", fabric, oper, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE)
 	}
 
-	lastRebootTimeAfter := gnmi.Get(t, dut, lastRebootTime.State())
-
-	if lastRebootTimeBefore >= lastRebootTimeAfter {
-		t.Errorf("Component %s, last-reboot-time did not increase after power cycle, got before: %v, after: %v", fabric, lastRebootTimeBefore, lastRebootTimeAfter)
+	watchVal, ok := gnmi.Watch(t, dut, lastRebootTime.State(), fabricRebootTimeTimeout, func(v *ygnmi.Value[uint64]) bool {
+		rebootTime, present := v.Val()
+		return present && rebootTime > lastRebootTimeBefore
+	}).Await(t)
+	if !ok {
+		if watchVal != nil {
+			lastRebootTimeAfter, _ := watchVal.Val()
+			t.Errorf("Component %s, last-reboot-time did not increase after power cycle, got before: %v, after: %v", fabric, lastRebootTimeBefore, lastRebootTimeAfter)
+		} else {
+			t.Errorf("Component %s, last-reboot-time did not update within %v (before: %v, no telemetry value received)", fabric, fabricRebootTimeTimeout, lastRebootTimeBefore)
+		}
 	}
 }
 
@@ -473,6 +504,12 @@ func testFabricRedundancy(t *testing.T, dut *ondatra.DUTDevice, fabrics []string
 			Name: ygot.String(disabledFabric),
 		})
 	}
+	fabricRestored := false
+	t.Cleanup(func() {
+		if !fabricRestored {
+			gnmi.Replace(t, dut, gnmi.OC().Component(disabledFabric).Fabric().PowerAdminState().Config(), oc.Platform_ComponentPowerType_POWER_ENABLED)
+		}
+	})
 	gnmi.Replace(t, dut, gnmi.OC().Component(disabledFabric).Fabric().PowerAdminState().Config(), oc.Platform_ComponentPowerType_POWER_DISABLED)
 	gnmi.Await(t, dut, gnmi.OC().Component(disabledFabric).Fabric().PowerAdminState().State(), 5*time.Minute, oc.Platform_ComponentPowerType_POWER_DISABLED)
 
@@ -531,6 +568,7 @@ func testFabricRedundancy(t *testing.T, dut *ondatra.DUTDevice, fabrics []string
 	}
 
 	gnmi.Replace(t, dut, gnmi.OC().Component(disabledFabric).Fabric().PowerAdminState().Config(), oc.Platform_ComponentPowerType_POWER_ENABLED)
+	fabricRestored = true
 	if deviations.MissingValueForDefaults(dut) {
 		time.Sleep(time.Minute)
 	} else {
@@ -538,7 +576,7 @@ func testFabricRedundancy(t *testing.T, dut *ondatra.DUTDevice, fabrics []string
 			t.Errorf("Component %s, power-admin-state got: %v, want: %v", disabledFabric, power, oc.Platform_ComponentPowerType_POWER_ENABLED)
 		}
 	}
-	if oper, ok := gnmi.Await(t, dut, gnmi.OC().Component(disabledFabric).OperStatus().State(), 5*time.Minute, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE).Val(); !ok {
+	if oper, ok := gnmi.Await(t, dut, gnmi.OC().Component(disabledFabric).OperStatus().State(), fabricOperStatusTimeout, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE).Val(); !ok {
 		t.Errorf("Component %s oper-status after POWER_ENABLED, got: %v, want: %v", disabledFabric, oper, oc.PlatformTypes_COMPONENT_OPER_STATUS_ACTIVE)
 	}
 

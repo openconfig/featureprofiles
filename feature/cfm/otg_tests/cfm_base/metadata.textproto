@@ -4,7 +4,7 @@
 uuid: "101ebaf7-467a-48f9-865b-2b255ea49c9a"
 plan_id: "CFM-1.1"
 description: "CFM over ETHoCWoMPLSoGRE"
-testbed: TESTBED_DUT_DUT_ATE_8LINKS
+testbed: TESTBED_DUT_DUT_1LINK_ATE_4LINKS
 platform_exceptions: {
   platform: {
     vendor: ARISTA
@@ -16,6 +16,8 @@ platform_exceptions: {
     require_routed_subinterface_0: true
     omit_l2_mtu: true
     cfm_unsupported: true
+    cfm_state_ft: "arista-cfm-state-ft"
+    cfm_pm_ft: "arista-cfm-pm-ft"
     next_hop_group_config_unsupported: true
     gre_decapsulation_oc_unsupported: true
     mpls_static_pseudowire_oc_unsupported: true
