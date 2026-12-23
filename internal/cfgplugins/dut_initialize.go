@@ -1986,35 +1986,11 @@ const juniperCLITimeout = 2 * time.Minute
 //
 // Configuration pushed with gNMI (including origin "cli") is stored in the Junos dynamic
 // config-namespace, which cannot read or remove statements of the committed (static)
-// configuration, so the CLI is used instead.
-//
-// The commands are sent as one line separated by "; ", which the Junos CLI runs in order.
-// Depending on the login class of the binding user, SSH starts in the Junos CLI or in a
-// shell (for example root).  If a shell rejects the commands, they are run again wrapped
-// with "cli -c".  This is safe because none of the commands exist in a shell.
+// configuration, so the CLI is used instead.  The commands are sent as one line separated by
+// "; ", which the Junos CLI runs in order.  The test fails on any error.
 func runJuniperCLI(t *testing.T, dut *ondatra.DUTDevice, cmds ...string) string {
 	t.Helper()
 	cmd := strings.Join(cmds, "; ")
-	out, errMsg := runJuniperSSHCommand(t, dut, cmd)
-	if juniperShellCommandNotFoundRE.MatchString(out) {
-		t.Logf("SSH session started in a shell, running the commands with \"cli -c\"")
-		cmd = "cli -c '" + strings.ReplaceAll(cmd, "'", `'\''`) + "'"
-		out, errMsg = runJuniperSSHCommand(t, dut, cmd)
-	}
-	if errMsg != "" {
-		t.Fatalf("CLI command %q failed: %s, output:\n%s", cmd, errMsg, out)
-	}
-	return out
-}
-
-// juniperShellCommandNotFoundRE matches the error of a shell (sh, bash, csh) that does not
-// know a Junos CLI command.  The Junos CLI reports unknown commands differently.
-var juniperShellCommandNotFoundRE = regexp.MustCompile(`(?i)command not found`)
-
-// runJuniperSSHCommand runs one command line over SSH and returns its output and, if the
-// command exited with an error, the error message.
-func runJuniperSSHCommand(t *testing.T, dut *ondatra.DUTDevice, cmd string) (string, string) {
-	t.Helper()
 	t.Logf("Running CLI command: %s", cmd)
 	ctx, cancel := context.WithTimeout(context.Background(), juniperCLITimeout)
 	defer cancel()
@@ -2022,7 +1998,10 @@ func runJuniperSSHCommand(t *testing.T, dut *ondatra.DUTDevice, cmd string) (str
 	if err != nil {
 		t.Fatalf("CLI command %q failed: %v", cmd, err)
 	}
-	return res.Output(), res.Error()
+	if res.Error() != "" {
+		t.Fatalf("CLI command %q failed: %s, output:\n%s", cmd, res.Error(), res.Output())
+	}
+	return res.Output()
 }
 
 // runJuniperConfigCLI applies Junos configuration-mode commands and commits them.  The commit
