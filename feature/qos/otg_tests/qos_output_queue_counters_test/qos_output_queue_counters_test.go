@@ -27,6 +27,7 @@ import (
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
+	"github.com/openconfig/featureprofiles/internal/components"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
@@ -36,7 +37,6 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
-	otgmodel "github.com/openconfig/ondatra/gnmi/otg"
 	"github.com/openconfig/ondatra/netutil"
 	"github.com/openconfig/ygnmi/ygnmi"
 )
@@ -87,6 +87,26 @@ func trafficClasses(t *testing.T, dut *ondatra.DUTDevice) []trafficClass {
 
 func TestMain(m *testing.M) { fptest.RunTests(m) }
 
+// chassisModel returns no model when the chassis cannot be identified uniquely.
+// In that case the octet check retains the full-frame requirement.
+func chassisModel(t *testing.T, dut *ondatra.DUTDevice) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), convergenceTimeout)
+	defer cancel()
+	y := components.New(t, dut)
+	ids, err := y.FindByType(ctx, oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_CHASSIS)
+	if err != nil || len(ids) != 1 {
+		t.Logf("cannot identify a unique chassis: components=%v, err=%v", ids, err)
+		return ""
+	}
+	model, err := ygnmi.Get(ctx, y.Client, gnmi.OC().Component(ids[0]).Description().State())
+	if err != nil {
+		t.Logf("cannot read chassis %q description: %v", ids[0], err)
+		return ""
+	}
+	return model
+}
+
 // TestQoSCounters uses a single uninterrupted dual-stack run for the increment
 // and cadence checks. A separate baseline for each family would double-count
 // DUT counters, which are per queue, not per flow.
@@ -94,6 +114,16 @@ func TestQoSCounters(t *testing.T) {
 	dut, ate := ondatra.DUT(t, "dut"), ondatra.ATE(t, "ate")
 	in, out := dut.Port(t, "port1"), dut.Port(t, "port2")
 	classes := trafficClasses(t, dut)
+	// Decide accounting before traffic, independently of the observed counters.
+	var model string
+	excludesHeader, err := deviations.QOSOctetsForChassis(dut.Vendor(), dut.Version(), func() string {
+		model = chassisModel(t, dut)
+		return model
+	})
+	if err != nil {
+		t.Fatalf("deviations.QOSOctetsForChassis(%v, %q, chassis=%q): %v", dut.Vendor(), dut.Version(), model, err)
+	}
+	t.Logf("DP-1.4: reservation model=%q, chassis description=%q, excludes header=%t", dut.Model(), model, excludesHeader)
 	// The scheduler binding may be configured on a subinterface, while
 	// output queue telemetry belongs to the physical egress port.
 	outStateID := out.Name()
@@ -145,24 +175,13 @@ func TestQoSCounters(t *testing.T) {
 		otg.StopTraffic(t)
 		// STOP acknowledges a request, not the final state. Leave the deferred
 		// stop armed until every flow has explicitly stopped.
-		stopBatch := gnmi.OTGBatch()
-		var names []string
-		for _, flow := range top.Flows().Items() {
-			names = append(names, flow.Name())
-			stopBatch.AddPaths(gnmi.OTG().Flow(flow.Name()).Transmit())
-		}
-		if last, ok := gnmi.Watch(t, otg, stopBatch.State(), convergenceTimeout, func(v *ygnmi.Value[*otgmodel.Root]) bool {
-			root, present := v.Val()
-			return present && flowsStopped(root, names)
-		}).Await(t); !ok {
-			t.Fatalf("DP-1.4.2: did not confirm all %d flows stopped within %v; last: %v", len(names), convergenceTimeout, last)
-		}
+		awaitFlowStops(t, ate, top)
 		stopped = true
 		received := receivedPackets(t, ate, classes)
 		waitStable(t, dut, counters, before, received)
 		after := readCounters(t, dut, outStateID, classes)
 		otgutils.LogFlowMetrics(t, otg, top)
-		verifyTraffic(t, classes, before, after, received, deviations.QOSOctets(dut))
+		verifyTraffic(t, classes, before, after, received, excludesHeader)
 	})
 }
 
@@ -703,6 +722,37 @@ func waitStable(t *testing.T, dut *ondatra.DUTDevice, counters map[string]querie
 		if v, ok := w.Await(t); !ok {
 			t.Errorf("queue %s transmit-pkts did not settle in 60s; last: %v", name, v)
 		}
+	}
+}
+
+// awaitFlowStops checks the same per-flow transmit leaf as GetFlowStats.
+// A multi-path OTG subscription can time out without delivering any value.
+// Start each watch before waiting, using a single deadline for all flows.
+func awaitFlowStops(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config) {
+	t.Helper()
+	flows := top.Flows().Items()
+	if len(flows) == 0 {
+		t.Fatal("DP-1.4.2: no configured flows to verify")
+	}
+	deadline := time.Now().Add(convergenceTimeout)
+	watchers := make([]*gnmi.Watcher[bool], 0, len(flows))
+	for _, flow := range flows {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatalf("DP-1.4.2: deadline expired before starting stop watch for %s", flow.Name())
+		}
+		w := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow(flow.Name()).Transmit().State(), remaining, flowStopped)
+		defer w.Cancel()
+		watchers = append(watchers, w)
+	}
+	var unresolved []string
+	for i, w := range watchers {
+		if last, ok := w.Await(t); !ok {
+			unresolved = append(unresolved, fmt.Sprintf("%s (last: %v)", flows[i].Name(), last))
+		}
+	}
+	if len(unresolved) > 0 {
+		t.Fatalf("DP-1.4.2: transmit=false not confirmed within %v for %d/%d flows: %s", convergenceTimeout, len(unresolved), len(flows), strings.Join(unresolved, ", "))
 	}
 }
 

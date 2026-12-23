@@ -19,7 +19,6 @@ import (
 
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
-	"github.com/openconfig/ondatra/gnmi/otg"
 	"github.com/openconfig/ygnmi/ygnmi"
 )
 
@@ -104,17 +103,12 @@ func (changes *bindingChanges) plan(key string, want, prior *oc.Qos_Interface) e
 }
 
 // Absence is not equivalent to false in OTG telemetry.
-func flowsStopped(root *otg.Root, names []string) bool {
-	if root == nil || len(names) == 0 {
+func flowStopped(v *ygnmi.Value[bool]) bool {
+	if v == nil {
 		return false
 	}
-	for _, name := range names {
-		f := root.GetFlow(name)
-		if f == nil || f.Transmit == nil || *f.Transmit {
-			return false
-		}
-	}
-	return true
+	transmitting, present := v.Val()
+	return present && !transmitting
 }
 
 // Extract from the response rather than scalar getters: a getter would turn
