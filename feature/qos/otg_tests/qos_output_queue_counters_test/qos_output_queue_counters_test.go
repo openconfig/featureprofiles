@@ -255,9 +255,13 @@ func configureInterfaces(t *testing.T, dut *ondatra.DUTDevice, in, out *ondatra.
 		name := p.Name()
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			ni := deviations.DefaultNetworkInstance(dut)
-			assignment := gnmi.OC().NetworkInstance(ni).Interface(name + ".0").Config()
+			const subinterface = 0
+			id := fptest.NetworkInstanceInterfaceID(name, subinterface)
+			assignment := gnmi.OC().NetworkInstance(ni).Interface(id).Config()
 			if configSnapshot(t, dut, assignment) == nil {
-				applyConfig(t, func() { fptest.AssignToNetworkInstance(t, dut, name, ni, 0) }, func() { gnmi.Delete(t, dut, assignment) })
+				applyConfig(t, func() {
+					fptest.AssignToNetworkInstance(t, dut, name, ni, subinterface)
+				}, func() { gnmi.Delete(t, dut, assignment) })
 			}
 		}
 		gnmi.Await(t, dut, gnmi.OC().Interface(name).OperStatus().State(), convergenceTimeout, oc.Interface_OperStatus_UP)
