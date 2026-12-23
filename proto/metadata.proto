@@ -54,6 +54,8 @@ message Metadata {
     TESTBED_DUT_1_LOOP_400G = 22;
     TESTBED_DUT_1_LOOP_800G = 23;
     TESTBED_DUT_DUT_2LINKS = 24;
+    TESTBED_DUT_2_LOOP_100G = 25;
+    TESTBED_DUT_DUT_1LINK_ATE_4LINKS = 26;
   }
   // Testbed on which the test is intended to run.
   Testbed testbed = 4;
@@ -415,6 +417,7 @@ message Metadata {
     // Skip setting isis-actions set-metric-style-type while configuring
     // routing-policy statement action
     // Cisco b/456075095
+    // Juniper b/532844352
     bool skip_isis_set_metric_style_type = 145;
     // Skip setting disable-metric-propagation while configuring
     // table-connection
@@ -1274,7 +1277,7 @@ message Metadata {
     // Device is missing subinterface state packet counters.
     bool default_subinterface_packet_counters_missing = 409;
 
-    // Device Does not support session channel id
+    // Device does not support session channel id
     // Juniper: https://partnerissuetracker.corp.google.com/issues/494474526
     bool acctz_record_session_channel_id_unsupported = 410;
 
@@ -1325,6 +1328,7 @@ message Metadata {
 
     // Devices that do not support multipath under bgp peer-group
     // Cisco: https://partnerissuetracker.corp.google.com/issues/512818868
+    // Nokia: https://issuetracker.google.com/issues/598388673
     bool bgp_multipath_paths_under_peer_group_unsupported = 423;
 
     // Functional translator for Cisco XR vendor drop counters.
@@ -1658,12 +1662,52 @@ message Metadata {
     // SubintfCountersInMulticastPktsUnsupported returns true if the DUT does not support counters for
     // multicast packets at the subinterface state level.
     // Nokia: b/513402739
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subintf_counters_inmulticastpkts_unsupported = 494;
 
     // SubinterfaceCountersInFcsErrorsUnsupported returns true if the DUT does not support
     // in-fcs-errors counters at the subinterface state level.
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
     bool subinterface_counters_in_fcs_errors_unsupported = 495;
-    
+
+    // Device maps BGP external/internal route-distance to its route preference
+    // and evaluates it as the first BGP best-path selection criterion, before
+    // local preference and AS-path length.
+    // Nokia, Juniper: https://github.com/openconfig/featureprofiles/issues/4233
+    bool bgp_distance_preempts_bgp_best_path = 496;
+
+    // Device does not support IPv4 sFlow collector or source addresses.
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/534185027
+    bool sflow_ipv4_collector_unsupported = 497;
+
+    // Devices that reject a gNOI System.Reboot request for a non-existent
+    // subcomponent with gRPC status INTERNAL instead of INVALID_ARGUMENT or
+    // NOT_FOUND. Nothing is rebooted; only the status code differs.
+    // Cisco: https://issuetracker.google.com/issues/595888007
+    bool gnoi_reboot_invalid_subcomponent_internal_error = 498;
+
+    // Device does not support subinterface counters InDiscards
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_in_discards_unsupported = 499;
+
+    // Device does not support subinterface counters InErrors
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_in_errors_unsupported = 500;
+
+    // Device does not support subinterface counters OutDiscards
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_out_discards_unsupported = 501;
+
+    // Device does not support subinterface counters OutErrors
+    // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
+    bool subinterface_counters_out_errors_unsupported = 502;
+
+    // Device leaves AFT origin-protocol as BGP instead of updating it to STATIC
+    // when a floating static route sharing the exact same next-hops as an eBGP
+    // route becomes preferred via a static preference update or deletion.
+    // Juniper: https://issuetracker.google.com/issues/596908291
+    bool aft_origin_protocol_stale_on_shared_nh_pref_change = 503;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
