@@ -38,7 +38,6 @@ package traceroute_packetin_ecmp_lag_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -64,7 +63,6 @@ import (
 	"github.com/openconfig/featureprofiles/internal/gribi"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/featureprofiles/internal/p4rtutils"
-	"github.com/openconfig/featureprofiles/internal/telemetry/aftcache"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/gribigo/chk"
 	"github.com/openconfig/gribigo/client"
@@ -94,6 +92,9 @@ const (
 	isisAreaAddress = "49.0001"
 	isisDUTSystemID = "1920.0000.2001"
 	isisMetric      = 10
+	// isisMaxECMPPaths is the IS-IS max-ecmp-paths of the platforms that need
+	// it (max_ecmp_paths): one path over each LAG.
+	isisMaxECMPPaths = 2
 	// IS-IS system IDs of the ATE LAG-1 and LAG-2 routers.
 	ateLAG1ISISSystemID = "640000000001"
 	ateLAG2ISISSystemID = "640000000002"
@@ -112,6 +113,11 @@ const (
 	// acceptAllPolicy is the BGP import policy used on devices that do not
 	// support BGP default policies.
 	acceptAllPolicy = "ACCEPT_ALL"
+	// BGP peer groups of the IPv4 and IPv6 iBGP neighbors. They only carry the
+	// peer AS: some platforms (e.g. Nokia SR Linux) require every BGP neighbor
+	// to belong to a peer group.
+	bgpPeerGroupV4 = "IBGP-PEER-GROUP-V4"
+	bgpPeerGroupV6 = "IBGP-PEER-GROUP-V6"
 
 	// Transit network instance and VRF selection policy of the tunneled transit
 	// subtests (P4RT-5.4.3 and P4RT-5.4.4).
@@ -1182,10 +1188,14 @@ func addOTGLAG(cfg gosnappi.Config, a, peer attrs.Attributes, memberIDs []string
 func addOTGISIS(dev gosnappi.Device, a attrs.Attributes, systemID string) {
 	isis := dev.Isis().SetSystemId(systemID).SetName(a.Name + ".ISIS")
 	isis.Basic().SetHostname(isis.Name()).SetEnableWideMetric(true).SetLearnedLspFilter(true)
-	isis.Interfaces().Add().SetEthName(a.Name + ".Eth").SetName(a.Name + ".ISIS.Intf").
+	isisIntf := isis.Interfaces().Add().SetEthName(a.Name + ".Eth").SetName(a.Name + ".ISIS.Intf").
 		SetNetworkType(gosnappi.IsisInterfaceNetworkType.POINT_TO_POINT).
 		SetLevelType(gosnappi.IsisInterfaceLevelType.LEVEL_2).
 		SetMetric(isisMetric)
+	// Advertise the same supported protocols (IPv4 and IPv6) as the DUT hellos,
+	// as the shared OTG IS-IS helpers do: a platform may not compute IP routes
+	// through an IS-IS neighbor that does not list the address family.
+	isisIntf.Advanced().SetAutoAdjustSupportedProtocols(true)
 	v4 := isis.V4Routes().Add().SetName(a.Name + ".ISIS.AnycastV4").SetLinkMetric(isisMetric)
 	v4.Addresses().Add().SetAddress(isisAnycastV4).SetPrefix(32)
 	v6 := isis.V6Routes().Add().SetName(a.Name + ".ISIS.AnycastV6").SetLinkMetric(isisMetric)
@@ -1459,6 +1469,12 @@ func (e *testEnv) bgpNeighborConfig(addr string) ygnmi.ConfigQuery[*oc.NetworkIn
 	return gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(e.dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Neighbor(addr).Config()
 }
 
+// bgpPeerGroupConfig returns the configuration query of the BGP peer group
+// name of the DEFAULT network instance.
+func (e *testEnv) bgpPeerGroupConfig(name string) ygnmi.ConfigQuery[*oc.NetworkInstance_Protocol_Bgp_PeerGroup] {
+	return gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(e.dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().PeerGroup(name).Config()
+}
+
 // bgpSessionState returns the query of the session state of the BGP neighbor
 // addr of the DEFAULT network instance.
 func (e *testEnv) bgpSessionState(addr string) ygnmi.SingletonQuery[oc.E_Bgp_Neighbor_SessionState] {
@@ -1492,20 +1508,30 @@ func (e *testEnv) configureRouting(t *testing.T) {
 	}, isisBatch)
 	// Every IS-IS interface also gets an explicit interface-ref (the LAG,
 	// subinterface 0), unless the platform does not support it.
+	isis := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, dni).Isis()
 	if !deviations.InterfaceRefConfigUnsupported(dut) {
 		for _, lag := range []string{e.lag1, e.lag2} {
-			isisIntf := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_ISIS, dni).Isis().Interface(isisInterfaceID(dut, lag))
-			gnmi.BatchUpdate(isisBatch, isisIntf.InterfaceRef().Config(), &oc.NetworkInstance_Protocol_Isis_Interface_InterfaceRef{
+			gnmi.BatchUpdate(isisBatch, isis.Interface(isisInterfaceID(dut, lag)).InterfaceRef().Config(), &oc.NetworkInstance_Protocol_Isis_Interface_InterfaceRef{
 				Interface:    ygot.String(lag),
 				Subinterface: ygot.Uint32(0),
 			})
 		}
+	}
+	// Platforms that install a single IS-IS path by default set max-ecmp-paths,
+	// so that the anycast routes are ECMP across both LAGs (max_ecmp_paths).
+	if deviations.MaxEcmpPaths(dut) {
+		gnmi.BatchUpdate(isisBatch, isis.Global().MaxEcmpPaths().Config(), isisMaxECMPPaths)
 	}
 	isisBatch.Set(t, dut)
 
 	// iBGP: local AS 64500, router-id 192.0.2.1, neighbors 192.0.2.6
 	// (IPV4_UNICAST) and 2001:db8:2::2 (IPV6_UNICAST) with peer AS 64500, and
 	// default-import-policy ACCEPT_ROUTE on each neighbor's address family.
+	// Each neighbor is also placed in a peer group of its address family that
+	// only carries the peer AS, because some platforms (e.g. Nokia SR Linux)
+	// reject a neighbor without a peer group. The peer group is configured in
+	// the same SetRequest, since a neighbor cannot reference a peer group that
+	// does not exist.
 	bgpBatch := &gnmi.SetBatch{}
 	if deviations.BgpDefaultPolicyUnsupported(dut) || deviations.DefaultImportExportPolicyUnsupported(dut) {
 		if _, err := cfgplugins.ConfigureBGPRoutePolicy(t, bgpBatch, cfgplugins.BGPPolicyConfig{PolicyName: acceptAllPolicy, StatementID: "accept-all"}); err != nil {
@@ -1515,12 +1541,18 @@ func (e *testEnv) configureRouting(t *testing.T) {
 	}
 	cfgplugins.ConfigureDUTBGP(t, dut, bgpBatch, cfgplugins.BGPConfig{DutAS: dutAS, RouterID: dutPort1.IPv4})
 	for _, nbr := range []struct {
-		addr string
-		isV4 bool
-	}{{ateLAG1.IPv4, true}, {ateLAG1.IPv6, false}} {
+		addr      string
+		peerGroup string
+		isV4      bool
+	}{{ateLAG1.IPv4, bgpPeerGroupV4, true}, {ateLAG1.IPv6, bgpPeerGroupV6, false}} {
+		gnmi.BatchUpdate(bgpBatch, e.bgpPeerGroupConfig(nbr.peerGroup), &oc.NetworkInstance_Protocol_Bgp_PeerGroup{
+			PeerGroupName: ygot.String(nbr.peerGroup),
+			PeerAs:        ygot.Uint32(dutAS),
+		})
 		n := &oc.NetworkInstance_Protocol_Bgp_Neighbor{
 			NeighborAddress: ygot.String(nbr.addr),
 			PeerAs:          ygot.Uint32(dutAS),
+			PeerGroup:       ygot.String(nbr.peerGroup),
 			Enabled:         ygot.Bool(true),
 		}
 		cfgplugins.ConfigurePeer(n, dut,
@@ -1642,87 +1674,72 @@ func (e *testEnv) verifyRouting(t *testing.T) {
 	e.verifyDefaultAFT(t, v6NHs)
 }
 
-// verifyDefaultAFT validates through gNMI AFT streaming (ON_CHANGE) that the
-// iBGP prefixes are present in the DEFAULT AFT and that the next-hop-group of
-// the IS-IS anycast routes contains exactly the two next hops over LAG-1 and
-// LAG-2 (setup step 5). The next-hop-group IDs are read from the AFT.
+// verifyDefaultAFT validates through gNMI AFT telemetry (gNMI.Subscribe
+// ON_CHANGE) that the iBGP prefixes are present in the DEFAULT AFT and that
+// the next-hop-group of the IS-IS anycast routes contains exactly the two next
+// hops over LAG-1 and LAG-2 (setup step 5). The next-hop-group IDs are read
+// from the AFT. The AFT entries, next-hop-groups and next hops are watched in
+// one batch, so that the check follows an anycast entry that moves to a new
+// next-hop-group while IS-IS converges.
 func (e *testEnv) verifyDefaultAFT(t *testing.T, v6NHs map[string]bool) {
 	t.Helper()
 	dut := e.dut
-	v4NHs := map[string]bool{ateLAG1.IPv4: true, ateLAG2.IPv4: true}
-	anycast := map[string]bool{isisAnycastV4 + "/32": true, isisAnycastV6 + "/128": true}
-	bgpPrefixes := []string{bgpPrefixV4, bgpPrefixV6}
-
-	gnmiClient, err := dut.RawAPIs().BindingDUT().DialGNMI(t.Context())
-	if err != nil {
-		t.Fatalf("Could not dial gNMI: %v", err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel() // Stops the AFT streaming session.
-	session := aftcache.NewAFTStreamSession(ctx, t, gnmiClient, dut)
-	ecmp := aftcache.InitialSyncStoppingCondition(t, dut, anycast, v4NHs, v6NHs)
-	stop := aftcache.PeriodicHook{
-		Description: "IS-IS anycast routes are ECMP across both LAGs and the iBGP prefixes are installed",
-		PeriodicFunc: func(ss *aftcache.AFTStreamSession) (bool, error) {
-			if done, err := ecmp.PeriodicFunc(ss); !done || err != nil {
-				return done, err
-			}
-			aft, err := ss.ToAFT(t, dut)
-			if err != nil {
-				return false, err
-			}
-			for _, p := range bgpPrefixes {
-				if _, ok := aft.Prefixes[p]; !ok {
-					t.Logf("iBGP prefix %s is not in the DEFAULT AFT yet", p)
-					return false, nil
-				}
-			}
-			return true, nil
-		},
-	}
-	session.ListenUntil(ctx, t, aftConvergenceTimeout, stop)
-
-	aft, err := session.ToAFT(t, dut)
-	if err != nil {
-		t.Fatalf("Could not read the DEFAULT AFT: %v", err)
+	dni := deviations.DefaultNetworkInstance(dut)
+	afts := gnmi.OC().NetworkInstance(dni).Afts()
+	anycastV4, anycastV6 := isisAnycastV4+"/32", isisAnycastV6+"/128"
+	wantIPs := map[string]map[string]bool{
+		anycastV4: {ateLAG1.IPv4: true, ateLAG2.IPv4: true},
+		anycastV6: v6NHs,
 	}
 	wantIntfs := map[string]bool{e.lag1: true, e.lag2: true}
-	for prefix, wantIPs := range map[string]map[string]bool{isisAnycastV4 + "/32": v4NHs, isisAnycastV6 + "/128": v6NHs} {
-		nhgID, ok := aft.Prefixes[prefix]
-		if !ok {
-			t.Errorf("AFT entry %s is missing", prefix)
-			continue
+	// Platforms that do not report the next-hop interface name in AFT skip the
+	// interface check (skip_interface_name_check); the IP checks still apply.
+	checkIntf := !deviations.SkipInterfaceNameCheck(dut)
+
+	batch := gnmi.OCBatch()
+	batch.AddPaths(afts.Ipv4Entry(bgpPrefixV4), afts.Ipv6Entry(bgpPrefixV6), afts.Ipv4Entry(anycastV4), afts.Ipv6Entry(anycastV6), afts.NextHopGroupAny(), afts.NextHopAny())
+	status := "no AFT data received" // What is still missing, for the failure message.
+	_, ok := gnmi.Watch(t, e.onChange(), batch.State(), aftConvergenceTimeout, func(v *ygnmi.Value[*oc.Root]) bool {
+		root, _ := v.Val()
+		aft := root.GetNetworkInstance(dni).GetAfts()
+		nhgIDs := map[string]uint64{
+			bgpPrefixV4: aft.GetIpv4Entry(bgpPrefixV4).GetNextHopGroup(),
+			bgpPrefixV6: aft.GetIpv6Entry(bgpPrefixV6).GetNextHopGroup(),
+			anycastV4:   aft.GetIpv4Entry(anycastV4).GetNextHopGroup(),
+			anycastV6:   aft.GetIpv6Entry(anycastV6).GetNextHopGroup(),
 		}
-		nhg, ok := aft.NextHopGroups[nhgID]
-		if !ok {
-			t.Errorf("AFT entry %s points to next-hop-group %d, which is missing", prefix, nhgID)
-			continue
-		}
-		if len(nhg.NHIDs) != 2 {
-			t.Errorf("AFT next-hop-group %d of %s has %d next hops, want 2", nhgID, prefix, len(nhg.NHIDs))
-		}
-		gotIPs, gotIntfs := make(map[string]bool), make(map[string]bool)
-		for _, id := range nhg.NHIDs {
-			nh, ok := aft.NextHops[id]
-			if !ok {
-				t.Errorf("AFT next-hop %d of next-hop-group %d is missing", id, nhgID)
-				continue
+		for _, p := range []string{bgpPrefixV4, bgpPrefixV6, anycastV4, anycastV6} {
+			if nhgIDs[p] == 0 {
+				status = fmt.Sprintf("AFT entry %s is missing or has no next-hop-group", p)
+				return false
 			}
-			ip := nh.IP
-			if addr, err := netip.ParseAddr(ip); err == nil {
-				ip = addr.String()
+		}
+		for _, p := range []string{anycastV4, anycastV6} {
+			nhg := aft.GetNextHopGroup(nhgIDs[p])
+			if nhg == nil {
+				status = fmt.Sprintf("AFT entry %s uses next-hop-group %d, which is missing", p, nhgIDs[p])
+				return false
 			}
-			gotIPs[ip] = true
-			gotIntfs[nh.IntfName] = true
+			gotIPs, gotIntfs := make(map[string]bool), make(map[string]bool)
+			for idx := range nhg.NextHop {
+				nh := aft.GetNextHop(idx)
+				ip := nh.GetIpAddress()
+				if addr, err := netip.ParseAddr(ip); err == nil {
+					ip = addr.String()
+				}
+				gotIPs[ip] = true
+				gotIntfs[nh.GetInterfaceRef().GetInterface()] = true
+			}
+			if len(nhg.NextHop) != 2 || !maps.Equal(gotIPs, wantIPs[p]) || (checkIntf && !maps.Equal(gotIntfs, wantIntfs)) {
+				status = fmt.Sprintf("AFT entry %s uses next-hop-group %d with %d next hops, IP addresses %v and interfaces %v; want 2 next hops, IP addresses %v and interfaces %v",
+					p, nhgIDs[p], len(nhg.NextHop), slices.Sorted(maps.Keys(gotIPs)), slices.Sorted(maps.Keys(gotIntfs)), slices.Sorted(maps.Keys(wantIPs[p])), slices.Sorted(maps.Keys(wantIntfs)))
+				return false
+			}
 		}
-		if !maps.Equal(gotIPs, wantIPs) {
-			t.Errorf("AFT next hops of %s (next-hop-group %d): got IP addresses %v, want %v", prefix, nhgID, slices.Sorted(maps.Keys(gotIPs)), slices.Sorted(maps.Keys(wantIPs)))
-		}
-		// Platforms that do not report the interface name in AFT skip the
-		// interface check (skip_interface_name_check); the IP checks still apply.
-		if !deviations.SkipInterfaceNameCheck(dut) && !maps.Equal(gotIntfs, wantIntfs) {
-			t.Errorf("AFT next hops of %s (next-hop-group %d): got interfaces %v, want %v", prefix, nhgID, slices.Sorted(maps.Keys(gotIntfs)), slices.Sorted(maps.Keys(wantIntfs)))
-		}
+		return true
+	}).Await(t)
+	if !ok {
+		t.Fatalf("DEFAULT AFT did not converge within %v: %s", aftConvergenceTimeout, status)
 	}
 }
 
@@ -2801,10 +2818,7 @@ func (e *testEnv) verifyTransitGRIBIGet(t *testing.T) {
 // verifyTransitAFT validates the gRIBI chain through gNMI AFT telemetry
 // (gNMI.Subscribe ON_CHANGE). AFT next-hop-group IDs are assigned by the device
 // and may differ from the gRIBI IDs, so the AFT is traversed dynamically and
-// the gRIBI IDs are compared with programmed-id. The aftcache library only
-// streams the DEFAULT network instance and does not report
-// next-hop-group-network-instance, backup-next-hop-group or programmed-id, so
-// this check subscribes to the AFT entries directly.
+// the gRIBI IDs are compared with programmed-id.
 func (e *testEnv) verifyTransitAFT(t *testing.T) {
 	t.Helper()
 	dut := e.dut
