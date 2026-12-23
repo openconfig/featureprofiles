@@ -11,6 +11,9 @@ platform_exceptions: {
   }
   deviations: {
     ipv4_missing_enabled: true
+    qos_queue_requires_id: true
+    qos_scheduler_config_required: true
+    qos_get_state_path_unsupported: true
   }
 }
 platform_exceptions: {
@@ -25,10 +28,23 @@ platform_exceptions: {
 platform_exceptions: {
   platform: {
     vendor: NOKIA
+    hardware_model_regex: "^7250 IXR-10e-gen2cp$"
   }
   deviations: {
     explicit_interface_in_default_vrf: true
+    qos_queue_requires_id: true
+    interface_enabled: true
     qos_octets: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+    hardware_model_regex: "(?i)^7250[ -]IXR-?(10e|(18e|x3b)(-.*)?)$"
+  }
+  deviations: {
+    explicit_interface_in_default_vrf: true
+    qos_queue_requires_id: true
     interface_enabled: true
   }
 }
@@ -38,5 +54,6 @@ platform_exceptions: {
   }
   deviations: {
     interface_enabled: true
+    qos_get_state_path_unsupported: true
   }
 }

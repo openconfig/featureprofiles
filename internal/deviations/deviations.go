@@ -458,7 +458,8 @@ func SkipControllerCardPowerAdmin(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSkipControllerCardPowerAdmin()
 }
 
-// QOSOctets returns if device should skip checking QOS octet stats for interface.
+// QOSOctets reports nonstandard QoS byte accounting. DP-1.4 accounts for
+// the untagged Ethernet header on J2C+; legacy callers may skip the comparison.
 func QOSOctets(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetQosOctets()
 }

@@ -557,7 +557,9 @@ type Metadata_Deviations struct {
 	// Device requires interface enabled leaf booleans to be explicitly set to
 	// true.
 	InterfaceEnabled bool `protobuf:"varint,75,opt,name=interface_enabled,json=interfaceEnabled,proto3" json:"interface_enabled,omitempty"`
-	// Skip checking QOS octet stats for interface.
+	// QoS octet accounting differs from full frames. Legacy callers skip
+	// the byte comparison; DP-1.4 validates untagged frames excluding the
+	// Ethernet header on J2C+ only. J3 counts the full frame.
 	// Arista: partnerissuetracker.corp.google.com/283541442
 	QosOctets bool `protobuf:"varint,76,opt,name=qos_octets,json=qosOctets,proto3" json:"qos_octets,omitempty"`
 	// Device CPU components do not map to a FRU parent component in the OC
@@ -642,7 +644,7 @@ type Metadata_Deviations struct {
 	// Devices don't support ISIS-Lsp metadata paths: checksum, sequence-number,
 	// remaining-lifetime.
 	IsisLspMetadataLeafsUnsupported bool `protobuf:"varint,111,opt,name=isis_lsp_metadata_leafs_unsupported,json=isisLspMetadataLeafsUnsupported,proto3" json:"isis_lsp_metadata_leafs_unsupported,omitempty"`
-	// QOS queue requires configuration with queue-id
+	// QOS queue requires configuration with queue-id.
 	QosQueueRequiresId bool `protobuf:"varint,112,opt,name=qos_queue_requires_id,json=qosQueueRequiresId,proto3" json:"qos_queue_requires_id,omitempty"`
 	// QOS requires buffer-allocation-profile configuration
 	QosBufferAllocationConfigRequired bool `protobuf:"varint,114,opt,name=qos_buffer_allocation_config_required,json=qosBufferAllocationConfigRequired,proto3" json:"qos_buffer_allocation_config_required,omitempty"`
@@ -662,12 +664,14 @@ type Metadata_Deviations struct {
 	// Cisco: Device does not support same minimun and maximum threshold value
 	// in QOS ECN config.
 	EcnSameMinMaxThresholdUnsupported bool `protobuf:"varint,119,opt,name=ecn_same_min_max_threshold_unsupported,json=ecnSameMinMaxThresholdUnsupported,proto3" json:"ecn_same_min_max_threshold_unsupported,omitempty"`
-	// Cisco: QOS requires scheduler configuration.
+	// Cisco: QoS requires scheduler configuration. When attaching input
+	// classifiers to a physical interface, omit interface-ref/config/subinterface.
 	QosSchedulerConfigRequired bool `protobuf:"varint,120,opt,name=qos_scheduler_config_required,json=qosSchedulerConfigRequired,proto3" json:"qos_scheduler_config_required,omitempty"`
 	// Cisco: Device does not support set weight config under QOS ECN
 	// configuration.
 	QosSetWeightConfigUnsupported bool `protobuf:"varint,121,opt,name=qos_set_weight_config_unsupported,json=qosSetWeightConfigUnsupported,proto3" json:"qos_set_weight_config_unsupported,omitempty"`
-	// Cisco: Device does not support these get state path.
+	// The device does not expose some QoS operational state leaves, such as
+	// classifier, forwarding-group, and scheduler-policy names, via gNMI.
 	QosGetStatePathUnsupported bool `protobuf:"varint,122,opt,name=qos_get_state_path_unsupported,json=qosGetStatePathUnsupported,proto3" json:"qos_get_state_path_unsupported,omitempty"`
 	// Devices requires enabled leaf under isis level
 	// Juniper: partnerissuetracker.corp.google.com/302661486

@@ -17,6 +17,7 @@ package qoscfg
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -367,6 +368,14 @@ func VerifyLeaf[T comparable](t testing.TB, dut *ondatra.DUTDevice, state ygnmi.
 	})
 }
 
+// SameDSCPSet compares DSCP leaf-lists without modifying the inputs.
+func SameDSCPSet(a, b []uint8) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
+}
+
 // VerifyLeafRemoved checks that a QoS leaf has no value within timeout. It
 // reads the same state or config path as VerifyLeaf.
 func VerifyLeafRemoved[T comparable](t testing.TB, dut *ondatra.DUTDevice, state ygnmi.SingletonQuery[T], config ygnmi.ConfigQuery[T], timeout time.Duration) {
@@ -504,21 +513,49 @@ func CleanupQosSetup(t testing.TB, dut *ondatra.DUTDevice, ports []*ondatra.Port
 			gnmi.Delete(t, dut, gnmi.OC().Qos().BufferAllocationProfile("ballocprofile").Config())
 		})
 	}
+	allQueues := append([]string(nil), queues...)
+	if deviations.QosSchedulerConfigRequired(dut) {
+		allQueues = append(allQueues, "7")
+	}
+	cleanupQosObjects(dut, nil, nil, classifiers, forwardingGroups, allQueues, bestEffort)
+}
+
+// CleanupQosSetupWithSchedulerPolicies removes only the named QoS objects.
+// Pass the same interface keys used for the input and output bindings. Unlike
+// CleanupQosSetup, this does not infer extra profiles or queues from deviations.
+func CleanupQosSetupWithSchedulerPolicies(t testing.TB, dut *ondatra.DUTDevice, interfaceIDs, schedulerPolicies, classifiers, forwardingGroups, queues []string) {
+	t.Helper()
+	cleanupQosObjects(dut, interfaceIDs, schedulerPolicies, classifiers, forwardingGroups, queues, func(desc string, fn func(testing.TB)) {
+		if msg := testt.CaptureFatal(t, fn); msg != nil {
+			t.Errorf("Cleanup: %s failed; check DUT QoS configuration: %s", desc, *msg)
+		}
+	})
+}
+
+// cleanupQosObjects runs each delete separately so a failure does not prevent
+// the remaining objects from being removed.
+func cleanupQosObjects(dut *ondatra.DUTDevice, interfaceIDs, policies, classifiers, groups, queues []string, bestEffort func(string, func(testing.TB))) {
+	for _, id := range interfaceIDs {
+		bestEffort("delete QoS interface "+id, func(t testing.TB) {
+			gnmi.Delete(t, dut, gnmi.OC().Qos().Interface(id).Config())
+		})
+	}
+	for _, policy := range policies {
+		bestEffort("delete QoS scheduler policy "+policy, func(t testing.TB) {
+			gnmi.Delete(t, dut, gnmi.OC().Qos().SchedulerPolicy(policy).Config())
+		})
+	}
 	for _, className := range classifiers {
 		bestEffort("delete QoS classifier "+className, func(t testing.TB) {
 			gnmi.Delete(t, dut, gnmi.OC().Qos().Classifier(className).Config())
 		})
 	}
-	for _, fg := range forwardingGroups {
+	for _, fg := range groups {
 		bestEffort("delete QoS forwarding group "+fg, func(t testing.TB) {
 			gnmi.Delete(t, dut, gnmi.OC().Qos().ForwardingGroup(fg).Config())
 		})
 	}
-	allQueues := append([]string(nil), queues...)
-	if deviations.QosSchedulerConfigRequired(dut) {
-		allQueues = append(allQueues, "7")
-	}
-	for _, qName := range allQueues {
+	for _, qName := range queues {
 		bestEffort("delete QoS queue "+qName, func(t testing.TB) {
 			gnmi.Delete(t, dut, gnmi.OC().Qos().Queue(qName).Config())
 		})
