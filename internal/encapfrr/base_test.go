@@ -870,20 +870,6 @@ func TestBurstCounters(t *testing.T) {
 			after:  TrafficCounters{Tx: 1524, Rx: 0, PortInFrames: []uint64{6234, 815, 9179, 2284}},
 			want:   TrafficCounters{Tx: 1524, Rx: 0, PortInFrames: []uint64{1538, 9, 9, 0}},
 		},
-		{
-			name:   "missing_mid_lookup_does_not_trigger_false_reset",
-			before: TrafficCounters{Tx: 3000, Rx: 3000, PortInFrames: []uint64{15, 396, 2274, 380}},
-			mid:    TrafficCounters{Tx: 0, Rx: 0, FlowMissing: true, PortInFrames: []uint64{17, 0, 2500, 380}, PortMissing: []bool{false, true, false, false}},
-			after:  TrafficCounters{Tx: 4600, Rx: 4600, PortInFrames: []uint64{21, 396, 3874, 380}},
-			want:   TrafficCounters{Tx: 1600, Rx: 1600, PortInFrames: []uint64{6, 0, 1600, 0}},
-		},
-		{
-			name:   "missing_after_flow_propagated",
-			before: TrafficCounters{Tx: 1500, Rx: 1500, PortInFrames: []uint64{10, 375, 1125, 0}},
-			mid:    TrafficCounters{Tx: 1800, Rx: 1800, PortInFrames: []uint64{12, 450, 1350, 0}},
-			after:  TrafficCounters{FlowMissing: true, PortInFrames: []uint64{16, 750, 2250, 0}},
-			want:   TrafficCounters{FlowMissing: true, PortInFrames: []uint64{6, 375, 1125, 0}},
-		},
 	}
 
 	for _, tc := range tests {
@@ -893,5 +879,24 @@ func TestBurstCounters(t *testing.T) {
 				t.Errorf("BurstCounters() mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestMissingCountersError(t *testing.T) {
+	allPorts := []bool{true, true, true, true}
+	if err := missingCountersError("encapFlow", true, false, testATEPorts, allPorts); err != nil {
+		t.Errorf("all counters present: got err=%v, want nil", err)
+	}
+	if err := missingCountersError("encapFlow", false, true, testATEPorts, allPorts); err != nil {
+		t.Errorf("first-burst missing flow allowed: got err=%v, want nil", err)
+	}
+	if err := missingCountersError("encapFlow", false, false, testATEPorts, allPorts); err == nil || !strings.Contains(err.Error(), `flow "encapFlow"`) {
+		t.Errorf("missing required flow: got err=%v, want flow error", err)
+	}
+	if err := missingCountersError("encapFlow", true, false, testATEPorts, []bool{true, false, true, true}); err == nil || !strings.Contains(err.Error(), `port "port2" InFrames`) {
+		t.Errorf("missing port2 counter: got err=%v, want port2 error", err)
+	}
+	if err := missingCountersError("encapFlow", false, true, testATEPorts, []bool{true, true, false, true}); err == nil || !strings.Contains(err.Error(), `port "port3" InFrames`) {
+		t.Errorf("missing port3 even when allowMissingFlow=true: got err=%v, want port3 error", err)
 	}
 }

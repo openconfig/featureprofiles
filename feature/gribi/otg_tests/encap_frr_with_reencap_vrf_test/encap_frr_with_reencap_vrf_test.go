@@ -180,12 +180,13 @@ func awaitTimeout(ctx context.Context, t testing.TB, c *fluent.GRIBIClient, time
 }
 
 type testArgs struct {
-	client     *fluent.GRIBIClient
-	dut        *ondatra.DUTDevice
-	ate        *ondatra.ATEDevice
-	otgConfig  gosnappi.Config
-	electionID gribi.Uint128
-	otg        *otg.OTG
+	client      *fluent.GRIBIClient
+	dut         *ondatra.DUTDevice
+	ate         *ondatra.ATEDevice
+	otgConfig   gosnappi.Config
+	electionID  gribi.Uint128
+	otg         *otg.OTG
+	flowStarted map[string]bool
 }
 
 // incrementMAC increments the MAC by i. Returns error if the mac cannot be parsed or overflows the mac address space
@@ -741,27 +742,36 @@ func flowNameForDest(t *testing.T, trafficDestIP string) string {
 	}
 }
 
-func sendTraffic(t *testing.T, args *testArgs, flowName string, cs gosnappi.ControlState) (baseScenario.TrafficCounters, baseScenario.TrafficCounters) {
+func sendTraffic(t *testing.T, args *testArgs, flowName string, cs gosnappi.ControlState) (baseScenario.TrafficCounters, baseScenario.TrafficCounters, error) {
 	t.Helper()
 	defer otgutils.StopCapture(t, args.otg, cs)
 	// Keep parity with otg.StartTraffic's pre-transmit settling delay.
 	time.Sleep(2 * time.Second)
-	before := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, 1)
+	allowMissingFlow := !args.flowStarted[flowName]
+	before, err := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, allowMissingFlow, 3)
+	if err != nil {
+		return before, baseScenario.TrafficCounters{}, fmt.Errorf("pre-burst counters: %w", err)
+	}
 	t.Logf("Starting traffic on flow %s", flowName)
 	startState := gosnappi.NewControlState()
 	startState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.START)
 	args.otg.SetControlState(t, startState)
+	args.flowStarted[flowName] = true
+	stopTraffic := func() {
+		t.Logf("Stopping traffic on flow %s", flowName)
+		stopState := gosnappi.NewControlState()
+		stopState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
+		args.otg.SetControlState(t, stopState)
+	}
 	time.Sleep(3 * time.Second)
-	mid := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, 3)
-	if mid.FlowMissing {
-		t.Logf("Mid-burst flow counter lookup unavailable for %s; falling back to post-burst reset detection", flowName)
+	mid, err := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, false, 3)
+	if err != nil {
+		stopTraffic()
+		return before, mid, fmt.Errorf("mid-burst counters: %w", err)
 	}
 	time.Sleep(12 * time.Second)
-	t.Logf("Stopping traffic on flow %s", flowName)
-	stopState := gosnappi.NewControlState()
-	stopState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
-	args.otg.SetControlState(t, stopState)
-	return before, mid
+	stopTraffic()
+	return before, mid, nil
 }
 
 func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp baseScenario.StepExpectation, wantLoss bool) {
@@ -778,13 +788,21 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 			otgutils.StopCapture(t, args.otg, cs)
 		})
 
-		before, mid := sendTraffic(t, args, flowName, cs)
+		before, mid, err := sendTraffic(t, args, flowName, cs)
+		if err != nil {
+			t.Errorf("Traffic counter measurement failed for %s (%s capture): %v", flowName, capturePort, err)
+			continue
+		}
 		waitForFlowMetricsReady(t, args.otg, flowName, 1*time.Minute)
 
-		after := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, 3)
-		burst := baseScenario.BurstCounters(before, mid, after)
-		t.Logf("Port InFrames [port1..port4] (%s capture): %v (flow %s burst tx=%d rx=%d)", capturePort, burst.PortInFrames, flowName, burst.Tx, burst.Rx)
-		verifyTrafficMetrics(t, flowName, burst, exp.LoadBalancePercent, wantLoss)
+		after, err := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, false, 3)
+		if err != nil {
+			t.Errorf("Post-burst counter measurement failed for %s (%s capture): %v", flowName, capturePort, err)
+		} else {
+			burst := baseScenario.BurstCounters(before, mid, after)
+			t.Logf("Port InFrames [port1..port4] (%s capture): %v (flow %s burst tx=%d rx=%d)", capturePort, burst.PortInFrames, flowName, burst.Tx, burst.Rx)
+			verifyTrafficMetrics(t, flowName, burst, exp.LoadBalancePercent, wantLoss)
+		}
 
 		check, ok := exp.PortChecks[capturePort]
 		if !ok {
@@ -800,16 +818,6 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 
 func verifyTrafficMetrics(t *testing.T, flowName string, burst baseScenario.TrafficCounters, loadBalancePercent []float64, wantLoss bool) {
 	t.Helper()
-	if burst.FlowMissing {
-		t.Errorf("Traffic validation failed: post-burst flow counters unavailable for flow %s (portInFrames=%v)", flowName, burst.PortInFrames)
-		return
-	}
-	for i, want := range loadBalancePercent {
-		if want > 0 && i < len(burst.PortMissing) && burst.PortMissing[i] {
-			t.Errorf("Traffic validation failed: post-burst port%d InFrames counter unavailable for flow %s (want ~%.2f%%)", i+1, flowName, want*100)
-			return
-		}
-	}
 	if burst.Tx == 0 {
 		t.Errorf("Traffic validation failed: burst tx=0 for flow %s (portInFrames=%v)", flowName, burst.PortInFrames)
 		return
@@ -1091,12 +1099,13 @@ func TestEncapFrr(t *testing.T) {
 	eID := gribi.BecomeLeader(t, client)
 
 	args := &testArgs{
-		client:     client,
-		dut:        dut,
-		ate:        ate,
-		otgConfig:  otgConfig,
-		electionID: eID,
-		otg:        otg,
+		client:      client,
+		dut:         dut,
+		ate:         ate,
+		otgConfig:   otgConfig,
+		electionID:  eID,
+		otg:         otg,
+		flowStarted: make(map[string]bool),
 	}
 
 	p1 := atePortNamelist[0]

@@ -1625,22 +1625,36 @@ func ResolveOrCreateLoopback(t *testing.T, dut *ondatra.DUTDevice, loopAttrs *at
 }
 
 // TrafficCounters holds flow TX/RX packet counters alongside per-port received
-// frame counters for a 4-link testbed snapshot. FlowMissing and PortMissing
-// track lookups that returned no value so BurstCounters never mistakes an
-// unavailable lookup (defaulting to 0) for a counter reset.
+// frame counters for a 4-link testbed snapshot.
 type TrafficCounters struct {
 	Tx           uint64
 	Rx           uint64
-	FlowMissing  bool
 	PortInFrames []uint64
-	PortMissing  []bool
+}
+
+func missingCountersError(flowName string, gotFlow, allowMissingFlow bool, portNames []string, gotPort []bool) error {
+	var missing []string
+	if !gotFlow && !allowMissingFlow {
+		missing = append(missing, fmt.Sprintf("flow %q", flowName))
+	}
+	for i, p := range portNames {
+		if i >= len(gotPort) || !gotPort[i] {
+			missing = append(missing, fmt.Sprintf("port %q InFrames", p))
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("unavailable OTG counters: %s", strings.Join(missing, ", "))
 }
 
 // ReadTrafficCounters reads flow TX/RX counters and per-port InFrames from OTG,
-// retrying up to attempts times when any counter is transiently unavailable.
-// Missing counters are flagged in FlowMissing / PortMissing instead of being
-// treated as verified zeros.
-func ReadTrafficCounters(t testing.TB, otgDev *otg.OTG, flowName string, portNames []string, attempts int) TrafficCounters {
+// retrying up to attempts times when any required counter is transiently
+// unavailable. Set allowMissingFlow only for a flow's first pre-transmit
+// snapshot (before its first START, when some OTG controllers do not yet emit a
+// flow counter row and 0 is guaranteed exact). Returns an error if any required
+// counter remains unavailable after retries.
+func ReadTrafficCounters(t testing.TB, otgDev *otg.OTG, flowName string, portNames []string, allowMissingFlow bool, attempts int) (TrafficCounters, error) {
 	t.Helper()
 	if attempts < 1 {
 		attempts = 1
@@ -1659,44 +1673,23 @@ func ReadTrafficCounters(t testing.TB, otgDev *otg.OTG, flowName string, portNam
 				gotFlow = true
 			}
 		}
-		allPortsOK := true
 		for i, p := range portNames {
 			if !gotPort[i] {
 				if in, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Port(p).Counters().InFrames().State()).Val(); ok {
 					c.PortInFrames[i] = in
 					gotPort[i] = true
-				} else {
-					allPortsOK = false
 				}
 			}
 		}
-		if gotFlow && allPortsOK {
-			return c
+		if err := missingCountersError(flowName, gotFlow, allowMissingFlow, portNames, gotPort); err == nil {
+			return c, nil
 		}
 		if attempt+1 < attempts {
 			time.Sleep(counterLookupRetryDelay)
 		}
 	}
 
-	c.FlowMissing = !gotFlow
-	anyPortMissing := false
-	for _, ok := range gotPort {
-		if !ok {
-			anyPortMissing = true
-			break
-		}
-	}
-	if anyPortMissing {
-		c.PortMissing = make([]bool, len(portNames))
-		for i, ok := range gotPort {
-			c.PortMissing[i] = !ok
-		}
-	}
-	return c
-}
-
-func isPortMissing(c TrafficCounters, idx int) bool {
-	return idx < len(c.PortMissing) && c.PortMissing[idx]
+	return c, missingCountersError(flowName, gotFlow, allowMissingFlow, portNames, gotPort)
 }
 
 func saturatingSub(a, b uint64) uint64 {
@@ -1707,88 +1700,53 @@ func saturatingSub(a, b uint64) uint64 {
 }
 
 // BurstCounters computes per-burst TX, RX, and per-port received frame deltas
-// from snapshots taken immediately before flow START, shortly after START
-// (early in the burst), and after STOP once metrics stabilize.
+// from complete snapshots taken immediately before flow START, shortly after
+// START (early in the burst), and after STOP once metrics stabilize.
 //
 // Some OTG controllers keep cumulative flow and port counters across per-flow
 // FlowTransmit START calls with flow_names, whereas others reset counters to
 // zero on every START. Detecting a reset via a mid-burst or post-burst drop
 // below the pre-burst baseline keeps per-burst loss and port-distribution
 // checks accurate under both behaviors without requiring mid-test PushConfig or
-// StartProtocols calls. Missing lookups (FlowMissing / PortMissing) are never
-// treated as a counter drop or reset.
+// StartProtocols calls.
 func BurstCounters(before, mid, after TrafficCounters) TrafficCounters {
-	flowReset := !before.FlowMissing && before.Tx > 0 &&
-		((!mid.FlowMissing && mid.Tx < before.Tx) || (!after.FlowMissing && after.Tx < before.Tx))
+	flowReset := before.Tx > 0 && (mid.Tx < before.Tx || after.Tx < before.Tx)
 	var out TrafficCounters
-	out.FlowMissing = after.FlowMissing
-	if !after.FlowMissing {
-		if flowReset || before.FlowMissing {
-			out.Tx = after.Tx
-			out.Rx = after.Rx
-		} else {
-			out.Tx = saturatingSub(after.Tx, before.Tx)
-			out.Rx = saturatingSub(after.Rx, before.Rx)
-		}
+	if flowReset {
+		out.Tx = after.Tx
+		out.Rx = after.Rx
+	} else {
+		out.Tx = saturatingSub(after.Tx, before.Tx)
+		out.Rx = saturatingSub(after.Rx, before.Rx)
 	}
 
 	n := len(after.PortInFrames)
 	out.PortInFrames = make([]uint64, n)
 	var beforeSum, midSum, afterSum uint64
-	allMidPortsPresent := true
-	allAfterPortsPresent := true
-	anyAfterPortMissing := false
 	portDecreased := false
 	for i := 0; i < n; i++ {
-		bMissing := isPortMissing(before, i)
-		mMissing := isPortMissing(mid, i)
-		aMissing := isPortMissing(after, i)
-		if mMissing {
-			allMidPortsPresent = false
-		}
-		if aMissing {
-			allAfterPortsPresent = false
-			anyAfterPortMissing = true
-		}
 		var b, m uint64
-		if i < len(before.PortInFrames) && !bMissing {
+		if i < len(before.PortInFrames) {
 			b = before.PortInFrames[i]
 		}
-		if i < len(mid.PortInFrames) && !mMissing {
+		if i < len(mid.PortInFrames) {
 			m = mid.PortInFrames[i]
 		}
 		a := after.PortInFrames[i]
-		if !bMissing {
-			beforeSum += b
-		}
-		if !mMissing {
-			midSum += m
-		}
-		if !aMissing {
-			afterSum += a
-		}
-		if !bMissing && ((!mMissing && m < b) || (!aMissing && a < b)) {
+		beforeSum += b
+		midSum += m
+		afterSum += a
+		if m < b || a < b {
 			portDecreased = true
 		}
 	}
-	if anyAfterPortMissing {
-		out.PortMissing = make([]bool, n)
-		for i := 0; i < n; i++ {
-			out.PortMissing[i] = isPortMissing(after, i)
-		}
-	}
-	portReset := beforeSum > 0 && (portDecreased ||
-		(allMidPortsPresent && midSum < beforeSum) ||
-		(allAfterPortsPresent && afterSum < beforeSum))
+	portReset := beforeSum > 0 && (portDecreased || midSum < beforeSum || afterSum < beforeSum)
 	for i := 0; i < n; i++ {
-		if isPortMissing(after, i) {
-			continue
-		}
 		var b uint64
-		if i < len(before.PortInFrames) && !isPortMissing(before, i) {
+		if i < len(before.PortInFrames) {
 			b = before.PortInFrames[i]
 		}
-		if portReset || isPortMissing(before, i) {
+		if portReset {
 			out.PortInFrames[i] = after.PortInFrames[i]
 		} else {
 			out.PortInFrames[i] = saturatingSub(after.PortInFrames[i], b)
