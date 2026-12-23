@@ -2223,6 +2223,7 @@ func PerFlowLoadBalancingUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // BgpMultipathPathsUnderPeerGroupUnsupported returns true if the device does not support BGP multipath paths under peer group
+// Nokia: https://issuetracker.google.com/issues/598388673
 func BgpMultipathPathsUnderPeerGroupUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpMultipathPathsUnderPeerGroupUnsupported()
 }
@@ -2686,11 +2687,23 @@ func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
 }
 
+// AFTOriginProtocolStaleOnSharedNHPrefChange returns true if the device leaves
+// AFT origin-protocol as BGP instead of updating it to STATIC when a floating
+// static route sharing the exact same next-hops as an eBGP route becomes
+// preferred via a static preference update or deletion.
+// Juniper: https://issuetracker.google.com/issues/596908291
+func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
+}
+
 // GrpcAaaSessionStateNativePath returns the native-schema gNMI path, as
 // "<origin>:<path>", of the list that reports the active authenticated
 // management sessions, because OpenConfig does not model this session table.
 // It returns an empty string when the device exposes no session table.
-// Nokia: the AAA session table is available only in the native schema.
+// The AAA session table is available only in the native schema; read it
+// with the origin "native".
+// Nokia: https://partnerissuetracker.corp.google.com/issues/579093831#comment9
+// Nokia: https://issuetracker.google.com/issues/589716805
 func GrpcAaaSessionStateNativePath(dut *ondatra.DUTDevice) string {
 	return lookupDUTDeviations(dut).GetGrpcAaaSessionStateNativePath()
 }
