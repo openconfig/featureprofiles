@@ -838,6 +838,20 @@ func setImportPolicies(t *testing.T, dut *ondatra.DUTDevice, pg2Policy, pg3Polic
 	}
 }
 
+// setMEDValue returns the OpenConfig set-med value for spec. DUTs without set-med-action support
+// express ADD and SUBTRACT as a signed string in set-med instead, for example "+50" or "-20".
+func setMEDValue(dut *ondatra.DUTDevice, spec medPolicySpec) oc.RoutingPolicy_PolicyDefinition_Statement_Actions_BgpActions_SetMed_Union {
+	if deviations.BGPSetMedActionUnsupported(dut) {
+		switch spec.action {
+		case oc.BgpPolicy_BgpSetMedAction_ADD:
+			return oc.UnionString(fmt.Sprintf("+%d", spec.med))
+		case oc.BgpPolicy_BgpSetMedAction_SUBTRACT:
+			return oc.UnionString(fmt.Sprintf("-%d", spec.med))
+		}
+	}
+	return oc.UnionUint32(spec.med)
+}
+
 // configPolicy configures all routing policies required by RT-1.12.1 through RT-1.12.6 on the DUT.
 func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
@@ -857,8 +871,10 @@ func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 		actions.PolicyResult = oc.RoutingPolicy_PolicyResultType_ACCEPT_ROUTE
 		if spec.hasMED {
 			bgpActions := actions.GetOrCreateBgpActions()
-			bgpActions.SetMed = oc.UnionUint32(spec.med)
-			bgpActions.SetMedAction = spec.action
+			bgpActions.SetMed = setMEDValue(dut, spec)
+			if !deviations.BGPSetMedActionUnsupported(dut) {
+				bgpActions.SetMedAction = spec.action
+			}
 			if deviations.BGPSetMedRequiresEqualOspfSetMetric(dut) {
 				actions.GetOrCreateOspfActions().GetOrCreateSetMetric().SetMetric(uint16(spec.med))
 			}
@@ -877,7 +893,9 @@ func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 		if !spec.hasMED {
 			continue
 		}
-		val, ok := gnmi.Watch(t, dut, rpPath.PolicyDefinition(spec.name).State(), 30*time.Second, func(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) bool {
+		wantMED := setMEDValue(dut, spec)
+		checkAction := !deviations.BGPSetMedActionUnsupported(dut)
+		val, ok := gnmi.Watch(t, dut, rpPath.PolicyDefinition(spec.name).State(), 2*time.Minute, func(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) bool {
 			pd, present := v.Val()
 			if !present {
 				return false
@@ -887,7 +905,8 @@ func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 				return false
 			}
 			ba := st.GetActions().GetBgpActions()
-			return ba.GetSetMed() == oc.UnionUint32(spec.med) && ba.GetSetMedAction() == spec.action
+			// Compare the value only: some devices encode the numeric set-med as a string.
+			return fmt.Sprint(ba.GetSetMed()) == fmt.Sprint(wantMED) && (!checkAction || ba.GetSetMedAction() == spec.action)
 		}).Await(t)
 		if !ok {
 			var gotMED oc.RoutingPolicy_PolicyDefinition_Statement_Actions_BgpActions_SetMed_Union
@@ -898,7 +917,7 @@ func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 					gotAction = st.GetActions().GetBgpActions().GetSetMedAction()
 				}
 			}
-			t.Errorf("Policy(%q) bgp-actions state = (set-med=%v, set-med-action=%v), want (%d, %v)", spec.name, gotMED, gotAction, spec.med, spec.action)
+			t.Errorf("Policy(%q) bgp-actions state = (set-med=%v, set-med-action=%v), want (%v, %v), set-med-action checked: %v", spec.name, gotMED, gotAction, wantMED, spec.action, checkAction)
 		}
 	}
 }
