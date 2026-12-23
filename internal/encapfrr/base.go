@@ -66,13 +66,15 @@ const (
 	// leaks that the broader wECMP tolerance would otherwise mask.
 	MaxIdlePortRatio = 0.03
 
-	// minSmallWeightFactor and maxSmallWeightFactor bound small active weights
-	// (0 < want < tolerance) proportionally so an absolute tolerance (such as
-	// +/-0.20) cannot mask a failed rebalance on small ECMP shares (for example,
-	// port2 staying at 1/64 instead of rising to 4/64) while tolerating hardware
-	// hash skew on small packet samples.
-	minSmallWeightFactor = 0.5
-	maxSmallWeightFactor = 2.0
+	// minActiveWeightFactor and maxActiveWeightFactor bound every active weight
+	// (want > 0) proportionally so an absolute tolerance (such as +/-0.20)
+	// cannot mask a failed rebalance on small or medium ECMP shares (for
+	// example, port2 staying at 1/64 instead of rising to 4/64, port3 staying
+	// at 4/64 instead of rising to 16/64 when NHG#12 leaks to Tunnel 2, or a
+	// 20% bucket starving near 0%) while tolerating hardware hash skew on small
+	// packet samples.
+	minActiveWeightFactor = 0.5
+	maxActiveWeightFactor = 2.0
 
 	// maxUserLoopbackSubif excludes kernel-internal loopback subinterfaces such
 	// as Junos lo0.16384.
@@ -412,7 +414,7 @@ func normalizeCounts(xs []uint64) ([]float64, uint64) {
 // ValidateTrafficDistribution compares per-port received frame counts against
 // wantWeights, returning the normalized ratios. Ports with wantWeight == 0 are
 // bounded by MaxIdlePortRatio, and ports with wantWeight > 0 must receive at
-// least one frame.
+// least one frame and fall within both +/-tolerance and [0.5x, 2.0x] of want.
 func ValidateTrafficDistribution(inFrames []uint64, wantWeights []float64, tolerance float64) ([]float64, error) {
 	if len(inFrames) != len(wantWeights) {
 		return nil, fmt.Errorf("port count mismatch: got %d frame counters, want %d weights", len(inFrames), len(wantWeights))
@@ -431,11 +433,14 @@ func ValidateTrafficDistribution(inFrames []uint64, wantWeights []float64, toler
 		if want > 0 && inFrames[i] == 0 {
 			errs = append(errs, fmt.Sprintf("port%d got 0/%d frames (want ~%.2f%%)", i+1, sum, want*100))
 		}
-		if want > 0 && want < tolerance && inFrames[i] > 0 {
-			minShare := want * minSmallWeightFactor
-			maxShare := want * maxSmallWeightFactor
+		if want > 0 && inFrames[i] > 0 {
+			minShare := want * minActiveWeightFactor
+			maxShare := want * maxActiveWeightFactor
+			if maxShare > 1 {
+				maxShare = 1
+			}
 			if gotWeights[i] < minShare || gotWeights[i] > maxShare {
-				errs = append(errs, fmt.Sprintf("port%d share %.2f%% outside proportional range [%.2f%%, %.2f%%] for small weight %.2f%% (%d/%d frames)",
+				errs = append(errs, fmt.Sprintf("port%d share %.2f%% outside proportional range [%.2f%%, %.2f%%] for weight %.2f%% (%d/%d frames)",
 					i+1, gotWeights[i]*100, minShare*100, maxShare*100, want*100, inFrames[i], sum))
 			}
 		}
@@ -536,9 +541,10 @@ func ValidatePortCapture(pcapData []byte, check PortCheck, filter CaptureFilter,
 
 // ValidateEncapBuckets verifies that every data packet matching innerDst in
 // pcapData is IP-in-IP encapsulated into one of rules and matches each rule's
-// expected relative share within tolerance. Rules with WantWeight == 0 reject
-// even a single packet, and rules with WantWeight > 0 require at least one
-// packet. All mismatches are aggregated into a single error.
+// expected relative share within both +/-tolerance and [0.5x, 2.0x] of
+// WantWeight (capped at 100%). Rules with WantWeight == 0 reject even a single
+// packet, and rules with WantWeight > 0 require at least one packet. All
+// mismatches are aggregated into a single error.
 func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []BucketRule, filter CaptureFilter, tolerance float64) error {
 	if innerDst == "" {
 		return fmt.Errorf("%s: empty inner destination IP", desc)
@@ -620,11 +626,14 @@ func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []Bucket
 			if r.WantWeight > 0 && counts[i] == 0 {
 				errs = append(errs, fmt.Sprintf("bucket %q got 0 packets out of %d (want ~%.2f%%)", r.Label, total, r.WantWeight*100))
 			}
-			if r.WantWeight > 0 && r.WantWeight < tolerance && counts[i] > 0 {
-				minShare := r.WantWeight * minSmallWeightFactor
-				maxShare := r.WantWeight * maxSmallWeightFactor
+			if r.WantWeight > 0 && counts[i] > 0 {
+				minShare := r.WantWeight * minActiveWeightFactor
+				maxShare := r.WantWeight * maxActiveWeightFactor
+				if maxShare > 1 {
+					maxShare = 1
+				}
 				if gotWeights[i] < minShare || gotWeights[i] > maxShare {
-					errs = append(errs, fmt.Sprintf("bucket %q share %.2f%% outside proportional range [%.2f%%, %.2f%%] for small weight %.2f%% (%d/%d packets)",
+					errs = append(errs, fmt.Sprintf("bucket %q share %.2f%% outside proportional range [%.2f%%, %.2f%%] for weight %.2f%% (%d/%d packets)",
 						r.Label, gotWeights[i]*100, minShare*100, maxShare*100, r.WantWeight*100, counts[i], total))
 				}
 			}

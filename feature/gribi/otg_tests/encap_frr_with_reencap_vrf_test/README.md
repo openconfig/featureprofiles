@@ -433,9 +433,10 @@ At the start of each of the following scenarios, ensure:
     computed from the sum of `InFrames` across all 4 ports against flow
     `OutPkts`. Idle ports (expected weight `0`) are capped at 3% of total
     received frames to allow background control-plane traffic while catching
-    data-plane leaks, and small active weights below the 20% absolute wECMP
-    tolerance are additionally bounded within `0.5x–2.0x` of their expected
-    share.
+    data-plane leaks, and every active weight (`> 0`) is additionally bounded
+    within `0.5x–2.0x` of its expected share (capped at 100%) so the 20%
+    absolute wECMP tolerance cannot mask starved weights (such as a 25% share
+    collapsing to 6.25%).
 
 Unless otherwise specified, all the tests below should use traffic with
 `dscp_encap_a_1`.

@@ -571,6 +571,30 @@ func TestValidateEncapBuckets(t *testing.T) {
 		}
 	})
 
+	t.Run("medium_bucket_proportional_bounds", func(t *testing.T) {
+		// NH#13 at 6.25% when expecting 25% (< 0.5x = 12.5%) must fail even though |0.0625-0.25| = 0.1875 < 0.20.
+		var starved25 [][]byte
+		starved25 = append(starved25, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 25)...)
+		starved25 = append(starved25, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 375)...)
+		err := ValidateEncapBuckets(buildPCAP(t, 65535, starved25), "starved-25", testInnerDst, rules, filter, testTol)
+		if err == nil || !strings.Contains(err.Error(), "outside proportional range [12.50%, 50.00%]") {
+			t.Fatalf("got err=%v, want proportional range error for starved 25%% bucket", err)
+		}
+
+		// WantWeight == tolerance (20%) starved to 5% (< 0.5x = 10%) must also fail.
+		rules20 := []BucketRule{
+			{Label: "NH#13_T1", OuterIPs: []string{gribiIPv4EntryVRF1111}, DstMAC: MagicMAC3, WantWeight: 0.2},
+			{Label: "NH#15_T2", OuterIPs: []string{gribiIPv4EntryVRF1112}, DstMAC: MagicMAC2, WantWeight: 0.8},
+		}
+		var starved20 [][]byte
+		starved20 = append(starved20, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 20)...)
+		starved20 = append(starved20, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 380)...)
+		err = ValidateEncapBuckets(buildPCAP(t, 65535, starved20), "starved-20", testInnerDst, rules20, filter, testTol)
+		if err == nil || !strings.Contains(err.Error(), "outside proportional range [10.00%, 40.00%]") {
+			t.Fatalf("got err=%v, want proportional range error for starved 20%% bucket", err)
+		}
+	})
+
 	t.Run("empty_pcap_rejected", func(t *testing.T) {
 		if err := ValidateEncapBuckets(nil, "empty", testInnerDst, rules, filter, testTol); err == nil {
 			t.Fatal("got nil for empty pcap, want error")
@@ -630,9 +654,23 @@ func TestValidateTrafficDistribution(t *testing.T) {
 		t.Error("active port with 0 frames should fail, got nil")
 	}
 	// LayoutPartialCumulative step-1: port2 must grow from 1/64 (1.56%) to 4/64 (6.25%).
-	// Staying stuck at 1.56% must fail the proportional small-weight bound even though |0.0625-0.0156| < 0.2.
+	// Staying stuck at 1.56% must fail the proportional bound even though |0.0625-0.0156| < 0.2.
 	if _, err := ValidateTrafficDistribution([]uint64{6, 24, 0, 1506}, []float64{0, 0.0625, 0, 0.9375}, testTol); err == nil {
 		t.Error("port2 stuck at 1.56% when expecting 6.25% should fail proportional check, got nil")
+	}
+	// LayoutPartialToBackup step-1: port3 must grow to 25% (NH#11 absorbing NH#12 and NH#13).
+	// If NH#11 only absorbs NH#12 (6.25%) while NHG#12 leaks to Tunnel 2 on port4 (93.75%),
+	// |0.0625-0.25| = 0.1875 < 0.20, so the proportional 0.5x guard must reject it.
+	if _, err := ValidateTrafficDistribution([]uint64{6, 0, 100, 1494}, []float64{0, 0, 0.25, 0.75}, testTol); err == nil || !strings.Contains(err.Error(), "outside proportional range [12.50%, 50.00%]") {
+		t.Errorf("port3 at 6.25%% when expecting 25%% should fail proportional check, got: %v", err)
+	}
+	// Normal hardware variance on 25%:75% (e.g. 22.6%:77.4%) must still pass.
+	if _, err := ValidateTrafficDistribution([]uint64{6, 0, 362, 1232}, []float64{0, 0, 0.25, 0.75}, testTol); err != nil {
+		t.Errorf("25%%:75%% split with normal hardware variance should pass, got: %v", err)
+	}
+	// Active weight equal to tolerance (20%) starving near 0% must fail proportional check.
+	if _, err := ValidateTrafficDistribution([]uint64{0, 0, 10, 1590}, []float64{0, 0, 0.20, 0.80}, testTol); err == nil || !strings.Contains(err.Error(), "outside proportional range [10.00%, 40.00%]") {
+		t.Errorf("port3 at 0.625%% when expecting 20%% should fail proportional check, got: %v", err)
 	}
 	// Hardware hash skew on 1/64 (1.56%) up to ~2.59% (40/1542) must still pass within [0.5x, 2.0x].
 	if _, err := ValidateTrafficDistribution([]uint64{5, 1496, 40, 1}, []float64{0, 63.0 / 64.0, 1.0 / 64.0, 0}, testTol); err != nil {
