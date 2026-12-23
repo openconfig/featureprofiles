@@ -34,6 +34,11 @@ func ConfigureDefaultNetworkInstance(t testing.TB, d *ondatra.DUTDevice) {
 	})
 }
 
+// NetworkInstanceInterfaceID returns the interface ID written by AssignToNetworkInstance.
+func NetworkInstanceInterfaceID(name string, subinterface uint32) string {
+	return fmt.Sprintf("%s.%d", name, subinterface)
+}
+
 // AssignToNetworkInstance attaches a subinterface to a network instance.
 func AssignToNetworkInstance(t testing.TB, d *ondatra.DUTDevice, i string, ni string, si uint32) {
 	t.Helper()
@@ -48,7 +53,7 @@ func AssignToNetworkInstance(t testing.TB, d *ondatra.DUTDevice, i string, ni st
 	}
 	netInstIntf.Interface = ygot.String(intf.GetName())
 	netInstIntf.Subinterface = ygot.Uint32(si)
-	netInstIntf.Id = ygot.String(intf.GetName() + "." + fmt.Sprint(si))
+	netInstIntf.Id = ygot.String(NetworkInstanceInterfaceID(intf.GetName(), si))
 	if intf.GetOrCreateSubinterface(si) != nil {
 		gnmi.Update(t, d, gnmi.OC().NetworkInstance(ni).Config(), netInst)
 	}
