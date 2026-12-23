@@ -72,10 +72,9 @@ func runFlowsDuringChange(t *testing.T, ate *ondatra.ATEDevice, flowNames []stri
 			// Some OTG servers report transmit=false even while counters advance.
 			// Check packet progress across the change and require a further
 			// post-change batch instead of relying on that boolean.
-			counters := gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(name).Counters().State())
-			if counters.GetOutPkts() <= beforeChange[name] {
-				t.Fatalf("Flow %s made no transmit progress during churn: before=%d after=%d", name, beforeChange[name], counters.GetOutPkts())
-			}
+			counters := awaitFlowCounters(t, ate, name, "transmit progress during churn", func(c *otgtelemetry.Flow_Counters) bool {
+				return c.GetOutPkts() > beforeChange[name]
+			})
 			targets[name] = max(uint64(trafficPackets), counters.GetOutPkts()+1000)
 		}
 	}
