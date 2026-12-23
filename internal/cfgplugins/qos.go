@@ -50,6 +50,7 @@ type SchedulerPolicy struct {
 	InputID     string
 	InputType   oc.E_Input_InputType
 	SetWeight   bool
+	Weight      uint64
 	QueueName   string
 	TargetGroup string
 }
@@ -168,6 +169,9 @@ func NewQoSSchedulerPolicy(t *testing.T, dut *ondatra.DUTDevice, q *oc.Qos, poli
 		input.SetId(policy.InputID)
 		input.SetInputType(policy.InputType)
 		input.SetQueue(policy.QueueName)
+		if policy.SetWeight {
+			input.SetWeight(policy.Weight)
+		}
 	}
 	return q
 }

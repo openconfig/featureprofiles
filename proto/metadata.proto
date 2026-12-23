@@ -248,7 +248,9 @@ message Metadata {
     // Device requires interface enabled leaf booleans to be explicitly set to
     // true.
     bool interface_enabled = 75;
-    // Skip checking QOS octet stats for interface.
+    // QoS octet accounting differs from full frames. Legacy callers skip
+    // the byte comparison; DP-1.4 validates untagged frames excluding the
+    // Ethernet header on J2C+ only. J3 counts the full frame.
     // Arista: partnerissuetracker.corp.google.com/283541442
     bool qos_octets = 76;
     // Device CPU components do not map to a FRU parent component in the OC
@@ -333,7 +335,7 @@ message Metadata {
     // Devices don't support ISIS-Lsp metadata paths: checksum, sequence-number,
     // remaining-lifetime.
     bool isis_lsp_metadata_leafs_unsupported = 111;
-    // QOS queue requires configuration with queue-id
+    // QOS queue requires configuration with queue-id.
     bool qos_queue_requires_id = 112;
     // QOS requires buffer-allocation-profile configuration
     bool qos_buffer_allocation_config_required = 114;
@@ -353,12 +355,14 @@ message Metadata {
     // Cisco: Device does not support same minimun and maximum threshold value
     // in QOS ECN config.
     bool ecn_same_min_max_threshold_unsupported = 119;
-    // Cisco: QOS requires scheduler configuration.
+    // Cisco: QoS requires scheduler configuration. When attaching input
+    // classifiers to a physical interface, omit interface-ref/config/subinterface.
     bool qos_scheduler_config_required = 120;
     // Cisco: Device does not support set weight config under QOS ECN
     // configuration.
     bool qos_set_weight_config_unsupported = 121;
-    // Cisco: Device does not support these get state path.
+    // The device does not expose some QoS operational state leaves, such as
+    // classifier, forwarding-group, and scheduler-policy names, via gNMI.
     bool qos_get_state_path_unsupported = 122;
     // Devices requires enabled leaf under isis level
     // Juniper: partnerissuetracker.corp.google.com/302661486
