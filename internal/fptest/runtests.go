@@ -95,9 +95,12 @@ func testbedPathFromMetadata() (string, error) {
 		mpb.Metadata_TESTBED_DUT_400ZR_100G_4LINKS:    "dut_400zr_100g_4links.testbed",
 		mpb.Metadata_TESTBED_DUT_400FR_100G_4LINKS:    "dut_400fr_100g_4links.testbed",
 		mpb.Metadata_TESTBED_DUT_2LINKS:               "dut_2links.testbed",
+		mpb.Metadata_TESTBED_DUT_DUT_2LINKS:           "dutdut_2links.testbed",
 		mpb.Metadata_TESTBED_DUT_8_LOOP_2_ATE:         "dut_8_loop_2_ate.testbed",
+		mpb.Metadata_TESTBED_DUT_2_LOOP_100G:          "dut_2_loop_100g.testbed",
 		mpb.Metadata_TESTBED_ATE_DUT1_4LINKS_DUT2_ATE: "ate_dut1_4links_dut2_ate.testbed",
 		mpb.Metadata_TESTBED_DUT_DUT_ATE_8LINKS:       "dutdutate_8.testbed",
+		mpb.Metadata_TESTBED_DUT_DUT_1LINK_ATE_4LINKS: "dutdut_1link_ate_4links.testbed",
 	}
 	testbedFile, ok := testbedToFile[testbed]
 	if !ok {
