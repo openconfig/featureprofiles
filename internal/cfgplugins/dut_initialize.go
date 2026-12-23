@@ -1961,7 +1961,9 @@ func ConfigureAnpfHardwareTcam(t *testing.T, dut *ondatra.DUTDevice) {
 }
 
 // RemoveCLIInterfaceDescriptions removes the interface descriptions of the given interfaces
-// that are configured through the CLI, and restores them when the test finishes.
+// that are configured through the CLI, and restores them when the test finishes.  Only the
+// interfaces that have a description in state are considered; if none has one, nothing is
+// done.
 //
 // Use it on devices with the deviation cli_takes_precedence_over_oc: on those devices the
 // CLI configuration (including configuration inherited from configuration groups) takes
@@ -1970,12 +1972,36 @@ func ConfigureAnpfHardwareTcam(t *testing.T, dut *ondatra.DUTDevice) {
 // after the test deletes the interface config.
 func RemoveCLIInterfaceDescriptions(t *testing.T, dut *ondatra.DUTDevice, intfs ...string) {
 	t.Helper()
+	intfs = interfacesWithDescription(t, dut, intfs...)
+	if len(intfs) == 0 {
+		t.Logf("No interface description found, nothing to remove")
+		return
+	}
 	switch dut.Vendor() {
 	case ondatra.JUNIPER:
 		removeJuniperCLIInterfaceDescriptions(t, dut, intfs...)
 	default:
 		t.Fatalf("RemoveCLIInterfaceDescriptions: unsupported vendor %v", dut.Vendor())
 	}
+}
+
+// interfacesWithDescription returns the interfaces among intfs that have a description in
+// state, using one batched gNMI query.
+func interfacesWithDescription(t *testing.T, dut *ondatra.DUTDevice, intfs ...string) []string {
+	t.Helper()
+	batch := gnmi.OCBatch()
+	for _, intf := range intfs {
+		batch.AddPaths(gnmi.OC().Interface(intf).Description())
+	}
+	root, _ := gnmi.Lookup(t, dut, batch.State()).Val()
+	var withDesc []string
+	for _, intf := range intfs {
+		if desc := root.GetInterface(intf).GetDescription(); desc != "" {
+			t.Logf("Interface %s has description %q", intf, desc)
+			withDesc = append(withDesc, intf)
+		}
+	}
+	return withDesc
 }
 
 // juniperCLITimeout bounds a Junos CLI command over SSH, including a commit synchronized to
