@@ -1978,6 +1978,10 @@ func RemoveCLIInterfaceDescriptions(t *testing.T, dut *ondatra.DUTDevice, intfs 
 	}
 }
 
+// juniperCLITimeout bounds a Junos CLI command over SSH, including a commit synchronized to
+// both Routing Engines, so that a stalled command or SSH session fails the test.
+const juniperCLITimeout = 2 * time.Minute
+
 // runJuniperCLI runs Junos CLI commands over SSH and returns the output.
 //
 // Configuration pushed with gNMI (including origin "cli") is stored in the Junos dynamic
@@ -1988,7 +1992,9 @@ func runJuniperCLI(t *testing.T, dut *ondatra.DUTDevice, cmds ...string) string 
 	t.Helper()
 	cmd := "cli -c '" + strings.ReplaceAll(strings.Join(cmds, "; "), "'", `'\''`) + "'"
 	t.Logf("Running CLI command: %s", cmd)
-	res, err := dut.RawAPIs().CLI(t).RunCommand(context.Background(), cmd)
+	ctx, cancel := context.WithTimeout(context.Background(), juniperCLITimeout)
+	defer cancel()
+	res, err := dut.RawAPIs().CLI(t).RunCommand(ctx, cmd)
 	if err != nil {
 		t.Fatalf("CLI command %q failed: %v", cmd, err)
 	}
