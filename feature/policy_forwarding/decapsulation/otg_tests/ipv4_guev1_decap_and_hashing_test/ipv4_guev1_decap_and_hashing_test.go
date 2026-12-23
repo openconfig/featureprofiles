@@ -147,6 +147,49 @@ func TestMultipathGUE(t *testing.T) {
 	sfBatch := &gnmi.SetBatch{}
 	cfgplugins.MPLSStaticLSP(t, sfBatch, dut, lspV4Name, mplsLabel, ateLag1.IPv4, "", "ipv4")
 	sfBatch.Set(t, dut)
+
+	port2ID := ate.Port(t, "port2").ID()
+	port3ID := ate.Port(t, "port3").ID()
+	port4ID := ate.Port(t, "port4").ID()
+	ateLagName := otgConfig.Lags().Items()[0].Name()
+	lagMemberPorts := []string{port3ID, port4ID}
+	rxPorts := []string{port2ID, port3ID, port4ID}
+	macAddress := gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port1").Name()).Ethernet().MacAddress().State())
+
+	// Pre-configure all subtest flows once so OTG config push and protocol convergence run a single time.
+	pf1Destinations := [][]string{
+		{ateLagName},          // Flow#1 to H3 via ATE3 LAG1 (VLAN 10)
+		{port2ID, ateLagName}, // Flow#2 to H2 via ATE2 (Port2 VLAN 10) + ATE3 LAG1 (VLAN 10)
+		{port2ID, ateLagName}, // Flow#3 same as Flow#2
+		{port2ID, ateLagName}, // Flow#4 to H4 via ATE4 LAG1 (VLAN 20) + ATE5 (Port2 VLAN 20)
+		{port2ID, ateLagName}, // Flow#5 same as Flow#4
+		{ateLagName},          // Flow#6 to H3 via ATE3 LAG1 (VLAN 10)
+		{port2ID, ateLagName}, // Flow#7 to H2 via ATE2 (Port2 VLAN 10) + ATE3 LAG1 (VLAN 10)
+		{port2ID, ateLagName}, // Flow#8 same as Flow#7
+		{port2ID, ateLagName}, // Flow#9 to H4 via ATE4 LAG1 (VLAN 20) + ATE5 (Port2 VLAN 20)
+		{port2ID, ateLagName}, // Flow#10 same as Flow#9
+	}
+	pf1Flows := make([]gosnappi.Flow, 0, 10)
+	for flowIndex := 1; flowIndex <= 10; flowIndex++ {
+		pf1Flows = append(pf1Flows, configureFlows(t, otgConfig, "PF1-", macAddress, pf1Destinations[flowIndex-1], flowIndex, false))
+	}
+	pf2Flows := make([]gosnappi.Flow, 0, 2)
+	for flowIndex := 11; flowIndex <= 12; flowIndex++ {
+		pf2Flows = append(pf2Flows, configureFlows(t, otgConfig, "PF2-", macAddress, []string{port2ID}, flowIndex, false))
+	}
+	pf3Flows := make([]gosnappi.Flow, 0, 2)
+	for flowIndex := 13; flowIndex <= 14; flowIndex++ {
+		pf3Flows = append(pf3Flows, configureFlows(t, otgConfig, "PF3-", macAddress, []string{port2ID}, flowIndex, false))
+	}
+	pf4FlowNames := make([]string, 0, 10)
+	for flowIndex := 1; flowIndex <= 10; flowIndex++ {
+		pf4FlowNames = append(pf4FlowNames, configureFlows(t, otgConfig, "PF4-", macAddress, []string{port2ID}, flowIndex, true).Name())
+	}
+	pf5FlowNames := make([]string, 0, 10)
+	for flowIndex := 1; flowIndex <= 10; flowIndex++ {
+		pf5FlowNames = append(pf5FlowNames, configureFlows(t, otgConfig, "PF5-", macAddress, []string{port2ID}, flowIndex, true).Name())
+	}
+
 	ate.OTG().PushConfig(t, otgConfig)
 	ate.OTG().StartProtocols(t)
 	otgutils.WaitForARP(t, ate.OTG(), otgConfig, "IPv4")
@@ -161,12 +204,6 @@ func TestMultipathGUE(t *testing.T) {
 	}
 	checkBgpStatus(t, dut, neighbors)
 
-	port2ID := ate.Port(t, "port2").ID()
-	port3ID := ate.Port(t, "port3").ID()
-	port4ID := ate.Port(t, "port4").ID()
-	ateLagName := otgConfig.Lags().Items()[0].Name()
-	lagMemberPorts := []string{port3ID, port4ID}
-
 	var configuredPayloadType string
 	t.Cleanup(func() {
 		if configuredPayloadType != "" {
@@ -175,23 +212,8 @@ func TestMultipathGUE(t *testing.T) {
 	})
 
 	t.Run("PF-1.22.1[Baseline]: GUE Decapsulation over ipv4 decap address and Load-balance test", func(t *testing.T) {
-		destinations := [][]string{
-			{ateLagName},          // Flow#1 to H3 via ATE3 LAG1 (VLAN 10)
-			{port2ID, ateLagName}, // Flow#2 to H2 via ATE2 (Port2 VLAN 10) + ATE3 LAG1 (VLAN 10)
-			{port2ID, ateLagName}, // Flow#3 same as Flow#2
-			{port2ID, ateLagName}, // Flow#4 to H4 via ATE4 LAG1 (VLAN 20) + ATE5 (Port2 VLAN 20)
-			{port2ID, ateLagName}, // Flow#5 same as Flow#4
-			{ateLagName},          // Flow#6 to H3 via ATE3 LAG1 (VLAN 10)
-			{port2ID, ateLagName}, // Flow#7 to H2 via ATE2 (Port2 VLAN 10) + ATE3 LAG1 (VLAN 10)
-			{port2ID, ateLagName}, // Flow#8 same as Flow#7
-			{port2ID, ateLagName}, // Flow#9 to H4 via ATE4 LAG1 (VLAN 20) + ATE5 (Port2 VLAN 20)
-			{port2ID, ateLagName}, // Flow#10 same as Flow#9
-		}
-
-		macAddress := gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port1").Name()).Ethernet().MacAddress().State())
-		for flowIndex := 1; flowIndex <= 10; flowIndex++ {
-			otgConfig.Flows().Clear()
-			flow := configureFlows(t, otgConfig, macAddress, destinations[flowIndex-1], flowIndex, false)
+		for idx, flow := range pf1Flows {
+			flowIndex := idx + 1
 			t.Logf("Running test for flow index %d: %s", flowIndex, flow.Name())
 			var payloadType, rxPort string
 
@@ -215,12 +237,16 @@ func TestMultipathGUE(t *testing.T) {
 				configuredPayloadType = payloadType
 			}
 
-			// Snapshot baseline Rx port counters after ARP/BGP converge before starting traffic.
-			deltaRx := runTrafficWithBaseline(t, dut, ate, otgConfig, neighbors, []string{port2ID, port3ID, port4ID})
+			beforeRx := snapshotPortRxFrames(t, ate, rxPorts)
+			flowNames := []string{flow.Name()}
+			startFlows(t, ate, flowNames)
+			time.Sleep(trafficDuration * time.Second)
+			stopFlows(t, ate, flowNames)
 			if ok := verifyFlowTraffic(t, ate, otgConfig, flow.Name()); !ok {
 				t.Fatalf("Packet loss detected in flow: %s", flow.Name())
 			}
-			// Validate intra-LAG load balancing across LAG1 physical members (port3 vs port4) and Port2 node share.
+			// Snapshot after counters only after verifyFlowTraffic confirms all flow packets arrived.
+			deltaRx := computePortRxDelta(t, ate, rxPorts, beforeRx)
 			weights := testLoadBalance(t, lagMemberPorts, deltaRx)
 			countRxPkts(t, ate, flow, rxPort, deltaRx)
 			for idx, weight := range lagTrafficDistribution {
@@ -232,15 +258,11 @@ func TestMultipathGUE(t *testing.T) {
 		}
 	})
 	t.Run("PF-1.22.2: GUE Decapsulation over non-matching ipv4 decap address [Negative] test", func(t *testing.T) {
-		var flows []gosnappi.Flow
-		macAddress := gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port1").Name()).Ethernet().MacAddress().State())
-		otgConfig.Flows().Clear()
-		for flowIndex := 11; flowIndex <= 12; flowIndex++ {
-			flow := configureFlows(t, otgConfig, macAddress, []string{port2ID}, flowIndex, false)
-			flows = append(flows, flow)
-		}
-		runTrafficWithBaseline(t, dut, ate, otgConfig, neighbors, nil)
-		for _, flow := range flows {
+		flowNames := []string{pf2Flows[0].Name(), pf2Flows[1].Name()}
+		startFlows(t, ate, flowNames)
+		time.Sleep(trafficDuration * time.Second)
+		stopFlows(t, ate, flowNames)
+		for _, flow := range pf2Flows {
 			if ok := verifyFlowTraffic(t, ate, otgConfig, flow.Name()); !ok {
 				t.Fatalf("Packet loss detected in flow: %s", flow.Name())
 			} else {
@@ -249,15 +271,11 @@ func TestMultipathGUE(t *testing.T) {
 		}
 	})
 	t.Run("PF-1.22.3: GUE Decapsulation over non-matching UDP decap port [Negative] test", func(t *testing.T) {
-		var flows []gosnappi.Flow
-		macAddress := gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port1").Name()).Ethernet().MacAddress().State())
-		otgConfig.Flows().Clear()
-		for flowIndex := 13; flowIndex <= 14; flowIndex++ {
-			flow := configureFlows(t, otgConfig, macAddress, []string{port2ID}, flowIndex, false)
-			flows = append(flows, flow)
-		}
-		runTrafficWithBaseline(t, dut, ate, otgConfig, neighbors, nil)
-		for _, flow := range flows {
+		flowNames := []string{pf3Flows[0].Name(), pf3Flows[1].Name()}
+		startFlows(t, ate, flowNames)
+		time.Sleep(trafficDuration * time.Second)
+		stopFlows(t, ate, flowNames)
+		for _, flow := range pf3Flows {
 			if ok := verifyTrafficFlowNegCase(t, ate, otgConfig, flow); !ok {
 				t.Logf("Flow %s: Packets dropped, Test Passed", flow.Name())
 			} else {
@@ -267,30 +285,27 @@ func TestMultipathGUE(t *testing.T) {
 	})
 	t.Run("PF-1.22.4: Verify the Immediate next header's L4 fields are not considered in Load-Balancing Algorithm test", func(t *testing.T) {
 		t.Log("Starting test: Verify that immediate next header's L4 fields are NOT used in load-balancing")
-		macAddress := gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port1").Name()).Ethernet().MacAddress().State())
-		otgConfig.Flows().Clear()
-		// Generate flows with randomized L4 ports immediately after outer header
-		for flowIndex := 1; flowIndex <= 10; flowIndex++ {
-			configureFlows(t, otgConfig, macAddress, []string{port2ID}, flowIndex, true)
-		}
-
-		deltaRx := runTrafficWithBaseline(t, dut, ate, otgConfig, neighbors, []string{port2ID, port3ID, port4ID})
+		beforeRx := snapshotPortRxFrames(t, ate, rxPorts)
+		startFlows(t, ate, pf4FlowNames)
+		time.Sleep(trafficDuration * time.Second)
+		stopFlows(t, ate, pf4FlowNames)
+		time.Sleep(2 * time.Second)
+		deltaRx := computePortRxDelta(t, ate, rxPorts, beforeRx)
 
 		// Verify: Traffic should NOT be load-balanced -> All traffic should go to a single port.
-		verifySinglePathTraffic(t, ate, otgConfig, deltaRx)
+		verifySinglePathTraffic(t, ate, otgConfig, pf4FlowNames, deltaRx)
 	})
 	t.Run("PF-1.22.5: Verify the Immediate next header's L3 fields are not considered in Load-Balancing Algorithm test", func(t *testing.T) {
 		t.Log("Starting test: Verify that immediate next header's L3 fields are NOT used in load-balancing")
-		macAddress := gnmi.Get(t, dut, gnmi.OC().Interface(dut.Port(t, "port1").Name()).Ethernet().MacAddress().State())
-		otgConfig.Flows().Clear()
-		// Generate flows with Immediate next header's L3 fields
-		for flowIndex := 1; flowIndex <= 10; flowIndex++ {
-			configureFlows(t, otgConfig, macAddress, []string{port2ID}, flowIndex, true)
-		}
-		deltaRx := runTrafficWithBaseline(t, dut, ate, otgConfig, neighbors, []string{port2ID, port3ID, port4ID})
+		beforeRx := snapshotPortRxFrames(t, ate, rxPorts)
+		startFlows(t, ate, pf5FlowNames)
+		time.Sleep(trafficDuration * time.Second)
+		stopFlows(t, ate, pf5FlowNames)
+		time.Sleep(2 * time.Second)
+		deltaRx := computePortRxDelta(t, ate, rxPorts, beforeRx)
 
 		// Verify: Traffic should NOT be load-balanced -> All traffic should go to a single port.
-		verifySinglePathTraffic(t, ate, otgConfig, deltaRx)
+		verifySinglePathTraffic(t, ate, otgConfig, pf5FlowNames, deltaRx)
 	})
 }
 
@@ -502,6 +517,10 @@ func configureDutWithGueDecap(t *testing.T, dut *ondatra.DUTDevice, ipType strin
 	ocPFParams := defaultOcPolicyForwardingParams(t, dut, ipType)
 	_, _, pf := cfgplugins.SetupPolicyForwardingInfraOC(ocPFParams.NetworkInstanceName)
 	cfgplugins.DecapGroupConfigGue(t, dut, pf, ocPFParams)
+	if !deviations.GueGreDecapUnsupported(dut) {
+		// Update only PolicyForwarding so BGP, IS-IS, MPLS, and interfaces in the default network instance are preserved.
+		gnmi.Update(t, dut, gnmi.OC().NetworkInstance(ocPFParams.NetworkInstanceName).PolicyForwarding().Config(), pf)
+	}
 }
 
 func cleanupAristaGueDecapCLI(t *testing.T, dut *ondatra.DUTDevice, payloadType string) {
@@ -561,7 +580,7 @@ func configureDUTBGPNeighbors(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.
 // defaultOcPolicyForwardingParams provides default parameters for the generator, matching the values in the provided JSON example.
 func defaultOcPolicyForwardingParams(t *testing.T, dut *ondatra.DUTDevice, ipType string) cfgplugins.OcPolicyForwardingParams {
 	return cfgplugins.OcPolicyForwardingParams{
-		NetworkInstanceName: "DEFAULT",
+		NetworkInstanceName: deviations.DefaultNetworkInstance(dut),
 		InterfaceID:         dut.Port(t, "port1").Name(),
 		AppliedPolicyName:   policyName,
 		TunnelIP:            dcapIP,
@@ -798,10 +817,11 @@ func incrementMAC(mac string, i int) (string, error) {
 }
 
 // configureFlows configure traffic streams as per the provided input.
-func configureFlows(t *testing.T, otgConfig gosnappi.Config, macAddress string, dstPorts []string, incr int, immediateHeader bool) gosnappi.Flow {
+func configureFlows(t *testing.T, otgConfig gosnappi.Config, flowPrefix, macAddress string, dstPorts []string, incr int, immediateHeader bool) gosnappi.Flow {
 	t.Helper()
-	t.Logf("Adding Traffic Stream: %s", "Flow-"+strconv.Itoa(incr))
-	flow := otgConfig.Flows().Add().SetName("Flow-" + strconv.Itoa(incr))
+	flowName := flowPrefix + "Flow-" + strconv.Itoa(incr)
+	t.Logf("Adding Traffic Stream: %s", flowName)
+	flow := otgConfig.Flows().Add().SetName(flowName)
 	flow.Metrics().SetEnable(true)
 	flow.TxRx().Port().SetTxName(otgConfig.Ports().Items()[0].Name()).SetRxNames(dstPorts)
 	flow.Size().SetFixed(trafficFrameSize)
@@ -918,24 +938,41 @@ func configureFlows(t *testing.T, otgConfig gosnappi.Config, macAddress string, 
 	return flow
 }
 
-// runTrafficWithBaseline pushes OTG config, waits for ARP/BGP convergence, snapshots Rx port counters, and runs traffic.
-func runTrafficWithBaseline(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, otgConfig gosnappi.Config, neighbors []Neighbor, rxPorts []string) map[string]uint64 {
+func startFlows(t *testing.T, ate *ondatra.ATEDevice, flowNames []string) {
 	t.Helper()
-	ate.OTG().PushConfig(t, otgConfig)
-	ate.OTG().StartProtocols(t)
-	otgutils.WaitForARP(t, ate.OTG(), otgConfig, "IPv4")
-	otgutils.WaitForARP(t, ate.OTG(), otgConfig, "IPv6")
-	checkBgpStatus(t, dut, neighbors)
+	cs := gosnappi.NewControlState()
+	cs.Traffic().FlowTransmit().SetFlowNames(flowNames).SetState(gosnappi.StateTrafficFlowTransmitState.START)
+	ate.OTG().SetControlState(t, cs)
+}
 
+func stopFlows(t *testing.T, ate *ondatra.ATEDevice, flowNames []string) {
+	t.Helper()
+	cs := gosnappi.NewControlState()
+	cs.Traffic().FlowTransmit().SetFlowNames(flowNames).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
+	ate.OTG().SetControlState(t, cs)
+
+	for _, flowName := range flowNames {
+		_, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow(flowName).Transmit().State(), 15*time.Second, func(val *ygnmi.Value[bool]) bool {
+			txState, present := val.Val()
+			return present && !txState
+		}).Await(t)
+		if !ok {
+			t.Logf("Flow %s did not transition to stopped state within timeout", flowName)
+		}
+	}
+}
+
+func snapshotPortRxFrames(t *testing.T, ate *ondatra.ATEDevice, rxPorts []string) map[string]uint64 {
+	t.Helper()
 	beforeRx := make(map[string]uint64, len(rxPorts))
 	for _, portName := range rxPorts {
 		beforeRx[portName] = gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(portName).Counters().InFrames().State())
 	}
+	return beforeRx
+}
 
-	ate.OTG().StartTraffic(t)
-	time.Sleep(trafficDuration * time.Second)
-	ate.OTG().StopTraffic(t)
-
+func computePortRxDelta(t *testing.T, ate *ondatra.ATEDevice, rxPorts []string, beforeRx map[string]uint64) map[string]uint64 {
+	t.Helper()
 	deltaRx := make(map[string]uint64, len(rxPorts))
 	for _, portName := range rxPorts {
 		after := gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(portName).Counters().InFrames().State())
@@ -1055,7 +1092,7 @@ func verifyTrafficFlowNegCase(t *testing.T, ate *ondatra.ATEDevice, config gosna
 }
 
 // verifySinglePathTraffic validates that traffic follows a single physical egress port without load balancing.
-func verifySinglePathTraffic(t *testing.T, ate *ondatra.ATEDevice, otgConfig gosnappi.Config, deltaRx map[string]uint64) {
+func verifySinglePathTraffic(t *testing.T, ate *ondatra.ATEDevice, otgConfig gosnappi.Config, flowNames []string, deltaRx map[string]uint64) {
 	t.Helper()
 	otgutils.LogFlowMetrics(t, ate.OTG(), otgConfig)
 	otgutils.LogPortMetrics(t, ate.OTG(), otgConfig)
@@ -1064,8 +1101,8 @@ func verifySinglePathTraffic(t *testing.T, ate *ondatra.ATEDevice, otgConfig gos
 	port4Name := ate.Port(t, "port4").ID()
 
 	var totalTx uint64
-	for _, f := range otgConfig.Flows().Items() {
-		totalTx += gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(f.Name()).Counters().OutPkts().State())
+	for _, flowName := range flowNames {
+		totalTx += gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flowName).Counters().OutPkts().State())
 	}
 	// Threshold of 1% of transmitted packets ignores background BGP/IS-IS control frames on idle paths.
 	activeThreshold := totalTx / 100
