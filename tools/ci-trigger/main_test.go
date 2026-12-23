@@ -18,6 +18,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -111,6 +112,63 @@ func TestWebhookWorkerPoolAndBackpressure(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestWebhookHandlerErrors(t *testing.T) {
+	const secret = "test-webhook-secret"
+	const validBody = `{"action":"synchronize","number":1}`
+	t.Setenv("GITHUB_WEBHOOK_SECRET", secret)
+
+	tests := []struct {
+		name          string
+		body          string
+		signingSecret string
+		fetchSecret   func() ([]byte, error)
+		wantStatus    int
+	}{
+		{
+			name:          "invalid signature",
+			body:          validBody,
+			signingSecret: "wrong-secret",
+			fetchSecret:   fetchWebhookSecret,
+			wantStatus:    http.StatusBadRequest,
+		},
+		{
+			name:          "malformed signed JSON",
+			body:          `{"action":"synchronize",`,
+			signingSecret: secret,
+			fetchSecret:   fetchWebhookSecret,
+			wantStatus:    http.StatusBadRequest,
+		},
+		{
+			name:          "secret lookup failed",
+			body:          validBody,
+			signingSecret: secret,
+			fetchSecret:   func() ([]byte, error) { return nil, errors.New("secret lookup failed") },
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name:          "empty secret",
+			body:          validBody,
+			signingSecret: secret,
+			fetchSecret:   func() ([]byte, error) { return []byte{}, nil },
+			wantStatus:    http.StatusInternalServerError,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			queue := make(chan any, 1)
+			handler := newWebhookHandlerWithSecret(queue, tc.fetchSecret)
+			rr := httptest.NewRecorder()
+			handler(rr, signedWebhookRequest(t, "pull_request", tc.body, tc.signingSecret))
+			if rr.Code != tc.wantStatus {
+				t.Errorf("status = %d, want %d", rr.Code, tc.wantStatus)
+			}
+			if got := len(queue); got != 0 {
+				t.Errorf("queued events = %d, want 0", got)
+			}
+		})
+	}
 }
 
 func TestShouldProcessEvent(t *testing.T) {

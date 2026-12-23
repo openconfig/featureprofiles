@@ -21,6 +21,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"net/http"
 	"os"
@@ -74,10 +75,26 @@ func main() {
 
 // newWebhookHandler queues actionable events without blocking on a full queue.
 func newWebhookHandler(eventQueue chan<- any) http.HandlerFunc {
+	return newWebhookHandlerWithSecret(eventQueue, fetchWebhookSecret)
+}
+
+func newWebhookHandlerWithSecret(eventQueue chan<- any, fetchSecret func() ([]byte, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		event, err := parseEvent(r)
+		secret, err := fetchSecret()
+		// go-github skips signature validation when the secret is empty.
+		if err == nil && len(secret) == 0 {
+			err = errors.New("empty webhook secret")
+		}
+		if err != nil {
+			glog.Errorf("fetchWebhookSecret error: %s", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+
+		event, err := parseEvent(r, secret)
 		if err != nil {
 			glog.Errorf("parseEvent error: %s", err)
+			http.Error(w, "Invalid webhook payload or signature", http.StatusBadRequest)
 			return
 		}
 		if !shouldProcessEvent(event) {
@@ -130,13 +147,8 @@ func processEvent(event any) {
 	}
 }
 
-// parseEvent returns the validated Github event from an HTTP request.
-func parseEvent(r *http.Request) (any, error) {
-	webhookSecret, err := fetchWebhookSecret()
-	if err != nil {
-		return nil, err
-	}
-
+// parseEvent returns the validated GitHub event from an HTTP request.
+func parseEvent(r *http.Request, webhookSecret []byte) (any, error) {
 	payload, err := github.ValidatePayload(r, webhookSecret)
 	if err != nil {
 		return nil, err
