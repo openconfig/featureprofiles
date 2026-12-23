@@ -15,6 +15,7 @@ platform_exceptions: {
     # IRB unit from the ".10" suffix; plain "irb" fails with an
     # interface_unit_number syntax error.
     routed_vlan_interface_name: "irb.10"
+    cli_takes_precedence_over_oc: true
   }
 }
 
