@@ -15,16 +15,16 @@
 package qos_output_queue_counters_test
 
 import (
-	"os"
 	"regexp"
 	"strings"
 	"testing"
 
-	mpb "github.com/openconfig/featureprofiles/proto/metadata_go_proto"
+	"github.com/openconfig/featureprofiles/internal/deviations"
+	"github.com/openconfig/featureprofiles/internal/metadata"
+	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
-	"github.com/openconfig/ondatra/gnmi/otg"
-	"google.golang.org/protobuf/encoding/prototext"
+	"github.com/openconfig/ygnmi/ygnmi"
 )
 
 func TestBindingChanges(t *testing.T) {
@@ -89,24 +89,20 @@ func TestExistingOutputBindings(t *testing.T) {
 	}
 }
 
-func TestFlowsStopped(t *testing.T) {
-	root := &otg.Root{}
-	names := []string{"v4", "v6"}
-	root.GetOrCreateFlow("v4").SetTransmit(false)
-	if flowsStopped(root, names) {
-		t.Fatal("missing flow treated as stopped")
-	}
-	flow := root.GetOrCreateFlow("v6")
-	if flowsStopped(root, names) {
-		t.Fatal("absent transmit leaf treated as stopped")
-	}
-	flow.SetTransmit(true)
-	if flowsStopped(root, names) {
-		t.Fatal("running flow treated as stopped")
-	}
-	flow.SetTransmit(false)
-	if !flowsStopped(root, names) {
-		t.Fatal("both flows explicitly stopped")
+func TestFlowStopped(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sample *ygnmi.Value[bool]
+		want   bool
+	}{
+		{"no update", nil, false},
+		{"missing leaf", new(ygnmi.Value[bool]), false},
+		{"transmitting", new(ygnmi.Value[bool]).SetVal(true), false},
+		{"explicitly stopped", new(ygnmi.Value[bool]).SetVal(false), true},
+	} {
+		if got := flowStopped(tc.sample); got != tc.want {
+			t.Errorf("%s: flowStopped() = %t, want %t", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -128,22 +124,37 @@ func TestQueueSnapshot(t *testing.T) {
 }
 
 func TestNokiaPlatformSelection(t *testing.T) {
-	data, err := os.ReadFile("metadata.textproto")
-	if err != nil {
-		t.Fatal(err)
+	if metadata.Get() == nil {
+		if err := metadata.Init(); err != nil {
+			t.Fatalf("metadata.Init(): %v", err)
+		}
 	}
-	md := &mpb.Metadata{}
-	if err := prototext.Unmarshal(data, md); err != nil {
-		t.Fatal(err)
+	md := metadata.Get()
+	if got, err := deviations.QOSOctetsForChassis(ondatra.CISCO, "", func() string {
+		t.Fatal(`deviations.QOSOctetsForChassis(CISCO, "", ...) requested chassis telemetry, want no query`)
+		return ""
+	}); err != nil || got {
+		t.Errorf(`deviations.QOSOctetsForChassis(CISCO, "", ...) = (%t, %v), want (false, nil)`, got, err)
 	}
 	for _, tc := range []struct {
-		model          string
+		name, model    string
 		matches        int
 		excludesHeader bool
 	}{
-		{"7250 IXR-10e-gen2cp", 1, true}, {"7250 IXR-18e-gen3", 1, false}, {"7250 IXR-X3b", 1, false}, {"7250-IXR10E", 1, false}, {"unknown", 0, false},
+		{name: "j2c_plus", model: "7250 IXR-10e-gen2cp", matches: 1, excludesHeader: true},
+		{name: "mixed", model: "7250 IXR-10e-gen2cp-3"},
+		{name: "j3_10e", model: "7250 IXR-10e-gen3"},
+		{name: "j3_18e", model: "7250 IXR-18e-gen3", matches: 1},
+		{name: "x3b", model: "7250 IXR-X3b", matches: 1},
+		{name: "generic", model: "7250-IXR10E", matches: 1},
+		{name: "unknown", model: "unknown"},
+		{name: "missing"},
 	} {
-		t.Run(tc.model, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := deviations.QOSOctetsForChassis(ondatra.NOKIA, "26.10.1", func() string { return tc.model })
+			if err != nil || got != tc.excludesHeader {
+				t.Errorf(`deviations.QOSOctetsForChassis(NOKIA, "26.10.1", chassis=%q) = (%t, %v), want (%t, nil)`, tc.model, got, err, tc.excludesHeader)
+			}
 			matches := 0
 			for _, entry := range md.GetPlatformExceptions() {
 				platform := entry.GetPlatform()
