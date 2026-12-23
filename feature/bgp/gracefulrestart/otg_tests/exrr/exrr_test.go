@@ -1128,24 +1128,53 @@ func validatePrefixesWithAttributes(t *testing.T, ate *ondatra.ATEDevice, prefix
 
 }
 
-func verifyRoutes(t *testing.T, dut *ondatra.DUTDevice) {
-	t.Helper()
-	routesToAdvertise := make(map[string]cfgplugins.RouteInfo)
+func allExrrRoutes(dut *ondatra.DUTDevice) map[string]cfgplugins.RouteInfo {
+	dni := deviations.DefaultNetworkInstance(dut)
+	routes := make(map[string]cfgplugins.RouteInfo, len(prefixAttrs)+len(prefixV6Attrs))
 	for _, ep := range prefixAttrs {
-		routesToAdvertise[fmt.Sprintf("%s/32", ep.prefix)] = cfgplugins.RouteInfo{
-			VRF:         deviations.DefaultNetworkInstance(dut),
+		routes[fmt.Sprintf("%s/32", ep.prefix)] = cfgplugins.RouteInfo{
+			VRF:         dni,
 			IPType:      cfgplugins.IPv4,
-			DefaultName: deviations.DefaultNetworkInstance(dut),
+			DefaultName: dni,
 		}
 	}
 	for _, ep := range prefixV6Attrs {
-		routesToAdvertise[fmt.Sprintf("%s/128", ep.prefix)] = cfgplugins.RouteInfo{
-			VRF:         deviations.DefaultNetworkInstance(dut),
+		routes[fmt.Sprintf("%s/128", ep.prefix)] = cfgplugins.RouteInfo{
+			VRF:         dni,
 			IPType:      cfgplugins.IPv6,
-			DefaultName: deviations.DefaultNetworkInstance(dut),
+			DefaultName: dni,
 		}
 	}
-	cfgplugins.VerifyRoutes(t, dut, routesToAdvertise)
+	return routes
+}
+
+func noERRRoutes(dut *ondatra.DUTDevice) map[string]cfgplugins.RouteInfo {
+	dni := deviations.DefaultNetworkInstance(dut)
+	return map[string]cfgplugins.RouteInfo{
+		ipv4Prefix1 + "/32":  {VRF: dni, IPType: cfgplugins.IPv4, DefaultName: dni},
+		ipv4Prefix4 + "/32":  {VRF: dni, IPType: cfgplugins.IPv4, DefaultName: dni},
+		ipv6Prefix1 + "/128": {VRF: dni, IPType: cfgplugins.IPv6, DefaultName: dni},
+		ipv6Prefix4 + "/128": {VRF: dni, IPType: cfgplugins.IPv6, DefaultName: dni},
+	}
+}
+
+func retainedERRRoutes(dut *ondatra.DUTDevice) map[string]cfgplugins.RouteInfo {
+	dni := deviations.DefaultNetworkInstance(dut)
+	return map[string]cfgplugins.RouteInfo{
+		ipv4Prefix2 + "/32":  {VRF: dni, IPType: cfgplugins.IPv4, DefaultName: dni},
+		ipv4Prefix3 + "/32":  {VRF: dni, IPType: cfgplugins.IPv4, DefaultName: dni},
+		ipv4Prefix5 + "/32":  {VRF: dni, IPType: cfgplugins.IPv4, DefaultName: dni},
+		ipv4Prefix6 + "/32":  {VRF: dni, IPType: cfgplugins.IPv4, DefaultName: dni},
+		ipv6Prefix2 + "/128": {VRF: dni, IPType: cfgplugins.IPv6, DefaultName: dni},
+		ipv6Prefix3 + "/128": {VRF: dni, IPType: cfgplugins.IPv6, DefaultName: dni},
+		ipv6Prefix5 + "/128": {VRF: dni, IPType: cfgplugins.IPv6, DefaultName: dni},
+		ipv6Prefix6 + "/128": {VRF: dni, IPType: cfgplugins.IPv6, DefaultName: dni},
+	}
+}
+
+func verifyRoutes(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	cfgplugins.VerifyRoutes(t, dut, allExrrRoutes(dut), cfgplugins.VerifyRoutesOptions{Fatal: true})
 }
 
 func validateV6PrefixesWithAttributes(t *testing.T, ate *ondatra.ATEDevice, prefixAttrs []prefixAttributes) {
@@ -1253,13 +1282,24 @@ func validateExrr(t *testing.T, flowsWithNoERR []string, flowsWithNoLoss []strin
 	}
 
 	t.Logf("Time passed since graceful restart was initiated is %s", time.Since(startTime))
-	staleRouteExpiry := time.Duration(params.GracefulRestartStaleRouteTime)*time.Second + 5*time.Second
+	staleRouteExpiry := time.Duration(params.GracefulRestartStaleRouteTime) * time.Second
 	if time.Since(startTime) < staleRouteExpiry {
 		waitDuration = staleRouteExpiry - time.Since(startTime)
-		t.Logf("Waiting another %s to ensure stale route timer expired and FIB settled", waitDuration)
+		t.Logf("Waiting another %s to ensure stale route timer expired", waitDuration)
 		time.Sleep(waitDuration)
 	} else {
 		t.Logf("Enough time passed to ensure the expiration of stale route timer of %v", params.GracefulRestartStaleRouteTime)
+	}
+
+	absentTimeout := time.Duration(triggerGrTimer)*time.Second - time.Since(startTime) - 15*time.Second
+	if absentTimeout < 10*time.Second {
+		absentTimeout = 10 * time.Second
+	}
+	if hardReset {
+		cfgplugins.VerifyRoutesAbsent(t, dut, allExrrRoutes(dut), cfgplugins.VerifyRoutesOptions{Timeout: absentTimeout, Fatal: true})
+	} else {
+		cfgplugins.VerifyRoutesAbsent(t, dut, noERRRoutes(dut), cfgplugins.VerifyRoutesOptions{Timeout: absentTimeout, Fatal: true})
+		cfgplugins.VerifyRoutes(t, dut, retainedERRRoutes(dut), cfgplugins.VerifyRoutesOptions{Timeout: 5 * time.Second, Fatal: true})
 	}
 
 	ate.OTG().StartTraffic(t)
@@ -1440,6 +1480,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1451,6 +1492,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1460,6 +1502,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Stop BGP on the ATE Peer")
@@ -1479,6 +1522,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1489,6 +1533,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 					b := new(gnmi.SetBatch)
 					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 					b.Set(t, dut)
+					verifyRoutes(t, dut)
 
 					ate.OTG().StartTraffic(t)
 
@@ -1506,6 +1551,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 					mustCheckBgpStatus(t, dut, routeCount)
 
 					mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+					verifyRoutes(t, dut)
 				}
 			},
 		},
@@ -1516,6 +1562,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1527,6 +1574,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1537,6 +1585,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 					b := new(gnmi.SetBatch)
 					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 					b.Set(t, dut)
+					verifyRoutes(t, dut)
 
 					cs := otgutils.StartCapture(t, ate.OTG())
 					defer otgutils.StopCapture(t, ate.OTG(), cs)
@@ -1560,6 +1609,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 					mustCheckBgpStatus(t, dut, routeCount)
 
 					mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+					verifyRoutes(t, dut)
 				}
 			},
 		},
@@ -1570,6 +1620,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1580,6 +1631,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1608,6 +1660,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 
 				ate.OTG().StartTraffic(t)
 
@@ -1619,6 +1672,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1637,7 +1691,8 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 
 				mustCheckBgpStatusDown(t, dut)
 
-				time.Sleep(triggerGrTimer * time.Second)
+				time.Sleep(time.Duration(grStaleRouteTime) * time.Second)
+				cfgplugins.VerifyRoutesAbsent(t, dut, allExrrRoutes(dut), cfgplugins.VerifyRoutesOptions{Fatal: true})
 
 				sendTraffic(t, ate)
 				confirmPacketLoss(t, ate, append(flowsWithNoERR, flowsWithNoLoss...))
@@ -1651,6 +1706,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1667,6 +1723,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				}
 
 				mustCheckBgpStatus(t, dut, routeCount)
+				verifyRoutes(t, dut)
 
 				ate.OTG().StartTraffic(t)
 				t.Log("Stop BGP on the ATE Peer")
@@ -1782,6 +1839,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1793,6 +1851,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1802,6 +1861,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Stop BGP on the ATE Peer")
@@ -1821,6 +1881,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1831,6 +1892,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 					b := new(gnmi.SetBatch)
 					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 					b.Set(t, dut)
+					verifyRoutes(t, dut)
 
 					ate.OTG().StartTraffic(t)
 
@@ -1848,6 +1910,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 					mustCheckBgpStatus(t, dut, routeCount)
 
 					mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+					verifyRoutes(t, dut)
 				}
 			},
 		},
@@ -1858,6 +1921,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1869,6 +1933,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1879,6 +1944,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 					b := new(gnmi.SetBatch)
 					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 					b.Set(t, dut)
+					verifyRoutes(t, dut)
 
 					cs := otgutils.StartCapture(t, ate.OTG())
 					defer otgutils.StopCapture(t, ate.OTG(), cs)
@@ -1902,6 +1968,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 					mustCheckBgpStatus(t, dut, routeCount)
 
 					mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+					verifyRoutes(t, dut)
 				}
 			},
 		},
@@ -1912,6 +1979,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1922,6 +1990,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1950,6 +2019,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
+				verifyRoutes(t, dut)
 
 				ate.OTG().StartTraffic(t)
 
@@ -1961,6 +2031,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -1979,7 +2050,8 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 
 				mustCheckBgpStatusDown(t, dut)
 
-				time.Sleep(triggerGrTimer * time.Second)
+				time.Sleep(time.Duration(grStaleRouteTime) * time.Second)
+				cfgplugins.VerifyRoutesAbsent(t, dut, allExrrRoutes(dut), cfgplugins.VerifyRoutesOptions{Fatal: true})
 
 				sendTraffic(t, ate)
 				confirmPacketLoss(t, ate, append(flowsWithNoERR, flowsWithNoLoss...))
@@ -1993,6 +2065,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				mustCheckBgpStatus(t, dut, routeCount)
 
 				mustCheckEndOfRibReceived(t, ate, bgpGracefulRestartConfigParams)
+				verifyRoutes(t, dut)
 			},
 		},
 		{
@@ -2009,6 +2082,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				}
 
 				mustCheckBgpStatus(t, dut, routeCount)
+				verifyRoutes(t, dut)
 
 				ate.OTG().StartTraffic(t)
 

@@ -16,6 +16,7 @@ package bgp_multipath_ecmp_test
 
 import (
 	"math/rand"
+	"net/netip"
 	"sort"
 	"strconv"
 	"testing"
@@ -258,34 +259,30 @@ func TestBGPSetup(t *testing.T) {
 			cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE)
 
 			aftsPath := gnmi.OC().NetworkInstance(dni).Afts()
-			prefix := prefixesStart + "/" + strconv.Itoa(prefixP4Len)
+			prefixes := make([]string, 0, prefixesCount)
+			addr := netip.MustParseAddr(prefixesStart)
+			for i := 0; i < prefixesCount; i++ {
+				prefixes = append(prefixes, addr.String()+"/"+strconv.Itoa(prefixP4Len))
+				addr = addr.Next()
+			}
 
 			if deviations.BgpMaxMultipathPathsUnsupported(bs.DUT) {
 				tc.expectedPaths = 3
+				for _, prefix := range prefixes {
+					cfgplugins.VerifyRouteNextHopCount(t, bs.DUT, dni, prefix, cfgplugins.IPv4, 1, cfgplugins.VerifyRoutesOptions{Fatal: true})
+				}
 			} else {
-				val, ok := gnmi.Watch(t, bs.DUT, aftsPath.Ipv4Entry(prefix).State(), time.Minute,
-					func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
-						ipv4Entry, present := val.Val()
-						if !present {
-							return false
+				for _, prefix := range prefixes {
+					cfgplugins.VerifyRouteNextHopCount(t, bs.DUT, dni, prefix, cfgplugins.IPv4, tc.expectedPaths, cfgplugins.VerifyRoutesOptions{Fatal: true})
+					if tc.expectedPaths == 1 {
+						ipv4Entry := gnmi.Get[*oc.NetworkInstance_Afts_Ipv4Entry](t, bs.DUT, aftsPath.Ipv4Entry(prefix).State())
+						nhgNI := ipv4Entry.GetNextHopGroupNetworkInstance()
+						if nhgNI == "" {
+							nhgNI = dni
 						}
-
-						hopGroup := gnmi.Get[*oc.NetworkInstance_Afts_NextHopGroup](t, bs.DUT, aftsPath.NextHopGroup(ipv4Entry.GetNextHopGroup()).State())
-						got := len(hopGroup.NextHop)
-						want := tc.expectedPaths
-						return got == want
-					}).Await(t)
-
-				if !ok {
-					ipv4Entry, present := val.Val()
-					if !present {
-						t.Errorf("prefix: %s, found no aft entry", ipv4Entry.GetPrefix())
-					} else {
-						hopGroup := gnmi.Get[*oc.NetworkInstance_Afts_NextHopGroup](t, bs.DUT, aftsPath.NextHopGroup(ipv4Entry.GetNextHopGroup()).State())
-						got := len(hopGroup.NextHop)
-						want := tc.expectedPaths
-						if got != want {
-							t.Errorf("prefix: %s, found %d hops, want %d", ipv4Entry.GetPrefix(), got, want)
+						hopGroup := gnmi.Get[*oc.NetworkInstance_Afts_NextHopGroup](t, bs.DUT, gnmi.OC().NetworkInstance(nhgNI).Afts().NextHopGroup(ipv4Entry.GetNextHopGroup()).State())
+						if got := len(hopGroup.NextHop); got != tc.expectedPaths {
+							t.Errorf("prefix: %s, found %d hops, want %d", ipv4Entry.GetPrefix(), got, tc.expectedPaths)
 						}
 					}
 				}

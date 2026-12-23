@@ -16,11 +16,13 @@ package bgp_graceful_restart_test
 
 import (
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
+	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/helpers"
@@ -666,6 +668,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 				configureFlow(t, ate, src, dst, dstStart)
 				// Starting traffic before graceful restart from DUT
 				checkBgpStatus(t, dut)
+				cfgplugins.VerifyRoutes(t, dut, modeV4Routes(dut, dstStart), cfgplugins.VerifyRoutesOptions{Fatal: true})
 				t.Log("Starting traffic before Graceful restart trigger from DUT")
 				ate.OTG().StartTraffic(t)
 				defer ate.OTG().StopTraffic(t)
@@ -727,12 +730,13 @@ func TestBGPGracefulRestart(t *testing.T) {
 
 				t.Logf("Time passed since graceful restart was initiated is %s", time.Since(startTime))
 				if time.Since(startTime) < time.Duration(grStaleRouteTime)*time.Second {
-					waitDuration = time.Duration(grStaleRouteTime)*time.Second - time.Since(startTime) + 5*time.Second
+					waitDuration = time.Duration(grStaleRouteTime)*time.Second - time.Since(startTime)
 					t.Logf("Waiting another %s seconds to ensure the stale route timer of %v expired", waitDuration, grStaleRouteTime)
 					time.Sleep(waitDuration)
 				} else {
 					t.Logf("Enough time passed to ensure the expiration of stale route timer of %v", grStaleRouteTime)
 				}
+				cfgplugins.VerifyRoutesAbsent(t, dut, modeV4Routes(dut, dstStart), cfgplugins.VerifyRoutesOptions{Timeout: 90 * time.Second, Fatal: true})
 
 				sendTraffic(t, ate)
 				t.Run("Confirm Packet Loss for "+mode, func(t *testing.T) {
@@ -802,6 +806,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 			// Creating traffic
 			configureFlow(t, ate, src, dst, dstStart)
 			checkBgpStatus(t, dut)
+			cfgplugins.VerifyRoutes(t, dut, modeV4Routes(dut, dstStart), cfgplugins.VerifyRoutesOptions{Fatal: true})
 
 			t.Logf("Configure Acl to block BGP on port 179 on interface %s", dutBGPIfName)
 			iFace := blockBGPTCP(t, dst, dutBGPIfName)
@@ -824,12 +829,16 @@ func TestBGPGracefulRestart(t *testing.T) {
 
 			t.Logf("Time passed since acl applied is %s", time.Since(startTime))
 			if time.Since(startTime) < time.Duration(grStaleRouteTime)*time.Second {
-				waitDuration = time.Duration(grStaleRouteTime)*time.Second - time.Since(startTime) + 5*time.Second
+				waitDuration = time.Duration(grStaleRouteTime)*time.Second - time.Since(startTime)
 				t.Logf("Waiting another %s seconds to ensure the stale route timer of %v expired", waitDuration, grStaleRouteTime)
 				time.Sleep(waitDuration)
 			} else {
 				t.Logf("Enough time passed to ensure the expiration of stale route timer of %v", grStaleRouteTime)
 			}
+			cfgplugins.VerifyRoutesAbsent(t, dut, modeV4Routes(dut, dstStart), cfgplugins.VerifyRoutesOptions{
+				Timeout: time.Duration(grStaleRouteTime)*time.Second + 30*time.Second,
+				Fatal:   true,
+			})
 
 			sendTraffic(t, ate)
 			t.Run("Confirm Packet Loss for "+mode, func(t *testing.T) {
@@ -920,6 +929,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 				// Creating traffic
 				configureFlow(t, ate, src, dst, dstStart)
 				checkBgpStatus(t, dut)
+				cfgplugins.VerifyRoutes(t, dut, modeV4Routes(dut, dstStart), cfgplugins.VerifyRoutesOptions{Fatal: true})
 				// Starting traffic before clear BGP notifications
 				t.Log("Starting traffic before clear BGP notifications")
 				ate.OTG().StartTraffic(t)
@@ -948,9 +958,11 @@ func TestBGPGracefulRestart(t *testing.T) {
 					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 0.0, 0.0, 10, 10)
 				})
 				t.Logf("Time passed since acl applied is %s", time.Since(startTime))
-				waitDuration = grStaleRouteTime*time.Second - time.Since(startTime) + 20*time.Second
-				t.Logf("Waiting another %s seconds to ensure the stale route timer of %v expired", waitDuration, grStaleRouteTime)
-				time.Sleep(waitDuration)
+				if waitDuration := grStaleRouteTime*time.Second - time.Since(startTime); waitDuration > 0 {
+					t.Logf("Waiting another %s seconds to ensure the stale route timer of %v expired", waitDuration, grStaleRouteTime)
+					time.Sleep(waitDuration)
+				}
+				cfgplugins.VerifyRoutesAbsent(t, dut, modeV4Routes(dut, dstStart), cfgplugins.VerifyRoutesOptions{Timeout: 90 * time.Second, Fatal: true})
 
 				sendTraffic(t, ate)
 				t.Run("Confirm Packet Loss for "+mode, func(t *testing.T) {
@@ -963,4 +975,18 @@ func TestBGPGracefulRestart(t *testing.T) {
 		})
 	}
 
+}
+
+func modeV4Routes(dut *ondatra.DUTDevice, dstStart string) map[string]cfgplugins.RouteInfo {
+	dni := deviations.DefaultNetworkInstance(dut)
+	routes := make(map[string]cfgplugins.RouteInfo, routeCount)
+	addr := netip.MustParseAddr(dstStart)
+	for i := 0; i < routeCount; i++ {
+		routes[fmt.Sprintf("%s/%d", addr.String(), advertisedRoutesv4Prefix)] = cfgplugins.RouteInfo{
+			VRF:    dni,
+			IPType: cfgplugins.IPv4,
+		}
+		addr = addr.Next()
+	}
+	return routes
 }

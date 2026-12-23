@@ -171,12 +171,6 @@ type extCommunity struct {
 	prefixSet3Comm string
 }
 
-type flowConfig struct {
-	src   attrs.Attributes
-	dstNw string
-	dstIP string
-}
-
 func TestBGPLinkBandwidth(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	configureDUT(t, dut)
@@ -1092,46 +1086,36 @@ func configureExtCommunityRoutingPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	fptest.LogQuery(t, "", gnmi.OC().RoutingPolicy().Config(), root)
 }
 
-func createFlow(t *testing.T, td testData, fc flowConfig) {
+func configureBaseTrafficFlows(td testData) {
 	td.top.Flows().Clear()
-	v4Flow := td.top.Flows().Add().SetName(v4Flow)
-	v4Flow.Metrics().SetEnable(true)
-	v4Flow.TxRx().Device().
-		SetTxNames([]string{fc.src.Name + ".IPv4"}).
-		SetRxNames([]string{fc.dstNw})
-	v4Flow.Size().SetFixed(512)
-	v4Flow.Rate().SetPps(100)
-	v4Flow.Duration().Continuous()
-	e1 := v4Flow.Packet().Add().Ethernet()
-	e1.Src().SetValue(fc.src.MAC)
-	v4 := v4Flow.Packet().Add().Ipv4()
-	v4.Src().SetValue(fc.src.IPv4)
-	v4.Dst().Increment().SetStart(fc.dstIP).SetCount(1)
 
-	td.ate.OTG().PushConfig(t, td.top)
-	td.ate.OTG().StartProtocols(t)
-	otgutils.WaitForARP(t, td.ate.OTG(), td.top, "IPv4")
-}
+	f4 := td.top.Flows().Add().SetName(v4Flow)
+	f4.Metrics().SetEnable(true)
+	f4.TxRx().Device().
+		SetTxNames([]string{atePort2.Name + ".IPv4"}).
+		SetRxNames([]string{"v4-bgpNet-dev1", "v4-bgpNet-dev2", "v4-bgpNet-dev3"})
+	f4.Size().SetFixed(512)
+	f4.Rate().SetPps(100)
+	f4.Duration().Continuous()
+	e4 := f4.Packet().Add().Ethernet()
+	e4.Src().SetValue(atePort2.MAC)
+	v4 := f4.Packet().Add().Ipv4()
+	v4.Src().SetValue(atePort2.IPv4)
+	v4.Dst().SetValues([]string{v41TrafficStart, v42TrafficStart, v43TrafficStart})
 
-func createFlowV6(t *testing.T, td testData, fc flowConfig) {
-	td.top.Flows().Clear()
-	v6Flow := td.top.Flows().Add().SetName(v6Flow)
-	v6Flow.Metrics().SetEnable(true)
-	v6Flow.TxRx().Device().
-		SetTxNames([]string{fc.src.Name + ".IPv6"}).
-		SetRxNames([]string{fc.dstNw})
-	v6Flow.Size().SetFixed(512)
-	v6Flow.Rate().SetPps(100)
-	v6Flow.Duration().Continuous()
-	e1 := v6Flow.Packet().Add().Ethernet()
-	e1.Src().SetValue(fc.src.MAC)
-	v6 := v6Flow.Packet().Add().Ipv6()
-	v6.Src().SetValue(fc.src.IPv6)
-	v6.Dst().Increment().SetStart(fc.dstIP).SetCount(1)
-	td.ate.OTG().PushConfig(t, td.top)
-	td.ate.OTG().StartProtocols(t)
-	otgutils.WaitForARP(t, td.ate.OTG(), td.top, "IPv6")
-	time.Sleep(3 * time.Second)
+	f6 := td.top.Flows().Add().SetName(v6Flow)
+	f6.Metrics().SetEnable(true)
+	f6.TxRx().Device().
+		SetTxNames([]string{atePort2.Name + ".IPv6"}).
+		SetRxNames([]string{"v6-bgpNet-dev1", "v6-bgpNet-dev2", "v6-bgpNet-dev3"})
+	f6.Size().SetFixed(512)
+	f6.Rate().SetPps(100)
+	f6.Duration().Continuous()
+	e6 := f6.Packet().Add().Ethernet()
+	e6.Src().SetValue(atePort2.MAC)
+	v6 := f6.Packet().Add().Ipv6()
+	v6.Src().SetValue(atePort2.IPv6)
+	v6.Dst().SetValues([]string{v61TrafficStart, v62TrafficStart, v63TrafficStart})
 }
 
 func checkTraffic(t *testing.T, td testData, flowName string) {
@@ -1355,6 +1339,7 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config) []g
 // TODO to move base setup config in helper.
 func baseSetupConfigAndVerification(t *testing.T, td testData) {
 	td.advertiseRoutesWithEBGP(t)
+	configureBaseTrafficFlows(td)
 	td.ate.OTG().PushConfig(t, td.top)
 	td.ate.OTG().StartProtocols(t)
 	otgutils.WaitForARP(t, td.ate.OTG(), td.top, "IPv4")
@@ -1375,13 +1360,16 @@ func baseSetupConfigAndVerification(t *testing.T, td testData) {
 		return present
 	}).Await(t)
 
-	createFlow(t, td, flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev1", dstIP: v41TrafficStart})
-	createFlow(t, td, flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev2", dstIP: v42TrafficStart})
-	createFlow(t, td, flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev3", dstIP: v43TrafficStart})
+	dni := deviations.DefaultNetworkInstance(td.dut)
+	cfgplugins.VerifyRoutes(t, td.dut, map[string]cfgplugins.RouteInfo{
+		fmt.Sprintf("%s/%d", advertisedIPv41.address, advertisedIPv41.prefix): {VRF: dni, IPType: cfgplugins.IPv4},
+		fmt.Sprintf("%s/%d", advertisedIPv42.address, advertisedIPv42.prefix): {VRF: dni, IPType: cfgplugins.IPv4},
+		fmt.Sprintf("%s/%d", advertisedIPv43.address, advertisedIPv43.prefix): {VRF: dni, IPType: cfgplugins.IPv4},
+		v61RouteAdvertise: {VRF: dni, IPType: cfgplugins.IPv6},
+		v62RouteAdvertise: {VRF: dni, IPType: cfgplugins.IPv6},
+		v63RouteAdvertise: {VRF: dni, IPType: cfgplugins.IPv6},
+	}, cfgplugins.VerifyRoutesOptions{Fatal: true})
 	checkTraffic(t, td, v4Flow)
-	createFlowV6(t, td, flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev1", dstIP: v61TrafficStart})
-	createFlowV6(t, td, flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev2", dstIP: v62TrafficStart})
-	createFlowV6(t, td, flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev3", dstIP: v63TrafficStart})
 	checkTraffic(t, td, v6Flow)
 }
 

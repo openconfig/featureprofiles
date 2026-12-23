@@ -643,6 +643,8 @@ func TestBGPCommMatchAction(t *testing.T) {
 	gnmi.Replace(t, dut, dutConfPath.Config(), dutConf)
 
 	otgConfig := configureOTG(t, otg)
+	otgutils.WaitForARP(t, otg, otgConfig, "IPv4")
+	otgutils.WaitForARP(t, otg, otgConfig, "IPv6")
 	verifyBgpState(t, dut)
 
 	t.Run("RT-7.8.1", func(t *testing.T) {
@@ -682,6 +684,17 @@ func TestBGPCommMatchAction(t *testing.T) {
 						}
 					}
 				}
+				wantRoutes := make(map[string]cfgplugins.RouteInfo)
+				for _, r := range routes {
+					for _, p := range r.prefixesV4 {
+						wantRoutes[fmt.Sprintf("%s/%d", p, plenIPv4)] = cfgplugins.RouteInfo{VRF: deviations.DefaultNetworkInstance(dut), IPType: cfgplugins.IPv4}
+					}
+					for _, p := range r.prefixesV6 {
+						wantRoutes[fmt.Sprintf("%s/%d", p, plenIPv6)] = cfgplugins.RouteInfo{VRF: deviations.DefaultNetworkInstance(dut), IPType: cfgplugins.IPv6}
+					}
+				}
+				cfgplugins.VerifyRoutes(t, dut, wantRoutes, cfgplugins.VerifyRoutesOptions{Fatal: true})
+
 				// Starting ATE Traffic and verify Traffic Flows
 				sendTraffic(t, otg)
 				verifyTraffic(t, ate, otgConfig)
