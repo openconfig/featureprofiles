@@ -55,6 +55,7 @@ message Metadata {
     TESTBED_DUT_1_LOOP_800G = 23;
     TESTBED_DUT_DUT_2LINKS = 24;
     TESTBED_DUT_2_LOOP_100G = 25;
+    TESTBED_DUT_DUT_1LINK_ATE_4LINKS = 26;
   }
   // Testbed on which the test is intended to run.
   Testbed testbed = 4;
@@ -416,6 +417,7 @@ message Metadata {
     // Skip setting isis-actions set-metric-style-type while configuring
     // routing-policy statement action
     // Cisco b/456075095
+    // Juniper b/532844352
     bool skip_isis_set_metric_style_type = 145;
     // Skip setting disable-metric-propagation while configuring
     // table-connection
