@@ -60,7 +60,7 @@ const (
 	maxSingleFlowAttempts = 8
 	trafficTimeout        = 3 * time.Minute
 	counterWatchTimeout   = 30 * time.Second
-	icmpRxWatchTimeout    = 15 * time.Second
+	icmpRxDrainWindow     = 5 * time.Second
 )
 
 var (
@@ -1227,21 +1227,14 @@ func TestGUEEncap(t *testing.T) {
 			enableCapture(t, bs.ATETop, []string{"port1"})
 			pushConfigAndStartProtocols(t, bs)
 
-			port1ID := bs.ATE.Port(t, "port1").ID()
-			basePort1Rx := gnmi.Get(t, bs.ATE.OTG(), gnmi.OTG().Port(port1ID).Counters().InFrames().State())
-
 			cs := otgutils.StartCapture(t, bs.ATE.OTG())
 			defer otgutils.StopCapture(t, bs.ATE.OTG(), cs)
 
 			t.Log("Starting TTL=1 traffic test")
 			otgutils.RunTrafficAndWaitForTx(t, bs.ATE.OTG(), tc.flowName, packetCount, trafficTimeout)
 
-			if _, ok := gnmi.Watch(t, bs.ATE.OTG(), gnmi.OTG().Port(port1ID).Counters().InFrames().State(), icmpRxWatchTimeout, func(v *ygnmi.Value[uint64]) bool {
-				curr, present := v.Val()
-				return present && curr > basePort1Rx
-			}).Await(t); !ok {
-				t.Errorf("timed out after %v waiting for port1 InFrames to increase above %d", icmpRxWatchTimeout, basePort1Rx)
-			}
+			// Wait a fixed drain window so BGP keepalives or IPv6 ND packets on port1 cannot stop capture early.
+			time.Sleep(icmpRxDrainWindow)
 
 			otgutils.StopCapture(t, bs.ATE.OTG(), cs)
 			captureName := mustProcessCapture(t, bs.ATE.OTG(), "port1")
