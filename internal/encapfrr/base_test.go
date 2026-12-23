@@ -388,6 +388,19 @@ func makeEncapFrame(t *testing.T, srcMAC, dstMAC, outerDst, innerDst string) []b
 	return serializePacket(t, eth, outer, inner, udp, gopacket.Payload(bytes.Repeat([]byte{0xab}, 64)))
 }
 
+func makeDoubleEncapFrame(t *testing.T, srcMAC, dstMAC, outerDst, middleDst, innerDst string) []byte {
+	t.Helper()
+	eth := &layers.Ethernet{SrcMAC: mustMAC(t, srcMAC), DstMAC: mustMAC(t, dstMAC), EthernetType: layers.EthernetTypeIPv4}
+	outer := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolIPv4, SrcIP: net.ParseIP("198.51.100.222").To4(), DstIP: net.ParseIP(outerDst).To4()}
+	middle := &layers.IPv4{Version: 4, TTL: 63, Protocol: layers.IPProtocolIPv4, SrcIP: net.ParseIP(testOuterSrc).To4(), DstIP: net.ParseIP(middleDst).To4()}
+	inner := &layers.IPv4{Version: 4, TTL: 62, Protocol: layers.IPProtocolUDP, SrcIP: net.ParseIP(testInnerSrc).To4(), DstIP: net.ParseIP(innerDst).To4()}
+	udp := &layers.UDP{SrcPort: 1000, DstPort: 2000}
+	if err := udp.SetNetworkLayerForChecksum(inner); err != nil {
+		t.Fatalf("SetNetworkLayerForChecksum: %v", err)
+	}
+	return serializePacket(t, eth, outer, middle, inner, udp, gopacket.Payload(bytes.Repeat([]byte{0xab}, 64)))
+}
+
 func makeUnencapFrame(t *testing.T, srcMAC, dstMAC, srcIP, dstIP string) []byte {
 	t.Helper()
 	eth := &layers.Ethernet{SrcMAC: mustMAC(t, srcMAC), DstMAC: mustMAC(t, dstMAC), EthernetType: layers.EthernetTypeIPv4}
@@ -595,6 +608,17 @@ func TestValidateEncapBuckets(t *testing.T) {
 		}
 	})
 
+	t.Run("double_encap_rejected_even_with_valid_packets_present", func(t *testing.T) {
+		var frames [][]byte
+		frames = append(frames, repeatFrame(makeDoubleEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF2225, gribiIPv4EntryVRF1112, testInnerDst), 5)...)
+		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 25)...)
+		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 75)...)
+		err := ValidateEncapBuckets(buildPCAP(t, 65535, frames), "double-encap", testInnerDst, rules, filter, testTol)
+		if err == nil || !strings.Contains(err.Error(), "unexpected double-encapsulated IP-in-IP packet(s)") || !strings.Contains(err.Error(), "outerDsts=203.0.113.102->203.0.113.2") {
+			t.Fatalf("got err=%v, want double-encap error identifying outer->middle tunnel hop", err)
+		}
+	})
+
 	t.Run("empty_pcap_rejected", func(t *testing.T) {
 		if err := ValidateEncapBuckets(nil, "empty", testInnerDst, rules, filter, testTol); err == nil {
 			t.Fatal("got nil for empty pcap, want error")
@@ -639,6 +663,17 @@ func TestValidateUnencapPackets(t *testing.T) {
 		err := ValidateUnencapPackets(buildPCAP(t, 65535, frames), "stray", testInnerDst, filter)
 		if err == nil || !strings.Contains(err.Error(), "outerDst=203.0.113.100: 2") {
 			t.Fatalf("got err=%v, want aggregated stray encap error", err)
+		}
+	})
+
+	t.Run("stray_double_encap_rejected", func(t *testing.T) {
+		frames := [][]byte{
+			makeDoubleEncapFrame(t, testDUTMAC, testATEMAC, gribiIPv4EntryVRF2221, gribiIPv4EntryVRF1111, testInnerDst),
+			makeUnencapFrame(t, testDUTMAC, testATEMAC, testInnerSrc, testInnerDst),
+		}
+		err := ValidateUnencapPackets(buildPCAP(t, 65535, frames), "stray-double", testInnerDst, filter)
+		if err == nil || !strings.Contains(err.Error(), "outerDst=203.0.113.100->203.0.113.1: 1") {
+			t.Fatalf("got err=%v, want stray double-encap error", err)
 		}
 	})
 }
@@ -834,6 +869,20 @@ func TestBurstCounters(t *testing.T) {
 			mid:    TrafficCounters{Tx: 300, Rx: 0, PortInFrames: []uint64{4996, 807, 9171, 2284}},
 			after:  TrafficCounters{Tx: 1524, Rx: 0, PortInFrames: []uint64{6234, 815, 9179, 2284}},
 			want:   TrafficCounters{Tx: 1524, Rx: 0, PortInFrames: []uint64{1538, 9, 9, 0}},
+		},
+		{
+			name:   "missing_mid_lookup_does_not_trigger_false_reset",
+			before: TrafficCounters{Tx: 3000, Rx: 3000, PortInFrames: []uint64{15, 396, 2274, 380}},
+			mid:    TrafficCounters{Tx: 0, Rx: 0, FlowMissing: true, PortInFrames: []uint64{17, 0, 2500, 380}, PortMissing: []bool{false, true, false, false}},
+			after:  TrafficCounters{Tx: 4600, Rx: 4600, PortInFrames: []uint64{21, 396, 3874, 380}},
+			want:   TrafficCounters{Tx: 1600, Rx: 1600, PortInFrames: []uint64{6, 0, 1600, 0}},
+		},
+		{
+			name:   "missing_after_flow_propagated",
+			before: TrafficCounters{Tx: 1500, Rx: 1500, PortInFrames: []uint64{10, 375, 1125, 0}},
+			mid:    TrafficCounters{Tx: 1800, Rx: 1800, PortInFrames: []uint64{12, 450, 1350, 0}},
+			after:  TrafficCounters{FlowMissing: true, PortInFrames: []uint64{16, 750, 2250, 0}},
+			want:   TrafficCounters{FlowMissing: true, PortInFrames: []uint64{6, 375, 1125, 0}},
 		},
 	}
 

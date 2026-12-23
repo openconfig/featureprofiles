@@ -741,34 +741,21 @@ func flowNameForDest(t *testing.T, trafficDestIP string) string {
 	}
 }
 
-func readTrafficCounters(t *testing.T, otgDev *otg.OTG, flowName string) baseScenario.TrafficCounters {
-	t.Helper()
-	var c baseScenario.TrafficCounters
-	if fc, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Flow(flowName).Counters().State()).Val(); ok && fc != nil {
-		c.Tx = fc.GetOutPkts()
-		c.Rx = fc.GetInPkts()
-	}
-	c.PortInFrames = make([]uint64, len(atePortNamelist))
-	for i, p := range atePortNamelist {
-		if in, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Port(p).Counters().InFrames().State()).Val(); ok {
-			c.PortInFrames[i] = in
-		}
-	}
-	return c
-}
-
 func sendTraffic(t *testing.T, args *testArgs, flowName string, cs gosnappi.ControlState) (baseScenario.TrafficCounters, baseScenario.TrafficCounters) {
 	t.Helper()
 	defer otgutils.StopCapture(t, args.otg, cs)
 	// Keep parity with otg.StartTraffic's pre-transmit settling delay.
 	time.Sleep(2 * time.Second)
-	before := readTrafficCounters(t, args.otg, flowName)
+	before := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, 1)
 	t.Logf("Starting traffic on flow %s", flowName)
 	startState := gosnappi.NewControlState()
 	startState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.START)
 	args.otg.SetControlState(t, startState)
 	time.Sleep(3 * time.Second)
-	mid := readTrafficCounters(t, args.otg, flowName)
+	mid := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, 3)
+	if mid.FlowMissing {
+		t.Logf("Mid-burst flow counter lookup unavailable for %s; falling back to post-burst reset detection", flowName)
+	}
 	time.Sleep(12 * time.Second)
 	t.Logf("Stopping traffic on flow %s", flowName)
 	stopState := gosnappi.NewControlState()
@@ -783,7 +770,7 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 		IgnoreSrcMAC: ateSrcPortMac,
 		IgnorePeerIP: otgIsisPort1LoopV4,
 	}
-	for idx, capturePort := range exp.CapturePorts {
+	for _, capturePort := range exp.CapturePorts {
 		cs := gosnappi.NewControlState()
 		cs.Port().Capture().SetPortNames([]string{capturePort}).SetState(gosnappi.StatePortCaptureState.START)
 		args.otg.SetControlState(t, cs)
@@ -794,12 +781,10 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 		before, mid := sendTraffic(t, args, flowName, cs)
 		waitForFlowMetricsReady(t, args.otg, flowName, 1*time.Minute)
 
-		if idx == 0 {
-			after := readTrafficCounters(t, args.otg, flowName)
-			burst := baseScenario.BurstCounters(before, mid, after)
-			t.Logf("Port InFrames [port1..port4]: %v (flow %s burst tx=%d rx=%d)", burst.PortInFrames, flowName, burst.Tx, burst.Rx)
-			verifyTrafficMetrics(t, flowName, burst, exp.LoadBalancePercent, wantLoss)
-		}
+		after := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, 3)
+		burst := baseScenario.BurstCounters(before, mid, after)
+		t.Logf("Port InFrames [port1..port4] (%s capture): %v (flow %s burst tx=%d rx=%d)", capturePort, burst.PortInFrames, flowName, burst.Tx, burst.Rx)
+		verifyTrafficMetrics(t, flowName, burst, exp.LoadBalancePercent, wantLoss)
 
 		check, ok := exp.PortChecks[capturePort]
 		if !ok {
@@ -815,6 +800,16 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 
 func verifyTrafficMetrics(t *testing.T, flowName string, burst baseScenario.TrafficCounters, loadBalancePercent []float64, wantLoss bool) {
 	t.Helper()
+	if burst.FlowMissing {
+		t.Errorf("Traffic validation failed: post-burst flow counters unavailable for flow %s (portInFrames=%v)", flowName, burst.PortInFrames)
+		return
+	}
+	for i, want := range loadBalancePercent {
+		if want > 0 && i < len(burst.PortMissing) && burst.PortMissing[i] {
+			t.Errorf("Traffic validation failed: post-burst port%d InFrames counter unavailable for flow %s (want ~%.2f%%)", i+1, flowName, want*100)
+			return
+		}
+	}
 	if burst.Tx == 0 {
 		t.Errorf("Traffic validation failed: burst tx=0 for flow %s (portInFrames=%v)", flowName, burst.PortInFrames)
 		return

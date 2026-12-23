@@ -46,6 +46,7 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ondatra/netutil"
+	"github.com/openconfig/ondatra/otg"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
@@ -83,6 +84,14 @@ const (
 	// minPCAPSnaplen raises small or zero snaplen values reported in some OTG
 	// PCAP headers so pcapgo does not reject full-length captured frames.
 	minPCAPSnaplen = 1 << 18
+
+	// maxEncapInspectionDepth bounds nested IP-in-IP peeling when checking for
+	// double-encapsulated or unexpected encapsulated packets.
+	maxEncapInspectionDepth = 4
+
+	// counterLookupRetryDelay spaces bounded retries in ReadTrafficCounters
+	// when a transient OTG gNMI lookup returns no value.
+	counterLookupRetryDelay = 200 * time.Millisecond
 
 	maskLen32             = "32"
 	gribiIPv4EntryDefVRF1 = "192.0.2.101"
@@ -539,11 +548,36 @@ func ValidatePortCapture(pcapData []byte, check PortCheck, filter CaptureFilter,
 	return ValidateEncapBuckets(pcapData, check.Desc, check.InnerDst, check.Rules, filter, tolerance)
 }
 
+// nestedIPv4EncapChain peels additional IP-in-IP headers inside cur (up to
+// maxEncapInspectionDepth) and returns any intermediate outer destination IPs
+// leading to wantDst when wantDst appears inside a nested IPv4 header.
+func nestedIPv4EncapChain(cur *layers.IPv4, wantDst string) ([]string, bool) {
+	var chain []string
+	for depth := 0; cur != nil && cur.Protocol == layers.IPProtocolIPv4 && depth < maxEncapInspectionDepth; depth++ {
+		nextPkt := gopacket.NewPacket(cur.Payload, cur.NextLayerType(), gopacket.Default)
+		nextLayer := nextPkt.Layer(layers.LayerTypeIPv4)
+		if nextLayer == nil {
+			return nil, false
+		}
+		nextIP, ok := nextLayer.(*layers.IPv4)
+		if !ok {
+			return nil, false
+		}
+		if nextIP.DstIP.String() == wantDst {
+			return chain, true
+		}
+		chain = append(chain, nextIP.DstIP.String())
+		cur = nextIP
+	}
+	return nil, false
+}
+
 // ValidateEncapBuckets verifies that every data packet matching innerDst in
-// pcapData is IP-in-IP encapsulated into one of rules and matches each rule's
-// expected relative share within both +/-tolerance and [0.5x, 2.0x] of
-// WantWeight (capped at 100%). Rules with WantWeight == 0 reject even a single
-// packet, and rules with WantWeight > 0 require at least one packet. All
+// pcapData is single-layer IP-in-IP encapsulated into one of rules and matches
+// each rule's expected relative share within both +/-tolerance and [0.5x, 2.0x]
+// of WantWeight (capped at 100%). Rules with WantWeight == 0 reject even a
+// single packet, rules with WantWeight > 0 require at least one packet, and
+// double-encapsulated packets wrapping innerDst are explicitly rejected. All
 // mismatches are aggregated into a single error.
 func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []BucketRule, filter CaptureFilter, tolerance float64) error {
 	if innerDst == "" {
@@ -560,6 +594,7 @@ func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []Bucket
 	}
 	var unencapCount uint64
 	unexpectedEncap := make(map[string]uint64)
+	doubleEncap := make(map[string]uint64)
 
 	err := forEachPacket(pcapData, func(packet gopacket.Packet) {
 		if isIgnoredSrcMAC(packet, filter.IgnoreSrcMAC) {
@@ -588,7 +623,7 @@ func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []Bucket
 			return
 		}
 		innerIP, ok := innerLayer.(*layers.IPv4)
-		if !ok || innerIP.DstIP.String() != innerDst {
+		if !ok {
 			return
 		}
 		eth, ok := ethLayer.(*layers.Ethernet)
@@ -596,6 +631,13 @@ func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []Bucket
 			return
 		}
 		dstMAC := eth.DstMAC.String()
+		if innerIP.DstIP.String() != innerDst {
+			if chain, found := nestedIPv4EncapChain(innerIP, innerDst); found {
+				hops := append([]string{outerDst, innerIP.DstIP.String()}, chain...)
+				doubleEncap[fmt.Sprintf("outerDsts=%s dstMAC=%s", strings.Join(hops, "->"), dstMAC)]++
+			}
+			return
+		}
 		idx, matched := matchBucketRule(outerDst, dstMAC, rules)
 		if !matched {
 			unexpectedEncap[fmt.Sprintf("outerDst=%s dstMAC=%s", outerDst, dstMAC)]++
@@ -610,6 +652,9 @@ func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []Bucket
 	var errs []string
 	if unencapCount > 0 {
 		errs = append(errs, fmt.Sprintf("got %d unexpected unencapsulated packet(s) to inner DstIP %s", unencapCount, innerDst))
+	}
+	if len(doubleEncap) > 0 {
+		errs = append(errs, fmt.Sprintf("got unexpected double-encapsulated IP-in-IP packet(s) to inner DstIP %s [%s]", innerDst, formatCountMap(doubleEncap)))
 	}
 	if len(unexpectedEncap) > 0 {
 		errs = append(errs, fmt.Sprintf("got unexpected IP-in-IP packet(s) [%s]", formatCountMap(unexpectedEncap)))
@@ -679,12 +724,10 @@ func ValidateUnencapPackets(pcapData []byte, desc, wantDst string, filter Captur
 			return
 		}
 		if ipPacket.Protocol == layers.IPProtocolIPv4 {
-			innerPkt := gopacket.NewPacket(ipPacket.Payload, ipPacket.NextLayerType(), gopacket.Default)
-			if innerLayer := innerPkt.Layer(layers.LayerTypeIPv4); innerLayer != nil {
-				if innerIP, ok := innerLayer.(*layers.IPv4); ok && innerIP.DstIP.String() == wantDst {
-					unexpectedEncap["outerDst="+dstIP]++
-					return
-				}
+			if chain, found := nestedIPv4EncapChain(ipPacket, wantDst); found {
+				hops := append([]string{dstIP}, chain...)
+				unexpectedEncap["outerDst="+strings.Join(hops, "->")]++
+				return
 			}
 		}
 		if dstIP == wantDst {
@@ -1582,11 +1625,78 @@ func ResolveOrCreateLoopback(t *testing.T, dut *ondatra.DUTDevice, loopAttrs *at
 }
 
 // TrafficCounters holds flow TX/RX packet counters alongside per-port received
-// frame counters for a 4-link testbed snapshot.
+// frame counters for a 4-link testbed snapshot. FlowMissing and PortMissing
+// track lookups that returned no value so BurstCounters never mistakes an
+// unavailable lookup (defaulting to 0) for a counter reset.
 type TrafficCounters struct {
 	Tx           uint64
 	Rx           uint64
+	FlowMissing  bool
 	PortInFrames []uint64
+	PortMissing  []bool
+}
+
+// ReadTrafficCounters reads flow TX/RX counters and per-port InFrames from OTG,
+// retrying up to attempts times when any counter is transiently unavailable.
+// Missing counters are flagged in FlowMissing / PortMissing instead of being
+// treated as verified zeros.
+func ReadTrafficCounters(t testing.TB, otgDev *otg.OTG, flowName string, portNames []string, attempts int) TrafficCounters {
+	t.Helper()
+	if attempts < 1 {
+		attempts = 1
+	}
+	c := TrafficCounters{
+		PortInFrames: make([]uint64, len(portNames)),
+	}
+	gotFlow := false
+	gotPort := make([]bool, len(portNames))
+
+	for attempt := 0; attempt < attempts; attempt++ {
+		if !gotFlow {
+			if fc, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Flow(flowName).Counters().State()).Val(); ok && fc != nil {
+				c.Tx = fc.GetOutPkts()
+				c.Rx = fc.GetInPkts()
+				gotFlow = true
+			}
+		}
+		allPortsOK := true
+		for i, p := range portNames {
+			if !gotPort[i] {
+				if in, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Port(p).Counters().InFrames().State()).Val(); ok {
+					c.PortInFrames[i] = in
+					gotPort[i] = true
+				} else {
+					allPortsOK = false
+				}
+			}
+		}
+		if gotFlow && allPortsOK {
+			return c
+		}
+		if attempt+1 < attempts {
+			time.Sleep(counterLookupRetryDelay)
+		}
+	}
+
+	c.FlowMissing = !gotFlow
+	anyPortMissing := false
+	for _, ok := range gotPort {
+		if !ok {
+			anyPortMissing = true
+			break
+		}
+	}
+	if anyPortMissing {
+		c.PortMissing = make([]bool, len(portNames))
+		for i, ok := range gotPort {
+			c.PortMissing[i] = !ok
+		}
+	}
+	return c
+}
+
+func isPortMissing(c TrafficCounters, idx int) bool {
+	return idx < len(c.PortMissing) && c.PortMissing[idx]
 }
 
 func saturatingSub(a, b uint64) uint64 {
@@ -1605,45 +1715,80 @@ func saturatingSub(a, b uint64) uint64 {
 // zero on every START. Detecting a reset via a mid-burst or post-burst drop
 // below the pre-burst baseline keeps per-burst loss and port-distribution
 // checks accurate under both behaviors without requiring mid-test PushConfig or
-// StartProtocols calls.
+// StartProtocols calls. Missing lookups (FlowMissing / PortMissing) are never
+// treated as a counter drop or reset.
 func BurstCounters(before, mid, after TrafficCounters) TrafficCounters {
-	flowReset := before.Tx > 0 && (mid.Tx < before.Tx || after.Tx < before.Tx)
+	flowReset := !before.FlowMissing && before.Tx > 0 &&
+		((!mid.FlowMissing && mid.Tx < before.Tx) || (!after.FlowMissing && after.Tx < before.Tx))
 	var out TrafficCounters
-	if flowReset {
-		out.Tx = after.Tx
-		out.Rx = after.Rx
-	} else {
-		out.Tx = saturatingSub(after.Tx, before.Tx)
-		out.Rx = saturatingSub(after.Rx, before.Rx)
+	out.FlowMissing = after.FlowMissing
+	if !after.FlowMissing {
+		if flowReset || before.FlowMissing {
+			out.Tx = after.Tx
+			out.Rx = after.Rx
+		} else {
+			out.Tx = saturatingSub(after.Tx, before.Tx)
+			out.Rx = saturatingSub(after.Rx, before.Rx)
+		}
 	}
 
 	n := len(after.PortInFrames)
 	out.PortInFrames = make([]uint64, n)
 	var beforeSum, midSum, afterSum uint64
+	allMidPortsPresent := true
+	allAfterPortsPresent := true
+	anyAfterPortMissing := false
 	portDecreased := false
 	for i := 0; i < n; i++ {
+		bMissing := isPortMissing(before, i)
+		mMissing := isPortMissing(mid, i)
+		aMissing := isPortMissing(after, i)
+		if mMissing {
+			allMidPortsPresent = false
+		}
+		if aMissing {
+			allAfterPortsPresent = false
+			anyAfterPortMissing = true
+		}
 		var b, m uint64
-		if i < len(before.PortInFrames) {
+		if i < len(before.PortInFrames) && !bMissing {
 			b = before.PortInFrames[i]
 		}
-		if i < len(mid.PortInFrames) {
+		if i < len(mid.PortInFrames) && !mMissing {
 			m = mid.PortInFrames[i]
 		}
 		a := after.PortInFrames[i]
-		beforeSum += b
-		midSum += m
-		afterSum += a
-		if m < b || a < b {
+		if !bMissing {
+			beforeSum += b
+		}
+		if !mMissing {
+			midSum += m
+		}
+		if !aMissing {
+			afterSum += a
+		}
+		if !bMissing && ((!mMissing && m < b) || (!aMissing && a < b)) {
 			portDecreased = true
 		}
 	}
-	portReset := beforeSum > 0 && (portDecreased || midSum < beforeSum || afterSum < beforeSum)
+	if anyAfterPortMissing {
+		out.PortMissing = make([]bool, n)
+		for i := 0; i < n; i++ {
+			out.PortMissing[i] = isPortMissing(after, i)
+		}
+	}
+	portReset := beforeSum > 0 && (portDecreased ||
+		(allMidPortsPresent && midSum < beforeSum) ||
+		(allAfterPortsPresent && afterSum < beforeSum))
 	for i := 0; i < n; i++ {
+		if isPortMissing(after, i) {
+			continue
+		}
 		var b uint64
-		if i < len(before.PortInFrames) {
+		if i < len(before.PortInFrames) && !isPortMissing(before, i) {
 			b = before.PortInFrames[i]
 		}
-		if portReset {
+		if portReset || isPortMissing(before, i) {
 			out.PortInFrames[i] = after.PortInFrames[i]
 		} else {
 			out.PortInFrames[i] = saturatingSub(after.PortInFrames[i], b)
