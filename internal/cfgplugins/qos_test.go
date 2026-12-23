@@ -23,13 +23,13 @@ import (
 func TestSchedulerWeight(t *testing.T) {
 	q := NewQoSSchedulerPolicy(t, nil, &oc.Qos{}, []SchedulerPolicy{
 		{InputID: "strict", QueueName: "high", SetWeight: true, Weight: 200},
-		{InputID: "default", QueueName: "low", Weight: 10},
+		{InputID: "weight-unset", QueueName: "low", Weight: 10},
 	})
 	scheduler := q.GetSchedulerPolicy("scheduler").GetScheduler(0)
 	if got := scheduler.GetInput("strict").GetWeight(); got != 200 {
 		t.Errorf("strict input weight = %d, want 200", got)
 	}
-	if got := scheduler.GetInput("default").Weight; got != nil {
+	if got := scheduler.GetInput("weight-unset").Weight; got != nil {
 		t.Errorf("weight set to %d with SetWeight false", *got)
 	}
 }
