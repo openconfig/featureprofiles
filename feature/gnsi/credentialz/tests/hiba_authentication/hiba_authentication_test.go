@@ -32,12 +32,12 @@ import (
 )
 
 const (
-	username               = "testuser"
-	maxSSHRetryTime        = 30 // Unit is seconds.
-	hostCertificateVersion = "v1.0"
+	username        = "testuser"
+	maxSSHRetryTime = 30 // Unit is seconds.
 )
 
 var (
+	hostCertificateVersion   = "v1.0"
 	hostCertificateCreatedOn = time.Now().Unix()
 	hibaCertsDir             = flag.String("hiba_certs_dir", ".", "directory containing pre-generated HIBA CA keys and certificates")
 )
@@ -107,6 +107,20 @@ func TestCredentialz(t *testing.T) {
 	})
 
 	t.Run("auth should succeed ssh public key authorized for user with hiba granted certificate", func(t *testing.T) {
+		switch dut.Vendor() {
+		case ondatra.JUNIPER:
+			// Junos rejects a ServerKeys rotation whose version is already active (AlreadyExists) and
+			// the active version persists across test runs, so a fixed version fails on a re-run.
+			hostCertificateVersion = credz.GenerateVersion()
+			t.Logf("Juniper vendor, using unique host certificate version %s", hostCertificateVersion)
+
+			// On Junos the HIBA authorized principals command is mutually exclusive with per-user
+			// authorized principals (configured by ssh_password_login_disallowed). Remove any
+			// principals left behind for the test user before enabling HIBA.
+			t.Logf("Juniper vendor, removing residual authorized principals of user %s before enabling HIBA", username)
+			credz.RemoveAuthorizedPrincipals(t, dut, username)
+		}
+
 		// Push host key/certificate to the dut.
 		credz.RotateAuthenticationArtifacts(t,
 			dut,

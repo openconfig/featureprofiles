@@ -149,6 +149,7 @@ func configureDeviceID(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice
 		t.Fatal("Couldn't find P4RT Node for port: port2")
 	}
 	t.Logf("Configuring P4RT Node: %s", p4rtNode)
+	p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
 	ingressP4RtNode, ok := nodes["port1"]
 	if !ok {
 		t.Fatal("Couldn't find P4RT Node for port: port1")
@@ -161,6 +162,7 @@ func configureDeviceID(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice
 	c.IntegratedCircuit.NodeId = ygot.Uint64(deviceID)
 	gnmi.Replace(t, dut, gnmi.OC().Component(p4rtNode).Config(), &c)
 	if p4rtNode != ingressP4RtNode {
+		p4rtutils.RegisterNodeIDCleanup(t, dut, ingressP4RtNode)
 		c := oc.Component{}
 		c.Name = ygot.String(ingressP4RtNode)
 		c.IntegratedCircuit = &oc.Component_IntegratedCircuit{}
@@ -258,6 +260,7 @@ func TestPacketOut(t *testing.T) {
 		t.Fatalf("Couldn't parse router MAC: %v", err)
 	}
 
+	p4rtutils.RegisterClientCleanup(t, client, streamName)
 	if err := setupP4RTClient(ctx, client); err != nil {
 		t.Fatalf("Could not setup p4rt client: %v", err)
 	}
