@@ -2700,7 +2700,9 @@ func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
 // BGP confederations via OpenConfig bgp/global/confederation, or does not enable the
 // confederation from that configuration.
 // Nokia: OpenConfig confederation container not supported.
+// Nokia: https://partnerissuetracker.corp.google.com/issues/525233486
 // Juniper: confederation is not enabled unless the local AS is also listed in member-as.
+// Juniper: https://partnerissuetracker.corp.google.com/issues/599290713
 func BGPConfederationOCUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpConfederationOcUnsupported()
 }

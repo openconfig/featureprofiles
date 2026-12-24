@@ -1770,8 +1770,10 @@ type Metadata_Deviations struct {
 	// (bgp/global/confederation), or does not enable the confederation from
 	// it, so confederation-dependent subtests are skipped.
 	// Nokia: OpenConfig confederation container not supported.
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/525233486
 	// Juniper: confederation is not enabled unless the local AS is also listed
 	// in member-as.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/599290713
 	BgpConfederationOcUnsupported bool `protobuf:"varint,505,opt,name=bgp_confederation_oc_unsupported,json=bgpConfederationOcUnsupported,proto3" json:"bgp_confederation_oc_unsupported,omitempty"`
 	unknownFields                 protoimpl.UnknownFields
 	sizeCache                     protoimpl.SizeCache

@@ -940,6 +940,31 @@ func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	configSignedMEDPolicies(t, dut)
 }
 
+// setMEDState returns the set-med state value as text, or "" if v does not carry one. Some devices
+// encode the numeric value as a JSON string. The generated type rejects that, so ygnmi reports the
+// raw value as a type error instead.
+func setMEDState(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) string {
+	if pd, ok := v.Val(); ok {
+		if med := pd.GetStatement(aclStatement20).GetActions().GetBgpActions().GetSetMed(); med != nil {
+			return fmt.Sprint(med)
+		}
+	}
+	if v.ComplianceErrors == nil {
+		return ""
+	}
+	for _, e := range v.ComplianceErrors.TypeErrors {
+		elems := e.Path.GetElem()
+		if len(elems) == 0 || elems[len(elems)-1].GetName() != "set-med" {
+			continue
+		}
+		if s := e.Value.GetStringVal(); s != "" {
+			return s
+		}
+		return strings.Trim(string(e.Value.GetJsonIetfVal()), `"`)
+	}
+	return ""
+}
+
 // verifyPolicyTelemetry validates set-med and set-med-action state leaves on configured MED policies.
 func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
@@ -950,29 +975,20 @@ func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 			continue
 		}
 		checkAction := !deviations.BGPSetMedActionUnsupported(dut)
-		val, ok := gnmi.Watch(t, dut, rpPath.PolicyDefinition(spec.name).State(), 2*time.Minute, func(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) bool {
-			pd, present := v.Val()
-			if !present {
-				return false
+		// Type errors are only reported with the update that caused them, so keep the last value seen.
+		var gotMED string
+		var gotAction oc.E_BgpPolicy_BgpSetMedAction
+		_, ok := gnmi.Watch(t, dut, rpPath.PolicyDefinition(spec.name).State(), 2*time.Minute, func(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) bool {
+			if med := setMEDState(v); med != "" {
+				gotMED = med
 			}
-			st := pd.GetStatement(aclStatement20)
-			if st == nil {
-				return false
+			if pd, present := v.Val(); present {
+				gotAction = pd.GetStatement(aclStatement20).GetActions().GetBgpActions().GetSetMedAction()
 			}
-			ba := st.GetActions().GetBgpActions()
-			// Compare the value only: some devices encode the numeric set-med as a string.
-			return fmt.Sprint(ba.GetSetMed()) == fmt.Sprint(spec.med) && (!checkAction || ba.GetSetMedAction() == spec.action)
+			return gotMED == fmt.Sprint(spec.med) && (!checkAction || gotAction == spec.action)
 		}).Await(t)
 		if !ok {
-			var gotMED oc.RoutingPolicy_PolicyDefinition_Statement_Actions_BgpActions_SetMed_Union
-			var gotAction oc.E_BgpPolicy_BgpSetMedAction
-			if pd, present := valOrZero(val); present {
-				if st := pd.GetStatement(aclStatement20); st != nil {
-					gotMED = st.GetActions().GetBgpActions().GetSetMed()
-					gotAction = st.GetActions().GetBgpActions().GetSetMedAction()
-				}
-			}
-			t.Errorf("Policy(%q) bgp-actions state = (set-med=%v, set-med-action=%v), want (%d, %v), set-med-action checked: %v", spec.name, gotMED, gotAction, spec.med, spec.action, checkAction)
+			t.Errorf("Policy(%q) bgp-actions state = (set-med=%q, set-med-action=%v), want (%d, %v), set-med-action checked: %v", spec.name, gotMED, gotAction, spec.med, spec.action, checkAction)
 		}
 	}
 }
