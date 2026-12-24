@@ -11,10 +11,14 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ygnmi/ygnmi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
 	syncResponseWaitTimeOut = 300 * time.Second
+	subscribeRetryTimeout   = 60 * time.Second
+	subscribeRetryInterval  = 5 * time.Second
 )
 
 var (
@@ -115,6 +119,26 @@ func createSubscriptionList(t *testing.T, telemetryData map[gpb.SubscriptionMode
 	}
 }
 
+func openSubscribeStream(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice) (gpb.GNMI_SubscribeClient, error) {
+	t.Helper()
+	deadline := time.Now().Add(subscribeRetryTimeout)
+	for {
+		stream, err := dut.RawAPIs().GNMI(t).Subscribe(ctx)
+		if err == nil {
+			return stream, nil
+		}
+		if status.Code(err) != codes.Unavailable || ctx.Err() != nil || time.Now().Add(subscribeRetryInterval).After(deadline) {
+			return nil, err
+		}
+		t.Logf("Transient gNMI Subscribe error (%v); retrying in %v", err, subscribeRetryInterval)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(subscribeRetryInterval):
+		}
+	}
+}
+
 func TestSingleSubscription(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	ctx := context.Background()
@@ -137,13 +161,18 @@ func TestSingleSubscription(t *testing.T) {
 					Subscribe: subscribeList,
 				},
 			}
-			stream, err := dut.RawAPIs().GNMI(t).Subscribe(ctx)
-			defer stream.CloseSend()
-			defer ctx.Done()
+			subCtx, cancel := context.WithTimeout(ctx, syncResponseWaitTimeOut)
+			t.Cleanup(cancel)
 
+			stream, err := openSubscribeStream(subCtx, t, dut)
 			if err != nil {
 				t.Fatalf("[Fail]:Failed to create subscribe stream: %v", err)
 			}
+			t.Cleanup(func() {
+				if err := stream.CloseSend(); err != nil {
+					t.Logf("CloseSend returned error during cleanup: %v", err)
+				}
+			})
 
 			if err := stream.Send(subscribeRequest); err != nil {
 				t.Fatalf("[Fail]:Failed to send subscribe request: %v", err)
@@ -152,16 +181,16 @@ func TestSingleSubscription(t *testing.T) {
 			startTime := time.Now()
 			for {
 				resp, err := stream.Recv()
-				if resp.GetSyncResponse() == true {
+				if err != nil {
+					t.Fatalf("[Fail]: Error while receiving the subscription response: %v", err)
+				}
+				if resp.GetSyncResponse() {
 					t.Logf("Received sync_response!")
 					break
 				}
-				if err != nil {
-					t.Errorf("[Error]: While receieving the subcription response %v", err)
-				}
 
-				if time.Since(startTime).Seconds() > float64(syncResponseWaitTimeOut) {
-					t.Fatalf("[Fail]:Didn't receive sync_response. Time limit = %v  exceeded", syncResponseWaitTimeOut)
+				if time.Since(startTime) > syncResponseWaitTimeOut {
+					t.Fatalf("[Fail]:Didn't receive sync_response. Time limit = %v exceeded", syncResponseWaitTimeOut)
 				}
 			}
 		})
