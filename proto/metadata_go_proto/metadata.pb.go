@@ -1760,7 +1760,6 @@ type Metadata_Deviations struct {
 	// Device does not support gNMI Subscribe during switchover recovery and
 	// requires gNMI Get polling instead.
 	// Arista: https://partnerissuetracker.corp.google.com/issues/573824242
-	// Nokia:  https://partnerissuetracker.corp.google.com/issues/573830451
 	// Cisco:  https://partnerissuetracker.corp.google.com/issues/574372534
 	SwitchoverSubscribeUnsupported bool `protobuf:"varint,503,opt,name=switchover_subscribe_unsupported,json=switchoverSubscribeUnsupported,proto3" json:"switchover_subscribe_unsupported,omitempty"`
 	unknownFields                  protoimpl.UnknownFields

@@ -34,7 +34,6 @@ platform_exceptions: {
     interface_enabled: true
     explicit_interface_in_default_vrf: true
     skip_controller_card_power_admin: true
-    switchover_subscribe_unsupported: true
   }
 }
 platform_exceptions: {
