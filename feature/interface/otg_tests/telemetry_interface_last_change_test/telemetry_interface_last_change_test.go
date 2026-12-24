@@ -28,6 +28,7 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ondatra/netutil"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -133,13 +134,23 @@ func configureDUTLAG(t *testing.T, dut *ondatra.DUTDevice, aggPorts []*ondatra.P
 }
 
 // validateLastChangeIncrease verifies that the final last-change timestamp is greater than the initial one.
-func validateLastChangeIncrease(t *testing.T, desc, intfName string, initialLC, finalLC uint64) {
+func validateLastChangeIncrease(t *testing.T, dut *ondatra.DUTDevice, q ygnmi.SingletonQuery[uint64], desc, intfName string, initialLC uint64) uint64 {
 	t.Helper()
-	if finalLC <= initialLC {
+	got, ok := gnmi.Watch(t, dut, q, awaitTimeout, func(val *ygnmi.Value[uint64]) bool {
+		currLC, _ := val.Val()
+		return currLC > initialLC
+	}).Await(t)
+
+	var finalLC uint64
+	if got != nil {
+		finalLC, _ = got.Val()
+	}
+	if !ok {
 		t.Errorf("%s: LastChange timestamp did not increase, initial: %d, final: %d for interface/sub-interface: %s", desc, initialLC, finalLC, intfName)
 	} else {
 		t.Logf("%s: LastChange timestamp increased as expected, initial: %d, final: %d for interface/sub-interface: %s", desc, initialLC, finalLC, intfName)
 	}
+	return finalLC
 }
 
 // performLAGFlapTest is a helper function that flaps a LAG interface multiple times and
@@ -153,10 +164,13 @@ func performLAGFlapTest(t *testing.T, dut *ondatra.DUTDevice, aggID string, dutA
 	// Ensure the LAG interface is UP before starting the test.
 	t.Logf("[%s] Ensuring LAG %s is UP", testName, aggID)
 	flapFunc(t, true) // Set admin state to UP to ensure the interface is active.
+	skipSubintf := deviations.Subinterface0StateUnsupported(dut)
 	gnmi.Await(t, dut, aggIntfPath.OperStatus().State(), awaitTimeout, oc.Interface_OperStatus_UP)
+	if !skipSubintf {
+		gnmi.Await(t, dut, aggIntfPath.Subinterface(0).OperStatus().State(), awaitTimeout, oc.Interface_OperStatus_UP)
+	}
 
 	// Get initial last-change values when the interface is UP.
-	skipSubintf := deviations.Subinterface0StateUnsupported(dut)
 	initialIntfLCVal, present := gnmi.Lookup(t, dut, aggIntfPath.LastChange().State()).Val()
 	if !present {
 		t.Fatalf("[%s] Failed to lookup initial LastChange for interface %s", testName, aggID)
@@ -197,25 +211,29 @@ func performLAGFlapTest(t *testing.T, dut *ondatra.DUTDevice, aggID string, dutA
 		flapFunc(t, enabledState)
 
 		gnmi.Await(t, dut, aggIntfPath.OperStatus().State(), awaitTimeout, targetOperStatus)
+		if !skipSubintf {
+			gnmi.Await(t, dut, aggIntfPath.Subinterface(0).OperStatus().State(), awaitTimeout, targetOperStatus)
+		}
 
 		// Get last-change values after the state change.
-		currentIntfLCVal, present := gnmi.Lookup(t, dut, aggIntfPath.LastChange().State()).Val()
+		_, present := gnmi.Lookup(t, dut, aggIntfPath.LastChange().State()).Val()
 		if !present {
 			t.Errorf("[%s] Failed to lookup LastChange for interface %s after %s (state change %d)", testName, aggID, action, i)
 			continue
 		}
 		// Verify that last-change increased for the LAG interface.
-		validateLastChangeIncrease(t, fmt.Sprintf("%s after %s (state change %d)", testName, action, i), aggID, prevIntfLC, currentIntfLCVal)
+		desc := fmt.Sprintf("%s after %s (state change %d)", testName, action, i)
+		currentIntfLCVal := validateLastChangeIncrease(t, dut, aggIntfPath.LastChange().State(), desc, aggID, prevIntfLC)
 		prevIntfLC = currentIntfLCVal
 
 		if !skipSubintf {
-			currentSubintfLCVal, present := gnmi.Lookup(t, dut, aggIntfPath.Subinterface(0).LastChange().State()).Val()
+			_, present = gnmi.Lookup(t, dut, aggIntfPath.Subinterface(0).LastChange().State()).Val()
 			if !present {
 				t.Errorf("[%s] Failed to lookup LastChange for subinterface %s:0 after %s (state change %d)", testName, aggID, action, i)
 				continue
 			}
+			currentSubintfLCVal := validateLastChangeIncrease(t, dut, aggIntfPath.Subinterface(0).LastChange().State(), desc, fmt.Sprintf("%s:%d", aggID, 0), prevSubintfLC)
 			t.Logf("[%s] LastChange values after %s: Interface %s: %d, Subinterface %s:0: %d", testName, action, aggID, currentIntfLCVal, aggID, currentSubintfLCVal)
-			validateLastChangeIncrease(t, fmt.Sprintf("%s after %s (state change %d)", testName, action, i), fmt.Sprintf("%s:%d", aggID, 0), prevSubintfLC, currentSubintfLCVal)
 			prevSubintfLC = currentSubintfLCVal
 		}
 	}
@@ -272,7 +290,9 @@ func TestLAGLastChangeState(t *testing.T) {
 	})
 
 	t.Run("OTGLAGFlap", func(t *testing.T) {
-		defer OTGInterfaceFlap(t, ate, ate.Port(t, "port1"), gosnappi.StatePortLinkState.UP)
+		defer func() {
+			restoreOTGLink(t, dut, ate, ate.Port(t, "port1"), aggID)
+		}()
 		flapFunc := func(t *testing.T, enable bool) {
 			action := "Enabling"
 			state := gosnappi.StatePortLinkState.UP
@@ -316,6 +336,17 @@ func configureInterface(t *testing.T, dut *ondatra.DUTDevice, port *ondatra.Port
 	gnmi.Replace(t, dut, gnmi.OC().Interface(port.Name()).Config(), i)
 }
 
+// restoreOTGLink brings the OTG port link up when the DUT interface is operationally down.
+func restoreOTGLink(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, atePort *ondatra.Port, dutIntf string) {
+	t.Helper()
+	operStatus := gnmi.Get(t, dut, gnmi.OC().Interface(dutIntf).OperStatus().State())
+	if operStatus == oc.Interface_OperStatus_UP {
+		return
+	}
+	t.Logf("DUT interface %s oper-status is %v; setting OTG port link UP", dutIntf, operStatus)
+	OTGInterfaceFlap(t, ate, atePort, gosnappi.StatePortLinkState.UP)
+}
+
 // OTGInterfaceFlap sets the link state of an OTG port.
 func OTGInterfaceFlap(t *testing.T, ate *ondatra.ATEDevice, port *ondatra.Port, state gosnappi.StatePortLinkStateEnum) {
 	portStateAction := gosnappi.NewControlState()
@@ -353,10 +384,13 @@ func TestEthernetInterfaceLastChangeState(t *testing.T) {
 		t.Helper()
 		// Ensure the interface is UP before starting the test.
 		gnmi.Update(t, dut, intfPath.Enabled().Config(), true)
+		skipSubintf := deviations.Subinterface0StateUnsupported(dut)
 		gnmi.Await(t, dut, intfPath.OperStatus().State(), awaitTimeout, oc.Interface_OperStatus_UP)
+		if !skipSubintf {
+			gnmi.Await(t, dut, intfPath.Subinterface(0).OperStatus().State(), awaitTimeout, oc.Interface_OperStatus_UP)
+		}
 
 		// Get initial last-change values when the interface is UP.
-		skipSubintf := deviations.Subinterface0StateUnsupported(dut)
 		initialIntfLCVal, present := gnmi.Lookup(t, dut, intfPath.LastChange().State()).Val()
 		if !present {
 			t.Fatalf("[%s] Failed to lookup initial LastChange for interface %s", testName, port.Name())
@@ -394,33 +428,28 @@ func TestEthernetInterfaceLastChangeState(t *testing.T) {
 			flapFunc(t, enabledState)
 
 			gnmi.Await(t, dut, intfPath.OperStatus().State(), awaitTimeout, targetOperStatus)
+			if !skipSubintf {
+				gnmi.Await(t, dut, intfPath.Subinterface(0).OperStatus().State(), awaitTimeout, targetOperStatus)
+			}
 
 			// Get last-change values after the state change.
-			currentIntfLCVal, present := gnmi.Lookup(t, dut, intfPath.LastChange().State()).Val()
+			_, present := gnmi.Lookup(t, dut, intfPath.LastChange().State()).Val()
 			if !present {
 				t.Errorf("[%s] Failed to lookup LastChange for interface %s after %s (state change %d)", testName, port.Name(), action, i)
 				continue
 			}
 			// Verify that last-change increased for the interface.
-			if currentIntfLCVal <= prevIntfLC {
-				t.Errorf("[%s] State Change %d (%s): Interface %s LastChange timestamp did not increase, initial: %d, final: %d", testName, i, action, port.Name(), prevIntfLC, currentIntfLCVal)
-			} else {
-				t.Logf("[%s] State Change %d (%s): Interface %s LastChange timestamp increased as expected, initial: %d, final: %d", testName, i, action, port.Name(), prevIntfLC, currentIntfLCVal)
-			}
+			desc := fmt.Sprintf("%s after %s (state change %d)", testName, action, i)
+			currentIntfLCVal := validateLastChangeIncrease(t, dut, intfPath.LastChange().State(), desc, port.Name(), prevIntfLC)
 			prevIntfLC = currentIntfLCVal
 
 			if !skipSubintf {
-				currentSubintfLCVal, present := gnmi.Lookup(t, dut, intfPath.Subinterface(0).LastChange().State()).Val()
+				_, present = gnmi.Lookup(t, dut, intfPath.Subinterface(0).LastChange().State()).Val()
 				if !present {
 					t.Errorf("[%s] Failed to lookup LastChange for subinterface %s:0 after %s (state change %d)", testName, port.Name(), action, i)
 					continue
 				}
-				subIntfName := fmt.Sprintf("%s:%d", port.Name(), 0)
-				if currentSubintfLCVal <= prevSubintfLC {
-					t.Errorf("[%s] State Change %d (%s): Subinterface %s LastChange timestamp did not increase, initial: %d, final: %d", testName, i, action, subIntfName, prevSubintfLC, currentSubintfLCVal)
-				} else {
-					t.Logf("[%s] State Change %d (%s): Subinterface %s LastChange timestamp increased as expected, initial: %d, final: %d", testName, i, action, subIntfName, prevSubintfLC, currentSubintfLCVal)
-				}
+				currentSubintfLCVal := validateLastChangeIncrease(t, dut, intfPath.Subinterface(0).LastChange().State(), desc, fmt.Sprintf("%s:%d", port.Name(), 0), prevSubintfLC)
 				prevSubintfLC = currentSubintfLCVal
 			}
 		}
@@ -429,7 +458,9 @@ func TestEthernetInterfaceLastChangeState(t *testing.T) {
 	t.Run("OTGInterfaceFlap", func(t *testing.T) {
 		// Configure OTG for this test case.
 		ate := ondatra.ATE(t, "ate")
-		defer OTGInterfaceFlap(t, ate, ate.Port(t, "port1"), gosnappi.StatePortLinkState.UP)
+		defer func() {
+			restoreOTGLink(t, dut, ate, ate.Port(t, "port1"), port.Name())
+		}()
 		configureOTG(t, ate, ate.Port(t, "port1"), ateSrc, dutSrc)
 		flapFunc := func(t *testing.T, enabled bool) {
 			if enabled {
