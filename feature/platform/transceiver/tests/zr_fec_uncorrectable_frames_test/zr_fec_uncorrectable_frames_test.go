@@ -28,6 +28,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/components"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
+	"github.com/openconfig/featureprofiles/internal/gnoi/plq"
 	"github.com/openconfig/featureprofiles/internal/samplestream"
 	plqpb "github.com/openconfig/gnoi/packet_link_qualification"
 	"github.com/openconfig/ondatra"
@@ -74,19 +75,14 @@ const (
 	plqPacketSize      = uint32(8184)
 	plqFrameOverhead   = uint64(20) // Preamble, start-of-frame delimiter and inter-frame gap.
 	// plqLineRatePercent leaves headroom for clock (ppm) offset and control-plane frames.
-	plqLineRatePercent  = uint64(99)
-	plqMinSetup         = 30 * time.Second
-	plqMinTeardown      = 30 * time.Second
-	plqGeneratorPreSync = 10 * time.Second
-	// Cisco WBB WAN ports enforce a 180s carrier-delay up timer and need the reflector to wait
-	// before enabling PMD loopback (b/529815281, b/568225273). These floors match
-	// ciscoMinSetupDuration and ciscoRefPreSync in internal/gnoi/plq, used by gNOI-2.2.
-	plqCiscoMinSetup         = 210 * time.Second
-	plqCiscoReflectorPreSync = 30 * time.Second
-	plqDuration              = 180 * time.Second
-	plqReflectorPostSync     = 30 * time.Second
-	plqStatePollInterval     = 2 * time.Second
-	plqDeleteTimeout         = 30 * time.Second
+	plqLineRatePercent   = uint64(99)
+	plqMinSetup          = 30 * time.Second
+	plqMinTeardown       = 30 * time.Second
+	plqGeneratorPreSync  = 10 * time.Second
+	plqDuration          = 180 * time.Second
+	plqReflectorPostSync = 30 * time.Second
+	plqStatePollInterval = 2 * time.Second
+	plqDeleteTimeout     = 30 * time.Second
 
 	otnFECPath = "/terminal-device/logical-channels/channel/otn/state/fec-uncorrectable-blocks"
 	ethFECPath = "/terminal-device/logical-channels/channel/ethernet/state/fec-uncorrectable-blocks"
@@ -682,11 +678,10 @@ func planPLQ(t *testing.T, dut *ondatra.DUTDevice) *plqPlan {
 		t.Fatalf("DUT %s does not report ASIC or PMD loopback reflector capabilities: %v", dut.Name(), ref)
 	}
 	setup := maxDuration(plqMinSetup, gen.GetMinSetupDuration().AsDuration(), refSetup)
-	var refPreSync time.Duration
-	if dut.Vendor() == ondatra.CISCO {
-		setup = maxDuration(setup, plqCiscoMinSetup)
-		refPreSync = plqCiscoReflectorPreSync
-	}
+	// The generator and the reflector are on the same DUT. These are the vendor timing floors that
+	// gNOI-2.2 uses, for example for the Cisco WBB WAN 180s carrier-delay up timer.
+	setupFloor, refPreSync := plq.VendorTimingFloors(dut.Vendor(), dut.Vendor())
+	setup = maxDuration(setup, setupFloor)
 	teardown := maxDuration(plqMinTeardown, gen.GetMinTeardownDuration().AsDuration(), refTeardown)
 	return &plqPlan{
 		packetSize:  packetSize,
