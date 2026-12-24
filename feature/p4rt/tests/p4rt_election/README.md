@@ -374,6 +374,12 @@ rpcs:
     gNMI.Get:
     gNMI.Set:
     gNMI.Subscribe:
+  # p4runtime:
+  #   p4.v1.P4Runtime.StreamChannel:
+  #   p4.v1.P4Runtime.Read:
+  #   p4.v1.P4Runtime.Write:
+  #   p4.v1.P4Runtime.GetForwardingPipelineConfig:
+  #   p4.v1.P4Runtime.SetForwardingPipelineConfig:
 ```
 
 ## Required DUT platform
