@@ -36,10 +36,11 @@ and the expected result:
     *   **Expects:** `OK` and healthy CLI after every run.
     *   **Runs on:** Same as `1.12.2`.
 *   **gNMI-1.12.4 — Rollback on failure and recovery (21 runs; ~2–4 min):**
-    *   **Case A (10 runs):** Commit-invalid `Loopback2` OC `replace`
-        (duplicate IPv4, or `203.0.113.0/24` on platforms allowing duplicate
-        `/32` loopbacks) + 2 valid CLI `update`s -> expects commit error and
-        full rollback.
+    *   **Case A (10 runs):** Commit-invalid OC `replace` (`Loopback2` duplicate
+        IPv4, `203.0.113.0/24` on platforms allowing duplicate `/32` loopbacks,
+        or the required QoS forwarding-group `leafref` fault on platforms
+        allowing only one loopback per routing instance) + 2 valid CLI
+        `update`s -> expects commit error and full rollback.
     *   **Case B (10 runs):** Valid `Loopback1` OC `replace` + 1 valid and 1
         invalid CLI `update` -> expects validation error and full rollback.
     *   **Case C (1 run):** Valid mixed-origin push + 1 CLI-only `update` ->
@@ -55,11 +56,18 @@ and the expected result:
     the 60-minute budget.
 *   **Traffic:** Not applicable. Control- and management-plane test only; test
     ACLs are defined but **not** attached to any interface.
-*   **Waits:** No static `sleep`. Use `gNMI.Subscribe` (`gnmi.Watch` /
-    `gnmi.Await` for positive `state` convergence; batched `ONCE` /
-    `gnmi.Lookup` for negative/unchanged `state` checks), and
-    `gnmi.LookupConfig` (`gNMI.Get` `type: CONFIG` on targets requiring `Get`
-    for `config`, or `Subscribe` `ONCE` otherwise) for `config` leaves.
+*   **Waits and bounded clients:** No static `sleep`. Avoid unbounded,
+    fatal-on-error wrappers (`gnmi.LookupConfig`, `gnmi.Delete`, `dut.CLI()`,
+    and `dut.RawAPIs().CLI(t)`) on any non-fatal or cleanup path, because they
+    accept no `context.Context` timeout and call `t.Fatalf` on error. Instead,
+    use context-bounded `ygnmi.*` calls (for example, `ygnmi.Watch` for
+    positive `state` convergence, batched `ygnmi.Lookup` for negative/unchanged
+    `state` checks, `ygnmi.Lookup` with `ygnmi.WithUseGet()` on targets
+    requiring `gNMI.Get` `type: CONFIG` for `config` leaves — or `Subscribe`
+    `ONCE` without `ygnmi.WithUseGet()` otherwise — and `ygnmi.Delete` / raw
+    `gNMI.Set` for deletions) plus `dut.RawAPIs().BindingDUT().DialCLI(ctx)`
+    for exec CLI calls and `dut.RawAPIs().BindingDUT().DialGNMI(ctx)` when
+    dialing gNMI in cleanup.
 *   **DUT safety:** Root-level OC `replace` stays skipped, empty-path
     `origin: "cli"` `replace` and empty-path `delete` are never sent, ACL names
     are test-scoped (`GNMI-TEST-*`), failures abort remaining subtests
@@ -133,15 +141,17 @@ leaves only (never `state` leaves).
     adding a non-forwarding comment/remark line (with an incremental ACL header
     + new sequence line so `update` merges), and injecting a syntactically
     invalid ACL line belong in the test implementation per platform.
-*   **Timeouts:** `30 s` per `gNMI.Set` / `gNMI.Get`; `60 s` per
-    `gNMI.Subscribe` (`gnmi.Watch` / `gnmi.Await`).
-*   **Sequence blocks:** Each subtest uses a disjoint ACL sequence block
-    (`1.12.2`: `10`, `20`; `1.12.3`: `100+i` / `150+i`; `1.12.4`: `300+i` /
-    `400+i` / `500`–`501`, and `999` for the invalid entry) so iterations never
-    trigger duplicate-sequence errors (keep custom overrides within `<= 49` for
-    `1.12.3` and `<= 99` per case for `1.12.4`).
+*   **Timeouts:** `30 s` per `gNMI.Set`, `gNMI.Get`, `ygnmi.Lookup`,
+    `ygnmi.Delete`, and `BindingDUT().DialCLI(ctx)` / `DialGNMI(ctx)` call;
+    `60 s` per `gNMI.Subscribe` (`ygnmi.Watch` / `gnmi.Watch`).
+*   **Sequence blocks:** Each subtest uses a wide, disjoint ACL sequence block
+    (`<= 65535` so values also fit `uint16` ACL sequence limits): `1.12.2` base
+    ACEs `10`, `20`; `1.12.3` mixed `1000+i` and CLI-only `10000+i`; `1.12.4`
+    Case A `20000+i`, Case B `30000+i`, Case C `50000`–`50001`, and invalid
+    entry `60000`. Custom overrides stay collision-free up to `<= 8999` for
+    `1.12.3` and `<= 9999` per case for `1.12.4`.
 *   **Rejected-RPC validation (`1.12.4`):** Always **fail** (never treat as a
-    valid rejection) on `OK` or on transport/auth/liveness codes
+    valid rejection) on `OK`, `UNKNOWN`, or transport/auth/liveness codes
     `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CANCELLED`, `UNAUTHENTICATED`, and
     `PERMISSION_DENIED`.
 
@@ -153,27 +163,33 @@ leaves only (never `state` leaves).
     or emergency-allowlisted command such as `show version` or
     `show running-config`, which some NOSes allow even when the CLI parser is
     unavailable), and (2) the vendor software-version command. Also run command
-    (1) over the exec CLI transport at least once at the end of each subtest
-    when available (catches parser failures limited to interactive/exec routes).
+    (1) over the exec CLI transport via
+    `dut.RawAPIs().BindingDUT().DialCLI(ctx)` (bounded by the `30 s` context;
+    do not use `dut.CLI()` or `dut.RawAPIs().CLI(t)`) at least once at the end
+    of each subtest when available (catches parser failures limited to
+    interactive/exec routes).
     *   **Pass:** Every command succeeds (`OK` for `gNMI.Get`), output
         (`ascii_val` or exec CLI stdout) is non-empty, command (1) contains a
         valid structural marker (for example, an interface table header or
         loopback/management interface entry), and neither output contains a
         restricted/degraded/emergency-mode message, an unavailable parser error,
         or a command-rejected/invalid-input message.
-    *   **Mandatory scope:** Required in `gNMI-1.12.2`–`1.12.4` (use the exec
-        CLI transport if `gNMI.Get` `origin: "cli"` is unavailable). Skipping
-        the probe is allowed **only** in `gNMI-1.12.1` on platforms running a
-        native-model-only deviation without an `origin: "cli"` `Get` handler.
+    *   **Mandatory scope:** Required in `gNMI-1.12.2`–`1.12.4` (use
+        `BindingDUT().DialCLI(ctx)` if `gNMI.Get` `origin: "cli"` is
+        unavailable). Skipping the probe is allowed **only** in `gNMI-1.12.1`
+        on platforms running a native-model-only deviation without an
+        `origin: "cli"` `Get` handler.
 *   **Check B — Verify `Loopback1`:**
     *   For positive `state` checks (`1.12.2`, `1.12.3`, `1.12.4` Case C), use a
-        batched `gNMI.Subscribe` (`60 s` timeout) targeting explicit
-        `.../state/<leaf>` paths (avoiding wildcard `/*/` segments); for
-        negative `state` checks (`1.12.4` Cases A/B), use a single batched
-        `gNMI.Subscribe` `ONCE` (`gnmi.Lookup`) so an unexpected mutation fails
-        immediately without waiting per leaf. Read `config` leaves via
-        `gnmi.LookupConfig` (`gNMI.Get` `type: CONFIG` on targets requiring
-        `Get` for `config`, or `Subscribe` `ONCE` otherwise).
+        batched context-bounded `gNMI.Subscribe` (`ygnmi.Watch`, `60 s`
+        timeout) targeting explicit `.../state/<leaf>` paths (avoiding wildcard
+        `/*/` segments); for negative `state` checks (`1.12.4` Cases A/B), use
+        a single batched context-bounded `ygnmi.Lookup` (`gNMI.Subscribe`
+        `ONCE`, `30 s` timeout) so an unexpected mutation fails immediately
+        without waiting per leaf. Read `config` leaves via context-bounded
+        `ygnmi.Lookup` (`30 s` timeout), passing `ygnmi.WithUseGet()` on
+        targets requiring `gNMI.Get` `type: CONFIG` for `config` (or omitting
+        it for `Subscribe` `ONCE` otherwise).
     *   Confirm
         `/interfaces/interface[name=Loopback1]/subinterfaces/subinterface[index=0]/config/index`
         = `0` (or the dedicated `index=<n>` on single-loopback platforms), IPv4
@@ -184,11 +200,11 @@ leaves only (never `state` leaves).
         verify the matching `config/ip` and `config/prefix-length` leaves for
         both families.
 *   **Check C — Verify ACLs `<list>`:** Query each named ACL via `gNMI.Get`
-    (`origin: "cli"`) using the vendor operational ACL display command (use the
-    exec CLI transport if needed, or fall back to ACL running-config output
-    **only** if a platform omits comment/remark lines from operational ACL
-    output — including when confirming a forbidden remark is absent — and never
-    reuse a running-config fallback for **Check A**).
+    (`origin: "cli"`) using the vendor operational ACL display command (use
+    `BindingDUT().DialCLI(ctx)` if needed, or fall back to ACL running-config
+    output **only** if a platform omits comment/remark lines from operational
+    ACL output — including when confirming a forbidden remark is absent — and
+    never reuse a running-config fallback for **Check A**).
     *   Use substring/line matching (since comment lines accumulate in
         `1.12.3`), and match the platform's canonical display format (for
         example, `host <ip>` vs `/32`/`/128`, CIDR vs wildcard mask, and
@@ -209,22 +225,31 @@ leaves only (never `state` leaves).
     **never** `replace` or `delete` the parent loopback container or
     subinterface `0`.
 *   **Single loopback subinterface per routing instance:** If a platform forbids
-    two loopback subinterfaces in the default routing instance, skip `1.12.4`
-    Case A or use an equivalent schema-valid, commit-invalid scoped OC change
-    (for example, a forwarding group referencing a nonexistent `output-queue`).
+    two loopback subinterfaces in the default routing instance, do **not** skip
+    `gNMI-1.12.4` Case A. Instead, use the required alternate schema-valid,
+    commit-invalid scoped OC `replace` on
+    `/qos/forwarding-groups/forwarding-group[name=GNMI-TEST-ROLLBACK-FG]`
+    setting `config/name` = `GNMI-TEST-ROLLBACK-FG` and nonexistent
+    `config/output-queue` = `GNMI-TEST-NO-SUCH-QUEUE` (violating the
+    `output-queue` `leafref` to `/qos/queues/queue/config/name`).
 *   **Duplicate `/32` loopback acceptance (`gNMI-1.12.4` Case A):** On platforms
     that accept duplicate `/32` IPv4 addresses across distinct loopbacks at
     commit time (for example, IOS-XR), configure `Loopback2` with an RFC 5737
     network address (all-zero host bits, `203.0.113.0/24`) instead of
     `203.0.113.1/32` to trigger a schema-valid commit-engine failure.
-*   **Structured `INTERNAL` rejection status (`gNMI-1.12.4`):** On platforms
-    that return gRPC `INTERNAL` for rejected mixed-origin commits or CLI syntax
+*   **Structured `INTERNAL` rejection status (`gNMI-1.12.4`):** Do **not**
+    accept `UNKNOWN` or gate error codes behind ad-hoc flags. On platforms that
+    return gRPC `INTERNAL` for rejected mixed-origin commits or CLI syntax
     errors (for example, IOS-XR returning a `cisco-grpc:errors` payload with
     `error-type: "application"` and `error-tag: "operation-failed"`), accept
-    `INTERNAL` **only** when that structured config-rejection marker is present
-    and no disconnect or parser-unavailable indicator appears; continue
-    rejecting blank or disconnect `INTERNAL` errors and `UNKNOWN` errors unless
-    explicitly enabled via a documented deviation/flag.
+    `INTERNAL` **only** when the typed `proto/metadata.proto` deviation
+    `gnmi_set_mixed_origin_internal_error` *(TODO: add to
+    `proto/metadata.proto` with a companion vendor bug link in the
+    implementation PR)* is enabled **and** the error message contains the
+    platform's structured config-rejection marker with no disconnect or
+    parser-unavailable indicator. Continue rejecting blank, unstructured,
+    disconnect, or parser-unavailable `INTERNAL` errors and all `UNKNOWN`
+    errors.
 *   **Case-insensitive `gNMI.Get` `origin: "cli"` commands (`Check C`):** On
     platforms whose `gNMI.Get` `origin: "cli"` handler lowercases
     `path.elem[0].name` while ACL names remain case-sensitive, query the
@@ -244,9 +269,15 @@ leaves only (never `state` leaves).
     name) so duplicate-IPv4 validation triggers in the same routing instance,
     and detach both `Loopback1` and `Loopback2` (if present) before deleting
     them in [Cleanup](#cleanup).
-*   **Interface admin-enable (`interface_enabled`, `ipv4_missing_enabled`):**
-    Apply standard deviations if the platform requires explicit `config/enabled`
-    leaves on the interface, subinterface, IPv4, or IPv6 container.
+*   **Explicit interface admin-enable (`interface_enabled`):** Per
+    `proto/metadata.proto`, when enabled, explicitly set `config/enabled` =
+    `true` on the interface, IPv4, and IPv6 containers.
+*   **Omit IPv4 `enabled` leaf (`ipv4_missing_enabled`):** Per
+    `proto/metadata.proto`, this deviation is the inverse — the device omits
+    support for
+    `/interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled`, so
+    **suppress/omit** configuring that leaf even when `interface_enabled` is
+    enabled.
 *   **QoS queue ID (`qos_queue_requires_id`):** Apply in `gNMI-1.12.1` when the
     platform requires `/qos/queues/queue/config/queue-id`.
 *   **Native-model origin (`gNMI-1.12.1`):** On platforms using a native-model
@@ -265,12 +296,15 @@ leaves only (never `state` leaves).
     per ACL only if present (or ignoring "not found" errors so an absent ACL
     does not abort removal of others). Abort (**fail fast**) if deletion hits a
     transport or CLI liveness error (`UNAVAILABLE` or `DEADLINE_EXCEEDED`).
-5.  Check whether `Loopback1` or `Loopback2` already exists in `config` or
-    `state` (skip the `Loopback2` check when `gNMI-1.12.4` Case A is skipped on
-    the platform; on single-loopback platforms, check only the dedicated
-    non-zero subinterfaces). If either exists with unrelated baseline
-    configuration, **fail fast** with a precondition error rather than
-    overwriting active baseline configuration.
+5.  Using context-bounded `ygnmi.Lookup` calls (`30 s` timeout, with
+    `ygnmi.WithUseGet()` for `config` where required), check whether
+    `Loopback1` and the `gNMI-1.12.4` Case A fault target already exist in
+    `config` or `state`: check `Loopback2` on multi-loopback-per-RI platforms
+    (only the dedicated non-zero subinterfaces on single-loopback platforms),
+    or check both `GNMI-TEST-ROLLBACK-FG` and `GNMI-TEST-NO-SUCH-QUEUE` on
+    single-loopback-per-RI platforms using the alternate Case A fault. If any
+    already exists with unrelated baseline configuration, **fail fast** with a
+    precondition error rather than overwriting active baseline configuration.
 6.  Register [Cleanup](#cleanup) via `t.Cleanup()`.
 
 ---
@@ -292,8 +326,9 @@ mapping.
     *   `/qos/forwarding-groups/forwarding-group[name=target-group-TEST]`
     *   `/qos/queues/queue[name=TEST]`
 
-    Confirm both are absent in `state` via `gNMI.Subscribe` (`60 s`) and in
-    `config` via `gnmi.LookupConfig`.
+    Confirm both are absent in `state` via context-bounded `ygnmi.Watch`
+    (`60 s`) and in `config` via context-bounded `ygnmi.Lookup` (`30 s`, using
+    `ygnmi.WithUseGet()` where required).
 2.  Retrieve the currently-running OpenConfig `/qos` `config` subtree (and CLI
     config, if applicable).
 3.  Send a no-op `gNMI.Set` `replace` of the unmodified `/qos` `config` subtree
@@ -310,11 +345,12 @@ mapping.
         when `qos_queue_requires_id` is enabled).
     *   **CLI `update`** naming traffic class `target-group-TEST` and queue
         `TEST` (or the equivalent native-model `update`).
-5.  Verify `state` leaves via `gNMI.Subscribe` (`60 s`) and `config` leaves via
-    `gnmi.LookupConfig`: queue `TEST` has `config/name` and `state/name` =
-    `TEST`, and forwarding group `target-group-TEST` has `config/name` and
-    `state/name` = `target-group-TEST` and `config/output-queue` and
-    `state/output-queue` = `TEST`.
+5.  Verify `state` leaves via context-bounded `ygnmi.Watch` (`60 s`) and
+    `config` leaves via context-bounded `ygnmi.Lookup` (`30 s`, using
+    `ygnmi.WithUseGet()` where required): queue `TEST` has `config/name` and
+    `state/name` = `TEST`, and forwarding group `target-group-TEST` has
+    `config/name` and `state/name` = `target-group-TEST`, and
+    `config/output-queue` and `state/output-queue` = `TEST`.
 6.  Run **Check A** (subject to the `1.12.1` native-model-only exemption).
 7.  **Self-cleanup:** Delete `target-group-TEST`, delete `TEST` (and any
     native-model queue entry), restore baseline CLI queue names **before** (or
@@ -492,12 +528,12 @@ iteration adds a new comment sequence number so the DUT commits a real diff.
 For **`i = 1..15`** (no reload; fail-fast on **Check A** or liveness error):
 
 1.  Send one `SetRequest`: `Loopback1` OC `replace` (identical to
-    `gNMI-1.12.2`) + CLI `update` #1 adding seq `100+i` comment
+    `gNMI-1.12.2`) + CLI `update` #1 adding seq `1000+i` comment
     `gnmi-1-12-iter-<i>` to `GNMI-TEST-LOOPBACK-V4` + CLI `update` #2 adding the
     same comment to `GNMI-TEST-LOOPBACK-V6`. Verify `OK`.
 2.  Run **Check A**, then **Check B**, then **Check C** on both ACLs (confirm
     `gnmi-1-12-iter-<i>` and base seq `10`/`20` are present).
-3.  Send a CLI-only `update` adding seq `150+i` comment `gnmi-1-12-cli-<i>` to
+3.  Send a CLI-only `update` adding seq `10000+i` comment `gnmi-1-12-cli-<i>` to
     `GNMI-TEST-LOOPBACK-V4`, verify `OK`, and confirm `gnmi-1-12-cli-<i>` via
     **Check C** (confirms the CLI write path stays healthy).
 4.  *(Optional, informational)* At `i = 1` and the final iteration (default
@@ -522,38 +558,50 @@ atomicity and parser-session cleanup on commit/validation failure without
 touching global configuration.
 
 Accepted rejection codes for Cases A and B: `INVALID_ARGUMENT`,
-`FAILED_PRECONDITION`, or `ABORTED` *(or vendor-documented `INTERNAL` /
-`UNKNOWN` only with a non-empty config-rejection error message and documented
-deviation; see
+`FAILED_PRECONDITION`, or `ABORTED` *(or `INTERNAL` **only** when the typed
+`proto/metadata.proto` deviation `gnmi_set_mixed_origin_internal_error` is
+enabled and the message contains the platform's structured config-rejection
+marker with no disconnect or parser-unavailable indicator; see
 [Platform Deviations and Compatibility](#platform-deviations-and-compatibility))*.
-Fail on `OK`, any liveness/auth error, or any unaccepted code.
+Fail on `OK`, `UNKNOWN`, any liveness/auth error, or any unaccepted code (no
+ad-hoc flag override).
 
 #### Case A — OC Commit Failure (`i = 1..10`, fail-fast)
 
 1.  **Send** one `SetRequest` containing:
-    *   **OC `replace` (fault):** Schema-valid `Loopback2`
+    *   **OC `replace` (fault):** On platforms allowing two loopbacks in the
+        default routing instance, configure schema-valid `Loopback2`
         (`iana-if-type:softwareLoopback`, subinterface `0`, IPv4 only; or the
         dedicated subinterface on single-loopback platforms) with duplicate IPv4
         `203.0.113.1/32` *(hits the commit engine, unlike early syntax errors
         such as `/33`; use `203.0.113.0/24` on platforms that accept duplicate
         `/32` loopbacks — see
-        [Platform Deviations and Compatibility](#platform-deviations-and-compatibility))*.
-        When `explicit_interface_in_default_vrf` is enabled, also include the OC
-        `update` assigning `Loopback2` to the platform default network instance.
+        [Platform Deviations and Compatibility](#platform-deviations-and-compatibility))*,
+        plus the OC `update` assigning `Loopback2` to the platform default
+        network instance when `explicit_interface_in_default_vrf` is enabled.
+        On single-loopback-per-RI platforms, instead send the required
+        alternate OC `replace` on
+        `/qos/forwarding-groups/forwarding-group[name=GNMI-TEST-ROLLBACK-FG]`
+        with `config/name` = `GNMI-TEST-ROLLBACK-FG` and nonexistent
+        `config/output-queue` = `GNMI-TEST-NO-SUCH-QUEUE`.
     *   **CLI `update` #1 (valid, must roll back):** Create
         `GNMI-TEST-ROLLBACK-V4` (seq `10`: permit IPv4 `192.0.2.0/24` ->
         `203.0.113.1/32`, all IPv4 protocols).
-    *   **CLI `update` #2 (valid, must roll back):** Add seq `300+i` comment
+    *   **CLI `update` #2 (valid, must roll back):** Add seq `20000+i` comment
         `canary-rb-a-<i>` to `GNMI-TEST-LOOPBACK-V6`.
-2.  **Expect:** Accepted rejection code (not `OK` or liveness/auth error).
+2.  **Expect:** Accepted rejection code (not `OK`, `UNKNOWN`, or liveness/auth
+    error).
 3.  **Verify:**
     *   Run **Check A** immediately.
-    *   Confirm `Loopback2` (dedicated subinterface only on single-loopback
-        platforms) is absent in both `config` and `state` using separate
-        `gnmi.LookupConfig` / `gnmi.Lookup` calls (do not batch an absent key
-        with `Loopback1`, as a target may return `NOT_FOUND` for the whole
-        batch). If `explicit_interface_in_default_vrf` is enabled, also confirm
-        `Loopback2`'s default network-instance binding is absent.
+    *   Confirm the Case A OC fault object is absent in both `config` and
+        `state` using separate context-bounded `ygnmi.Lookup` calls (`30 s`
+        timeout, with `ygnmi.WithUseGet()` for `config` where required; do not
+        batch an absent key with `Loopback1`, as a target may return
+        `NOT_FOUND` for the whole batch): check `Loopback2` (dedicated
+        subinterface only on single-loopback platforms, plus its default
+        network-instance binding when `explicit_interface_in_default_vrf` is
+        enabled), or check `GNMI-TEST-ROLLBACK-FG` when using the alternate
+        fault.
     *   Run **Check B** (`ONCE`).
     *   Run **Check C** on `GNMI-TEST-ROLLBACK-V4` (absent) and
         `GNMI-TEST-LOOPBACK-V6` (`canary-rb-a-<i>` absent, base seq `10`/`20`
@@ -566,15 +614,17 @@ Fail on `OK`, any liveness/auth error, or any unaccepted code.
         to `198.51.100.1/32` (avoids secondary-IP limits; keep IPv6
         `2001:db8:ff::1/128`).
     *   **CLI `update` #1 (valid, staged first, must roll back):** Add seq
-        `400+i` comment `canary-rb-b-<i>` to `GNMI-TEST-LOOPBACK-V6`.
+        `30000+i` comment `canary-rb-b-<i>` to `GNMI-TEST-LOOPBACK-V6`.
     *   **CLI `update` #2 (fault):** Add a syntactically invalid ACL entry (for
-        example, `999 invalid-keyword-gnmi-test`) inside
+        example, `60000 invalid-keyword-gnmi-test`) inside
         `GNMI-TEST-LOOPBACK-V4`.
-2.  **Expect:** Accepted rejection code (not `OK` or liveness/auth error).
+2.  **Expect:** Accepted rejection code (not `OK`, `UNKNOWN`, or liveness/auth
+    error).
 3.  **Verify:**
     *   Run **Check A** immediately.
     *   Confirm `198.51.100.1` is absent from `Loopback1` using separate
-        leaf-level `gnmi.LookupConfig` / `gnmi.Lookup` calls on
+        leaf-level context-bounded `ygnmi.Lookup` calls (`30 s` timeout, with
+        `ygnmi.WithUseGet()` for `config` where required) on
         `/interfaces/interface[name=Loopback1]/subinterfaces/subinterface[index=0]/ipv4/addresses/address[ip=198.51.100.1]/config/ip`
         and `.../state/ip` (using the dedicated subinterface on single-loopback
         platforms; avoid querying the `address/state` container alone, as some
@@ -588,63 +638,74 @@ Fail on `OK`, any liveness/auth error, or any unaccepted code.
 #### Case C — Post-Failure Recovery (1 run)
 
 1.  Send 1 valid mixed-origin `SetRequest`: `Loopback1` OC `replace` (identical
-    to `gNMI-1.12.2`) + **two separate** CLI `update`s adding seq `500` comment
-    `post-negative-ok` to `GNMI-TEST-LOOPBACK-V4` and `GNMI-TEST-LOOPBACK-V6`.
-    Expect `OK`.
-2.  Send 1 valid CLI-only `update` adding seq `501` comment
+    to `gNMI-1.12.2`) + **two separate** CLI `update`s adding seq `50000`
+    comment `post-negative-ok` to `GNMI-TEST-LOOPBACK-V4` and
+    `GNMI-TEST-LOOPBACK-V6`. Expect `OK`.
+2.  Send 1 valid CLI-only `update` adding seq `50001` comment
     `post-negative-cli-ok` to `GNMI-TEST-LOOPBACK-V4`. Expect `OK`.
-3.  Run **Check A** (including the exec CLI probe when available), **Check B**,
-    and **Check C** (confirm `post-negative-ok` on both ACLs,
+3.  Run **Check A** (including `BindingDUT().DialCLI(ctx)` when available),
+    **Check B**, and **Check C** (confirm `post-negative-ok` on both ACLs,
     `post-negative-cli-ok` on `GNMI-TEST-LOOPBACK-V4`, and base seq `10`/`20`
     intact).
 4.  Confirm `/system/state/boot-time` equals the pre-flight baseline.
 
 #### Pass/Fail Criteria
 
-*   **Pass:** All 20 invalid RPCs (or 10 if Case A is skipped) fail with an
-    accepted rejection code and zero partial state persists; Case C RPCs return
-    `OK` and apply cleanly; **Checks A, B, and C** pass; and
-    `/system/state/boot-time` is unchanged.
-*   **Fail:** Any invalid RPC returns `OK`, a liveness/auth error, or any
-    unaccepted gRPC status code; any canary object/IP/comment persists; base ACL
-    entries or prior `Loopback1` state change; Case C fails; **Check A, B, or
-    C** fails; or `/system/state/boot-time` changed.
+*   **Pass:** All 20 invalid RPCs fail with an accepted rejection code and zero
+    partial state persists; Case C RPCs return `OK` and apply cleanly; **Checks
+    A, B, and C** pass; and `/system/state/boot-time` is unchanged.
+*   **Fail:** Any invalid RPC returns `OK`, `UNKNOWN`, a liveness/auth error,
+    or any unaccepted gRPC status code; any canary object/IP/comment persists;
+    base ACL entries or prior `Loopback1` state change; Case C fails; **Check
+    A, B, or C** fails; or `/system/state/boot-time` changed.
 
 ---
 
 ### Cleanup
 
 Runs unconditionally via `t.Cleanup()` even on early failure. Use non-fatal
-logging (`t.Errorf` / `t.Logf`) inside cleanup so one failed step never skips
-remaining restorations, with two bounded-wait safeguards: if step 1 ACL deletion
-returns gRPC `UNAVAILABLE` (DUT transport unreachable), skip remaining
-unbounded OpenConfig/CLI cleanup RPCs and run a single bounded final **Check
-A**; if `origin: "cli"` ACL deletion returns `DEADLINE_EXCEEDED` (CLI parser
-unresponsive while OpenConfig may still respond), stop remaining ACL deletes
-and still attempt bounded (`30 s`) OpenConfig loopback detach/delete before the
+logging (`t.Errorf` / `t.Logf`) and exclusively context-bounded, non-fatal
+helpers derived from `context.Background()` with per-call timeouts —
+`ygnmi.Lookup` (with `ygnmi.WithUseGet()` for `config` where required),
+`ygnmi.Delete`, `ygnmi.Watch`, raw `gNMI.Set` / `gNMI.Get`,
+`dut.RawAPIs().BindingDUT().DialGNMI(ctx)`, and
+`dut.RawAPIs().BindingDUT().DialCLI(ctx)`. Do **not** call `gnmi.LookupConfig`,
+`gnmi.Delete`, `dut.CLI()`, or `dut.RawAPIs().CLI(t)` inside cleanup (they lack
+context timeouts and call `t.Fatalf`), so one failed or slow step never hangs
+or skips remaining restorations. If step 1 ACL deletion returns gRPC
+`UNAVAILABLE` (DUT transport unreachable), skip remaining OpenConfig/CLI
+cleanup RPCs and run a single bounded final **Check A**; if `origin: "cli"` ACL
+deletion returns `DEADLINE_EXCEEDED` (CLI parser unresponsive while OpenConfig
+may still respond), stop remaining ACL deletes and still attempt bounded
+(`30 s`) OpenConfig loopback/forwarding-group detach and delete before the
 final **Check A**. (In step 4, stop remaining **Check C** queries on a liveness
 error.) Do **not** reboot the DUT or kill system daemons.
 
 1.  Delete `GNMI-TEST-LOOPBACK-V4`, `GNMI-TEST-LOOPBACK-V6`, and
-    `GNMI-TEST-ROLLBACK-V4` using one `origin: "cli"` `update` per ACL (only if
-    present, or ignoring "not found" errors).
-2.  If `explicit_interface_in_default_vrf` is enabled, detach `Loopback2` (if
-    present) and `Loopback1` (only if `createdLoopback1` is `true`) from the
-    platform default network instance. Delete `Loopback2` (if present) and
-    delete `Loopback1` only if `createdLoopback1` is `true` (only the dedicated
-    subinterface on single-loopback platforms).
-3.  If `qosDirty` is `true`, run `gNMI-1.12.1` self-cleanup (step 7).
+    `GNMI-TEST-ROLLBACK-V4` using one bounded (`30 s`) `origin: "cli"` `update`
+    per ACL (only if present, or ignoring "not found" errors).
+2.  Using bounded (`30 s`) `ygnmi.Delete` or raw `gNMI.Set` `Delete`: if
+    `explicit_interface_in_default_vrf` is enabled, detach `Loopback2` (if used
+    and present) and `Loopback1` (only if `createdLoopback1` is `true`) from
+    the platform default network instance. Delete `Loopback2` (if used and
+    present), delete `GNMI-TEST-ROLLBACK-FG` (if the alternate Case A fault was
+    used and it is present), and delete `Loopback1` only if `createdLoopback1`
+    is `true` (only the dedicated subinterface on single-loopback platforms).
+3.  If `qosDirty` is `true`, run `gNMI-1.12.1` self-cleanup (step 7) using
+    bounded (`30 s`) `ygnmi.Delete` / raw `gNMI.Set` calls.
 4.  Confirm absence of `Loopback1` (only if `createdLoopback1` is `true`) and
-    `Loopback2` (when used) — scoped to the dedicated subinterface on
+    the Case A fault target (`Loopback2`, or `GNMI-TEST-ROLLBACK-FG` when the
+    alternate fault was used) — scoped to the dedicated subinterface on
     single-loopback platforms and the parent interface on multi-loopback
-    platforms, matching step 2 — in `state` via separate `gNMI.Subscribe`
-    (`60 s`) checks and in `config` via `gnmi.LookupConfig`. When
+    platforms, matching step 2 — in `state` via separate bounded `ygnmi.Watch`
+    (`60 s`) checks and in `config` via separate bounded `ygnmi.Lookup`
+    (`30 s`, with `ygnmi.WithUseGet()` where required). When
     `explicit_interface_in_default_vrf` is enabled, detachment from the
     platform default network instance (via `default_network_instance`, not
     hardcoded to `DEFAULT`) is handled in step 2. Also confirm absence of all
     `GNMI-TEST-*` ACLs via **Check C**.
-5.  Run a final **Check A** (including the exec CLI probe when available) to
-    confirm the DUT is returned healthy.
+5.  Run a final **Check A** (including `BindingDUT().DialCLI(ctx)` when
+    available) to confirm the DUT is returned healthy.
 
 ## OpenConfig Path and RPC Coverage
 
@@ -678,8 +739,7 @@ paths:
 
   ## Deviation paths (only when corresponding deviation is enabled):
   # /interfaces/interface/config/enabled
-  # /interfaces/interface/subinterfaces/subinterface/config/enabled
-  # /interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled
+  # /interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled  (omitted when ipv4_missing_enabled is enabled)
   # /interfaces/interface/subinterfaces/subinterface/ipv6/config/enabled
   # /network-instances/network-instance/interfaces/interface/config/id
   # /network-instances/network-instance/interfaces/interface/config/interface
