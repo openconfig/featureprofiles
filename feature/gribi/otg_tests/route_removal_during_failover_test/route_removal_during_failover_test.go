@@ -503,18 +503,25 @@ func TestRouteRemovalDuringFailover(t *testing.T) {
 	client := fluent.NewClient()
 	client.Connection().WithStub(gribic).WithPersistence().WithInitialElectionID(1, 0).
 		WithFIBACK().WithRedundancyMode(fluent.ElectedPrimaryClient)
-	client.Start(ctx, t)
-	defer client.Stop(t)
-
+	initialCtx, cancelStream := context.WithCancel(ctx)
+	client.Start(initialCtx, t)
 	defer func() {
-		// Flush all entries after test.
-		if err := gribi.FlushAll(client); err != nil {
-			t.Error(err)
+		if client != nil {
+			// Flush all entries after test.
+			if err := gribi.FlushAll(client); err != nil {
+				t.Error(err)
+			}
+		}
+		if cancelStream != nil {
+			cancelStream()
+		}
+		if client != nil {
+			client.Stop(t)
 		}
 	}()
 
-	client.StartSending(ctx, t)
-	if err := awaitTimeout(ctx, client, t, time.Minute); err != nil {
+	client.StartSending(initialCtx, t)
+	if err := awaitTimeout(initialCtx, client, t, time.Minute); err != nil {
 		t.Fatalf("Await got error during session negotiation for clientA: %v", err)
 	}
 	eID := gribi.BecomeLeader(t, client)
@@ -578,17 +585,15 @@ func TestRouteRemovalDuringFailover(t *testing.T) {
 	entriesBefore := checkNIHasNEntries(ctx, client, deviations.DefaultNetworkInstance(dut), t)
 
 	// Concurrently run switchover and gribi route flush.
-	var flushRes, wantFlushRes *gpb.FlushResponse
+	flushCh := make(chan *gpb.FlushResponse, 1)
 	t.Log("Execute gRIBi flush and master switchover concurrently.")
-	go func(msg string) {
-		flushRes, err = gribi.Flush(client, eID, deviations.DefaultNetworkInstance(dut))
-		if err != nil {
-			t.Logf("Unexpected error from flush, got: %v, %v", err, flushRes)
+	go func(c *fluent.GRIBIClient) {
+		res, flushErr := gribi.Flush(c, eID, deviations.DefaultNetworkInstance(dut))
+		if flushErr != nil {
+			t.Logf("Unexpected error from flush, got: %v, %v", flushErr, res)
 		}
-		wantFlushRes = &gpb.FlushResponse{
-			Result: gpb.FlushResponse_OK,
-		}
-	}("gRIBi Flush")
+		flushCh <- res
+	}(client)
 
 	go func(msg string) {
 		switchoverResponse := gnoi.Execute(t, dut, system.NewSwitchControlProcessorOperation().Path(cmp.GetSubcomponentPath(secondaryBeforeSwitch, deviations.GNOISubcomponentPath(dut))))
@@ -611,14 +616,10 @@ func TestRouteRemovalDuringFailover(t *testing.T) {
 	// SINGLE_PRIMARY mode, with FIB ACK requested. Specify gRIBI as the leader.
 	// Check vars for WithInitialElectionID.
 
+	cancelStream()
+	cancelStream = nil
 	client.Stop(t)
-	defer client.Stop(t)
-	defer func() {
-		// Flush all entries after test.
-		if err := gribi.FlushAll(client); err != nil {
-			t.Error(err)
-		}
-	}()
+	client = nil
 
 	t.Log("Reconnect gRIBi client after switchover on new master.")
 
@@ -626,19 +627,35 @@ func TestRouteRemovalDuringFailover(t *testing.T) {
 	retryInterval := 5 * time.Second
 	startTime := time.Now()
 	for {
-		client.Connection().WithStub(gribic).WithPersistence().WithInitialElectionID(eID.Low, eID.High).
+		reconnectClient := fluent.NewClient()
+		reconnectClient.Connection().WithStub(gribic).WithPersistence().WithInitialElectionID(eID.Low, eID.High).
 			WithFIBACK().WithRedundancyMode(fluent.ElectedPrimaryClient)
-		client.Start(ctx, t)
-		client.StartSending(ctx, t)
-		if err := awaitTimeout(ctx, client, t, time.Minute); err != nil {
-			if time.Since(startTime) > retryDuration {
-				t.Fatalf("gRIBI Connection for clientA could not be re-established after multiple attempts")
-			}
-			t.Logf("Retrying gRIBI client connection in %v...", retryInterval)
-			time.Sleep(retryInterval)
-		} else {
+		attemptCtx, cancelAttempt := context.WithCancel(ctx)
+		var awaitErr error
+		fatalMsg := testt.CaptureFatal(t, func(ft testing.TB) {
+			reconnectClient.Start(attemptCtx, ft)
+			reconnectClient.StartSending(attemptCtx, ft)
+			awaitErr = awaitTimeout(attemptCtx, reconnectClient, ft, time.Minute)
+		})
+		if fatalMsg == nil && awaitErr == nil {
+			client = reconnectClient
+			args.client = reconnectClient
+			cancelStream = cancelAttempt
 			break
 		}
+		cancelAttempt()
+		testt.CaptureFatal(t, func(ft testing.TB) {
+			reconnectClient.Stop(ft)
+		})
+		reconnectErr := awaitErr
+		if fatalMsg != nil {
+			reconnectErr = fmt.Errorf("%s", *fatalMsg)
+		}
+		if time.Since(startTime) > retryDuration {
+			t.Fatalf("gRIBI Connection for clientA could not be re-established after multiple attempts: %v", reconnectErr)
+		}
+		t.Logf("Retrying gRIBI client connection in %v: %v", retryInterval, reconnectErr)
+		time.Sleep(retryInterval)
 	}
 
 	t.Log("Compare route entries after switchover based on flush response.")
@@ -657,7 +674,9 @@ func TestRouteRemovalDuringFailover(t *testing.T) {
 		prefixEntryList = append(prefixEntryList, entry[0])
 	}
 
-	if len(prefixEntryList) != 0 && flushRes.Result == wantFlushRes.Result {
+	flushRes := <-flushCh
+
+	if len(prefixEntryList) != 0 && flushRes.GetResult() == gpb.FlushResponse_OK {
 		t.Errorf("Network instance has %d entries before switchover, found after switchover: %d", entriesBefore, len(prefixEntryList))
 	}
 
