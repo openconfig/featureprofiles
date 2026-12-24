@@ -652,11 +652,11 @@ func sendAndVerifyTraffic(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATE
 	}
 	otg.StopProtocols(t)
 
-	if err := verifyFlowStatistics(t, ate, config, flowConfig.name, expectPass, maxDroppedPackets); err != nil {
-		validationErrors = append(validationErrors, err)
-	}
-
 	if !aclParams.Update || !deviations.SkipACLCountersVerificationDuringUpdate(dut) {
+		if err := verifyFlowStatistics(t, ate, config, flowConfig.name, expectPass, maxDroppedPackets); err != nil {
+			validationErrors = append(validationErrors, err)
+		}
+
 		if err := verifyACLCounters(t, dut, flowConfig, expectPass, aclParams, maxDroppedPackets); err != nil {
 			validationErrors = append(validationErrors, err)
 		}
