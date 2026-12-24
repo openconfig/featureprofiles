@@ -56,6 +56,30 @@
     *   Environment setup code should be placed in a function named
         setupEnvironment and called from TestMain
     *   Use `t.Run` for subtests so output clearly reflects passed/failed steps.
+    *   **Banning Legacy ATE / IxNetwork APIs (CRITICAL / HIGH PRIORITY):**
+        *   **Anti-pattern:** Using the deprecated Ondatra legacy ATE / IxNetwork API (`ate.Topology()`, `ate.Traffic()`, `ate.Actions()`, `ondatra.New*Header`, `DialIxNetwork`, `github.com/openconfig/ondatra/ixnet` or `github.com/openconfig/ondatra/binding/ixweb` imports) or adding/modifying tests under `ate_tests/` directories. Legacy ATE / IxNetwork APIs are strictly banned in all tests and `internal/` helpers.
+        *   **Correction:** Use the Open Traffic Generator (OTG) API (`ate.OTG()` and `github.com/open-traffic-generator/snappi/gosnappi`) under `otg_tests/` (or `tests/` for non-traffic tests).
+        *   **BAD (Do not do this):**
+            ```go
+            topo := ate.Topology().New()
+            topo.AddInterface("port1").WithPort(ate.Port(t, "port1"))
+            topo.Push(t).StartProtocols(t)
+            flow := ate.Traffic().NewFlow("f1").WithHeaders(ondatra.NewEthernetHeader(), ondatra.NewIPv4Header())
+            ate.Traffic().Start(t, flow)
+            ```
+        *   **GOOD (Do this instead):**
+            ```go
+            cfg := gosnappi.NewConfig()
+            cfg.Ports().Add().SetName("port1")
+            flow := cfg.Flows().Add().SetName("f1")
+            flow.TxRx().Port().SetTxName("port1")
+            flow.Packet().Add().Ethernet()
+            flow.Packet().Add().Ipv4()
+            ate.OTG().PushConfig(t, cfg)
+            ate.OTG().StartProtocols(t)
+            otgutils.WaitForARP(t, ate.OTG(), cfg, "IPv4")
+            ate.OTG().StartTraffic(t)
+            ```
     *   **Eliminating Polling Loops and Static Sleeps (CRITICAL / HIGH PRIORITY):**
         *   **Anti-pattern:** Relying on static `time.Sleep` calls, or building custom `for` loops that poll telemetry state with `time.Sleep(pollInterval)`.
         *   **Correction:** The use of `gnmi.Watch` with `.Await(t)` is mandatory to detect desired states in real-time. Custom polling loops are banned.
@@ -95,6 +119,29 @@
 
                 This prevents initial packets from being dropped due to unresolved
                 neighbor entries and makes traffic validation deterministic.
+
+*   **Handling Stale Process PID Telemetry Post-Reset:**
+    *   **Anti-pattern:** Querying a process PID from telemetry and immediately attempting to kill or restart it without retrying on failure. Telemetry may briefly report a stale PID right after a device startup or reset, leading to intermittent failures.
+    *   **Correction:** Implement a retry loop with a backoff when attempting to kill or restart a process based on telemetry-derived PIDs, allowing the telemetry state to refresh.
+    *   **BAD (Do not do this):**
+        ```go
+        pid := system.FindProcessIDByName(t, dut, "SandL3Unicast")
+        _, err := dut.RawAPIs().GNOI(t).System().KillProcess(ctx, &spb.KillProcessRequest{Pid: uint32(pid)})
+        if err != nil {
+            t.Fatalf("Failed to restart process: %v", err)
+        }
+        ```
+        **GOOD (Do this instead):**
+        ```go
+        for attempt := 1; attempt <= maxAttempts; attempt++ {
+            pid := system.FindProcessIDByName(t, dut, "SandL3Unicast")
+            _, err := dut.RawAPIs().GNOI(t).System().KillProcess(ctx, &spb.KillProcessRequest{Pid: uint32(pid)})
+            if err == nil {
+                return
+            }
+            time.Sleep(retryBackoff)
+        }
+        ```
 
 *   **Enums:**
 
@@ -196,7 +243,92 @@
         otgutils.StopCapture(t, ate.OTG(), cs)
         bytes := ate.OTG().GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(atePort.ID()))
         ```
+    *   **OTG PCAP Packet Validation:**
+        - **Anti-pattern:** Validating an OTG port capture by inspecting only
+          the first packet (`packet := <-packetSource.Packets()`), or calling
+          `t.Fatalf` on the first packet that does not match the expected
+          shape. Port captures are unfiltered, so periodic DUT control-plane
+          frames (LLDP, ARP, IPv6 Neighbor Discovery, LACP, routing protocol
+          hellos) routinely arrive between `StartCapture` and the first data
+          packet. This causes intermittent failures even when OTG flow
+          counters report 0% loss. A related anti-pattern is adding the
+          capture configuration (for example, `enableCapture(t, config, ...)`
+          or `config.Captures().Add()`) *after* `otgConfig.PushConfig(t,
+          config)`. The capture is then not part of the pushed configuration,
+          and behavior differs from sibling subtests in the same file.
+        - **Correction:** Add the capture configuration to the OTG config
+          *before* `PushConfig`. When parsing the PCAP, iterate over all
+          packets (`for packet := range packetSource.Packets()`). Skip
+          packets that do not belong to the flow under test, matching on
+          flow-identifying fields such as destination IP, protocol, or
+          label. Assert on the matched packets, and call `t.Fatalf` after the
+          loop if no matching packet was found. Fail immediately only on
+          positive evidence of a defect, for example a GRE layer still
+          present after decapsulation.
+        - **BAD (Do not do this):**
+
+        ```go
+        otgConfig.PushConfig(t, config)
+        enableCapture(t, config, "port2") // Too late: not part of the pushed config.
+        // ...
+        packet := <-packetSource.Packets() // May be an LLDP/ARP/ND frame.
+        if ipv6 := packet.Layer(layers.LayerTypeIPv6); ipv6 == nil {
+            t.Fatalf("Decapsulated IPv6 traffic is not received")
+        }
+        ```
+        - **GOOD (Do this instead):**
+
+        ```go
+        enableCapture(t, config, "port2")
+        otgConfig.PushConfig(t, config)
+        // ...
+        for packet := range packetSource.Packets() {
+            ipv6, ok := packet.Layer(layers.LayerTypeIPv6).(*layers.IPv6)
+            if !ok || ipv6.DstIP.String() != wantDstIP {
+                continue // Control-plane or unrelated packet.
+            }
+            if packet.Layer(layers.LayerTypeGRE) != nil {
+                t.Fatalf("GRE header still present after decapsulation")
+            }
+            // ... validate TTL / traffic class / DSCP on the matched packet ...
+            return
+        }
+        t.Fatalf("No decapsulated IPv6 packet with dst %s found in capture", wantDstIP)
+        ```
     *   **SSH and AAA State:** Pay special attention to AAA and SSH configurations. If a test modifies SSH authentication (e.g., `management ssh authentication protocol password`), the cleanup routine MUST explicitly negate that specific command (e.g., `management ssh \n no authentication protocol`) rather than relying on generic default commands that might wipe baseline lab configurations.
+    *   **Ephemeral Daemon State Cleanup (CRITICAL / HIGH PRIORITY):**
+        - **Anti-pattern:** Reverting only OpenConfig/gNMI config leaves (or omitting teardown of gRPC/P4RT/gRIBI/gNSI sessions) when a test creates ephemeral, in-memory, or out-of-band runtime state in device daemons. Under central reservation, DUTs are reused across tests without restarting these daemons, so stale election IDs, active streams/sessions, programmed entries, or security state leak into subsequent tests.
+        - **Ephemeral Daemons & Runtime State Requiring Cleanup:** Reviewers MUST flag tests that interact with any of the following daemons/services without tearing down sessions and resetting runtime state in `t.Cleanup()`:
+            - **P4RT (`gnoi.P4RT` — e.g., `P4Runtime`, `p4-switch`, `emsd`, `sr_grpc_server`):** Holds `highest_election_id`, open `StreamChannel` arbitration sessions, forwarding pipeline config, and table entries that persist even after deleting `/components/component/integrated-circuit/config/node-id`.
+            - **gRIBI (`gnoi.GRIBI` — e.g., `Gribi` / `GribiRoute`, `rpd`, `emsd`, `sr_grpc_server`):** Holds active client sessions, `highest_election_id`, and programmed AFT/RIB entries.
+            - **gNSI (`certz`, `authz`, `credentialz`, `acctz`):** Holds out-of-band TLS certificates, trust bundles, gRPC authorization policies, and credentials outside OpenConfig config containers.
+            - **Routing, Forwarding, System & Container Daemons (`gnoi.ROUTING`, `gnoi.ISIS`, `gnoi.GNPSI`, `gnoi.OCAGENT`, `SandL3Unicast`, `containerz`):** Hold dynamic protocol/gNPSI sessions, non-config runtime forwarding state, deployed containers, or temporary files on the device.
+        - **Correction:** Register teardown in `t.Cleanup()` in LIFO order so clients/streams and dynamic entries are cleaned up first, config leaves second, and standalone daemon resets last where required. For P4RT tests, call `p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)` before pushing `/components/component/integrated-circuit/config/node-id` and `p4rtutils.RegisterClientCleanup(t, client, streamName)` right after `P4rtClientSet`; for gRIBI tests, flush programmed entries (`gribi.FlushAll` / `client.FlushAll(t)`) and close client sessions (`client.Close(t)`) in `t.Cleanup()`.
+        - **BAD (Do not do this):**
+            ```go
+            gnmi.Replace(t, dut, gnmi.OC().Component(p4rtNode).Config(), &oc.Component{
+                Name:              ygot.String(p4rtNode),
+                IntegratedCircuit: &oc.Component_IntegratedCircuit{NodeId: ygot.Uint64(deviceID)},
+            })
+            c := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
+            if err := c.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
+                t.Fatalf("Could not initialize p4rt client: %v", err)
+            }
+            // Missing RegisterNodeIDCleanup, RegisterClientCleanup, and ResetP4RTState.
+            ```
+        - **GOOD (Do this instead):**
+            ```go
+            p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
+            gnmi.Replace(t, dut, gnmi.OC().Component(p4rtNode).Config(), &oc.Component{
+                Name:              ygot.String(p4rtNode),
+                IntegratedCircuit: &oc.Component_IntegratedCircuit{NodeId: ygot.Uint64(deviceID)},
+            })
+            c := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
+            if err := c.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
+                t.Fatalf("Could not initialize p4rt client: %v", err)
+            }
+            p4rtutils.RegisterClientCleanup(t, c, streamName)
+            ```
     *   **Use `t.Cleanup()`:** All cleanup operations, whether for gNMI configurations or raw CLI commands, must be registered using `t.Cleanup()` to guarantee they are executed even if the test fails or panics early.
     *   **README Cleanup Specification:** All test plan `README.md` files must explicitly include a cleanup/teardown step (or `### Cleanup` section) specifying that any state or configuration modified during the test (e.g., disabled interfaces, drained links, altered protocol states) is reverted and the DUT is restored to its baseline operational state upon test completion. Reviewers must flag `README.md` test plans that leave interfaces or protocols in a degraded/disabled state without an explicit cleanup step.
     
@@ -296,7 +428,19 @@ To achieve high-velocity test execution and prevent pipeline bottlenecks, review
 
 **Source:** `topologies/`
 
-To preserve hardware device availability in lab pools and prevent scheduling bottlenecks, test authors MUST choose the simplest homogeneous single-DUT topology needed for the test, and reviewers MUST flag overly complex, high-link-count, DUT-DUT, or mixed-speed topologies in `README.md`, `metadata.textproto`, `testregistry.textproto`, and `topologies/*.testbed`:
+To preserve hardware device availability in lab pools and prevent scheduling bottlenecks, test authors MUST choose the simplest homogeneous single-DUT topology needed for the test, and reviewers MUST flag overly complex, high-link-count, DUT-DUT, mixed-speed, or unnecessarily ATE-backed topologies in `README.md`, `metadata.textproto`, `testregistry.textproto`, and `topologies/*.testbed`:
+
+*   **Require Active ATE Usage for `TESTBED_DUT_ATE_*` (No DUT-Only Tests in ATE Testbeds):**
+    *   **Anti-pattern:** Declaring `TESTBED_DUT_ATE_*` (such as `TESTBED_DUT_ATE_2LINKS` / `atedut_2.testbed` or `TESTBED_DUT_ATE_4LINKS` / `atedut_4.testbed`) in `metadata.textproto` when the test and its called helpers never actually use an ATE, or building an unused `gosnappi` config (for example, `ateSrc.AddToOTG(...)`) without pushing or starting it on an ATE, or referencing peer IP strings without an external peer. Under Central Reservation, `TESTBED_DUT_ATE_*` phases hold 2–4 Ixia + OCS ports idle for the test's full runtime.
+    *   **Correction:** Always set `testbed: TESTBED_DUT` (`dut.testbed`) for pure DUT tests (gNMI, gNOI, gNSI, attestz, health) that do not access `dut.Port(...)` or `dut.Ports()`. Use `TESTBED_DUT_2LINKS` (`dut_2links.testbed`) for DUT-only port-configuration, breakout, or switchover tests that access `dut.Port(...)` / `dut.Ports()` without requiring an ATE. Reserve `TESTBED_DUT_ATE_*` strictly for tests that actively acquire or drive an ATE outside comments via `ondatra.ATE(...)`, `ondatra.ATEs(...)`, `.OTG()`, or ATE-owning helpers (`isissession`, `isisscale`, `gribifullscale`, `cfgplugins.NewBGPSession`).
+
+*   **Use `TESTBED_DUT_2LINKS` (Not `TESTBED_DUT_ATE_*` or `TESTBED_DUT`) When DUT Ports Are Needed Without ATE:**
+    *   **Anti-pattern:** Selecting `TESTBED_DUT_ATE_2LINKS` only because a test configures `dut.Port(...)` or checks `OperStatus == UP`, `AdminStatus == UP`, or optical RX input power on `dut.Port(...)`, or assuming `TESTBED_DUT` (`dut.testbed`) provides DUT ports. `dut.testbed` (`TESTBED_DUT`) has 0 ports in its topology definition, while `atedut_2.testbed` consumes 2 Ixia ports solely to keep links up.
+    *   **Correction:** If a test does not access `dut.Port(...)` or `dut.Ports()`, use `TESTBED_DUT`. If a test touches `dut.Port(...)` or `dut.Ports()` (even for config/telemetry only without waiting for physical link-up), declare `TESTBED_DUT_2LINKS` (`dut_2links.testbed`) because `TESTBED_DUT` has 0 ports in its topology definition.
+
+*   **Match Declared Link & Topology Size to Minimum Code Requirements (No Oversized `4LINKS` / Split `8LINKS_LAG`):**
+    *   **Anti-pattern:** Declaring `TESTBED_DUT_ATE_4LINKS` when the Go test only configures `port1`–`port2` or iterates `dut.Ports()` without requiring 4+ physical links, declaring `TESTBED_DUT_ATE_8LINKS_LAG` (`atedut_8_lag.testbed`) separately when `TESTBED_DUT_ATE_8LINKS` (`atedut_8.testbed`) supports those LAG/aggregate tests, or leaving `metadata.textproto` `testbed` out of sync with the testbed specified in `README.md`.
+    *   **Correction:** Size `metadata.textproto` `testbed` strictly to the highest `portN` and peer requirement actually exercised in `.go` code (for example, use `TESTBED_DUT_2LINKS` when `dut.Port(...)` / `dut.Ports()` loops work with 2 ports and no ATE, and `TESTBED_DUT_ATE_2LINKS` when only `port1`–`port2` use ATE), prefer `TESTBED_DUT_ATE_8LINKS` over `TESTBED_DUT_ATE_8LINKS_LAG` unless `group: "lag"` ATE port constraints are strictly required, and ensure `metadata.textproto` matches `README.md`.
 
 *   **Avoid Complex and High-Link-Count Topologies (e.g., 8-Link+ Testbeds):**
     *   **Anti-pattern:** Selecting complex multi-device or high-link-count topologies (such as 8-link or larger testbeds like `atedut_8.testbed` / `TESTBED_DUT_ATE_8LINKS`, `atedut_8_lag.testbed` / `TESTBED_DUT_ATE_8LINKS_LAG`, `dut_8_loop_2_ate.testbed` / `TESTBED_DUT_8_LOOP_2_ATE`, `dutdutate_8.testbed` / `TESTBED_DUT_DUT_ATE_8LINKS`, `atedut_9.testbed`, `atedut_9_lag.testbed` / `TESTBED_DUT_ATE_9LINKS_LAG`, or `atedut_12.testbed`) for functional tests that do not strictly require that link or device count. High-link-count topologies severely limit matching testbed availability across labs, increase reservation contention, and cause avoidable scheduling failures.
@@ -309,3 +453,61 @@ To preserve hardware device availability in lab pools and prevent scheduling bot
 *   **Avoid Mixed-Speed Topologies (Keep Per-Speed Tests Separate):**
     *   **Anti-pattern:** Combining multiple port speeds or heterogeneous optics/PMDs in a single testbed or monolithic test suite (such as `dut_400zr_100g_4links.testbed` / `TESTBED_DUT_400ZR_100G_4LINKS` or `dut_400fr_100g_4links.testbed` / `TESTBED_DUT_400FR_100G_4LINKS`), or introducing new mixed-speed `.testbed` files. Mixed-speed topologies sharply shrink the pool of eligible lab devices and block execution when a DUT only has a single port speed populated.
     *   **Correction:** Always keep testbeds single-speed and split multi-speed coverage into separate, standalone test suites (separate test directories, `README.md`, `metadata.textproto`, and `testregistry.textproto` entries) per speed tier (for example, separate 100G, 400G, and 800G tests backed by single-speed topologies such as `dut_400zr.testbed` / `TESTBED_DUT_400ZR`, `dut_800zr.testbed` / `TESTBED_DUT_800ZR`, or dedicated single-speed loop/ATE testbeds, sharing common helpers in `internal/`). Reviewers MUST flag new or updated tests introducing mixed-speed testbeds or combined multi-speed suites and require splitting them into separate single-speed tests unless cross-speed interaction on the same DUT is explicitly the behavior under test and cannot be verified independently.
+
+### **7. Style Guide Evolution (Learning from Fixes)**
+
+**Source:** `.gemini/styleguide.md`
+
+This style guide is meant to grow from real bugs. When a pull request fixes a
+defect that a reviewer could have caught earlier, Gemini Code Assist MUST look
+for the general rule behind the fix and propose a patch to this file. The goal
+is to catch the same class of issue in future PRs without anyone having to ask.
+
+*   **When to propose a style guide patch:** Propose one when **all** of the
+    following are true:
+    *   The PR fixes a bug, a flaky or intermittent test failure, a test
+        reliability problem, or a resource leak. Signals include a PR title or
+        description with words like "fix", "flaky", "intermittent", or "root
+        cause", a linked issue, or a diff that mostly changes existing test
+        logic rather than adding new coverage.
+    *   The root cause is a **reusable anti-pattern** that could appear in
+        other tests or helpers. One-off typos, wrong constants, or
+        device-specific behavior do not qualify.
+    *   No existing section of this style guide already covers the
+        anti-pattern. If a section does cover it, do not propose a patch.
+        Instead, cite that section and flag any other files in the PR that
+        still contain the anti-pattern.
+*   **How to propose the patch:**
+    *   Post one review comment titled
+        **"Suggested style guide learning"** with `MEDIUM` severity, so that
+        the `comment_severity_threshold` in `.gemini/config.yaml` does not
+        filter it out.
+    *   In one sentence, state the general rule and the root cause from this
+        PR that motivates it.
+    *   Include a ready-to-apply unified diff against `.gemini/styleguide.md`
+        in a fenced `diff` block. Add the rule to the most relevant existing
+        section. Create a new numbered section only if no existing section
+        fits.
+    *   Match the existing format: a bold rule title, an **Anti-pattern:**
+        bullet, a **Correction:** bullet, and short **BAD (Do not do this):**
+        and **GOOD (Do this instead):** Go snippets taken from (but simpler
+        than) the code in the PR. Use concrete helper, function, and OC path
+        names from this repository.
+    *   Ask the author to add the diff to the current PR, or to open a
+        follow-up PR that links to this one. If `.gemini/styleguide.md` is
+        already part of the PR diff, use a GitHub `suggestion` block on that
+        file instead of a `diff` block.
+*   **Quality bar for proposed rules:**
+    *   Write rules that are general and can be checked from code alone. "Do
+        not inspect only the first captured packet" is a good rule. "Fix
+        decap_gre_ipv4_test" is not.
+    *   Keep each rule short. Do not repeat or contradict existing rules.
+        Extend an existing rule rather than adding a near-duplicate.
+    *   Do not propose more than one style guide patch per PR. If a PR has
+        several root causes, combine them into one diff.
+*   **Example:** A PR that fixed intermittent `Decapsulated IPv6 traffic is
+    not received` failures did so by iterating over all captured packets
+    instead of only the first, skipping control-plane frames, and moving
+    `enableCapture` before `PushConfig`. That PR should have been accompanied
+    by the **OTG PCAP Packet Validation** rule in Section 1 under
+    Configuration & Cleanup.

@@ -57,7 +57,7 @@ var (
 
 type trafficData struct {
 	expectedThroughputPct float32
-	gbpsRate              uint32
+	mbpsRate              uint64
 	queue                 string
 	inputIntf             attrs.Attributes
 }
@@ -70,24 +70,38 @@ func TestMain(m *testing.M) {
 func configureIntertfaceIngressPolicerCLI(t *testing.T, dut *ondatra.DUTDevice) {
 	switch dut.Vendor() {
 	case ondatra.ARISTA:
-		var defaultPolicyCLI string
-		defaultPolicyCLI = fmt.Sprintf("policing \n profile %s rate %d mbps burst-size %d kbytes \n", "DP24", 1000, 1000)
-		helpers.GnmiCLIConfig(t, dut, defaultPolicyCLI)
-		defaultPolicyCLI = fmt.Sprintf("interface %s \n policer profile dp24 input \n", dut.Port(t, "port1").Name())
-		helpers.GnmiCLIConfig(t, dut, defaultPolicyCLI)
+		// Interface "policer profile" is accepted but stays inactive on 7280R3 with the
+		// vrf-selection TCAM profile, so police through a QoS policy-map instead.
+		t.Cleanup(func() {
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interface %s \n no service-policy type qos input dp24 \n!\nno policy-map type quality-of-service dp24 \n", dut.Port(t, "port1").Name()))
+		})
+		helpers.GnmiCLIConfig(t, dut, "policy-map type quality-of-service dp24 \n class class-default \n police rate 1000 mbps burst-size 1000 kbytes \n!\n")
+		helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interface %s \n service-policy type qos input dp24 \n", dut.Port(t, "port1").Name()))
 	case ondatra.CISCO:
+		t.Cleanup(func() {
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interface %s \n no service-policy input dp24 \n!\nno policy-map dp24 \n", dut.Port(t, "port1").Name()))
+		})
 		var defaultPolicyCLI string
 		helpers.GnmiCLIConfig(t, dut, "policy-map dp24 \n class class-default \n police 1 gbps \n")
 		defaultPolicyCLI = fmt.Sprintf("interface %s \n service-policy input dp24 \n", dut.Port(t, "port1").Name())
 		helpers.GnmiCLIConfig(t, dut, defaultPolicyCLI)
+	case ondatra.JUNIPER:
+		// PTX rejects /qos/interfaces/interface/input/scheduler-policy, so use a
+		// firewall policer applied through an input filter.
+		port := dut.Port(t, "port1").Name()
+		t.Cleanup(func() {
+			helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interfaces {\n %s {\n unit 0 {\n family inet {\n filter {\n delete: input;\n }\n }\n }\n }\n}\nfirewall {\n family inet {\n delete: filter dp24;\n }\n delete: policer dp24;\n}\n", port))
+		})
+		helpers.GnmiCLIConfig(t, dut, "firewall {\n policer dp24 {\n if-exceeding {\n bandwidth-limit 1g;\n burst-size-limit 1m;\n }\n then discard;\n }\n family inet {\n filter dp24 {\n term all {\n then {\n policer dp24;\n accept;\n }\n }\n }\n }\n}\n")
+		helpers.GnmiCLIConfig(t, dut, fmt.Sprintf("interfaces {\n %s {\n unit 0 {\n family inet {\n filter {\n input dp24;\n }\n }\n }\n }\n}\n", port))
 	default:
-		t.Fatalf("Unsupported vendor %s for native command support for deviation 'GribiEncapHeaderUnsupported'", dut.Vendor())
+		t.Fatalf("Unsupported vendor %s for native command support for deviation 'QosSchedulerIngressPolicer'", dut.Vendor())
 	}
 }
 
 // Test cases:
 // 1. Validate that flow experiences 0 packet loss at 0.7Gbps.
-// 2. Validate that flow experiences ~50% packet loss (+/- 1%)
+// 2. Validate that flow experiences ~50% packet loss at 2Gbps.
 func TestInterfaceIngressPolicer(t *testing.T) {
 
 	dut := ondatra.DUT(t, "dut")
@@ -116,7 +130,7 @@ func TestInterfaceIngressPolicer(t *testing.T) {
 	// Validate that flow experiences 0 packet loss at 0.7Gbps.
 	TrafficFlows10 := map[string]*trafficData{
 		"intf1-be0": {
-			gbpsRate:              1,
+			mbpsRate:              700,
 			expectedThroughputPct: 100.0,
 			queue:                 "DEFAULT",
 			inputIntf:             intf1,
@@ -126,8 +140,8 @@ func TestInterfaceIngressPolicer(t *testing.T) {
 	// Validate that flow experiences ~50% packet loss.
 	oversubscribedTrafficFlows11 := map[string]*trafficData{
 		"intf1-be0": {
-			gbpsRate:              2,
-			expectedThroughputPct: 100.0,
+			mbpsRate:              2000,
+			expectedThroughputPct: 50.0,
 			queue:                 "DEFAULT",
 			inputIntf:             intf1,
 		},
@@ -167,7 +181,9 @@ func TestInterfaceIngressPolicer(t *testing.T) {
 				ipHeader := flow.Packet().Add().Ipv4()
 				ipHeader.Src().SetValue(data.inputIntf.IPv4)
 				ipHeader.Dst().SetValue(intf2.IPv4)
-				flow.Rate().SetGbps(data.gbpsRate)
+				flow.Rate().SetMbps(data.mbpsRate)
+				// Large frames keep L2 and L3 policer byte accounting within tolerance.
+				flow.Size().SetFixed(1500)
 			}
 
 			ate.OTG().PushConfig(t, top)
@@ -197,15 +213,17 @@ func TestInterfaceIngressPolicer(t *testing.T) {
 			for _, data := range trafficFlows {
 				count, ok := gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).TransmitPkts().State(), timeout, isPresent).Await(t)
 				if !ok {
-					t.Logf("TransmitPkts count for queue %q on interface %q not available within %v", dp2.Name(), data.queue, timeout)
+					t.Logf("TransmitPkts count for queue %q on interface %q not available within %v", data.queue, dp2.Name(), timeout)
+				} else {
+					dutQosPktsBeforeTraffic[data.queue], _ = count.Val()
 				}
-				dutQosPktsBeforeTraffic[data.queue], _ = count.Val()
 
 				count, ok = gnmi.Watch(t, dut, gnmi.OC().Qos().Interface(dp2.Name()).Output().Queue(data.queue).DroppedPkts().State(), timeout, isPresent).Await(t)
 				if !ok {
-					t.Logf("DroppedPkts count for queue %q on interface %q not available within %v", dp2.Name(), data.queue, timeout)
+					t.Logf("DroppedPkts count for queue %q on interface %q not available within %v", data.queue, dp2.Name(), timeout)
+				} else {
+					dutQosDroppedPktsBeforeTraffic[data.queue], _ = count.Val()
 				}
-				dutQosDroppedPktsBeforeTraffic[data.queue], _ = count.Val()
 			}
 
 			t.Logf("Running traffic 1 on DUT interfaces: %s => %s ", dp1.Name(), dp2.Name())
