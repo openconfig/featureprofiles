@@ -60,7 +60,7 @@ func RoutedVlanInterfaceName(dut *ondatra.DUTDevice) string {
 	return lookupDUTDeviations(dut).GetRoutedVlanInterfaceName()
 }
 
-func lookupDeviations(dvc *ondatra.Device) (*mpb.Metadata_PlatformExceptions, error) {
+func lookupDeviations(vendor ondatra.Vendor, model, version string) (*mpb.Metadata_PlatformExceptions, error) {
 	var matchedPlatformException *mpb.Metadata_PlatformExceptions
 
 	for _, platformExceptions := range metadata.Get().GetPlatformExceptions() {
@@ -68,13 +68,13 @@ func lookupDeviations(dvc *ondatra.Device) (*mpb.Metadata_PlatformExceptions, er
 			return nil, fmt.Errorf("vendor should be specified in textproto %v", platformExceptions)
 		}
 
-		if dvc.Vendor().String() != platformExceptions.GetPlatform().GetVendor().String() {
+		if vendor.String() != platformExceptions.GetPlatform().GetVendor().String() {
 			continue
 		}
 
 		// If hardware_model_regex is set and does not match, continue
 		if hardwareModelRegex := platformExceptions.GetPlatform().GetHardwareModelRegex(); hardwareModelRegex != "" {
-			matchHw, errHw := regexp.MatchString(hardwareModelRegex, dvc.Model())
+			matchHw, errHw := regexp.MatchString(hardwareModelRegex, model)
 			if errHw != nil {
 				return nil, fmt.Errorf("error with regex match %v", errHw)
 			}
@@ -85,7 +85,7 @@ func lookupDeviations(dvc *ondatra.Device) (*mpb.Metadata_PlatformExceptions, er
 
 		// If software_version_regex is set and does not match, continue
 		if softwareVersionRegex := platformExceptions.GetPlatform().GetSoftwareVersionRegex(); softwareVersionRegex != "" {
-			matchSw, errSw := regexp.MatchString(softwareVersionRegex, dvc.Version())
+			matchSw, errSw := regexp.MatchString(softwareVersionRegex, version)
 			if errSw != nil {
 				return nil, fmt.Errorf("error with regex match %v", errSw)
 			}
@@ -103,7 +103,7 @@ func lookupDeviations(dvc *ondatra.Device) (*mpb.Metadata_PlatformExceptions, er
 }
 
 func mustLookupDeviations(dvc *ondatra.Device) *mpb.Metadata_Deviations {
-	platformExceptions, err := lookupDeviations(dvc)
+	platformExceptions, err := lookupDeviations(dvc.Vendor(), dvc.Model(), dvc.Version())
 	if err != nil {
 		log.Exitf("Error looking up deviations: %v", err)
 	}
@@ -458,9 +458,32 @@ func SkipControllerCardPowerAdmin(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSkipControllerCardPowerAdmin()
 }
 
-// QOSOctets returns if device should skip checking QOS octet stats for interface.
+// QOSOctets reports nonstandard QoS byte accounting. DP-1.4 accounts for
+// the untagged Ethernet header on J2C+; legacy callers may skip the comparison.
 func QOSOctets(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetQosOctets()
+}
+
+// QOSOctetsForChassis matches the reported chassis model instead of a reservation
+// that may group several hardware generations. Only request chassis telemetry
+// for vendors with a model-specific qos_octets exception in this test.
+func QOSOctetsForChassis(vendor ondatra.Vendor, version string, chassisModel func() string) (bool, error) {
+	for _, entry := range metadata.Get().GetPlatformExceptions() {
+		p := entry.GetPlatform()
+		if p.GetVendor().String() != vendor.String() || p.GetHardwareModelRegex() == "" || !entry.GetDeviations().GetQosOctets() {
+			continue
+		}
+		model := chassisModel()
+		if model == "" {
+			return false, nil
+		}
+		match, err := lookupDeviations(vendor, model, version)
+		if err != nil {
+			return false, err
+		}
+		return match.GetDeviations().GetQosOctets(), nil
+	}
+	return false, nil
 }
 
 // ISISInterfaceAfiUnsupported returns true for devices that don't support configuring
