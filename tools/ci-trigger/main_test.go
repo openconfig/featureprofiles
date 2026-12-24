@@ -80,6 +80,14 @@ func TestWebhookWorkerPoolAndBackpressure(t *testing.T) {
 			t.Helper()
 			checkStatus("pull_request", fmt.Sprintf(`{"action":"synchronize","number":%d}`, number), want)
 		}
+		checkComment := func(login, body string, want int) {
+			t.Helper()
+			checkStatus("issue_comment", fmt.Sprintf(`{
+				"action":"created",
+				"issue":{"number":1,"pull_request":{"url":"https://api.github.com/repos/o/r/pulls/1"}},
+				"comment":{"user":{"login":%q},"body":%q}
+			}`, login, body), want)
+		}
 
 		// Wait until all workers are blocked on release before filling the queue.
 		for i := 1; i <= maxEventWorkers; i++ {
@@ -88,6 +96,13 @@ func TestWebhookWorkerPoolAndBackpressure(t *testing.T) {
 		synctest.Wait()
 		if got := inFlight.Load(); got != maxEventWorkers {
 			t.Errorf("active workers = %d, want %d", got, maxEventWorkers)
+		}
+
+		// PR chatter must leave the entire queue available for real triggers.
+		checkComment("reviewer", "Looks good!", http.StatusOK)
+		checkComment(githubBotName, "Report for /fptest all", http.StatusOK)
+		if got := len(queue); got != 0 {
+			t.Errorf("queued events after ignored comments = %d, want 0", got)
 		}
 		for i := maxEventWorkers + 1; i <= capacity; i++ {
 			checkPR(i, http.StatusOK)
@@ -99,6 +114,9 @@ func TestWebhookWorkerPoolAndBackpressure(t *testing.T) {
 		// Ignored events don't need a queue slot, even when the queue is full.
 		checkStatus("pull_request", `{"action":"labeled","number":1}`, http.StatusOK)
 		checkStatus("issue_comment", `{"action":"created","issue":{"number":1}}`, http.StatusOK)
+		checkComment("reviewer", "Looks good!", http.StatusOK)
+		checkComment(githubBotName, "Report for /fptest all", http.StatusOK)
+		checkComment("reviewer", "/fptest all", http.StatusServiceUnavailable)
 		for i := 1; i <= 5; i++ {
 			checkPR(capacity+i, http.StatusServiceUnavailable)
 		}
@@ -175,6 +193,16 @@ func TestShouldProcessEvent(t *testing.T) {
 	prIssue := &github.Issue{
 		PullRequestLinks: &github.PullRequestLinks{URL: github.String("https://api.github.com/repos/o/r/pulls/1")},
 	}
+	comment := func(issue *github.Issue, action, login, body string) *github.IssueCommentEvent {
+		return &github.IssueCommentEvent{
+			Action: github.String(action),
+			Issue:  issue,
+			Comment: &github.IssueComment{
+				User: &github.User{Login: github.String(login)},
+				Body: github.String(body),
+			},
+		}
+	}
 	tests := []struct {
 		name  string
 		event any
@@ -196,18 +224,33 @@ func TestShouldProcessEvent(t *testing.T) {
 			want:  false,
 		},
 		{
-			name:  "PR issue comment created",
-			event: &github.IssueCommentEvent{Action: github.String("created"), Issue: prIssue},
+			name:  "PR trigger command",
+			event: comment(prIssue, "created", "reviewer", "Please run /FPTest Cisco-XRd again"),
 			want:  true,
 		},
 		{
+			name:  "ordinary PR reply ignored",
+			event: comment(prIssue, "created", "reviewer", "Looks good!"),
+			want:  false,
+		},
+		{
+			name:  "unknown trigger ignored",
+			event: comment(prIssue, "created", "reviewer", "/fptest unknown"),
+			want:  false,
+		},
+		{
+			name:  "bot report mentioning a trigger ignored",
+			event: comment(prIssue, "created", githubBotName, "Report for /fptest all"),
+			want:  false,
+		},
+		{
 			name:  "PR issue comment edited ignored",
-			event: &github.IssueCommentEvent{Action: github.String("edited"), Issue: prIssue},
+			event: comment(prIssue, "edited", "reviewer", "/fptest all"),
 			want:  false,
 		},
 		{
 			name:  "non-PR issue comment ignored",
-			event: &github.IssueCommentEvent{Action: github.String("created"), Issue: &github.Issue{}},
+			event: comment(&github.Issue{}, "created", "reviewer", "/fptest all"),
 			want:  false,
 		},
 		{

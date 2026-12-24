@@ -25,6 +25,7 @@ import (
 	"flag"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/go-github/v50/github"
@@ -193,7 +194,19 @@ func shouldProcessEvent(event any) bool {
 	case *github.PullRequestEvent:
 		return e.GetAction() == "opened" || e.GetAction() == "synchronize"
 	case *github.IssueCommentEvent:
-		return e.GetAction() == "created" && e.GetIssue().GetPullRequestLinks().GetURL() != ""
+		if e.GetAction() != "created" || e.GetIssue().GetPullRequestLinks().GetURL() == "" {
+			return false
+		}
+		if strings.EqualFold(e.GetComment().GetUser().GetLogin(), githubBotName) {
+			return false
+		}
+		body := strings.ToLower(e.GetComment().GetBody())
+		for keyword := range triggerKeywords {
+			if strings.Contains(body, keyword) {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
