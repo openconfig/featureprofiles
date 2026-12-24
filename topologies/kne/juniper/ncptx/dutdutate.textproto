@@ -19,18 +19,6 @@ nodes: {
             }
         }
     }
-    interfaces: {
-        key: "eth5"
-        value: {
-          name: "et-0/0/0:0"
-        }
-    }
-    interfaces: {
-        key: "eth13"
-        value: {
-          name: "et-0/0/1:0"
-        }
-    }
 }
 nodes: {
     name: "dut2"
@@ -48,12 +36,6 @@ nodes: {
                 key_name: "N/A"
                 key_size: 4096
             }
-        }
-    }
-    interfaces: {
-        key: "eth13"
-        value: {
-          name: "et-0/0/1:0"
         }
     }
 }
