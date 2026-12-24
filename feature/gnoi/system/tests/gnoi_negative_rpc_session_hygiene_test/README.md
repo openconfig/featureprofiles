@@ -516,8 +516,9 @@ without ports, and certificate queries do not change state.
     *   **Validation**: within `<settle_timeout>`, that session is no longer
         present. An entry counts as present until a sample of its oracle
         stream received at least `1.5` x `<effective_interval>` after the
-        entry was last seen no longer contains it (see `Presence rule`), so
-        the test waits up to that much longer. If the oracle subscription
+        entry was last seen no longer contains it (see `Presence rule`), and
+        only a sample received after the channel closed counts, so the test
+        waits up to that much longer. If the oracle subscription
         stops or stalls during either wait, the step fails.
     *   **gNOI visibility**: on a new gNOI channel, start
         `system.System.Ping` with `PingRequest{destination:
@@ -576,7 +577,8 @@ without ports, and certificate queries do not change state.
         the gNOI session) appear and disappear; P1 to P3
         return `OK`; U1 to U9 end within `<rpc_timeout>` with results from
         their accepted sets; and after every probe the connection and session
-        deltas equal `<leak_budget>`.
+        deltas equal `<leak_budget>`, with the session check run (otherwise
+        see `Skipped`).
     *   **Fail**: `oracle invalid`; any probe returns `DEADLINE_EXCEEDED`,
         `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, or another result outside its
         accepted set; U8 returns `OK` with `can_generate` equal to `true`; a
@@ -689,7 +691,8 @@ and connection oracle to these exit paths.
     *   **Pass**: every probe ends within `<rpc_timeout>` with a result from its
         accepted set, every non-mutation check holds, the install lock is
         released, and after every probe the connection and session deltas
-        equal `<leak_budget>`.
+        equal `<leak_budget>`, with the session check run (otherwise see
+        `Skipped`).
     *   **Fail**: any probe ends with its explicit failure result; any probe
         does not end within `<rpc_timeout>` after the client half-closes;
         `UNAVAILABLE` or `RESOURCE_EXHAUSTED` is returned; a non-mutation check
@@ -811,7 +814,8 @@ the invariant steps always run, even when the repetition steps are skipped.
         error-path RPCs end within `<rpc_timeout>` with results from their
         accepted sets and all `5` controls return `OK`; no RPC in this test
         returned `RESOURCE_EXHAUSTED` or `UNAVAILABLE`; and every check in
-        Steps 5 to 8 holds.
+        Steps 5 to 8 holds, including the session check and the comparison
+        of every `<config_subtrees>` path (otherwise see `Skipped`).
     *   **Fail**: a repeated or burst probe fails its accepted set (reason
         `repetition failure`); `boot-time`, `hostname`, or any configuration
         leaf changed; the management server restarted; any liveness RPC fails;

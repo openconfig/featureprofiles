@@ -3384,7 +3384,12 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v", e.settle())
 		return false
 	}
+	// Absence counts only from a sample received after the channel closed.
+	closed := e.lastCloseTime()
 	gone := e.orc.waitUntil(ctx, time.Now().Add(e.settle()+e.orc.presence()), func() bool {
+		if !e.orc.sampledSince(closed) {
+			return false
+		}
 		cur := e.orc.snapshot()
 		for _, id := range own {
 			if _, ok := cur.sessions[id]; ok {
@@ -3483,7 +3488,12 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v while a gNOI stream was open", e.settle())
 		return false
 	}
+	// Absence counts only from a sample received after the channel closed.
+	closed := e.lastCloseTime()
 	gone := e.orc.waitUntil(ctx, time.Now().Add(e.settle()+e.orc.presence()), func() bool {
+		if !e.orc.sampledSince(closed) {
+			return false
+		}
 		cur := e.orc.snapshot()
 		for _, id := range own {
 			if _, ok := cur.sessions[id]; ok {
