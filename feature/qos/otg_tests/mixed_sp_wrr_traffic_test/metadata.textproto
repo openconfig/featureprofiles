@@ -11,6 +11,8 @@ platform_exceptions: {
   }
   deviations: {
     ipv4_missing_enabled: true
+    qos_queue_requires_id: true
+    qos_scheduler_config_required: true
   }
 }
 platform_exceptions: {
