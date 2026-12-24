@@ -1414,6 +1414,7 @@ func PolicyForwardingOCUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // InterfacePolicyForwardingOCUnsupported returns true if interface policy forwarding is unsupported
+// Cisco: https://issuetracker.google.com/600262070
 func InterfacePolicyForwardingOCUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetInterfacePolicyForwardingUnsupported()
 }
