@@ -281,3 +281,13 @@ func GenerateDynamicRouteWithISIS(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi
 		sb.Set(t, dut)
 	}
 }
+
+// ISISInterfaceName returns the IS-IS interface name to use in OC paths for
+// ifaceName, appending the ".0" subinterface suffix when the DUT's deviations
+// require the interface to be referenced by its subinterface ID.
+func ISISInterfaceName(dut *ondatra.DUTDevice, ifaceName string) string {
+	if (deviations.ExplicitInterfaceInDefaultVRF(dut) || deviations.InterfaceRefInterfaceIDFormat(dut)) && !strings.Contains(ifaceName, ".") {
+		ifaceName += ".0"
+	}
+	return ifaceName
+}
