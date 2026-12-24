@@ -11,6 +11,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
+	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
@@ -40,7 +41,6 @@ const (
 	port1               = "port1"
 	port2               = "port2"
 	ipv4                = "IPv4"
-	ipv6                = "IPv6"
 )
 
 var (
@@ -108,7 +108,6 @@ func TestIngressPolicerTwoRateThreeColor(t *testing.T) {
 	ate.OTG().PushConfig(t, top)
 	ate.OTG().StartProtocols(t)
 	otgutils.WaitForARP(t, ate.OTG(), top, ipv4)
-	otgutils.WaitForARP(t, ate.OTG(), top, ipv6)
 
 	testCases := []testCase{
 		{name: "DP-2.5.1 Low Traffic", flowRate: trafficRateLowMbps, lossPct: 0},
@@ -153,16 +152,37 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 
 	qosPath := gnmi.OC().Qos().Config()
-	cfgplugins.NewTwoRateThreeColorScheduler(t, dut, qosBatch, schedulerParams)
-	cfgplugins.ApplyQosPolicyOnInterface(t, dut, qosBatch, schedulerParams)
 	gnmi.BatchUpdate(qosBatch, qosPath, qos)
-	qosBatch.Set(t, dut)
+	if deviations.QosTwoRateThreeColorPolicerOCUnsupported(dut) {
+		t.Cleanup(func() {
+			if deviations.QosSchedulerIngressPolicer(dut) {
+				cliConfig := fmt.Sprintf("interface %s\nno service-policy type qos input %s\n!\nno policy-map type quality-of-service %s\n!\n", inputInterfaceName, schedulerName, schedulerName)
+				helpers.GnmiCLIConfig(t, dut, cliConfig)
+			}
+			gnmi.Delete(t, dut, gnmi.OC().Qos().Config())
+		})
+		qosBatch.Set(t, dut)
+		cfgplugins.NewTwoRateThreeColorScheduler(t, dut, qosBatch, schedulerParams)
+		cfgplugins.ApplyQosPolicyOnInterface(t, dut, qosBatch, schedulerParams)
+		if !deviations.QosSchedulerIngressPolicer(dut) {
+			qosBatch.Set(t, dut)
+		}
+	} else {
+		cfgplugins.NewTwoRateThreeColorScheduler(t, dut, qosBatch, schedulerParams)
+		cfgplugins.ApplyQosPolicyOnInterface(t, dut, qosBatch, schedulerParams)
+		t.Cleanup(func() {
+			gnmi.Delete(t, dut, gnmi.OC().Qos().Config())
+		})
+		qosBatch.Set(t, dut)
+	}
 }
 
 func configureHardwareInit(t *testing.T, dut *ondatra.DUTDevice) {
 	features := []cfgplugins.FeatureType{
-		cfgplugins.FeatureNGPR,
 		cfgplugins.FeatureQOSIn,
+	}
+	if !deviations.QosGetStatePathUnsupported(dut) {
+		features = append([]cfgplugins.FeatureType{cfgplugins.FeatureNGPR}, features...)
 	}
 	for _, feature := range features {
 		hardwareInitCfg := cfgplugins.NewDUTHardwareInit(t, dut, feature)
@@ -213,15 +233,37 @@ func runTest(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, confi
 	otg.PushConfig(t, config)
 
 	otg.StartProtocols(t)
+	otgutils.WaitForARP(t, otg, config, ipv4)
+
+	var (
+		initConformingPkts, initConformingOctets uint64
+		initExceedingPkts, initExceedingOctets   uint64
+		initViolatingPkts, initViolatingOctets   uint64
+	)
+	if !deviations.QosGetStatePathUnsupported(dut) {
+		schedPath := gnmi.OC().Qos().Interface(inputInterfaceName).Input().SchedulerPolicy().Scheduler(sequenceNumber)
+		if sched, present := gnmi.Lookup(t, dut, schedPath.State()).Val(); present {
+			initConformingPkts = sched.GetConformingPkts()
+			initConformingOctets = sched.GetConformingOctets()
+			initExceedingPkts = sched.GetExceedingPkts()
+			initExceedingOctets = sched.GetExceedingOctets()
+			initViolatingPkts = sched.GetViolatingPkts()
+			initViolatingOctets = sched.GetViolatingOctets()
+		}
+	}
+
 	otg.StartTraffic(t)
-	waitForTraffic(t, otg, flowName, trafficDuration*2)
+	defer otg.StopTraffic(t)
+	expectedOutPkts := tc.flowRate * 1000000 * uint64(trafficDuration.Seconds()) / (trafficFrameSize * 8)
+	waitForTraffic(t, otg, flowName, expectedOutPkts, trafficDuration*2)
+	otg.StopTraffic(t)
 
 	otgutils.LogFlowMetrics(t, otg, config)
 	otgutils.LogPortMetrics(t, otg, config)
 
 	flowMetrics := gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flowName).State())
-	sentPackets := *flowMetrics.Counters.OutPkts
-	receivedPackets := *flowMetrics.Counters.InPkts
+	sentPackets := flowMetrics.GetCounters().GetOutPkts()
+	receivedPackets := flowMetrics.GetCounters().GetInPkts()
 
 	if sentPackets == 0 {
 		t.Errorf("No packets transmitted")
@@ -244,10 +286,23 @@ func runTest(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, confi
 		}
 	}
 
-	validateSchedulerCounters(t, dut, inputInterfaceName, tc, uint64(lostPackets))
+	if !deviations.QosGetStatePathUnsupported(dut) {
+		validateSchedulerCounters(t, dut, inputInterfaceName, tc, uint64(lostPackets), initConformingPkts, initConformingOctets, initExceedingPkts, initExceedingOctets, initViolatingPkts, initViolatingOctets)
+	} else {
+		t.Logf("Skipping scheduler counters validation as QosGetStatePathUnsupported is true")
+	}
 }
 
-func waitForTraffic(t *testing.T, otg *otg.OTG, flowName string, timeout time.Duration) {
+func waitForTraffic(t *testing.T, otg *otg.OTG, flowName string, expectedOutPkts uint64, timeout time.Duration) {
+	outPktsPath := gnmi.OTG().Flow(flowName).Counters().OutPkts().State()
+	expectedOutPktsMargin := expectedOutPkts * 95 / 100
+	if _, okOut := gnmi.Watch(t, otg, outPktsPath, timeout, func(val *ygnmi.Value[uint64]) bool {
+		outPkts, present := val.Val()
+		return present && outPkts >= expectedOutPktsMargin
+	}).Await(t); !okOut {
+		t.Fatalf("Traffic for flow %s did not reach expected output packets %d within %v", flowName, expectedOutPktsMargin, timeout)
+	}
+
 	transmitPath := gnmi.OTG().Flow(flowName).Transmit().State()
 	checkState := func(val *ygnmi.Value[bool]) bool {
 		transmitState, present := val.Val()
@@ -262,10 +317,48 @@ func waitForTraffic(t *testing.T, otg *otg.OTG, flowName string, timeout time.Du
 	}
 }
 
-func validateSchedulerCounters(t *testing.T, dut *ondatra.DUTDevice, intf string, tc testCase, droppedPackets uint64) {
-	scheduler := gnmi.Get(t, dut, gnmi.OC().Qos().Interface(intf).Input().SchedulerPolicy().Scheduler(sequenceNumber).State())
-	t.Logf("Scheduler counters for %s at %.1fGbps: conforming=%d, exceeding=%d, violating=%d", intf, float64(tc.flowRate/1000), *scheduler.ConformingPkts, *scheduler.ExceedingPkts, *scheduler.ViolatingPkts)
-	if *scheduler.ViolatingPkts != droppedPackets {
-		t.Errorf("Expected %d dropped packets, but got %d", droppedPackets, *scheduler.ViolatingPkts)
+func validateSchedulerCounters(t *testing.T, dut *ondatra.DUTDevice, intf string, tc testCase, droppedPackets, prevConformingPkts, prevConformingOctets, prevExceedingPkts, prevExceedingOctets, prevViolatingPkts, prevViolatingOctets uint64) {
+	schedPath := gnmi.OC().Qos().Interface(intf).Input().SchedulerPolicy().Scheduler(sequenceNumber)
+	var (
+		deltaConformingPkts, deltaConformingOctets uint64
+		deltaExceedingPkts, deltaExceedingOctets   uint64
+		deltaViolatingPkts, deltaViolatingOctets   uint64
+	)
+
+	_, ok := gnmi.Watch(t, dut, schedPath.State(), 45*time.Second, func(val *ygnmi.Value[*oc.Qos_Interface_Input_SchedulerPolicy_Scheduler]) bool {
+		sched, present := val.Val()
+		if !present {
+			return false
+		}
+		deltaConformingPkts = sched.GetConformingPkts() - prevConformingPkts
+		deltaConformingOctets = sched.GetConformingOctets() - prevConformingOctets
+		deltaExceedingPkts = sched.GetExceedingPkts() - prevExceedingPkts
+		deltaExceedingOctets = sched.GetExceedingOctets() - prevExceedingOctets
+		deltaViolatingPkts = sched.GetViolatingPkts() - prevViolatingPkts
+		deltaViolatingOctets = sched.GetViolatingOctets() - prevViolatingOctets
+
+		return deltaConformingPkts > 0 && deltaConformingOctets > 0 &&
+			deltaExceedingPkts > 0 && deltaExceedingOctets > 0 &&
+			deltaViolatingPkts == droppedPackets &&
+			(droppedPackets == 0 || deltaViolatingOctets > 0)
+	}).Await(t)
+
+	t.Logf("Scheduler counter deltas for %s at %.1fGbps: conforming=%d pkts/%d octets, exceeding=%d pkts/%d octets, violating=%d pkts/%d octets (expected dropped=%d)",
+		intf, float64(tc.flowRate)/1000.0, deltaConformingPkts, deltaConformingOctets, deltaExceedingPkts, deltaExceedingOctets, deltaViolatingPkts, deltaViolatingOctets, droppedPackets)
+
+	if !ok {
+		t.Errorf("Scheduler counters did not match expected values within 45s")
+	}
+	if deltaConformingPkts == 0 || deltaConformingOctets == 0 {
+		t.Errorf("Expected non-zero conforming packets and octets, got pkts=%d octets=%d", deltaConformingPkts, deltaConformingOctets)
+	}
+	if deltaExceedingPkts == 0 || deltaExceedingOctets == 0 {
+		t.Errorf("Expected non-zero exceeding packets and octets, got pkts=%d octets=%d", deltaExceedingPkts, deltaExceedingOctets)
+	}
+	if deltaViolatingPkts != droppedPackets {
+		t.Errorf("Expected %d violating packets, got %d", droppedPackets, deltaViolatingPkts)
+	}
+	if droppedPackets > 0 && deltaViolatingOctets == 0 {
+		t.Errorf("Expected non-zero violating octets for %d dropped packets, got 0", droppedPackets)
 	}
 }
