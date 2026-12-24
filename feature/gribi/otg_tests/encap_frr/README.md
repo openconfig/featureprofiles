@@ -384,21 +384,41 @@ At the start of each of the following scenarios, ensure:
 
 *   All 4 ports are UP, and gRIBI entries are flushed and reprogrammed for that
     scenario's layout.
-*   On the first scenario using a given layout (and again if a prior baseline
-    check for that layout failed), send packets to DUT port-1 with destination
-    `138.0.11.8` and validate that traffic is encapsulated to `203.0.113.1` and
-    `203.0.113.2` and distributed per the hierarchical weights across both port
-    counters and per-port `(outerDstIP, dstMAC)` PCAP buckets (with zero packets
-    on any co-located backup next-hop).
+*   On every scenario (after flushing and reprogramming gRIBI and before
+    injecting any failure), verify all new gRIBI operation results added since
+    the flush contain no errors, send 1000 pps packets to DUT port-1 with
+    destination `138.0.11.8`, and validate that traffic is encapsulated to
+    `203.0.113.1` and `203.0.113.2` and distributed per the hierarchical weights
+    across both port counters and per-port `(outerDstIP, dstMAC)` PCAP buckets
+    (with zero packets on any co-located backup next-hop).
+*   The first time a layout runs, every port in that baseline is PCAP-verified.
+    Later scenarios on the same layout still run a baseline after the flush and
+    reprogram, but with a single `port-1` capture burst: zero test packets on
+    `port-1`, flow loss within limits, and port-counter ratios within
+    tolerance. A failed or partial gRIBI install falls back to the DEFAULT VRF
+    on `port-1`, so this still catches it while keeping the run time bounded.
+*   Traffic runs at 1000 pps for a 6-second burst (~6,000 packets; 1/64 share
+    ≈ 94 packets). Before reading post-burst snapshots, it waits until flow
+    TX/RX stop changing and each port `InFrames` counter grows by no more than
+    5 frames per 1-second poll (background BGP, IS-IS, ARP, and LLDP frames),
+    for two polls in a row. If the counters do not settle within 20 seconds,
+    the burst fails and reports which counter was still moving.
 *   Because `port-1` is also the OTG Tx port, it is excluded from flow
     `RxNames`. Whenever fallback traffic is expected on `port-1`, loss is
-    computed from the sum of `InFrames` across all 4 ports against flow
-    `OutPkts`. Idle ports (expected weight `0`) are capped at 3% of total
-    received frames to allow background control-plane traffic while catching
-    data-plane leaks, and every active weight (`> 0`) is additionally bounded
-    within `0.5x–2.0x` of its expected share (capped at 100%) so the 20%
-    absolute wECMP tolerance cannot mask starved weights (such as a 25% share
-    collapsing to 6.25%).
+    computed on the `port-1` capture by adding PCAP-matched test packets on
+    `port-1` (excluding BGP, IS-IS, ARP, and LLDP control-plane frames) to the
+    flow `Rx` count on ports 2-4 and comparing against flow `Tx`, failing on
+    excessive loss or excess `Rx` (> `2.99%` above/below `Tx`).
+*   Any UP port with expected weight `0` (even if not otherwise captured) is
+    captured and must carry zero test packets (control-plane frames are
+    ignored). Port-counter ratios on idle ports remain capped at 3%.
+*   Default weight tolerance is `±5%` (tightened from `±20%`), with tighter
+    per-step/per-bucket limits on rebalance transitions (`±3.5%` on
+    `partialCumulativeStep1` ports and port-4 buckets, `±4%` on
+    `partialCumulativeStep2` port-4 buckets, `partialToBackupStep1` ports, and
+    `partialToBackupStep2` port-4 buckets) so a router that fails to rebalance
+    cannot pass. Every active weight (`> 0`) is additionally bounded within
+    `0.5x–2.0x` of its expected share (capped at 100%).
 
 #### Test-1, primary encap unviable but backup encap viable for single tunnel
 
@@ -552,8 +572,7 @@ Tunnel 2 primary `NH#15` stays active on port-4.
 3.  **Step 2 (1->0):** Keeping port-2 down and without flushing gRIBI, also shut
     down port-3 (`NH#11`). Validate `[0, 0, 0, 1]`: port-4 carries `NH#14`
     (`203.0.113.100`, `magic_mac_1`, 25%) and `NH#15` (`203.0.113.2`,
-    `magic_mac_2`, 75%). Under `encap_tunnel_shut_backup_nhg_zero_traffic`,
-    expect `NH#14` = 0 and `NH#15` = 100% on port-4.
+    `magic_mac_2`, 75%).
 
 Note on the 4-link physical limit: with `port-1` kept as the ingress and
 `DEFAULT` VRF routing/decap link and `port-2..port-4` as the three egress links,
@@ -575,8 +594,6 @@ backup stays UP.
     unencapsulated Tunnel 2 fallback traffic.
     *   Under `reduced_ecmp_set_on_mixed_encap_decap_nh`, expect `[0, 0, 0, 1]`
         on port-4 (`NH#14`).
-    *   Under `encap_tunnel_shut_backup_nhg_zero_traffic`, expect `[1, 0, 0, 0]`
-        unencapsulated on port-1.
 
 #### Backup independence: T1 primary and backup unviable, T2 backup viable
 
@@ -590,8 +607,6 @@ primary and backup while Tunnel 2's backup stays UP.
     unencapsulated Tunnel 1 fallback traffic.
     *   Under `reduced_ecmp_set_on_mixed_encap_decap_nh`, expect `[0, 0, 0, 1]`
         on port-4 (`NH#16`).
-    *   Under `encap_tunnel_shut_backup_nhg_zero_traffic`, expect `[1, 0, 0, 0]`
-        unencapsulated on port-1.
 
 ### Cleanup
 

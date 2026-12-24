@@ -34,7 +34,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/gribi"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/featureprofiles/internal/vrfpolicy"
-	"github.com/openconfig/gribigo/chk"
+	gribiclient "github.com/openconfig/gribigo/client"
 	"github.com/openconfig/gribigo/constants"
 	"github.com/openconfig/gribigo/fluent"
 	"github.com/openconfig/ondatra"
@@ -82,7 +82,7 @@ const (
 	niEncapTeVrfA          = "ENCAP_TE_VRF_A"
 	niRepairVrf            = "REPAIR_VRF"
 	tolerancePct           = 2
-	tolerance              = 0.2
+	tolerance              = 0.05
 	encapFlow              = "encapFlow"
 	noMatchEncapFlow       = "noMatchEncapFlow"
 	correspondingHopLimit  = 64
@@ -128,8 +128,6 @@ const (
 	ateSrcNetFirstIP = "198.51.100.1"
 	ateSrcNetCount   = 250
 	ipOverIPProtocol = 4
-
-	wantLoss = true
 )
 
 var (
@@ -187,6 +185,8 @@ type testArgs struct {
 	electionID  gribi.Uint128
 	otg         *otg.OTG
 	flowStarted map[string]bool
+	// fullBaselineDone records layouts already fully PCAP-verified in this run.
+	fullBaselineDone map[baseScenario.Layout]bool
 }
 
 // incrementMAC increments the MAC by i. Returns error if the mac cannot be parsed or overflows the mac address space
@@ -301,17 +301,22 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 	baseScenario.ConfigureBaseGribiRoutes4Links(ctx, t, dut, client, layout)
 
 	// Programming AFT entries for backup NHG
+	startIdx := len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(2000).WithDecapsulateHeader(fluent.IPinIP).WithNextHopNetworkInstance(deviations.DefaultNetworkInstance(dut)),
 		fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithID(2000).AddNextHop(2000, 1),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program NH/NHG 2000 entries via client: %v", err)
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, nil); err != nil {
+		t.Fatalf("NH/NHG 2000 programming failed: %v", err)
 	}
 
 	// Programming AFT entries for prefixes in TE_VRF_222
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(3).WithIPAddress(gribiIPv4EntryDefVRF3),
@@ -329,23 +334,25 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.IPv4Entry().WithNetworkInstance(niTEVRF222).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithPrefix(gribiIPv4EntryVRF2225+"/"+maskLen32).WithNextHopGroup(4),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program TE_VRF_222 entries via client: %v", err)
 	}
 
 	teVRF222IPList := []string{gribiIPv4EntryVRF2221, gribiIPv4EntryVRF2222, gribiIPv4EntryVRF2225}
-	for ip := range teVRF222IPList {
-		chk.HasResult(t, client.Results(t),
-			fluent.OperationResult().
-				WithIPv4Operation(teVRF222IPList[ip]+"/32").
-				WithOperationType(constants.Add).
-				WithProgrammingResult(fluent.InstalledInFIB).
-				AsResult(),
-			chk.IgnoreOperationID(),
-		)
+	teVRF222Wants := make([]*gribiclient.OpResult, 0, len(teVRF222IPList))
+	for _, ip := range teVRF222IPList {
+		teVRF222Wants = append(teVRF222Wants, fluent.OperationResult().
+			WithIPv4Operation(ip+"/32").
+			WithOperationType(constants.Add).
+			WithProgrammingResult(fluent.InstalledInFIB).
+			AsResult())
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, teVRF222Wants); err != nil {
+		t.Fatalf("TE_VRF_222 programming failed: %v", err)
 	}
 
 	// Programming AFT entries for backup NHG
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(1000).WithDecapsulateHeader(fluent.IPinIP).WithEncapsulateHeader(fluent.IPinIP).
@@ -370,11 +377,15 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithID(3000).AddNextHop(3000, 1),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program NH/NHG 1000-1004/3000 entries via client: %v", err)
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, nil); err != nil {
+		t.Fatalf("NH/NHG 1000-1004/3000 programming failed: %v", err)
 	}
 
 	// Programming AFT entries for prefixes in TE_VRF_111
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(1).WithIPAddress(gribiIPv4EntryDefVRF1),
@@ -397,34 +408,40 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.IPv4Entry().WithNetworkInstance(niRepairVrf).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithPrefix(gribiIPv4EntryVRF1112+"/"+maskLen32).WithNextHopGroup(1001),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program TE_VRF_111/REPAIR_VRF entries via client: %v", err)
 	}
 
 	teVRF111IPList := []string{gribiIPv4EntryVRF1111, gribiIPv4EntryVRF1112}
-	for ip := range teVRF111IPList {
-		chk.HasResult(t, client.Results(t),
-			fluent.OperationResult().
-				WithIPv4Operation(teVRF111IPList[ip]+"/32").
-				WithOperationType(constants.Add).
-				WithProgrammingResult(fluent.InstalledInFIB).
-				AsResult(),
-			chk.IgnoreOperationID(),
-		)
+	teVRF111Wants := make([]*gribiclient.OpResult, 0, len(teVRF111IPList))
+	for _, ip := range teVRF111IPList {
+		teVRF111Wants = append(teVRF111Wants, fluent.OperationResult().
+			WithIPv4Operation(ip+"/32").
+			WithOperationType(constants.Add).
+			WithProgrammingResult(fluent.InstalledInFIB).
+			AsResult())
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, teVRF111Wants); err != nil {
+		t.Fatalf("TE_VRF_111/REPAIR_VRF programming failed: %v", err)
 	}
 
 	// Programming AFT entries for backup NHG
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(2001).WithNextHopNetworkInstance(deviations.DefaultNetworkInstance(dut)),
 		fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithID(2001).AddNextHop(2001, 1),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program NH/NHG 2001 entries via client: %v", err)
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, nil); err != nil {
+		t.Fatalf("NH/NHG 2001 programming failed: %v", err)
 	}
 
 	// Programming AFT entries for prefixes in ENCAP_TE_VRF_A
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(101).WithEncapsulateHeader(fluent.IPinIP).
@@ -439,19 +456,22 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.IPv4Entry().WithNetworkInstance(niEncapTeVrfA).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithPrefix(gribiIPv4EntryEncapVRF+"/"+maskLen24).WithNextHopGroup(101),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program ENCAP_TE_VRF_A entries via client: %v", err)
 	}
 
-	chk.HasResult(t, client.Results(t),
+	encapWant := []*gribiclient.OpResult{
 		fluent.OperationResult().
-			WithIPv4Operation(gribiIPv4EntryEncapVRF+"/24").
+			WithIPv4Operation(gribiIPv4EntryEncapVRF + "/24").
 			WithOperationType(constants.Add).
 			WithProgrammingResult(fluent.InstalledInFIB).
 			AsResult(),
-		chk.IgnoreOperationID(),
-	)
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, encapWant); err != nil {
+		t.Fatalf("ENCAP_TE_VRF_A programming failed: %v", err)
+	}
 	// Add Fallback route in ENCAP_TE_VRF_A as precondition
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(1003).WithNextHopNetworkInstance(deviations.DefaultNetworkInstance(dut)),
@@ -460,8 +480,18 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.IPv4Entry().WithNetworkInstance(niEncapTeVrfA).
 			WithPrefix("0.0.0.0/0").WithNextHopGroup(1003).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program ENCAP_TE_VRF_A default route via client: %v", err)
+	}
+	defaultWant := []*gribiclient.OpResult{
+		fluent.OperationResult().
+			WithIPv4Operation("0.0.0.0/0").
+			WithOperationType(constants.Add).
+			WithProgrammingResult(fluent.InstalledInFIB).
+			AsResult(),
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, defaultWant); err != nil {
+		t.Fatalf("ENCAP_TE_VRF_A default route programming failed: %v", err)
 	}
 }
 
@@ -579,7 +609,9 @@ func verifyBgpTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	if want := oc.Bgp_Neighbor_SessionState_ESTABLISHED; state != want {
 		t.Errorf("BGP peer %s status got %d, want %d", otgIsisPort1LoopV4, state, want)
 	}
-	baseScenario.AwaitDefaultVRFIPv4Routes(t, dut, []string{ipv4InnerDst + "/32", noMatchEncapDest + "/32"})
+	if err := baseScenario.AwaitDefaultVRFIPv4Routes(t, dut, []string{ipv4InnerDst + "/32", noMatchEncapDest + "/32"}); err != nil {
+		t.Fatalf("Default VRF BGP routes unavailable: %v", err)
+	}
 }
 
 func verifyOTGBgpTelemetry(t *testing.T, otgDev *otg.OTG) {
@@ -603,6 +635,8 @@ func verifyOTGBgpTelemetry(t *testing.T, otgDev *otg.OTG) {
 // configureOTG configures the topology of the ATE.
 func configureOTG(t *testing.T, dut *ondatra.DUTDevice, dutPorts []*ondatra.Port, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
 	t.Helper()
+	atePortNamelist = nil
+	otgPortDevices = nil
 	config := gosnappi.NewConfig()
 	pmd100GFRPorts := []string{}
 	for i, ap := range atePorts {
@@ -705,7 +739,7 @@ func addEncapFlow(config gosnappi.Config, name, trafficDestIP string) {
 			otgPortDevices[3].Name() + ".IPv4",
 		})
 	flow1.Size().SetFixed(512)
-	flow1.Rate().SetPps(100)
+	flow1.Rate().SetPps(1000)
 	flow1.Duration().Continuous()
 
 	ethHeader1 := flow1.Packet().Add().Ethernet()
@@ -757,24 +791,29 @@ func sendTraffic(t *testing.T, args *testArgs, flowName string, cs gosnappi.Cont
 	startState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.START)
 	args.otg.SetControlState(t, startState)
 	args.flowStarted[flowName] = true
+	stopped := false
 	stopTraffic := func() {
+		if stopped {
+			return
+		}
+		stopped = true
 		t.Logf("Stopping traffic on flow %s", flowName)
 		stopState := gosnappi.NewControlState()
 		stopState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
 		args.otg.SetControlState(t, stopState)
 	}
-	time.Sleep(3 * time.Second)
+	defer stopTraffic()
+	time.Sleep(2 * time.Second)
 	mid, err := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, false, 3)
 	if err != nil {
-		stopTraffic()
 		return before, mid, fmt.Errorf("mid-burst counters: %w", err)
 	}
-	time.Sleep(12 * time.Second)
+	time.Sleep(4 * time.Second)
 	stopTraffic()
 	return before, mid, nil
 }
 
-func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp baseScenario.StepExpectation, wantLoss bool) {
+func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp baseScenario.StepExpectation) {
 	t.Helper()
 	filter := baseScenario.CaptureFilter{
 		IgnoreSrcMAC: ateSrcPortMac,
@@ -793,16 +832,7 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 			t.Errorf("Traffic counter measurement failed for %s (%s capture): %v", flowName, capturePort, err)
 			continue
 		}
-		waitForFlowMetricsReady(t, args.otg, flowName, 1*time.Minute)
-
-		after, err := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, false, 3)
-		if err != nil {
-			t.Errorf("Post-burst counter measurement failed for %s (%s capture): %v", flowName, capturePort, err)
-		} else {
-			burst := baseScenario.BurstCounters(before, mid, after)
-			t.Logf("Port InFrames [port1..port4] (%s capture): %v (flow %s burst tx=%d rx=%d)", capturePort, burst.PortInFrames, flowName, burst.Tx, burst.Rx)
-			verifyTrafficMetrics(t, flowName, burst, exp.LoadBalancePercent, wantLoss)
-		}
+		waitForTrafficMetricsReady(t, args.otg, flowName, atePortNamelist, metricsSettleTimeout)
 
 		check, ok := exp.PortChecks[capturePort]
 		if !ok {
@@ -810,58 +840,63 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 			continue
 		}
 		pcapBytes := args.otg.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(capturePort))
-		if err := baseScenario.ValidatePortCapture(pcapBytes, check, filter, tolerance); err != nil {
-			t.Errorf("PCAP validation failed on %s: %v", capturePort, err)
+		matchedPkts, pcapErr := baseScenario.ValidatePortCapture(pcapBytes, check, filter, tolerance)
+		if pcapErr != nil {
+			t.Errorf("PCAP validation failed on %s: %v", capturePort, pcapErr)
+		}
+
+		after, err := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, false, 3)
+		if err != nil {
+			t.Errorf("Post-burst counter measurement failed for %s (%s capture): %v", flowName, capturePort, err)
+		} else {
+			burst := baseScenario.BurstCounters(before, mid, after)
+			t.Logf("Port InFrames [port1..port4] (%s capture): %v (flow %s burst tx=%d rx=%d matched=%d)", capturePort, burst.PortInFrames, flowName, burst.Tx, burst.Rx, matchedPkts)
+			verifyTrafficMetrics(t, flowName, capturePort, burst, exp, matchedPkts, pcapErr == nil)
 		}
 	}
 }
 
-func verifyTrafficMetrics(t *testing.T, flowName string, burst baseScenario.TrafficCounters, loadBalancePercent []float64, wantLoss bool) {
+func verifyTrafficMetrics(t *testing.T, flowName, capturePort string, burst baseScenario.TrafficCounters, exp baseScenario.StepExpectation, matchedPkts uint64, pcapOK bool) {
 	t.Helper()
 	if burst.Tx == 0 {
 		t.Errorf("Traffic validation failed: burst tx=0 for flow %s (portInFrames=%v)", flowName, burst.PortInFrames)
 		return
 	}
-	if wantLoss {
-		if burst.Rx > burst.Tx {
-			t.Errorf("Traffic validation anomaly for flow %s: burst rx=%d > tx=%d", flowName, burst.Rx, burst.Tx)
-		} else {
-			lossPct := float64(burst.Tx-burst.Rx) * 100.0 / float64(burst.Tx)
-			minLossPct := float64(100 - tolerancePct)
-			t.Logf("Flow %s burst loss: %.2f%% (tx=%d rx=%d)", flowName, lossPct, burst.Tx, burst.Rx)
-			if lossPct < minLossPct-0.01 || lossPct > 100.01 {
-				t.Errorf("Flow %s burst loss got %.2f%%, want between %.2f%% and 100%% (tx=%d rx=%d)", flowName, lossPct, minLossPct, burst.Tx, burst.Rx)
+	loadBalancePercent := exp.LoadBalancePercent
+	maxLossPct := float64(tolerancePct) + 0.99
+	if loadBalancePercent[0] > 0 {
+		// port1 is excluded from OTG flow RxNames because it is also the Tx port.
+		// Verify fallback loss on the port1 capture using PCAP-matched test packets
+		// (excluding BGP/IS-IS/ARP/LLDP control-plane frames) plus flow Rx on ports 2-4.
+		if capturePort == atePortNamelist[0] {
+			if pcapOK {
+				lossPct, err := baseScenario.ValidateFallbackLoss(burst.Tx, burst.Rx, matchedPkts, maxLossPct, maxLossPct)
+				t.Logf("Fallback traffic accounting for flow %s: flowTx=%d flowRx=%d port1Matched=%d totalRx=%d lossPct=%.2f%%",
+					flowName, burst.Tx, burst.Rx, matchedPkts, burst.Rx+matchedPkts, lossPct)
+				if err != nil {
+					t.Errorf("%v (portInFrames=%v)", err, burst.PortInFrames)
+				}
 			}
-		}
-	} else if loadBalancePercent[0] > 0 {
-		// port1 is excluded from OTG flow RxNames because it is also the Tx port;
-		// account fallback packets via the per-burst 4-port InFrames sum against burst.Tx.
-		var totalRx uint64
-		for _, c := range burst.PortInFrames {
-			totalRx += c
-		}
-		var lossPct float64
-		if totalRx < burst.Tx {
-			lossPct = float64(burst.Tx-totalRx) * 100.0 / float64(burst.Tx)
-		}
-		t.Logf("Fallback traffic accounting for flow %s: tx=%d totalRx=%d portInFrames=%v lossPct=%.2f%%", flowName, burst.Tx, totalRx, burst.PortInFrames, lossPct)
-		if lossPct > float64(tolerancePct)+0.99 {
-			t.Errorf("Fallback traffic loss pct got %.2f%%, want <= %.2f%% (txPkts=%d, portInFrames=%v)", lossPct, float64(tolerancePct)+0.99, burst.Tx, burst.PortInFrames)
+		} else if burst.Rx > burst.Tx {
+			t.Errorf("Traffic validation anomaly for flow %s: burst rx=%d > tx=%d", flowName, burst.Rx, burst.Tx)
 		}
 	} else {
 		if burst.Rx > burst.Tx {
 			t.Errorf("Traffic validation anomaly for flow %s: burst rx=%d > tx=%d", flowName, burst.Rx, burst.Tx)
 		} else {
 			lossPct := float64(burst.Tx-burst.Rx) * 100.0 / float64(burst.Tx)
-			maxLossPct := float64(tolerancePct) + 0.99
 			t.Logf("Flow %s burst loss: %.2f%% (tx=%d rx=%d)", flowName, lossPct, burst.Tx, burst.Rx)
 			if lossPct > maxLossPct+0.01 {
 				t.Errorf("Flow %s burst loss got %.2f%%, want <= %.2f%% (tx=%d rx=%d)", flowName, lossPct, maxLossPct, burst.Tx, burst.Rx)
 			}
 		}
 	}
+	distTol := tolerance
+	if exp.Tolerance > 0 {
+		distTol = exp.Tolerance
+	}
 	t.Log("Verify packet load balancing as per the programmed weight")
-	gotWeights, err := baseScenario.ValidateTrafficDistribution(burst.PortInFrames, loadBalancePercent, tolerance)
+	gotWeights, err := baseScenario.ValidateTrafficDistribution(burst.PortInFrames, loadBalancePercent, distTol)
 	t.Log("got ratio [port1..port4]:", gotWeights)
 	t.Log("want ratio [port1..port4]:", loadBalancePercent)
 	if err != nil {
@@ -869,40 +904,62 @@ func verifyTrafficMetrics(t *testing.T, flowName string, burst baseScenario.Traf
 	}
 }
 
-// waitForFlowMetricsReady waits until a flow's TX/RX counters stop changing, or fails after timeout.
-func waitForFlowMetricsReady(t *testing.T, otgDev *otg.OTG, flowName string, timeout time.Duration) {
-	const pollInterval = time.Second
-	const stableReads = 2 // Require N consecutive identical reads to reduce jitter.
+// metricsSettleTimeout bounds how long a burst may take to drain. A healthy
+// burst settles in 2-3 seconds, so a stuck counter fails the burst quickly
+// instead of holding the run.
+const metricsSettleTimeout = 20 * time.Second
 
-	type counters struct {
-		tx uint64
-		rx uint64
-	}
+// waitForTrafficMetricsReady waits until the flow TX/RX counters stop changing
+// and every port InFrames counter grows by no more than background
+// control-plane frames, or fails after timeout with the counter that is still
+// moving.
+func waitForTrafficMetricsReady(t *testing.T, otgDev *otg.OTG, flowName string, portNames []string, timeout time.Duration) {
+	t.Helper()
+	const pollInterval = time.Second
+	const stableReads = 2 // Require N consecutive settled reads to reduce jitter.
 
 	deadline := time.Now().Add(timeout)
 	var (
-		prev      counters
-		havePrev  bool
-		stableCnt int
-		last      counters
+		prev       baseScenario.TrafficCounters
+		havePrev   bool
+		stableCnt  int
+		last       baseScenario.TrafficCounters
+		lastReason = "no complete counter read"
 	)
 
 	for time.Now().Before(deadline) {
-		flowMetric := gnmi.Get(t, otgDev, gnmi.OTG().Flow(flowName).State())
-		cur := counters{
-			tx: flowMetric.GetCounters().GetOutPkts(),
-			rx: flowMetric.GetCounters().GetInPkts(),
+		fc, flowOK := gnmi.Lookup(t, otgDev, gnmi.OTG().Flow(flowName).Counters().State()).Val()
+		ports := make([]uint64, len(portNames))
+		allPortsOK := true
+		for i, p := range portNames {
+			in, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Port(p).Counters().InFrames().State()).Val()
+			if !ok {
+				allPortsOK = false
+				continue
+			}
+			ports[i] = in
 		}
+		if !flowOK || fc == nil || !allPortsOK {
+			stableCnt = 0
+			havePrev = false
+			lastReason = "flow or port counters missing"
+			time.Sleep(pollInterval)
+			continue
+		}
+		cur := baseScenario.TrafficCounters{Tx: fc.GetOutPkts(), Rx: fc.GetInPkts(), PortInFrames: ports}
 		last = cur
 
-		if havePrev && cur == prev {
-			stableCnt++
-			if stableCnt >= stableReads {
-				t.Logf("Flow %q metrics stabilized: tx=%d rx=%d", flowName, cur.tx, cur.rx)
-				return
+		if havePrev {
+			if ok, reason := baseScenario.MetricsSettled(prev, cur, baseScenario.MaxControlPlaneFramesPerPoll); ok {
+				stableCnt++
+				if stableCnt >= stableReads {
+					t.Logf("Flow %q and port metrics settled: tx=%d rx=%d portInFrames=%v", flowName, cur.Tx, cur.Rx, cur.PortInFrames)
+					return
+				}
+			} else {
+				stableCnt = 0
+				lastReason = reason
 			}
-		} else {
-			stableCnt = 0
 		}
 
 		prev = cur
@@ -910,7 +967,7 @@ func waitForFlowMetricsReady(t *testing.T, otgDev *otg.OTG, flowName string, tim
 		time.Sleep(pollInterval)
 	}
 
-	t.Fatalf("Flow %q metrics did not stabilize within %s (last tx=%d rx=%d)", flowName, timeout, last.tx, last.rx)
+	t.Fatalf("Flow %q / port metrics did not settle within %s: %s (ports %v, last tx=%d rx=%d portInFrames=%v)", flowName, timeout, lastReason, portNames, last.Tx, last.Rx, last.PortInFrames)
 }
 
 func verifyPortStatus(t *testing.T, args *testArgs, portList []string, portStatus bool) bool {
@@ -1093,19 +1150,20 @@ func TestEncapFrr(t *testing.T) {
 	}()
 
 	client.StartSending(ctx, t)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
 		t.Fatalf("Await got error during session negotiation for clientA: %v", err)
 	}
 	eID := gribi.BecomeLeader(t, client)
 
 	args := &testArgs{
-		client:      client,
-		dut:         dut,
-		ate:         ate,
-		otgConfig:   otgConfig,
-		electionID:  eID,
-		otg:         otg,
-		flowStarted: make(map[string]bool),
+		client:           client,
+		dut:              dut,
+		ate:              ate,
+		otgConfig:        otgConfig,
+		electionID:       eID,
+		otg:              otg,
+		flowStarted:      make(map[string]bool),
+		fullBaselineDone: make(map[baseScenario.Layout]bool),
 	}
 
 	p1 := atePortNamelist[0]
@@ -1163,21 +1221,20 @@ func TestEncapFrr(t *testing.T) {
 	}
 	testCases = append(testCases, parityCases...)
 	t.Run("Validate encap next-hop AFT telemetry", func(t *testing.T) {
-		if err := gribi.FlushAll(client); err != nil {
+		if err := baseScenario.FlushAllAndWait(t, dut, client); err != nil {
 			t.Fatal(err)
 		}
 		configureGribiRoute(ctx, t, dut, args.client, baseScenario.LayoutBaseline)
 		validateEncapNHTelemetry(t, dut)
 	})
-	baselineVerified := make(map[baseScenario.Layout]bool)
 	for _, tc := range testCases {
 		t.Run(tc.Desc, func(t *testing.T) {
-			runEncapFrrSubtest(ctx, t, args, tc, baselineVerified)
+			runEncapFrrSubtest(ctx, t, args, tc)
 		})
 	}
 }
 
-func runEncapFrrSubtest(ctx context.Context, t *testing.T, args *testArgs, tc *baseScenario.TestCase, baselineVerified map[baseScenario.Layout]bool) {
+func runEncapFrrSubtest(ctx context.Context, t *testing.T, args *testArgs, tc *baseScenario.TestCase) {
 	t.Helper()
 	t.Log("Verify whether all 4 ports are in UP state")
 	if !verifyPortStatus(t, args, []string{"port1", "port2", "port3", "port4"}, true) {
@@ -1185,11 +1242,11 @@ func runEncapFrrSubtest(ctx context.Context, t *testing.T, args *testArgs, tc *b
 	}
 
 	t.Log("Flush existing gRIBI routes before test.")
-	if err := gribi.FlushAll(args.client); err != nil {
+	if err := baseScenario.FlushAllAndWait(t, args.dut, args.client); err != nil {
 		t.Fatal(err)
 	}
 	configureGribiRoute(ctx, t, args.dut, args.client, tc.Layout)
-	verifyBaselineForLayout(t, args, tc.Layout, baselineVerified)
+	verifyBaselineForLayout(t, args, tc.Layout)
 	applySubtestMutations(ctx, t, args, tc)
 
 	var allDownPorts []string
@@ -1218,11 +1275,11 @@ func runEncapFrrSubtest(ctx context.Context, t *testing.T, args *testArgs, tc *b
 				return false
 			}
 		}
-		exp, err := baseScenario.ResolveStepExpectation(step, atePortNamelist, tc.TrafficDestIP, devOpts)
+		exp, err := baseScenario.ResolveStepExpectation(step, atePortNamelist, tc.TrafficDestIP, allDownPorts, devOpts)
 		if err != nil {
 			st.Fatalf("ResolveStepExpectation(%q): %v", step.ID, err)
 		}
-		captureAndVerifyTraffic(st, args, flowNameForDest(st, tc.TrafficDestIP), exp, !wantLoss)
+		captureAndVerifyTraffic(st, args, flowNameForDest(st, tc.TrafficDestIP), exp)
 		return true
 	}
 
@@ -1242,18 +1299,29 @@ func runEncapFrrSubtest(ctx context.Context, t *testing.T, args *testArgs, tc *b
 	}
 }
 
-func verifyBaselineForLayout(t *testing.T, args *testArgs, layout baseScenario.Layout, baselineVerified map[baseScenario.Layout]bool) {
+// verifyBaselineForLayout checks the pre-failure traffic after every gRIBI
+// flush and reprogram. The first time a layout is seen in a run, every port is
+// PCAP-verified. Later subtests on the same layout use one port1 capture burst
+// plus flow loss and port ratio checks, which is enough to catch a failed or
+// partial install (that traffic falls back to the DEFAULT VRF on port1).
+func verifyBaselineForLayout(t *testing.T, args *testArgs, layout baseScenario.Layout) {
 	t.Helper()
-	if baselineVerified[layout] {
-		return
-	}
 	baseExp, err := baseScenario.BaselineExpectation4Links(layout, atePortNamelist, ipv4InnerDst, true)
 	if err != nil {
 		t.Fatalf("BaselineExpectation4Links(%q): %v", layout, err)
 	}
-	captureAndVerifyTraffic(t, args, encapFlow, baseExp, !wantLoss)
+	if args.fullBaselineDone[layout] {
+		quickExp, err := baseScenario.QuickBaselineExpectation(baseExp, atePortNamelist[0])
+		if err != nil {
+			t.Fatalf("QuickBaselineExpectation(%q): %v", layout, err)
+		}
+		t.Logf("Layout %q was fully PCAP-verified earlier in this run; running quick baseline (port1 capture, loss and port ratios)", layout)
+		captureAndVerifyTraffic(t, args, encapFlow, quickExp)
+		return
+	}
+	captureAndVerifyTraffic(t, args, encapFlow, baseExp)
 	if !t.Failed() {
-		baselineVerified[layout] = true
+		args.fullBaselineDone[layout] = true
 	}
 }
 
@@ -1262,6 +1330,7 @@ func applySubtestMutations(ctx context.Context, t *testing.T, args *testArgs, tc
 	defNI := deviations.DefaultNetworkInstance(args.dut)
 	switch tc.TestID {
 	case "primaryBackupRoutingSingle":
+		startIdx := len(args.client.Results(t))
 		args.client.Modify().AddEntry(t,
 			fluent.NextHopEntry().WithNetworkInstance(defNI).
 				WithIndex(1100).WithDecapsulateHeader(fluent.IPinIP).
@@ -1269,10 +1338,14 @@ func applySubtestMutations(ctx context.Context, t *testing.T, args *testArgs, tc
 			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
 				WithID(1000).AddNextHop(1100, 1),
 		)
-		if err := awaitTimeout(ctx, t, args.client, 2*time.Minute); err != nil {
-			t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+		if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+			t.Fatalf("Could not program NH/NHG 1000 routing fallback via client: %v", err)
+		}
+		if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, nil); err != nil {
+			t.Fatalf("NH/NHG 1000 routing fallback programming failed: %v", err)
 		}
 	case "primaryBackupRoutingAll":
+		startIdx := len(args.client.Results(t))
 		args.client.Modify().AddEntry(t,
 			fluent.NextHopEntry().WithNetworkInstance(defNI).
 				WithIndex(1200).WithDecapsulateHeader(fluent.IPinIP).
@@ -1285,10 +1358,14 @@ func applySubtestMutations(ctx context.Context, t *testing.T, args *testArgs, tc
 			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
 				WithID(1001).AddNextHop(1201, 1),
 		)
-		if err := awaitTimeout(ctx, t, args.client, 2*time.Minute); err != nil {
-			t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+		if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+			t.Fatalf("Could not program NH/NHG 1000-1001 routing fallback via client: %v", err)
+		}
+		if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, nil); err != nil {
+			t.Fatalf("NH/NHG 1000-1001 routing fallback programming failed: %v", err)
 		}
 	case "teVrf222NoMatch":
+		startIdx := len(args.client.Results(t))
 		args.client.Modify().AddEntry(t,
 			fluent.NextHopEntry().WithNetworkInstance(defNI).
 				WithIndex(1300).WithDecapsulateHeader(fluent.IPinIP).WithEncapsulateHeader(fluent.IPinIP).
@@ -1301,31 +1378,29 @@ func applySubtestMutations(ctx context.Context, t *testing.T, args *testArgs, tc
 			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
 				WithID(1001).AddNextHop(1301, 1),
 		)
-		if err := awaitTimeout(ctx, t, args.client, 2*time.Minute); err != nil {
-			t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+		if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+			t.Fatalf("Could not program teVrf222NoMatch entries via client: %v", err)
 		}
-		res := args.client.Results(t)
+		var wants []*gribiclient.OpResult
 		for _, nhIndex := range []uint64{1300, 1301} {
-			chk.HasResult(t, res,
-				fluent.OperationResult().
-					WithOperationType(constants.Add).
-					WithNextHopOperation(nhIndex).
-					WithProgrammingResult(fluent.InstalledInFIB).
-					AsResult(),
-				chk.IgnoreOperationID(),
-			)
+			wants = append(wants, fluent.OperationResult().
+				WithOperationType(constants.Add).
+				WithNextHopOperation(nhIndex).
+				WithProgrammingResult(fluent.InstalledInFIB).
+				AsResult())
 		}
 		for _, nhgIndex := range []uint64{1000, 1001} {
-			chk.HasResult(t, res,
-				fluent.OperationResult().
-					WithOperationType(constants.Add).
-					WithNextHopGroupOperation(nhgIndex).
-					WithProgrammingResult(fluent.InstalledInFIB).
-					AsResult(),
-				chk.IgnoreOperationID(),
-			)
+			wants = append(wants, fluent.OperationResult().
+				WithOperationType(constants.Add).
+				WithNextHopGroupOperation(nhgIndex).
+				WithProgrammingResult(fluent.InstalledInFIB).
+				AsResult())
+		}
+		if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, wants); err != nil {
+			t.Fatalf("teVrf222NoMatch programming failed: %v", err)
 		}
 	case "teVrf111NoMatch":
+		startIdx := len(args.client.Results(t))
 		args.client.Modify().AddEntry(t,
 			fluent.NextHopEntry().WithNetworkInstance(defNI).
 				WithIndex(201).WithEncapsulateHeader(fluent.IPinIP).WithIPinIP(ipv4OuterSrc111Addr, gribiIPv4EntryVRF1113).
@@ -1336,27 +1411,24 @@ func applySubtestMutations(ctx context.Context, t *testing.T, args *testArgs, tc
 			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
 				WithID(101).AddNextHop(201, 1).AddNextHop(202, 3).WithBackupNHG(2001),
 		)
-		if err := awaitTimeout(ctx, t, args.client, 2*time.Minute); err != nil {
-			t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+		if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+			t.Fatalf("Could not program teVrf111NoMatch entries via client: %v", err)
 		}
-		res := args.client.Results(t)
+		var wants []*gribiclient.OpResult
 		for _, operIndex := range []uint64{201, 202} {
-			chk.HasResult(t, res,
-				fluent.OperationResult().
-					WithOperationType(constants.Add).
-					WithNextHopOperation(operIndex).
-					WithProgrammingResult(fluent.InstalledInFIB).
-					AsResult(),
-				chk.IgnoreOperationID(),
-			)
-		}
-		chk.HasResult(t, res,
-			fluent.OperationResult().
+			wants = append(wants, fluent.OperationResult().
 				WithOperationType(constants.Add).
-				WithNextHopGroupOperation(101).
+				WithNextHopOperation(operIndex).
 				WithProgrammingResult(fluent.InstalledInFIB).
-				AsResult(),
-			chk.IgnoreOperationID(),
-		)
+				AsResult())
+		}
+		wants = append(wants, fluent.OperationResult().
+			WithOperationType(constants.Add).
+			WithNextHopGroupOperation(101).
+			WithProgrammingResult(fluent.InstalledInFIB).
+			AsResult())
+		if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, wants); err != nil {
+			t.Fatalf("teVrf111NoMatch programming failed: %v", err)
+		}
 	}
 }

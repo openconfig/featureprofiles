@@ -16,7 +16,9 @@ package encapfrr
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -30,6 +32,10 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
+	spb "github.com/openconfig/gribi/v1/proto/service"
+	"github.com/openconfig/gribigo/client"
+	"github.com/openconfig/gribigo/constants"
+	"github.com/openconfig/gribigo/fluent"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ygot/ygot"
 )
@@ -41,7 +47,7 @@ const (
 	testPeerIP   = "203.0.113.10"
 	testDUTMAC   = "02:00:aa:00:00:01"
 	testATEMAC   = "02:00:01:01:01:01"
-	testTol      = 0.2
+	testTol      = 0.05
 )
 
 var testATEPorts = []string{"port1", "port2", "port3", "port4"}
@@ -186,6 +192,17 @@ func assertExpectationValid(t *testing.T, label string, exp StepExpectation, dow
 		if chk.InnerDst == "" {
 			t.Errorf("%s: capture port %s has empty InnerDst", label, cp)
 		}
+		if chk.Idle {
+			if len(chk.Rules) != 0 {
+				t.Errorf("%s: idle port %s unexpectedly has %d rules", label, cp, len(chk.Rules))
+			}
+			for i, w := range exp.LoadBalancePercent {
+				if testATEPorts[i] == cp && w != 0 {
+					t.Errorf("%s: idle port check configured on %s with non-zero weight %v", label, cp, w)
+				}
+			}
+			continue
+		}
 		if chk.Unencap {
 			if len(chk.Rules) != 0 {
 				t.Errorf("%s: unencap port %s unexpectedly has %d rules", label, cp, len(chk.Rules))
@@ -221,7 +238,7 @@ func TestBaselineAndScenarioInvariants(t *testing.T) {
 	if _, err := ParityTestCases4Links(testATEPorts[:3], testInnerDst, false); err == nil {
 		t.Error("ParityTestCases4Links with 3 ports succeeded, want error")
 	}
-	if _, err := ResolveStepExpectation(Step{ID: "primarySingle"}, testATEPorts[:3], testInnerDst, DeviationOptions{}); err == nil {
+	if _, err := ResolveStepExpectation(Step{ID: "primarySingle"}, testATEPorts[:3], testInnerDst, nil, DeviationOptions{}); err == nil {
 		t.Error("ResolveStepExpectation with 3 ports succeeded, want error")
 	}
 
@@ -260,6 +277,7 @@ func TestBaselineAndScenarioInvariants(t *testing.T) {
 				t.Errorf("test %q has no steps", tc.TestID)
 			}
 			down := make(map[string]bool)
+			var downList []string
 			for _, step := range tc.Steps {
 				for _, p := range step.DownPortList {
 					if p == "port1" {
@@ -269,11 +287,12 @@ func TestBaselineAndScenarioInvariants(t *testing.T) {
 						t.Errorf("test %q step %q shuts already-down port %s", tc.TestID, step.ID, p)
 					}
 					down[p] = true
+					downList = append(downList, p)
 				}
 				for _, mode := range modes {
 					opts := mode.opts
 					opts.AllowSecondaryT2OuterIP = allowSec
-					exp, err := ResolveStepExpectation(step, testATEPorts, tc.TrafficDestIP, opts)
+					exp, err := ResolveStepExpectation(step, testATEPorts, tc.TrafficDestIP, downList, opts)
 					if err != nil {
 						t.Fatalf("ResolveStepExpectation(%s/%s): %v", tc.TestID, step.ID, err)
 					}
@@ -304,7 +323,7 @@ func TestResolveStepExpectationDeviationsAndNoMutation(t *testing.T) {
 
 	mustResolve := func(stepID string, opts DeviationOptions) StepExpectation {
 		t.Helper()
-		exp, err := ResolveStepExpectation(stepsByID[stepID], testATEPorts, testInnerDst, opts)
+		exp, err := ResolveStepExpectation(stepsByID[stepID], testATEPorts, testInnerDst, nil, opts)
 		if err != nil {
 			t.Fatalf("ResolveStepExpectation(%q): %v", stepID, err)
 		}
@@ -491,7 +510,7 @@ func TestValidateEncapBuckets(t *testing.T) {
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 25)...)
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 75)...)
 		pcapData := buildPCAP(t, 64, frames)
-		if err := ValidateEncapBuckets(pcapData, "valid", testInnerDst, rules, filter, testTol); err != nil {
+		if _, err := ValidateEncapBuckets(pcapData, "valid", testInnerDst, rules, filter, testTol); err != nil {
 			t.Fatalf("ValidateEncapBuckets failed unexpectedly: %v", err)
 		}
 	})
@@ -501,7 +520,7 @@ func TestValidateEncapBuckets(t *testing.T) {
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 25)...)
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 75)...)
 		chk := PortCheck{Desc: "pcapng", InnerDst: testInnerDst, Rules: rules}
-		if err := ValidatePortCapture(buildPCAPNG(t, frames), chk, filter, testTol); err != nil {
+		if _, err := ValidatePortCapture(buildPCAPNG(t, frames), chk, filter, testTol); err != nil {
 			t.Fatalf("ValidatePortCapture(pcapng) failed unexpectedly: %v", err)
 		}
 	})
@@ -511,7 +530,7 @@ func TestValidateEncapBuckets(t *testing.T) {
 		frames = append(frames, makeEncapFrame(t, testDUTMAC, MagicMAC1, gribiIPv4EntryVRF2221, testInnerDst))
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 25)...)
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 75)...)
-		err := ValidateEncapBuckets(buildPCAP(t, 65535, frames), "leak", testInnerDst, rules, filter, testTol)
+		_, err := ValidateEncapBuckets(buildPCAP(t, 65535, frames), "leak", testInnerDst, rules, filter, testTol)
 		if err == nil || !strings.Contains(err.Error(), `bucket "NH#14_T1Bkp" got 1 packet(s), want 0`) {
 			t.Fatalf("got err=%v, want backup leak error", err)
 		}
@@ -526,13 +545,13 @@ func TestValidateEncapBuckets(t *testing.T) {
 		var missing [][]byte
 		missing = append(missing, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 12)...)
 		missing = append(missing, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC1, gribiIPv4EntryVRF1112, testInnerDst), 48)...)
-		err := ValidateEncapBuckets(buildPCAP(t, 65535, missing), "missing-nh12", testInnerDst, subRules, filter, testTol)
+		_, err := ValidateEncapBuckets(buildPCAP(t, 65535, missing), "missing-nh12", testInnerDst, subRules, filter, testTol)
 		if err == nil || !strings.Contains(err.Error(), `bucket "NH#12" got 0 packets`) {
 			t.Fatalf("got err=%v, want zero-packet error for 3/63 bucket", err)
 		}
 
 		present := append(missing, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1111, testInnerDst), 3)...)
-		if err := ValidateEncapBuckets(buildPCAP(t, 65535, present), "present-nh12", testInnerDst, subRules, filter, testTol); err != nil {
+		if _, err := ValidateEncapBuckets(buildPCAP(t, 65535, present), "present-nh12", testInnerDst, subRules, filter, testTol); err != nil {
 			t.Fatalf("expected valid 3:12:48 split, got %v", err)
 		}
 	})
@@ -543,7 +562,7 @@ func TestValidateEncapBuckets(t *testing.T) {
 		frames = append(frames, repeatFrame(makeUnencapFrame(t, testDUTMAC, testATEMAC, testInnerSrc, testInnerDst), 3)...)
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 25)...)
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 75)...)
-		err := ValidateEncapBuckets(buildPCAP(t, 65535, frames), "agg", testInnerDst, rules, filter, testTol)
+		_, err := ValidateEncapBuckets(buildPCAP(t, 65535, frames), "agg", testInnerDst, rules, filter, testTol)
 		if err == nil {
 			t.Fatal("got nil, want aggregated error")
 		}
@@ -553,7 +572,7 @@ func TestValidateEncapBuckets(t *testing.T) {
 	})
 
 	t.Run("control_plane_only_rejected", func(t *testing.T) {
-		err := ValidateEncapBuckets(buildPCAP(t, 65535, [][]byte{makeARPFrame(t)}), "cp-only", testInnerDst, rules, filter, testTol)
+		_, err := ValidateEncapBuckets(buildPCAP(t, 65535, [][]byte{makeARPFrame(t)}), "cp-only", testInnerDst, rules, filter, testTol)
 		if err == nil || !strings.Contains(err.Error(), "got 0 matching IP-in-IP packets") {
 			t.Fatalf("got err=%v, want 0 matching packets error", err)
 		}
@@ -561,7 +580,7 @@ func TestValidateEncapBuckets(t *testing.T) {
 
 	t.Run("all_packets_to_zero_weight_bucket_rejected", func(t *testing.T) {
 		frames := repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC1, gribiIPv4EntryVRF2221, testInnerDst), 50)
-		err := ValidateEncapBuckets(buildPCAP(t, 65535, frames), "all-leak", testInnerDst, rules, filter, testTol)
+		_, err := ValidateEncapBuckets(buildPCAP(t, 65535, frames), "all-leak", testInnerDst, rules, filter, testTol)
 		if err == nil || !strings.Contains(err.Error(), `bucket "NH#14_T1Bkp" got 50 packet(s), want 0`) {
 			t.Fatalf("got err=%v, want zero-weight bucket leak error", err)
 		}
@@ -578,7 +597,7 @@ func TestValidateEncapBuckets(t *testing.T) {
 		starved = append(starved, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC1, gribiIPv4EntryVRF1111, testInnerDst), 4)...)
 		starved = append(starved, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1111, testInnerDst), 76)...)
 		starved = append(starved, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 320)...)
-		err := ValidateEncapBuckets(buildPCAP(t, 65535, starved), "small-starved", testInnerDst, subRules, filter, testTol)
+		_, err := ValidateEncapBuckets(buildPCAP(t, 65535, starved), "small-starved", testInnerDst, subRules, filter, 0.2)
 		if err == nil || !strings.Contains(err.Error(), "outside proportional range") {
 			t.Fatalf("got err=%v, want proportional range error for starved 6.25%% bucket", err)
 		}
@@ -589,7 +608,7 @@ func TestValidateEncapBuckets(t *testing.T) {
 		var starved25 [][]byte
 		starved25 = append(starved25, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 25)...)
 		starved25 = append(starved25, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 375)...)
-		err := ValidateEncapBuckets(buildPCAP(t, 65535, starved25), "starved-25", testInnerDst, rules, filter, testTol)
+		_, err := ValidateEncapBuckets(buildPCAP(t, 65535, starved25), "starved-25", testInnerDst, rules, filter, 0.2)
 		if err == nil || !strings.Contains(err.Error(), "outside proportional range [12.50%, 50.00%]") {
 			t.Fatalf("got err=%v, want proportional range error for starved 25%% bucket", err)
 		}
@@ -602,7 +621,7 @@ func TestValidateEncapBuckets(t *testing.T) {
 		var starved20 [][]byte
 		starved20 = append(starved20, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 20)...)
 		starved20 = append(starved20, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 380)...)
-		err = ValidateEncapBuckets(buildPCAP(t, 65535, starved20), "starved-20", testInnerDst, rules20, filter, testTol)
+		_, err = ValidateEncapBuckets(buildPCAP(t, 65535, starved20), "starved-20", testInnerDst, rules20, filter, 0.2)
 		if err == nil || !strings.Contains(err.Error(), "outside proportional range [10.00%, 40.00%]") {
 			t.Fatalf("got err=%v, want proportional range error for starved 20%% bucket", err)
 		}
@@ -613,14 +632,14 @@ func TestValidateEncapBuckets(t *testing.T) {
 		frames = append(frames, repeatFrame(makeDoubleEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF2225, gribiIPv4EntryVRF1112, testInnerDst), 5)...)
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), 25)...)
 		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), 75)...)
-		err := ValidateEncapBuckets(buildPCAP(t, 65535, frames), "double-encap", testInnerDst, rules, filter, testTol)
+		_, err := ValidateEncapBuckets(buildPCAP(t, 65535, frames), "double-encap", testInnerDst, rules, filter, testTol)
 		if err == nil || !strings.Contains(err.Error(), "unexpected double-encapsulated IP-in-IP packet(s)") || !strings.Contains(err.Error(), "outerDsts=203.0.113.102->203.0.113.2") {
 			t.Fatalf("got err=%v, want double-encap error identifying outer->middle tunnel hop", err)
 		}
 	})
 
 	t.Run("empty_pcap_rejected", func(t *testing.T) {
-		if err := ValidateEncapBuckets(nil, "empty", testInnerDst, rules, filter, testTol); err == nil {
+		if _, err := ValidateEncapBuckets(nil, "empty", testInnerDst, rules, filter, testTol); err == nil {
 			t.Fatal("got nil for empty pcap, want error")
 		}
 	})
@@ -638,8 +657,12 @@ func TestValidateUnencapPackets(t *testing.T) {
 			makeUnencapFrame(t, testDUTMAC, testATEMAC, testInnerSrc, testInnerDst),
 		}
 		chk := PortCheck{Desc: "unencap", InnerDst: testInnerDst, Unencap: true}
-		if err := ValidatePortCapture(buildPCAP(t, 65535, frames), chk, filter, testTol); err != nil {
+		matched, err := ValidatePortCapture(buildPCAP(t, 65535, frames), chk, filter, testTol)
+		if err != nil {
 			t.Fatalf("ValidatePortCapture failed unexpectedly: %v", err)
+		}
+		if matched != 1 {
+			t.Fatalf("matched = %d, want 1", matched)
 		}
 	})
 
@@ -648,7 +671,7 @@ func TestValidateUnencapPackets(t *testing.T) {
 			makeUnencapFrame(t, testATEMAC, testDUTMAC, testInnerSrc, testInnerDst),
 			makeUnencapFrame(t, testDUTMAC, testATEMAC, "203.0.113.11", testPeerIP),
 		}
-		err := ValidateUnencapPackets(buildPCAP(t, 65535, frames), "own-tx", testInnerDst, filter)
+		_, err := ValidateUnencapPackets(buildPCAP(t, 65535, frames), "own-tx", testInnerDst, filter)
 		if err == nil || !strings.Contains(err.Error(), "got 0 unencapsulated data packets") {
 			t.Fatalf("got err=%v, want 0 unencapsulated packets error", err)
 		}
@@ -660,7 +683,7 @@ func TestValidateUnencapPackets(t *testing.T) {
 			makeEncapFrame(t, testDUTMAC, MagicMAC1, gribiIPv4EntryVRF2221, testInnerDst),
 			makeUnencapFrame(t, testDUTMAC, testATEMAC, testInnerSrc, testInnerDst),
 		}
-		err := ValidateUnencapPackets(buildPCAP(t, 65535, frames), "stray", testInnerDst, filter)
+		_, err := ValidateUnencapPackets(buildPCAP(t, 65535, frames), "stray", testInnerDst, filter)
 		if err == nil || !strings.Contains(err.Error(), "outerDst=203.0.113.100: 2") {
 			t.Fatalf("got err=%v, want aggregated stray encap error", err)
 		}
@@ -671,7 +694,7 @@ func TestValidateUnencapPackets(t *testing.T) {
 			makeDoubleEncapFrame(t, testDUTMAC, testATEMAC, gribiIPv4EntryVRF2221, gribiIPv4EntryVRF1111, testInnerDst),
 			makeUnencapFrame(t, testDUTMAC, testATEMAC, testInnerSrc, testInnerDst),
 		}
-		err := ValidateUnencapPackets(buildPCAP(t, 65535, frames), "stray-double", testInnerDst, filter)
+		_, err := ValidateUnencapPackets(buildPCAP(t, 65535, frames), "stray-double", testInnerDst, filter)
 		if err == nil || !strings.Contains(err.Error(), "outerDst=203.0.113.100->203.0.113.1: 1") {
 			t.Fatalf("got err=%v, want stray double-encap error", err)
 		}
@@ -898,5 +921,381 @@ func TestMissingCountersError(t *testing.T) {
 	}
 	if err := missingCountersError("encapFlow", false, true, testATEPorts, []bool{true, true, false, true}); err == nil || !strings.Contains(err.Error(), `port "port3" InFrames`) {
 		t.Errorf("missing port3 even when allowMissingFlow=true: got err=%v, want port3 error", err)
+	}
+}
+
+func TestRebalanceTightTolerance(t *testing.T) {
+	filter := CaptureFilter{IgnoreSrcMAC: testATEMAC, IgnorePeerIP: testPeerIP}
+	parityCases, err := ParityTestCases4Links(testATEPorts, testInnerDst, false)
+	if err != nil {
+		t.Fatalf("ParityTestCases4Links: %v", err)
+	}
+	var step1, step2 Step
+	for _, tc := range parityCases {
+		for _, s := range tc.Steps {
+			switch s.ID {
+			case "partialCumulativeStep1":
+				step1 = s
+			case "partialCumulativeStep2":
+				step2 = s
+			}
+		}
+	}
+
+	// Verify partialCumulativeStep2 (25:75 expected) rejects un-rebalanced splits
+	// (18.75:81.25 and 20:80) and accepts healthy splits (25:75 and 24:76).
+	exp2, err := ResolveStepExpectation(step2, testATEPorts, testInnerDst, []string{"port3", "port2"}, DeviationOptions{})
+	if err != nil {
+		t.Fatalf("ResolveStepExpectation(step2): %v", err)
+	}
+	p4Check := exp2.PortChecks["port4"]
+	makeSplit := func(nh13, nh15 int) []byte {
+		var frames [][]byte
+		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC3, gribiIPv4EntryVRF1111, testInnerDst), nh13)...)
+		frames = append(frames, repeatFrame(makeEncapFrame(t, testDUTMAC, MagicMAC2, gribiIPv4EntryVRF1112, testInnerDst), nh15)...)
+		return buildPCAP(t, 65535, frames)
+	}
+	for _, bad := range []struct {
+		name       string
+		nh13, nh15 int
+	}{
+		{name: "18.75_to_81.25", nh13: 1875, nh15: 8125},
+		{name: "20_to_80", nh13: 2000, nh15: 8000},
+	} {
+		if _, err := ValidatePortCapture(makeSplit(bad.nh13, bad.nh15), p4Check, filter, testTol); err == nil {
+			t.Errorf("partialCumulativeStep2 %s passed unexpectedly, want tolerance failure", bad.name)
+		}
+	}
+	for _, good := range []struct {
+		name       string
+		nh13, nh15 int
+	}{
+		{name: "25_to_75", nh13: 2500, nh15: 7500},
+		{name: "24_to_76", nh13: 2400, nh15: 7600},
+	} {
+		if _, err := ValidatePortCapture(makeSplit(good.nh13, good.nh15), p4Check, filter, testTol); err != nil {
+			t.Errorf("partialCumulativeStep2 %s failed unexpectedly: %v", good.name, err)
+		}
+	}
+
+	// Verify partialCumulativeStep1 port2 rejects staying stuck at 1/64 (1.56%)
+	// when 4/64 (6.25%) is expected.
+	exp1, err := ResolveStepExpectation(step1, testATEPorts, testInnerDst, []string{"port3"}, DeviationOptions{})
+	if err != nil {
+		t.Fatalf("ResolveStepExpectation(step1): %v", err)
+	}
+	if _, err := ValidateTrafficDistribution([]uint64{0, 156, 0, 9844}, exp1.LoadBalancePercent, exp1.Tolerance); err == nil {
+		t.Error("partialCumulativeStep1 port2 stuck at 1.56% passed unexpectedly, want failure")
+	}
+	if _, err := ValidateTrafficDistribution([]uint64{0, 625, 0, 9375}, exp1.LoadBalancePercent, exp1.Tolerance); err != nil {
+		t.Errorf("partialCumulativeStep1 healthy split failed unexpectedly: %v", err)
+	}
+	// Verify cumulative down ports exclude port3 from idle capture checks in step 2.
+	for _, cp := range exp2.CapturePorts {
+		if cp == "port3" || cp == "port2" {
+			t.Errorf("partialCumulativeStep2 CapturePorts unexpectedly includes down port %s", cp)
+		}
+	}
+}
+
+func TestFallbackLossAccounting(t *testing.T) {
+	filter := CaptureFilter{IgnoreSrcMAC: testATEMAC, IgnorePeerIP: testPeerIP}
+
+	// 940 matching unencap packets + 50 control-plane frames out of 1000 Tx = 6% loss.
+	var frames [][]byte
+	frames = append(frames, repeatFrame(makeUnencapFrame(t, testDUTMAC, testATEMAC, testInnerSrc, testInnerDst), 940)...)
+	frames = append(frames, repeatFrame(makeARPFrame(t), 50)...)
+	matched, err := ValidateUnencapPackets(buildPCAP(t, 65535, frames), "fallback-loss", testInnerDst, filter)
+	if err != nil {
+		t.Fatalf("ValidateUnencapPackets failed unexpectedly: %v", err)
+	}
+	if matched != 940 {
+		t.Fatalf("matched = %d, want 940 (control-plane frames must be excluded)", matched)
+	}
+	if lossPct, err := ValidateFallbackLoss(1000, 0, matched, 2.99, 2.99); err == nil {
+		t.Fatalf("6%% fallback loss with 50 control-plane frames passed unexpectedly (lossPct=%.2f%%)", lossPct)
+	}
+
+	// Excess Rx above maxExcessPct must fail.
+	if _, err := ValidateFallbackLoss(1000, 300, 750, 2.99, 2.99); err == nil || !strings.Contains(err.Error(), "excess rx") {
+		t.Fatalf("expected excess rx error, got %v", err)
+	}
+
+	// Healthy combined Rx (250 on port1 + 745 on ports 2-4 = 0.5% loss) must pass.
+	if lossPct, err := ValidateFallbackLoss(1000, 745, 250, 2.99, 2.99); err != nil {
+		t.Fatalf("healthy fallback burst failed unexpectedly: err=%v lossPct=%.2f%%", err, lossPct)
+	}
+}
+
+func TestCheckNewGRIBIResults(t *testing.T) {
+	wantAdd := fluent.OperationResult().
+		WithIPv4Operation(gribiIPv4EntryDefVRF1 + "/" + maskLen32).
+		WithOperationType(constants.Add).
+		WithProgrammingResult(fluent.InstalledInFIB).
+		AsResult()
+
+	// Result recorded before the flush (before startIdx) must not satisfy the post-flush check.
+	priorResults := []*client.OpResult{wantAdd}
+	if err := CheckNewGRIBIResults(priorResults, len(priorResults), []*client.OpResult{wantAdd}); err == nil {
+		t.Fatal("stale pre-flush result satisfied CheckNewGRIBIResults, want error")
+	}
+
+	// FIB_FAILED after startIdx must fail even when wants is nil.
+	fibFailed := &client.OpResult{
+		ProgrammingResult: spb.AFTResult_FIB_FAILED,
+		Details: &client.OpDetailsResults{
+			Type:       constants.Add,
+			IPv4Prefix: gribiIPv4EntryDefVRF1 + "/" + maskLen32,
+		},
+	}
+	if err := CheckNewGRIBIResults([]*client.OpResult{wantAdd, fibFailed}, 1, nil); err == nil || !strings.Contains(err.Error(), "failed gRIBI operation result") {
+		t.Fatalf("FIB_FAILED after startIdx: got err=%v, want failure", err)
+	}
+
+	// FAILED after startIdx must fail even when wants is nil.
+	aftFailed := fluent.OperationResult().
+		WithIPv4Operation(gribiIPv4EntryDefVRF1 + "/" + maskLen32).
+		WithOperationType(constants.Add).
+		WithProgrammingResult(fluent.ProgrammingFailed).
+		AsResult()
+	if err := CheckNewGRIBIResults([]*client.OpResult{wantAdd, aftFailed}, 1, nil); err == nil || !strings.Contains(err.Error(), "failed gRIBI operation result") {
+		t.Fatalf("FAILED after startIdx: got err=%v, want failure", err)
+	}
+
+	// ServerError after startIdx must fail.
+	serverErr := &client.OpResult{ServerError: "permission denied"}
+	if err := CheckNewGRIBIResults([]*client.OpResult{wantAdd, serverErr}, 1, nil); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("ServerError after startIdx: got err=%v, want failure", err)
+	}
+
+	// Fresh InstalledInFIB after startIdx must pass.
+	if err := CheckNewGRIBIResults([]*client.OpResult{wantAdd, wantAdd}, 1, []*client.OpResult{wantAdd}); err != nil {
+		t.Fatalf("fresh post-flush result failed unexpectedly: %v", err)
+	}
+}
+
+func TestIsTransientGRIBITimeout(t *testing.T) {
+	okNH := fluent.OperationResult().
+		WithNextHopOperation(11).
+		WithOperationType(constants.Add).
+		WithProgrammingResult(fluent.InstalledInFIB).
+		AsResult()
+	fibTimeout := &client.OpResult{
+		ProgrammingResult: spb.AFTResult_FIB_FAILED,
+		ServerError:       "timeout",
+	}
+	fibTimeoutUpper := &client.OpResult{
+		ProgrammingResult: spb.AFTResult_FIB_FAILED,
+		ServerError:       "FIB ACK Timeout",
+	}
+	fibNegAck := &client.OpResult{
+		ProgrammingResult: spb.AFTResult_FIB_FAILED,
+		ServerError:       "negative ack from platform",
+	}
+	aftFailed := &client.OpResult{
+		ProgrammingResult: spb.AFTResult_FAILED,
+		ServerError:       "timeout",
+	}
+	clientErr := &client.OpResult{
+		ProgrammingResult: spb.AFTResult_FIB_FAILED,
+		ServerError:       "timeout",
+		ClientError:       "stream closed",
+	}
+
+	tests := []struct {
+		desc       string
+		awaitErr   error
+		newResults []*client.OpResult
+		want       bool
+	}{
+		{
+			desc:       "server FIB_FAILED timeout only",
+			newResults: []*client.OpResult{okNH, fibTimeout},
+			want:       true,
+		},
+		{
+			desc:       "server FIB_FAILED timeout case-insensitive",
+			newResults: []*client.OpResult{fibTimeoutUpper},
+			want:       true,
+		},
+		{
+			desc:       "client deadline exceeded with no permanent errors",
+			awaitErr:   fmt.Errorf("await failed: %w", context.DeadlineExceeded),
+			newResults: []*client.OpResult{okNH},
+			want:       true,
+		},
+		{
+			desc:       "client deadline exceeded with server FIB_FAILED timeout",
+			awaitErr:   context.DeadlineExceeded,
+			newResults: []*client.OpResult{fibTimeout},
+			want:       true,
+		},
+		{
+			desc:       "non-timeout FIB_FAILED negative ack fails immediately",
+			newResults: []*client.OpResult{okNH, fibNegAck},
+			want:       false,
+		},
+		{
+			desc:       "mixed timeout and permanent FIB_FAILED fails immediately",
+			newResults: []*client.OpResult{fibTimeout, fibNegAck},
+			want:       false,
+		},
+		{
+			desc:       "FAILED status does not retry even with timeout text",
+			newResults: []*client.OpResult{aftFailed},
+			want:       false,
+		},
+		{
+			desc:       "ClientError does not retry",
+			newResults: []*client.OpResult{clientErr},
+			want:       false,
+		},
+		{
+			desc:       "context canceled does not retry",
+			awaitErr:   context.Canceled,
+			newResults: []*client.OpResult{okNH},
+			want:       false,
+		},
+		{
+			desc:       "other await error does not retry",
+			awaitErr:   errors.New("transport broken"),
+			newResults: []*client.OpResult{fibTimeout},
+			want:       false,
+		},
+		{
+			desc:       "nil result does not retry",
+			awaitErr:   context.DeadlineExceeded,
+			newResults: []*client.OpResult{nil},
+			want:       false,
+		},
+		{
+			desc:       "all FIB_PROGRAMMED without await timeout does not retry",
+			newResults: []*client.OpResult{okNH},
+			want:       false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			if got := IsTransientGRIBITimeout(tc.awaitErr, tc.newResults); got != tc.want {
+				t.Errorf("IsTransientGRIBITimeout() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateIdlePort(t *testing.T) {
+	filter := CaptureFilter{IgnoreSrcMAC: testATEMAC, IgnorePeerIP: testPeerIP}
+
+	// Empty capture passes.
+	if err := ValidateIdlePort(nil, "empty-idle", testInnerDst, filter); err != nil {
+		t.Fatalf("empty idle capture failed unexpectedly: %v", err)
+	}
+
+	// Control-plane-only frames (ARP, BGP peer traffic, ignored ATE TX) pass.
+	cpFrames := [][]byte{
+		makeARPFrame(t),
+		makeUnencapFrame(t, testDUTMAC, testATEMAC, "192.0.2.1", testPeerIP),
+		makeUnencapFrame(t, testATEMAC, testDUTMAC, testInnerSrc, testInnerDst),
+	}
+	if err := ValidateIdlePort(buildPCAP(t, 65535, cpFrames), "cp-only-idle", testInnerDst, filter); err != nil {
+		t.Fatalf("control-plane-only idle capture failed unexpectedly: %v", err)
+	}
+
+	// A single unencapsulated test packet fails.
+	unencapLeak := append(append([][]byte(nil), cpFrames...), makeUnencapFrame(t, testDUTMAC, testATEMAC, testInnerSrc, testInnerDst))
+	if err := ValidateIdlePort(buildPCAP(t, 65535, unencapLeak), "unencap-leak", testInnerDst, filter); err == nil || !strings.Contains(err.Error(), "1 unexpected unencapsulated") {
+		t.Fatalf("idle port with 1 unencap test packet: got err=%v, want error", err)
+	}
+
+	// A single encapsulated test packet fails.
+	encapLeak := append(append([][]byte(nil), cpFrames...), makeEncapFrame(t, testDUTMAC, MagicMAC1, gribiIPv4EntryVRF1111, testInnerDst))
+	if err := ValidateIdlePort(buildPCAP(t, 65535, encapLeak), "encap-leak", testInnerDst, filter); err == nil || !strings.Contains(err.Error(), "unexpected IP-in-IP") {
+		t.Fatalf("idle port with 1 encap test packet: got err=%v, want error", err)
+	}
+}
+
+func TestMetricsSettled(t *testing.T) {
+	prev := TrafficCounters{Tx: 1000, Rx: 1000, PortInFrames: []uint64{100, 200, 300, 400}}
+	tests := []struct {
+		desc string
+		cur  TrafficCounters
+		want bool
+	}{
+		{"no change", TrafficCounters{Tx: 1000, Rx: 1000, PortInFrames: []uint64{100, 200, 300, 400}}, true},
+		{"control-plane frames on port1 and port4", TrafficCounters{Tx: 1000, Rx: 1000, PortInFrames: []uint64{103, 200, 300, 401}}, true},
+		{"control-plane frames at budget", TrafficCounters{Tx: 1000, Rx: 1000, PortInFrames: []uint64{105, 200, 300, 400}}, true},
+		{"flow tx still moving", TrafficCounters{Tx: 1001, Rx: 1000, PortInFrames: []uint64{100, 200, 300, 400}}, false},
+		{"flow rx still moving", TrafficCounters{Tx: 1000, Rx: 1010, PortInFrames: []uint64{100, 200, 300, 400}}, false},
+		{"port1 fallback burst still draining", TrafficCounters{Tx: 1000, Rx: 1000, PortInFrames: []uint64{350, 200, 300, 400}}, false},
+		{"counter went backwards", TrafficCounters{Tx: 1000, Rx: 1000, PortInFrames: []uint64{100, 199, 300, 400}}, false},
+		{"port count changed", TrafficCounters{Tx: 1000, Rx: 1000, PortInFrames: []uint64{100, 200, 300}}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			got, reason := MetricsSettled(prev, tc.cur, MaxControlPlaneFramesPerPoll)
+			if got != tc.want {
+				t.Errorf("MetricsSettled() = %v (%q), want %v", got, reason, tc.want)
+			}
+			if !got && reason == "" {
+				t.Errorf("MetricsSettled() returned false without a reason")
+			}
+		})
+	}
+}
+
+func TestQuickBaselineExpectation(t *testing.T) {
+	ports := []string{"port1", "port2", "port3", "port4"}
+	for _, layout := range []Layout{LayoutBaseline, LayoutPartialCumulative, LayoutPartialToBackup, LayoutBackupIndepA, LayoutBackupIndepB} {
+		t.Run(string(layout), func(t *testing.T) {
+			full, err := BaselineExpectation4Links(layout, ports, "198.51.100.1", true)
+			if err != nil {
+				t.Fatalf("BaselineExpectation4Links(%q): %v", layout, err)
+			}
+			quick, err := QuickBaselineExpectation(full, "port1")
+			if err != nil {
+				t.Fatalf("QuickBaselineExpectation(%q): %v", layout, err)
+			}
+			if diff := cmp.Diff([]string{"port1"}, quick.CapturePorts); diff != "" {
+				t.Errorf("CapturePorts mismatch (-want +got):\n%s", diff)
+			}
+			if !quick.PortChecks["port1"].Idle {
+				t.Errorf("port1 check is not idle: %+v", quick.PortChecks["port1"])
+			}
+			if diff := cmp.Diff(full.LoadBalancePercent, quick.LoadBalancePercent); diff != "" {
+				t.Errorf("LoadBalancePercent mismatch (-want +got):\n%s", diff)
+			}
+			if len(quick.PortChecks) != 1 {
+				t.Errorf("got %d port checks, want 1", len(quick.PortChecks))
+			}
+		})
+	}
+	if _, err := QuickBaselineExpectation(StepExpectation{PortChecks: map[string]PortCheck{"port1": {Unencap: true}}}, "port1"); err == nil {
+		t.Errorf("QuickBaselineExpectation() with non-idle port1 check: got nil error, want error")
+	}
+}
+
+func TestFlowPktCounters(t *testing.T) {
+	u64 := func(v uint64) *uint64 { return &v }
+	tests := []struct {
+		desc   string
+		out    *uint64
+		in     *uint64
+		wantTx uint64
+		wantRx uint64
+		wantOK bool
+	}{
+		{desc: "out=nil, in=nil", out: nil, in: nil, wantOK: false},
+		{desc: "out=nil, in=5", out: nil, in: u64(5), wantOK: false},
+		{desc: "out=100, in=nil", out: u64(100), in: nil, wantTx: 100, wantRx: 0, wantOK: true},
+		{desc: "out=100, in=97", out: u64(100), in: u64(97), wantTx: 100, wantRx: 97, wantOK: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			gotTx, gotRx, gotOK := flowPktCounters(tc.out, tc.in)
+			if gotTx != tc.wantTx || gotRx != tc.wantRx || gotOK != tc.wantOK {
+				t.Errorf("flowPktCounters() = (%d, %d, %v), want (%d, %d, %v)", gotTx, gotRx, gotOK, tc.wantTx, tc.wantRx, tc.wantOK)
+			}
+		})
 	}
 }

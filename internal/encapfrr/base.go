@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sort"
 	"strconv"
@@ -30,8 +31,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
@@ -39,7 +38,8 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/helpers"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
-	"github.com/openconfig/gribigo/chk"
+	spb "github.com/openconfig/gribi/v1/proto/service"
+	gribiclient "github.com/openconfig/gribigo/client"
 	"github.com/openconfig/gribigo/constants"
 	"github.com/openconfig/gribigo/fluent"
 	"github.com/openconfig/ondatra"
@@ -92,6 +92,31 @@ const (
 	// counterLookupRetryDelay spaces bounded retries in ReadTrafficCounters
 	// when a transient OTG gNMI lookup returns no value.
 	counterLookupRetryDelay = 200 * time.Millisecond
+
+	// GRIBIAwaitTimeout bounds how long each gRIBI Modify batch waits for FIB
+	// ACKs. Multi-entry batches right after a flush can take ~2 minutes on
+	// some platforms.
+	GRIBIAwaitTimeout = 3 * time.Minute
+
+	// postFlushAFTWaitTimeout bounds how long FlushAllAndWait polls OpenConfig
+	// AFT telemetry for flushed base DEFAULT-VRF prefixes to be withdrawn.
+	postFlushAFTWaitTimeout = 15 * time.Second
+
+	// postFlushPollInterval spaces AFT withdrawal lookups after a gRIBI flush.
+	postFlushPollInterval = 500 * time.Millisecond
+
+	// postFlushFIBSettleDelay gives asynchronous hardware FIB teardown a brief
+	// window after AFT withdrawal before reusing the same NH/NHG IDs.
+	postFlushFIBSettleDelay = 3 * time.Second
+
+	// postFlushRetrySettleDelay adds extra drain time before retrying base
+	// NH/NHG programming after a transient post-flush timeout.
+	postFlushRetrySettleDelay = 5 * time.Second
+
+	// maxBaseProgramAttempts bounds how many times ConfigureBaseGribiRoutes4Links
+	// attempts programming on a transient post-flush timeout. Non-timeout errors
+	// fail immediately on attempt 1.
+	maxBaseProgramAttempts = 2
 
 	maskLen32             = "32"
 	gribiIPv4EntryDefVRF1 = "192.0.2.101"
@@ -280,18 +305,148 @@ func nextHopEntryForSlot(t *testing.T, dut *ondatra.DUTDevice, nhIndex uint64, s
 	}
 }
 
-// ConfigureBaseGribiRoutes4Links installs NH#11..NH#16, NHG#11..NHG#15, and
-// 192.0.2.101..105/32 in the DEFAULT VRF according to the requested 4-link layout.
-func ConfigureBaseGribiRoutes4Links(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, client *fluent.GRIBIClient, layout Layout) {
-	t.Helper()
-	if layout == "" {
-		layout = LayoutBaseline
+func opResultMatches(got, want *gribiclient.OpResult) bool {
+	if got == nil || want == nil {
+		return false
 	}
-	slots, ok := layoutSlotMap[layout]
-	if !ok {
-		t.Fatalf("Unknown 4-link FRR layout: %q", layout)
+	if got.ClientError != "" || got.ServerError != "" {
+		return false
+	}
+	if got.ProgrammingResult != want.ProgrammingResult {
+		return false
+	}
+	if want.Details != nil {
+		if got.Details == nil || *got.Details != *want.Details {
+			return false
+		}
+	}
+	return true
+}
+
+func formatOpResult(r *gribiclient.OpResult) string {
+	if r == nil {
+		return "<nil>"
+	}
+	return r.String()
+}
+
+// CheckNewGRIBIResults verifies that no operation result in results[startIdx:]
+// failed (FAILED, FIB_FAILED, ClientError, or ServerError) and that every
+// expected operation in wants appears in results[startIdx:].
+func CheckNewGRIBIResults(results []*gribiclient.OpResult, startIdx int, wants []*gribiclient.OpResult) error {
+	if startIdx < 0 || startIdx > len(results) {
+		return fmt.Errorf("invalid gRIBI results start index %d (len=%d)", startIdx, len(results))
+	}
+	newResults := results[startIdx:]
+	var errs []string
+	for i, r := range newResults {
+		if r == nil {
+			errs = append(errs, fmt.Sprintf("new result[%d] is nil", i))
+			continue
+		}
+		if r.ClientError != "" || r.ServerError != "" ||
+			r.ProgrammingResult == spb.AFTResult_FAILED ||
+			r.ProgrammingResult == spb.AFTResult_FIB_FAILED {
+			errs = append(errs, fmt.Sprintf("failed gRIBI operation result: %s", formatOpResult(r)))
+		}
+	}
+	for _, want := range wants {
+		found := false
+		for _, r := range newResults {
+			if opResultMatches(r, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			errs = append(errs, fmt.Sprintf("missing expected gRIBI result in results[%d:] (%d new results): %s",
+				startIdx, len(newResults), formatOpResult(want)))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// IsTransientGRIBITimeout reports whether a gRIBI Modify batch failed solely
+// because of a client context deadline or server-side FIB_FAILED timeout, with
+// zero non-timeout operation errors. Permanent errors (such as FAILED,
+// ClientError, or FIB_FAILED with a non-timeout reason) return false so the
+// caller fails immediately instead of retrying.
+func IsTransientGRIBITimeout(awaitErr error, newResults []*gribiclient.OpResult) bool {
+	sawTimeout := errors.Is(awaitErr, context.DeadlineExceeded)
+	if awaitErr != nil && !sawTimeout {
+		return false
+	}
+	for _, r := range newResults {
+		if r == nil || r.ClientError != "" {
+			return false
+		}
+		isFail := r.ServerError != "" ||
+			r.ProgrammingResult == spb.AFTResult_FAILED ||
+			r.ProgrammingResult == spb.AFTResult_FIB_FAILED
+		if !isFail {
+			continue
+		}
+		if r.ProgrammingResult == spb.AFTResult_FIB_FAILED &&
+			strings.Contains(strings.ToLower(r.ServerError), "timeout") {
+			sawTimeout = true
+			continue
+		}
+		return false
+	}
+	return sawTimeout
+}
+
+// FlushAllAndWait flushes all gRIBI entries across all network instances, polls
+// OpenConfig AFT state until the flushed base DEFAULT-VRF prefixes disappear,
+// and waits a brief settle window so asynchronous FIB teardown completes before
+// reusing the same NH/NHG IDs.
+func FlushAllAndWait(t *testing.T, dut *ondatra.DUTDevice, client *fluent.GRIBIClient) error {
+	t.Helper()
+	if _, err := client.Flush().WithElectionOverride().WithAllNetworkInstances().Send(); err != nil {
+		return fmt.Errorf("could not remove all gribi entries, got error: %w", err)
 	}
 	defNI := deviations.DefaultNetworkInstance(dut)
+	basePrefixes := []string{
+		gribiIPv4EntryDefVRF1 + "/" + maskLen32,
+		gribiIPv4EntryDefVRF2 + "/" + maskLen32,
+		gribiIPv4EntryDefVRF3 + "/" + maskLen32,
+		gribiIPv4EntryDefVRF4 + "/" + maskLen32,
+		gribiIPv4EntryDefVRF5 + "/" + maskLen32,
+	}
+	deadline := time.Now().Add(postFlushAFTWaitTimeout)
+	for {
+		var stillPresent []string
+		for _, pfx := range basePrefixes {
+			if gnmi.Lookup(t, dut, gnmi.OC().NetworkInstance(defNI).Afts().Ipv4Entry(pfx).State()).IsPresent() {
+				stillPresent = append(stillPresent, pfx)
+			}
+		}
+		if len(stillPresent) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Logf("Prefixes still present in %s AFT after flush wait (%v): %s; continuing after settle",
+				defNI, postFlushAFTWaitTimeout, strings.Join(stillPresent, ", "))
+			break
+		}
+		time.Sleep(postFlushPollInterval)
+	}
+	time.Sleep(postFlushFIBSettleDelay)
+	return nil
+}
+
+type baseProgramError struct {
+	err              error
+	transientTimeout bool
+}
+
+func programBaseGRIBIBatch(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, client *fluent.GRIBIClient, slots map[uint64]staticNHSlot) *baseProgramError {
+	t.Helper()
+	defNI := deviations.DefaultNetworkInstance(dut)
+	startIdx := len(client.Results(t))
 	client.Modify().AddEntry(t,
 		nextHopEntryForSlot(t, dut, 11, slots[11]),
 		nextHopEntryForSlot(t, dut, 12, slots[12]),
@@ -309,10 +464,23 @@ func ConfigureBaseGribiRoutes4Links(ctx context.Context, t *testing.T, dut *onda
 		nextHopEntryForSlot(t, dut, 16, slots[16]),
 		fluent.NextHopGroupEntry().WithNetworkInstance(defNI).WithID(15).AddNextHop(16, 1),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program NH/NHG entries via client, got err, check error codes: %v", err)
+	awaitErr := awaitTimeout(ctx, t, client, GRIBIAwaitTimeout)
+	results := client.Results(t)
+	resErr := CheckNewGRIBIResults(results, startIdx, nil)
+	if awaitErr != nil || resErr != nil {
+		msg := fmt.Sprintf("NH/NHG programming failed: %v", resErr)
+		if awaitErr != nil && resErr != nil {
+			msg = fmt.Sprintf("Could not program NH/NHG entries via client: %v (%v)", awaitErr, resErr)
+		} else if awaitErr != nil {
+			msg = fmt.Sprintf("Could not program NH/NHG entries via client: %v", awaitErr)
+		}
+		return &baseProgramError{
+			err:              errors.New(msg),
+			transientTimeout: IsTransientGRIBITimeout(awaitErr, results[startIdx:]),
+		}
 	}
 
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.IPv4Entry().WithNetworkInstance(defNI).WithPrefix(gribiIPv4EntryDefVRF1+"/"+maskLen32).WithNextHopGroup(11),
 		fluent.IPv4Entry().WithNetworkInstance(defNI).WithPrefix(gribiIPv4EntryDefVRF2+"/"+maskLen32).WithNextHopGroup(12),
@@ -320,10 +488,7 @@ func ConfigureBaseGribiRoutes4Links(ctx context.Context, t *testing.T, dut *onda
 		fluent.IPv4Entry().WithNetworkInstance(defNI).WithPrefix(gribiIPv4EntryDefVRF4+"/"+maskLen32).WithNextHopGroup(14),
 		fluent.IPv4Entry().WithNetworkInstance(defNI).WithPrefix(gribiIPv4EntryDefVRF5+"/"+maskLen32).WithNextHopGroup(15),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program IPv4 entries via client, got err, check error codes: %v", err)
-	}
-
+	awaitErr = awaitTimeout(ctx, t, client, GRIBIAwaitTimeout)
 	defaultVRFIPList := []string{
 		gribiIPv4EntryDefVRF1,
 		gribiIPv4EntryDefVRF2,
@@ -331,15 +496,60 @@ func ConfigureBaseGribiRoutes4Links(ctx context.Context, t *testing.T, dut *onda
 		gribiIPv4EntryDefVRF4,
 		gribiIPv4EntryDefVRF5,
 	}
+	wants := make([]*gribiclient.OpResult, 0, len(defaultVRFIPList))
 	for _, ip := range defaultVRFIPList {
-		chk.HasResult(t, client.Results(t),
-			fluent.OperationResult().
-				WithIPv4Operation(ip+"/"+maskLen32).
-				WithOperationType(constants.Add).
-				WithProgrammingResult(fluent.InstalledInFIB).
-				AsResult(),
-			chk.IgnoreOperationID(),
-		)
+		wants = append(wants, fluent.OperationResult().
+			WithIPv4Operation(ip+"/"+maskLen32).
+			WithOperationType(constants.Add).
+			WithProgrammingResult(fluent.InstalledInFIB).
+			AsResult())
+	}
+	results = client.Results(t)
+	resErr = CheckNewGRIBIResults(results, startIdx, wants)
+	if awaitErr != nil || resErr != nil {
+		msg := fmt.Sprintf("Default VRF IPv4 programming failed: %v", resErr)
+		if awaitErr != nil && resErr != nil {
+			msg = fmt.Sprintf("Could not program IPv4 entries via client: %v (%v)", awaitErr, resErr)
+		} else if awaitErr != nil {
+			msg = fmt.Sprintf("Could not program IPv4 entries via client: %v", awaitErr)
+		}
+		return &baseProgramError{
+			err:              errors.New(msg),
+			transientTimeout: IsTransientGRIBITimeout(awaitErr, results[startIdx:]),
+		}
+	}
+	return nil
+}
+
+// ConfigureBaseGribiRoutes4Links installs NH#11..NH#16, NHG#11..NHG#15, and
+// 192.0.2.101..105/32 in the DEFAULT VRF according to the requested 4-link layout.
+// If the first attempt hits a transient post-flush FIB timeout (with zero
+// non-timeout errors), it flushes, waits for FIB drain, and retries once; any
+// non-timeout error or second failure fails the test immediately.
+func ConfigureBaseGribiRoutes4Links(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, client *fluent.GRIBIClient, layout Layout) {
+	t.Helper()
+	if layout == "" {
+		layout = LayoutBaseline
+	}
+	slots, ok := layoutSlotMap[layout]
+	if !ok {
+		t.Fatalf("Unknown 4-link FRR layout: %q", layout)
+	}
+	for attempt := 1; attempt <= maxBaseProgramAttempts; attempt++ {
+		err := programBaseGRIBIBatch(ctx, t, dut, client, slots)
+		if err == nil {
+			return
+		}
+		if attempt < maxBaseProgramAttempts && err.transientTimeout {
+			t.Logf("Transient gRIBI timeout during base route programming (attempt %d/%d): %v; flushing and retrying",
+				attempt, maxBaseProgramAttempts, err.err)
+			if flushErr := FlushAllAndWait(t, dut, client); flushErr != nil {
+				t.Fatalf("Failed to flush gRIBI entries before retry: %v", flushErr)
+			}
+			time.Sleep(postFlushRetrySettleDelay)
+			continue
+		}
+		t.Fatalf("%v", err.err)
 	}
 }
 
@@ -350,15 +560,18 @@ type BucketRule struct {
 	OuterIPs   []string
 	DstMAC     string
 	WantWeight float64
+	Tolerance  float64 // Optional per-bucket absolute tolerance override when > 0.
 }
 
 // PortCheck specifies the expected packet format and bucket distribution for a
 // single captured ATE port.
 type PortCheck struct {
-	Desc     string
-	InnerDst string
-	Unencap  bool
-	Rules    []BucketRule
+	Desc      string
+	InnerDst  string
+	Unencap   bool
+	Idle      bool
+	Tolerance float64 // Optional per-port absolute tolerance override when > 0.
+	Rules     []BucketRule
 }
 
 // CaptureFilter identifies non-DUT-forwarded or control-plane frames to skip
@@ -377,6 +590,7 @@ type CaptureFilter struct {
 type StepExpectation struct {
 	CapturePorts       []string
 	LoadBalancePercent []float64
+	Tolerance          float64 // Optional per-step port distribution tolerance override when > 0.
 	PortChecks         map[string]PortCheck
 }
 
@@ -453,9 +667,10 @@ func ValidateTrafficDistribution(inFrames []uint64, wantWeights []float64, toler
 					i+1, gotWeights[i]*100, minShare*100, maxShare*100, want*100, inFrames[i], sum))
 			}
 		}
-	}
-	if diff := cmp.Diff(wantWeights, gotWeights, cmpopts.EquateApprox(0, tolerance)); diff != "" {
-		errs = append(errs, fmt.Sprintf("packet distribution ratios [port1..port%d] -want,+got:\n%s", len(wantWeights), diff))
+		if math.Abs(gotWeights[i]-want) > tolerance {
+			errs = append(errs, fmt.Sprintf("port%d ratio %.4f outside tolerance +/-%.4f of want %.4f (%d/%d frames)",
+				i+1, gotWeights[i], tolerance, want, inFrames[i], sum))
+		}
 	}
 	if len(errs) > 0 {
 		return gotWeights, errors.New(strings.Join(errs, "; "))
@@ -540,12 +755,101 @@ func matchBucketRule(outerDst, dstMAC string, rules []BucketRule) (int, bool) {
 	return -1, false
 }
 
-// ValidatePortCapture validates an in-memory PCAP or PCAPNG capture against check.
-func ValidatePortCapture(pcapData []byte, check PortCheck, filter CaptureFilter, tolerance float64) error {
+// ValidatePortCapture validates an in-memory PCAP or PCAPNG capture against check
+// and returns the count of matching test packets for unencap or encap checks.
+func ValidatePortCapture(pcapData []byte, check PortCheck, filter CaptureFilter, tolerance float64) (uint64, error) {
+	if check.Idle {
+		return 0, ValidateIdlePort(pcapData, check.Desc, check.InnerDst, filter)
+	}
 	if check.Unencap {
 		return ValidateUnencapPackets(pcapData, check.Desc, check.InnerDst, filter)
 	}
-	return ValidateEncapBuckets(pcapData, check.Desc, check.InnerDst, check.Rules, filter, tolerance)
+	tol := tolerance
+	if check.Tolerance > 0 {
+		tol = check.Tolerance
+	}
+	return ValidateEncapBuckets(pcapData, check.Desc, check.InnerDst, check.Rules, filter, tol)
+}
+
+// ValidateIdlePort verifies that pcapData contains zero test packets (neither
+// unencapsulated nor IP-in-IP encapsulated) targeting innerDst. Control-plane
+// frames (ARP, IS-IS, BGP, LLDP, etc.) and empty captures are allowed.
+func ValidateIdlePort(pcapData []byte, desc, innerDst string, filter CaptureFilter) error {
+	if innerDst == "" {
+		return fmt.Errorf("%s: empty destination IP", desc)
+	}
+	if len(pcapData) == 0 {
+		return nil
+	}
+	var unencapCount uint64
+	unexpectedEncap := make(map[string]uint64)
+	err := forEachPacket(pcapData, func(packet gopacket.Packet) {
+		if isIgnoredSrcMAC(packet, filter.IgnoreSrcMAC) {
+			return
+		}
+		ipLayer := packet.Layer(layers.LayerTypeIPv4)
+		if ipLayer == nil {
+			return
+		}
+		ipPacket, ok := ipLayer.(*layers.IPv4)
+		if !ok {
+			return
+		}
+		srcIP := ipPacket.SrcIP.String()
+		dstIP := ipPacket.DstIP.String()
+		if filter.IgnorePeerIP != "" && (srcIP == filter.IgnorePeerIP || dstIP == filter.IgnorePeerIP) {
+			return
+		}
+		if dstIP == innerDst {
+			unencapCount++
+			return
+		}
+		if ipPacket.Protocol == layers.IPProtocolIPv4 {
+			if chain, found := nestedIPv4EncapChain(ipPacket, innerDst); found {
+				hops := append([]string{dstIP}, chain...)
+				unexpectedEncap["outerDst="+strings.Join(hops, "->")]++
+			}
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("%s: %w", desc, err)
+	}
+	var errs []string
+	if unencapCount > 0 {
+		errs = append(errs, fmt.Sprintf("got %d unexpected unencapsulated packet(s) to DstIP %s", unencapCount, innerDst))
+	}
+	if len(unexpectedEncap) > 0 {
+		errs = append(errs, fmt.Sprintf("got unexpected IP-in-IP packet(s) for inner DstIP %s [%s]", innerDst, formatCountMap(unexpectedEncap)))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s: %s", desc, strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// ValidateFallbackLoss compares combined received test packets (flowRxPkts on
+// ports 2-4 plus PCAP-matched packets on port1) against flowTxPkts, rejecting
+// both excessive loss (> maxLossPct) and unexpectedly high packet counts
+// (> maxExcessPct above flowTxPkts).
+func ValidateFallbackLoss(flowTxPkts, flowRxPkts, port1MatchedPkts uint64, maxLossPct, maxExcessPct float64) (float64, error) {
+	if flowTxPkts == 0 {
+		return 0, fmt.Errorf("fallback traffic accounting failed: flowTx=0 (flowRx=%d port1Matched=%d)", flowRxPkts, port1MatchedPkts)
+	}
+	totalRx := flowRxPkts + port1MatchedPkts
+	if totalRx > flowTxPkts {
+		excessPct := float64(totalRx-flowTxPkts) * 100.0 / float64(flowTxPkts)
+		if excessPct > maxExcessPct {
+			return 0, fmt.Errorf("fallback traffic excess rx: totalRx=%d > flowTx=%d (+%.2f%%, max +%.2f%%; flowRx=%d port1Matched=%d)",
+				totalRx, flowTxPkts, excessPct, maxExcessPct, flowRxPkts, port1MatchedPkts)
+		}
+		return 0, nil
+	}
+	lossPct := float64(flowTxPkts-totalRx) * 100.0 / float64(flowTxPkts)
+	if lossPct > maxLossPct {
+		return lossPct, fmt.Errorf("fallback traffic loss pct got %.2f%%, want <= %.2f%% (flowTx=%d flowRx=%d port1Matched=%d totalRx=%d)",
+			lossPct, maxLossPct, flowTxPkts, flowRxPkts, port1MatchedPkts, totalRx)
+	}
+	return lossPct, nil
 }
 
 // nestedIPv4EncapChain peels additional IP-in-IP headers inside cur (up to
@@ -574,17 +878,18 @@ func nestedIPv4EncapChain(cur *layers.IPv4, wantDst string) ([]string, bool) {
 
 // ValidateEncapBuckets verifies that every data packet matching innerDst in
 // pcapData is single-layer IP-in-IP encapsulated into one of rules and matches
-// each rule's expected relative share within both +/-tolerance and [0.5x, 2.0x]
-// of WantWeight (capped at 100%). Rules with WantWeight == 0 reject even a
-// single packet, rules with WantWeight > 0 require at least one packet, and
+// each rule's expected relative share within both its effective tolerance
+// (rule.Tolerance if > 0, else tolerance) and [0.5x, 2.0x] of WantWeight
+// (capped at 100%). Rules with WantWeight == 0 reject even a single packet,
+// rules with WantWeight > 0 require at least one packet, and
 // double-encapsulated packets wrapping innerDst are explicitly rejected. All
 // mismatches are aggregated into a single error.
-func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []BucketRule, filter CaptureFilter, tolerance float64) error {
+func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []BucketRule, filter CaptureFilter, tolerance float64) (uint64, error) {
 	if innerDst == "" {
-		return fmt.Errorf("%s: empty inner destination IP", desc)
+		return 0, fmt.Errorf("%s: empty inner destination IP", desc)
 	}
 	if len(rules) == 0 {
-		return fmt.Errorf("%s: no bucket rules configured", desc)
+		return 0, fmt.Errorf("%s: no bucket rules configured", desc)
 	}
 
 	counts := make([]uint64, len(rules))
@@ -646,7 +951,7 @@ func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []Bucket
 		counts[idx]++
 	})
 	if err != nil {
-		return fmt.Errorf("%s: %w", desc, err)
+		return 0, fmt.Errorf("%s: %w", desc, err)
 	}
 
 	var errs []string
@@ -682,25 +987,29 @@ func ValidateEncapBuckets(pcapData []byte, desc, innerDst string, rules []Bucket
 						r.Label, gotWeights[i]*100, minShare*100, maxShare*100, r.WantWeight*100, counts[i], total))
 				}
 			}
-		}
-		if diff := cmp.Diff(wantWeights, gotWeights, cmpopts.EquateApprox(0, tolerance)); diff != "" {
-			errs = append(errs, fmt.Sprintf("counts=%v ratios=%v, want %v (-want +got):\n%s",
-				counts, gotWeights, wantWeights, diff))
+			tol := tolerance
+			if r.Tolerance > 0 {
+				tol = r.Tolerance
+			}
+			if math.Abs(gotWeights[i]-r.WantWeight) > tol {
+				errs = append(errs, fmt.Sprintf("bucket %q ratio %.4f outside tolerance +/-%.4f of want %.4f (%d/%d packets)",
+					r.Label, gotWeights[i], tol, r.WantWeight, counts[i], total))
+			}
 		}
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("%s: %s", desc, strings.Join(errs, "; "))
+		return total, fmt.Errorf("%s: %s", desc, strings.Join(errs, "; "))
 	}
-	return nil
+	return total, nil
 }
 
 // ValidateUnencapPackets verifies that pcapData contains at least one
 // unencapsulated IPv4 packet destined to wantDst and zero IP-in-IP encapsulated
-// packets whose inner destination is wantDst. All mismatches are aggregated
-// into a single error.
-func ValidateUnencapPackets(pcapData []byte, desc, wantDst string, filter CaptureFilter) error {
+// packets whose inner destination is wantDst, returning the count of matching
+// unencapsulated packets. All mismatches are aggregated into a single error.
+func ValidateUnencapPackets(pcapData []byte, desc, wantDst string, filter CaptureFilter) (uint64, error) {
 	if wantDst == "" {
-		return fmt.Errorf("%s: empty destination IP", desc)
+		return 0, fmt.Errorf("%s: empty destination IP", desc)
 	}
 
 	var matched uint64
@@ -735,7 +1044,7 @@ func ValidateUnencapPackets(pcapData []byte, desc, wantDst string, filter Captur
 		}
 	})
 	if err != nil {
-		return fmt.Errorf("%s: %w", desc, err)
+		return 0, fmt.Errorf("%s: %w", desc, err)
 	}
 
 	var errs []string
@@ -746,9 +1055,9 @@ func ValidateUnencapPackets(pcapData []byte, desc, wantDst string, filter Captur
 		errs = append(errs, fmt.Sprintf("got 0 unencapsulated data packets for DstIP %s", wantDst))
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("%s: %s", desc, strings.Join(errs, "; "))
+		return matched, fmt.Errorf("%s: %s", desc, strings.Join(errs, "; "))
 	}
-	return nil
+	return matched, nil
 }
 
 func t2BackupOuterIPs(allowSecondary bool) []string {
@@ -769,6 +1078,7 @@ func cloneStepExpectation(in StepExpectation) StepExpectation {
 	out := StepExpectation{
 		CapturePorts:       append([]string(nil), in.CapturePorts...),
 		LoadBalancePercent: append([]float64(nil), in.LoadBalancePercent...),
+		Tolerance:          in.Tolerance,
 		PortChecks:         make(map[string]PortCheck, len(in.PortChecks)),
 	}
 	for port, chk := range in.PortChecks {
@@ -783,6 +1093,31 @@ func cloneStepExpectation(in StepExpectation) StepExpectation {
 	return out
 }
 
+func addIdlePortChecks(exp *StepExpectation, atePortNamelist, downPorts []string, innerDst string) {
+	down := make(map[string]bool, len(downPorts))
+	for _, p := range downPorts {
+		down[p] = true
+	}
+	captured := make(map[string]bool, len(exp.CapturePorts))
+	for _, p := range exp.CapturePorts {
+		captured[p] = true
+	}
+	for i := 0; i < len(atePortNamelist) && i < len(exp.LoadBalancePercent); i++ {
+		p := atePortNamelist[i]
+		if exp.LoadBalancePercent[i] == 0 && !down[p] && !captured[p] {
+			exp.CapturePorts = append(exp.CapturePorts, p)
+			if exp.PortChecks == nil {
+				exp.PortChecks = make(map[string]PortCheck)
+			}
+			exp.PortChecks[p] = PortCheck{
+				Desc:     fmt.Sprintf("%s idle (zero test packets)", p),
+				InnerDst: innerDst,
+				Idle:     true,
+			}
+		}
+	}
+}
+
 // BaselineExpectation4Links returns the pre-failure expected port weights and
 // per-port PCAP checks for the given 4-link layout.
 func BaselineExpectation4Links(layout Layout, atePortNamelist []string, innerDst string, allowSecondaryT2OuterIP bool) (StepExpectation, error) {
@@ -793,9 +1128,10 @@ func BaselineExpectation4Links(layout Layout, atePortNamelist []string, innerDst
 	t2BkpIPs := t2BackupOuterIPs(allowSecondaryT2OuterIP)
 	t2BkpLbl := t2BackupLabel(allowSecondaryT2OuterIP, "MagicMAC2")
 
+	var exp StepExpectation
 	switch layout {
 	case LayoutBaseline:
-		return StepExpectation{
+		exp = StepExpectation{
 			LoadBalancePercent: []float64{0, 0.25, 0.75, 0},
 			CapturePorts:       []string{p2, p3},
 			PortChecks: map[string]PortCheck{
@@ -816,9 +1152,9 @@ func BaselineExpectation4Links(layout Layout, atePortNamelist []string, innerDst
 					},
 				},
 			},
-		}, nil
+		}
 	case LayoutPartialCumulative:
-		return StepExpectation{
+		exp = StepExpectation{
 			LoadBalancePercent: []float64{0, 1.0 / 64.0, 3.0 / 64.0, 60.0 / 64.0},
 			CapturePorts:       []string{p2, p3, p4},
 			PortChecks: map[string]PortCheck{
@@ -847,9 +1183,9 @@ func BaselineExpectation4Links(layout Layout, atePortNamelist []string, innerDst
 					},
 				},
 			},
-		}, nil
+		}
 	case LayoutPartialToBackup:
-		return StepExpectation{
+		exp = StepExpectation{
 			LoadBalancePercent: []float64{0, 15.0 / 64.0, 1.0 / 64.0, 48.0 / 64.0},
 			CapturePorts:       []string{p2, p3, p4},
 			PortChecks: map[string]PortCheck{
@@ -878,9 +1214,9 @@ func BaselineExpectation4Links(layout Layout, atePortNamelist []string, innerDst
 					},
 				},
 			},
-		}, nil
+		}
 	case LayoutBackupIndepA:
-		return StepExpectation{
+		exp = StepExpectation{
 			LoadBalancePercent: []float64{0, 63.0 / 64.0, 1.0 / 64.0, 0},
 			CapturePorts:       []string{p2, p3},
 			PortChecks: map[string]PortCheck{
@@ -902,9 +1238,9 @@ func BaselineExpectation4Links(layout Layout, atePortNamelist []string, innerDst
 					},
 				},
 			},
-		}, nil
+		}
 	case LayoutBackupIndepB:
-		return StepExpectation{
+		exp = StepExpectation{
 			LoadBalancePercent: []float64{0, 0.25, 0.75, 0},
 			CapturePorts:       []string{p2, p3},
 			PortChecks: map[string]PortCheck{
@@ -926,10 +1262,12 @@ func BaselineExpectation4Links(layout Layout, atePortNamelist []string, innerDst
 					},
 				},
 			},
-		}, nil
+		}
 	default:
 		return StepExpectation{}, fmt.Errorf("unknown 4-link FRR layout: %q", layout)
 	}
+	addIdlePortChecks(&exp, atePortNamelist, nil, innerDst)
+	return exp, nil
 }
 
 // BaseTestCases4Links returns Test-1 through Test-7 on LayoutBaseline.
@@ -1120,6 +1458,7 @@ func ParityTestCases4Links(atePortNamelist []string, innerDst string, allowSecon
 					Expect: StepExpectation{
 						CapturePorts:       []string{p2, p4},
 						LoadBalancePercent: []float64{0, 0.0625, 0, 0.9375},
+						Tolerance:          0.035,
 						PortChecks: map[string]PortCheck{
 							p2: {
 								Desc:     "PartialCumulative step-1 port2 (NH#11 absorbs NHG#11)",
@@ -1129,8 +1468,9 @@ func ParityTestCases4Links(atePortNamelist []string, innerDst string, allowSecon
 								},
 							},
 							p4: {
-								Desc:     "PartialCumulative step-1 port4 (NH#13:NH#15 = 1:4, zero T1 backup leak)",
-								InnerDst: innerDst,
+								Desc:      "PartialCumulative step-1 port4 (NH#13:NH#15 = 1:4, zero T1 backup leak)",
+								InnerDst:  innerDst,
+								Tolerance: 0.035,
 								Rules: []BucketRule{
 									{Label: "NH#14_T1Bkp(203.0.113.100,MagicMAC1)", OuterIPs: []string{gribiIPv4EntryVRF2221}, DstMAC: MagicMAC1, WantWeight: 0},
 									{Label: "NH#13_T1(MagicMAC3)", OuterIPs: []string{gribiIPv4EntryVRF1111}, DstMAC: MagicMAC3, WantWeight: 0.2},
@@ -1149,8 +1489,9 @@ func ParityTestCases4Links(atePortNamelist []string, innerDst string, allowSecon
 						LoadBalancePercent: []float64{0, 0, 0, 1},
 						PortChecks: map[string]PortCheck{
 							p4: {
-								Desc:     "PartialCumulative step-2 port4 (NH#13:NH#15 = 1:3, zero T1 backup leak)",
-								InnerDst: innerDst,
+								Desc:      "PartialCumulative step-2 port4 (NH#13:NH#15 = 1:3, zero T1 backup leak)",
+								InnerDst:  innerDst,
+								Tolerance: 0.04,
 								Rules: []BucketRule{
 									{Label: "NH#14_T1Bkp(203.0.113.100,MagicMAC1)", OuterIPs: []string{gribiIPv4EntryVRF2221}, DstMAC: MagicMAC1, WantWeight: 0},
 									{Label: "NH#13_T1(MagicMAC3)", OuterIPs: []string{gribiIPv4EntryVRF1111}, DstMAC: MagicMAC3, WantWeight: 0.25},
@@ -1175,6 +1516,7 @@ func ParityTestCases4Links(atePortNamelist []string, innerDst string, allowSecon
 					Expect: StepExpectation{
 						CapturePorts:       []string{p3, p4},
 						LoadBalancePercent: []float64{0, 0, 0.25, 0.75},
+						Tolerance:          0.04,
 						PortChecks: map[string]PortCheck{
 							p3: {
 								Desc:     "PartialToBackup step-1 port3 (NH#11 carries all T1, NH#16 idle)",
@@ -1204,8 +1546,9 @@ func ParityTestCases4Links(atePortNamelist []string, innerDst string, allowSecon
 						LoadBalancePercent: []float64{0, 0, 0, 1},
 						PortChecks: map[string]PortCheck{
 							p4: {
-								Desc:     "PartialToBackup step-2 port4 (T1 backup NH#14 : T2 primary NH#15 = 1:3)",
-								InnerDst: innerDst,
+								Desc:      "PartialToBackup step-2 port4 (T1 backup NH#14 : T2 primary NH#15 = 1:3)",
+								InnerDst:  innerDst,
+								Tolerance: 0.04,
 								Rules: []BucketRule{
 									{Label: "NH#14_T1Bkp(203.0.113.100,MagicMAC1)", OuterIPs: []string{gribiIPv4EntryVRF2221}, DstMAC: MagicMAC1, WantWeight: 0.25},
 									{Label: "NH#15_T2(MagicMAC2)", OuterIPs: []string{gribiIPv4EntryVRF1112}, DstMAC: MagicMAC2, WantWeight: 0.75},
@@ -1276,17 +1619,22 @@ func ParityTestCases4Links(atePortNamelist []string, innerDst string, allowSecon
 }
 
 // ResolveStepExpectation returns a copy of step.Expect adjusted for any active
-// platform deviations in opts without mutating step.
-func ResolveStepExpectation(step Step, atePortNamelist []string, innerDst string, opts DeviationOptions) (StepExpectation, error) {
+// platform deviations in opts without mutating step, and adds idle-port PCAP
+// checks for any UP port whose expected weight is 0. downPorts should contain
+// all ports currently shut down (including ports brought down by prior steps in
+// a multi-step scenario); if nil, step.DownPortList is used.
+func ResolveStepExpectation(step Step, atePortNamelist []string, innerDst string, downPorts []string, opts DeviationOptions) (StepExpectation, error) {
 	if len(atePortNamelist) < 4 {
 		return StepExpectation{}, fmt.Errorf("need at least 4 ATE port names, got %d", len(atePortNamelist))
 	}
 	p1, p3, p4 := atePortNamelist[0], atePortNamelist[2], atePortNamelist[3]
 
+	var exp StepExpectation
+	resolved := false
 	if opts.EncapTunnelShutBackupZeroTraffic {
 		switch step.ID {
 		case "primarySingle", "primaryBackupSingle", "primaryBackupRoutingSingle":
-			return StepExpectation{
+			exp = StepExpectation{
 				CapturePorts:       []string{p3},
 				LoadBalancePercent: []float64{0, 0, 1, 0},
 				PortChecks: map[string]PortCheck{
@@ -1298,9 +1646,10 @@ func ResolveStepExpectation(step Step, atePortNamelist []string, innerDst string
 						},
 					},
 				},
-			}, nil
+			}
+			resolved = true
 		case "partialToBackupStep2":
-			return StepExpectation{
+			exp = StepExpectation{
 				CapturePorts:       []string{p4},
 				LoadBalancePercent: []float64{0, 0, 0, 1},
 				PortChecks: map[string]PortCheck{
@@ -1313,9 +1662,10 @@ func ResolveStepExpectation(step Step, atePortNamelist []string, innerDst string
 						},
 					},
 				},
-			}, nil
+			}
+			resolved = true
 		case "primaryAll", "backupIndepT1BkpT2Decap", "backupIndepT1DecapT2Bkp":
-			return StepExpectation{
+			exp = StepExpectation{
 				CapturePorts:       []string{p1},
 				LoadBalancePercent: []float64{1, 0, 0, 0},
 				PortChecks: map[string]PortCheck{
@@ -1325,14 +1675,15 @@ func ResolveStepExpectation(step Step, atePortNamelist []string, innerDst string
 						Unencap:  true,
 					},
 				},
-			}, nil
+			}
+			resolved = true
 		}
 	}
 
-	if opts.ReducedECMPOnMixedEncapDecap {
+	if !resolved && opts.ReducedECMPOnMixedEncapDecap {
 		switch step.ID {
 		case "primaryBackupSingle", "primaryBackupRoutingSingle":
-			return StepExpectation{
+			exp = StepExpectation{
 				CapturePorts:       []string{p3},
 				LoadBalancePercent: []float64{0, 0, 1, 0},
 				PortChecks: map[string]PortCheck{
@@ -1344,9 +1695,10 @@ func ResolveStepExpectation(step Step, atePortNamelist []string, innerDst string
 						},
 					},
 				},
-			}, nil
+			}
+			resolved = true
 		case "backupIndepT1BkpT2Decap":
-			return StepExpectation{
+			exp = StepExpectation{
 				CapturePorts:       []string{p4},
 				LoadBalancePercent: []float64{0, 0, 0, 1},
 				PortChecks: map[string]PortCheck{
@@ -1358,9 +1710,10 @@ func ResolveStepExpectation(step Step, atePortNamelist []string, innerDst string
 						},
 					},
 				},
-			}, nil
+			}
+			resolved = true
 		case "backupIndepT1DecapT2Bkp":
-			return StepExpectation{
+			exp = StepExpectation{
 				CapturePorts:       []string{p4},
 				LoadBalancePercent: []float64{0, 0, 0, 1},
 				PortChecks: map[string]PortCheck{
@@ -1377,11 +1730,20 @@ func ResolveStepExpectation(step Step, atePortNamelist []string, innerDst string
 						},
 					},
 				},
-			}, nil
+			}
+			resolved = true
 		}
 	}
 
-	return cloneStepExpectation(step.Expect), nil
+	if !resolved {
+		exp = cloneStepExpectation(step.Expect)
+	}
+	effectiveDown := downPorts
+	if len(effectiveDown) == 0 {
+		effectiveDown = step.DownPortList
+	}
+	addIdlePortChecks(&exp, atePortNamelist, effectiveDown, innerDst)
+	return exp, nil
 }
 
 // AwaitPortOperStatus watches a DUT interface until its operational status
@@ -1632,6 +1994,55 @@ type TrafficCounters struct {
 	PortInFrames []uint64
 }
 
+// MaxControlPlaneFramesPerPoll is the largest per-port InFrames increase
+// between two 1-second counter polls that is still treated as background
+// control-plane traffic (IS-IS, BGP, ARP, LLDP) once a burst has stopped.
+// Test traffic runs at 1000 pps, so frames still draining from a burst move
+// the counters far more than this.
+const MaxControlPlaneFramesPerPoll = 5
+
+// MetricsSettled reports whether the counters in cur show that a traffic
+// burst has fully drained since prev. Flow Tx and Rx must not change at all.
+// Each port InFrames counter may grow by at most maxCtrlFrames to allow for
+// background control-plane frames. When the counters have not settled, the
+// returned string says which counter is still moving.
+func MetricsSettled(prev, cur TrafficCounters, maxCtrlFrames uint64) (bool, string) {
+	if cur.Tx != prev.Tx || cur.Rx != prev.Rx {
+		return false, fmt.Sprintf("flow counters still moving (tx %d->%d, rx %d->%d)", prev.Tx, cur.Tx, prev.Rx, cur.Rx)
+	}
+	if len(cur.PortInFrames) != len(prev.PortInFrames) {
+		return false, fmt.Sprintf("port counter count changed (%d->%d)", len(prev.PortInFrames), len(cur.PortInFrames))
+	}
+	for i := range cur.PortInFrames {
+		if cur.PortInFrames[i] < prev.PortInFrames[i] {
+			return false, fmt.Sprintf("port index %d InFrames went backwards (%d->%d)", i, prev.PortInFrames[i], cur.PortInFrames[i])
+		}
+		if d := cur.PortInFrames[i] - prev.PortInFrames[i]; d > maxCtrlFrames {
+			return false, fmt.Sprintf("port index %d InFrames grew by %d in one poll (allowed control-plane budget %d)", i, d, maxCtrlFrames)
+		}
+	}
+	return true, ""
+}
+
+// QuickBaselineExpectation trims a full baseline expectation to a single
+// capture burst on fallbackPort (port1). It is used when the same layout was
+// already fully PCAP-verified earlier in the run. The trimmed check still
+// catches a failed or partial gRIBI install: such traffic falls back to the
+// DEFAULT VRF and shows up as test packets on the idle port1 capture, as flow
+// loss, or as a wrong port InFrames split.
+func QuickBaselineExpectation(full StepExpectation, fallbackPort string) (StepExpectation, error) {
+	chk, ok := full.PortChecks[fallbackPort]
+	if !ok || !chk.Idle {
+		return StepExpectation{}, fmt.Errorf("baseline has no idle check on fallback port %s", fallbackPort)
+	}
+	return StepExpectation{
+		CapturePorts:       []string{fallbackPort},
+		LoadBalancePercent: append([]float64(nil), full.LoadBalancePercent...),
+		PortChecks:         map[string]PortCheck{fallbackPort: chk},
+		Tolerance:          full.Tolerance,
+	}, nil
+}
+
 func missingCountersError(flowName string, gotFlow, allowMissingFlow bool, portNames []string, gotPort []bool) error {
 	var missing []string
 	if !gotFlow && !allowMissingFlow {
@@ -1646,6 +2057,23 @@ func missingCountersError(flowName string, gotFlow, allowMissingFlow bool, portN
 		return nil
 	}
 	return fmt.Errorf("unavailable OTG counters: %s", strings.Join(missing, ", "))
+}
+
+// flowPktCounters returns flow TX and RX packet counts when the OTG out-pkts
+// leaf is present. A flow counters container without out-pkts is treated as
+// unavailable, so a partial update cannot read as TX=0 and trigger a false
+// counter-reset detection in BurstCounters. in-pkts may be absent: RX=0 is a
+// legitimate value (for example, port1 fallback bursts that are counted from
+// the capture), and a missing in-pkts can only surface as a loss or RX>TX
+// failure, never hide loss.
+func flowPktCounters(outPkts, inPkts *uint64) (tx, rx uint64, ok bool) {
+	if outPkts == nil {
+		return 0, 0, false
+	}
+	if inPkts != nil {
+		rx = *inPkts
+	}
+	return *outPkts, rx, true
 }
 
 // ReadTrafficCounters reads flow TX/RX counters and per-port InFrames from OTG,
@@ -1668,9 +2096,10 @@ func ReadTrafficCounters(t testing.TB, otgDev *otg.OTG, flowName string, portNam
 	for attempt := 0; attempt < attempts; attempt++ {
 		if !gotFlow {
 			if fc, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Flow(flowName).Counters().State()).Val(); ok && fc != nil {
-				c.Tx = fc.GetOutPkts()
-				c.Rx = fc.GetInPkts()
-				gotFlow = true
+				if tx, rx, ok := flowPktCounters(fc.OutPkts, fc.InPkts); ok {
+					c.Tx, c.Rx = tx, rx
+					gotFlow = true
+				}
 			}
 		}
 		for i, p := range portNames {
@@ -1756,19 +2185,25 @@ func BurstCounters(before, mid, after TrafficCounters) TrafficCounters {
 }
 
 // AwaitDefaultVRFIPv4Routes waits for each BGP-advertised prefix to appear in
-// the DEFAULT VRF AFT with a non-zero next-hop group.
-func AwaitDefaultVRFIPv4Routes(t *testing.T, dut *ondatra.DUTDevice, prefixes []string) {
+// the DEFAULT VRF AFT with a non-zero next-hop group, returning an error if any
+// prefix is missing when the timeout expires.
+func AwaitDefaultVRFIPv4Routes(t *testing.T, dut *ondatra.DUTDevice, prefixes []string) error {
 	t.Helper()
 	defNI := deviations.DefaultNetworkInstance(dut)
+	var missing []string
 	for _, prefix := range prefixes {
 		aft := gnmi.OC().NetworkInstance(defNI).Afts().Ipv4Entry(prefix)
 		if _, ok := gnmi.Watch(t, dut, aft.State(), 60*time.Second, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
 			entry, present := val.Val()
 			return present && entry.GetNextHopGroup() != 0
 		}).Await(t); !ok {
-			t.Logf("Route %s not yet reported with next-hop-group in %s AFT after wait; continuing", prefix, defNI)
+			missing = append(missing, prefix)
 		} else {
 			t.Logf("Route %s installed in %s AFT", prefix, defNI)
 		}
 	}
+	if len(missing) > 0 {
+		return fmt.Errorf("default VRF (%s) AFT routes not programmed within timeout: %s", defNI, strings.Join(missing, ", "))
+	}
+	return nil
 }
