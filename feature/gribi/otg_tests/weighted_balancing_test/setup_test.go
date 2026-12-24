@@ -74,20 +74,20 @@ func TestMain(m *testing.M) {
 // be configured on the ATE.  It is not possible to send packets to
 // the ether.
 //
-// The testbed consists of ate:port1 -> dut:port1 and dut:port{2-9} ->
-// ate:port{2-9}.  The first pair is called the "source" pair, and the
+// The testbed consists of ate:port1 -> dut:port1 and dut:port{2-4} ->
+// ate:port{2-4}.  The first pair is called the "source" pair, and the
 // second the "destination" pairs.  The destination pairs form the
-// "next hop group."  Each pair is assigned a /30 subnet assigned
-// consecutively.
+// "next hop group."
 //
-//   - Source: ate:port1 192.0.2.2/30 -> dut:port1 192.0.2.1/30
-//   - Destination ports{2-9}:
-//     dut:port{i+1} 192.0.2.{4*i+1}/30 -> ate:port{i+1} 192.0.2.{4*i+2}/30
-//     (e.g. dut:port2 192.0.2.5/30 -> ate:port2 192.0.2.6/30 where i=1)
+//   - Source (/30): ate:port1 192.0.2.2/30 -> dut:port1 192.0.2.1/30
+//   - Destination ports{2-4} (/29 subnets hosting multiple ATE next-hop IPs):
+//   - dut:port2 192.0.2.9/29  -> ate:port2 192.0.2.10/29, .11/29, .12/29
+//   - dut:port3 192.0.2.17/29 -> ate:port3 192.0.2.18/29, .19/29
+//   - dut:port4 192.0.2.25/29 -> ate:port4 192.0.2.26/29, .27/29
 //
 // A traffic flow from a source network is configured to be sent from
 // ate:port1, with a destination network expected to be received at
-// ate:port{2-9}.
+// ate:port{2-4}.
 //
 //   - Source network: 198.51.100.0/24 (TEST-NET-2)
 //   - Destination network: 203.0.113.0/24 (TEST-NET-3)
@@ -95,7 +95,8 @@ func TestMain(m *testing.M) {
 // The DUT is configured via gRIBI to route TEST-NET-2 to TEST-NET-3
 // via the next hop group configured in the topology.
 const (
-	plen = 30
+	plen       = 30
+	egressPlen = 29
 
 	ateSrcPort       = "ate:port1"
 	ateSrcPortMac    = "02:00:01:01:01:01"
@@ -121,31 +122,43 @@ var (
 		"dut:port1": "192.0.2.1",
 		"ate:port1": "192.0.2.2",
 
-		"dut:port2": "192.0.2.5",
-		"ate:port2": "192.0.2.6",
+		"dut:port2":     "192.0.2.9",
+		"ate:port2":     "192.0.2.10",
+		"ate:port2_nh2": "192.0.2.11",
+		"ate:port2_nh3": "192.0.2.12",
 
-		"dut:port3": "192.0.2.9",
-		"ate:port3": "192.0.2.10",
+		"dut:port3":     "192.0.2.17",
+		"ate:port3":     "192.0.2.18",
+		"ate:port3_nh2": "192.0.2.19",
 
-		"dut:port4": "192.0.2.13",
-		"ate:port4": "192.0.2.14",
+		"dut:port4":     "192.0.2.25",
+		"ate:port4":     "192.0.2.26",
+		"ate:port4_nh2": "192.0.2.27",
+	}
 
-		"dut:port5": "192.0.2.17",
-		"ate:port5": "192.0.2.18",
-
-		"dut:port6": "192.0.2.21",
-		"ate:port6": "192.0.2.22",
-
-		"dut:port7": "192.0.2.25",
-		"ate:port7": "192.0.2.26",
-
-		"dut:port8": "192.0.2.29",
-		"ate:port8": "192.0.2.30",
-
-		"dut:port9": "192.0.2.33",
-		"ate:port9": "192.0.2.34",
+	// ateExtraNextHops maps each egress ATE port ID to additional OTG device IDs
+	// configured within that port's /29 subnet so 7 distinct gRIBI next-hops can
+	// be exercised on a 4-link testbed.
+	ateExtraNextHops = map[string][]string{
+		"port2": {"ate:port2_nh2", "ate:port2_nh3"},
+		"port3": {"ate:port3_nh2"},
+		"port4": {"ate:port4_nh2"},
 	}
 )
+
+// portPrefixLen returns the IPv4 prefix length for a given port ID.
+func portPrefixLen(portID string) uint8 {
+	if portID == "port1" {
+		return plen
+	}
+	return egressPlen
+}
+
+// physicalATEPort maps a next-hop endpoint name (e.g. "ate:port2_nh2") to its
+// underlying physical ATE port key (e.g. "ate:port2").
+func physicalATEPort(nhPort string) string {
+	return strings.SplitN(nhPort, "_", 2)[0]
+}
 
 // nextHop describes the next hop configuration of a given test case.
 type nextHop struct {
@@ -184,14 +197,31 @@ func dutInterface(p *ondatra.Port, dut *ondatra.DUTDevice) *oc.Interface {
 	}
 
 	a := s4.GetOrCreateAddress(ipv4)
-	a.PrefixLength = ygot.Uint8(plen)
+	a.PrefixLength = ygot.Uint8(portPrefixLen(p.ID()))
 	return i
+}
+
+// configuredPorts returns only the ports that have an entry in portsIPv4.
+// This allows the 4-link test to run on testbeds that reserve more than 4 links.
+func configuredPorts(ports []*ondatra.Port) []*ondatra.Port {
+	var filtered []*ondatra.Port
+	for _, p := range ports {
+		id := fmt.Sprintf("%s:%s", p.Device().ID(), p.ID())
+		if _, ok := portsIPv4[id]; ok {
+			filtered = append(filtered, p)
+		}
+	}
+	return filtered
 }
 
 // configureDUT configures all the interfaces on the DUT.
 func configureDUT(t testing.TB, dut *ondatra.DUTDevice) {
 	dc := gnmi.OC()
-	for _, dp := range dut.Ports() {
+	dutPorts := configuredPorts(dut.Ports())
+	if len(dutPorts) < 4 {
+		t.Fatalf("Expected at least 4 configured DUT ports, got %d", len(dutPorts))
+	}
+	for _, dp := range dutPorts {
 		if i := dutInterface(dp, dut); i != nil {
 			if dp.PMD() == ondatra.PMD100GBASEFR {
 				e := i.GetOrCreateEthernet()
@@ -207,12 +237,12 @@ func configureDUT(t testing.TB, dut *ondatra.DUTDevice) {
 		}
 	}
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-		for _, dp := range dut.Ports() {
+		for _, dp := range dutPorts {
 			fptest.AssignToNetworkInstance(t, dut, dp.Name(), deviations.DefaultNetworkInstance(dut), 0)
 		}
 	}
 	if deviations.ExplicitPortSpeed(dut) {
-		for _, dp := range dut.Ports() {
+		for _, dp := range dutPorts {
 			fptest.SetPortSpeed(t, dp)
 		}
 	}
@@ -223,22 +253,35 @@ func configureATE(t testing.TB, ate *ondatra.ATEDevice) gosnappi.Config {
 	t.Helper()
 	config := gosnappi.NewConfig()
 	pmd100GFRPorts := []string{}
-	for i, ap := range ate.Ports() {
+	macOffset := 0
+	atePorts := sortPorts(ate.Ports())
+	if len(atePorts) < 4 {
+		t.Fatalf("Expected at least 4 configured ATE ports, got %d", len(atePorts))
+	}
+	for _, ap := range atePorts {
 		if ap.PMD() == ondatra.PMD100GBASEFR {
 			pmd100GFRPorts = append(pmd100GFRPorts, ap.ID())
 		}
 		// DUT and ATE ports are connected by the same names.
 		dutid := fmt.Sprintf("dut:%s", ap.ID())
 		ateid := fmt.Sprintf("ate:%s", ap.ID())
+		prefixLen := uint32(portPrefixLen(ap.ID()))
 
 		config.Ports().Add().SetName(ap.ID())
-		dev := config.Devices().Add().SetName(ateid)
-		macAddress, _ := incrementMAC(ateSrcPortMac, i)
-		eth := dev.Ethernets().Add().SetName(ateid + ".Eth").SetMac(macAddress)
-		eth.Connection().SetPortName(ap.ID())
-		eth.Ipv4Addresses().Add().SetName(dev.Name() + ".IPv4").
-			SetAddress(portsIPv4[ateid]).SetGateway(portsIPv4[dutid]).
-			SetPrefix(plen)
+		deviceIDs := append([]string{ateid}, ateExtraNextHops[ap.ID()]...)
+		for _, devID := range deviceIDs {
+			dev := config.Devices().Add().SetName(devID)
+			macAddress, err := incrementMAC(ateSrcPortMac, macOffset)
+			if err != nil {
+				t.Fatalf("Failed to generate MAC address for %s: %v", devID, err)
+			}
+			macOffset++
+			eth := dev.Ethernets().Add().SetName(devID + ".Eth").SetMac(macAddress)
+			eth.Connection().SetPortName(ap.ID())
+			eth.Ipv4Addresses().Add().SetName(dev.Name() + ".IPv4").
+				SetAddress(portsIPv4[devID]).SetGateway(portsIPv4[dutid]).
+				SetPrefix(prefixLen)
+		}
 	}
 	// Disable FEC for 100G-FR ports because Novus does not support it.
 	if len(pmd100GFRPorts) > 0 {
@@ -309,12 +352,13 @@ func buildNextHops(t testing.TB, dut *ondatra.DUTDevice, nexthops []nextHop, sca
 	return ents, wants
 }
 
-// sortPorts sorts the ports by the testbed port ID.
+// sortPorts filters to configured ports and sorts them by the testbed port ID.
 func sortPorts(ports []*ondatra.Port) []*ondatra.Port {
-	sort.SliceStable(ports, func(i, j int) bool {
-		return ports[i].ID() < ports[j].ID()
+	filtered := configuredPorts(ports)
+	sort.SliceStable(filtered, func(i, j int) bool {
+		return filtered[i].ID() < filtered[j].ID()
 	})
-	return ports
+	return filtered
 }
 
 func createTraffic(t *testing.T, ate *ondatra.ATEDevice, config gosnappi.Config) {
@@ -431,8 +475,8 @@ func portWants(nexthops []nextHop, atePorts []*ondatra.Port) []float64 {
 
 	weights := make([]float64, len(atePorts))
 	for _, nh := range nexthops {
-		if i, ok := indexOfPort[nh.Port]; ok {
-			weights[i] = nh.Want
+		if i, ok := indexOfPort[physicalATEPort(nh.Port)]; ok {
+			weights[i] += nh.Want
 		}
 	}
 

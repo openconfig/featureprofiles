@@ -33,7 +33,7 @@ import (
 )
 
 var (
-	// The next hop group has ports ate:port{2-9}, since ate:port1
+	// The next hop group uses egress ports ate:port{2-4}, since ate:port1
 	// is the traffic source.
 	cases = []struct {
 		TestName    string
@@ -51,13 +51,17 @@ var (
 			NextHops:    []nextHop{{"ate:port2", 0, 0.5}, {"ate:port3", 0, 0.5}},
 		},
 		{
+			TestName:    "ThreeNextHops",
+			Description: "With NHG 10 containing 3 next hops with no associated weights assigned, 33.33% of traffic is forwarded to each next-hop.",
+			NextHops:    []nextHop{{"ate:port2", 0, 1.0 / 3.0}, {"ate:port3", 0, 1.0 / 3.0}, {"ate:port4", 0, 1.0 / 3.0}},
+		},
+		{
 			TestName:    "SevenNextHops",
-			Description: "With NHG 10 containing 7 next hops, with no associated weights assigned, 14.29% of traffic is forwarded to each next-hop.",
+			Description: "With NHG 10 containing 7 next hops across ports 2-4 with no associated weights assigned, 14.29% of traffic is forwarded to each next-hop.",
 			NextHops: []nextHop{
-				{"ate:port2", 0, 0.1429}, {"ate:port3", 0, 0.1429},
-				{"ate:port4", 0, 0.1429}, {"ate:port5", 0, 0.1429},
-				{"ate:port6", 0, 0.1429}, {"ate:port7", 0, 0.1429},
-				{"ate:port8", 0, 0.1429},
+				{"ate:port2", 0, 1.0 / 7.0}, {"ate:port2_nh2", 0, 1.0 / 7.0}, {"ate:port2_nh3", 0, 1.0 / 7.0},
+				{"ate:port3", 0, 1.0 / 7.0}, {"ate:port3_nh2", 0, 1.0 / 7.0},
+				{"ate:port4", 0, 1.0 / 7.0}, {"ate:port4_nh2", 0, 1.0 / 7.0},
 			},
 		},
 
@@ -191,6 +195,15 @@ func testNextHop(
 	})
 }
 
+// requiredPorts returns the minimum number of physical ports needed (1 ingress + unique egress ports).
+func requiredPorts(nexthops []nextHop) int {
+	uniquePorts := make(map[string]struct{})
+	for _, nh := range nexthops {
+		uniquePorts[physicalATEPort(nh.Port)] = struct{}{}
+	}
+	return len(uniquePorts) + 1
+}
+
 func TestWeightedBalancing(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	dutPorts := dut.Ports()
@@ -216,7 +229,7 @@ func TestWeightedBalancing(t *testing.T) {
 				t.Run(c.TestName, func(t *testing.T) {
 					t.Logf("Description: %s", c.Description)
 					t.Logf("NextHops: %+v", c.NextHops)
-					if got, want := len(dutPorts), len(c.NextHops)+1; got < want {
+					if got, want := len(dutPorts), requiredPorts(c.NextHops); got < want {
 						t.Skipf("Testbed provides only %d ports, but test case needs %d.", got, want)
 					}
 					testNextHop(ctx, t, c.NextHops, s.Scale, gribic, ate, dut, top)
