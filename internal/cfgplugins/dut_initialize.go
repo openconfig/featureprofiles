@@ -1959,3 +1959,152 @@ func ConfigureAnpfHardwareTcam(t *testing.T, dut *ondatra.DUTDevice) {
 		t.Fatalf("Unsupported vendor: %v", dut.Vendor())
 	}
 }
+
+// RemoveCLIInterfaceDescriptions removes the interface descriptions of the given interfaces
+// that are configured through the CLI, and restores them when the test finishes.  Only the
+// interfaces that have a description in state are considered; if none has one, nothing is
+// done.
+//
+// Use it on devices with the deviation cli_takes_precedence_over_oc: on those devices the
+// CLI configuration (including configuration inherited from configuration groups) takes
+// precedence over the OpenConfig configuration pushed through gNMI.  A CLI configured
+// description would therefore mask the description set by a test, and would remain in state
+// after the test deletes the interface config.
+func RemoveCLIInterfaceDescriptions(t *testing.T, dut *ondatra.DUTDevice, intfs ...string) {
+	t.Helper()
+	intfs = interfacesWithDescription(t, dut, intfs...)
+	if len(intfs) == 0 {
+		t.Logf("No interface description found, nothing to remove")
+		return
+	}
+	switch dut.Vendor() {
+	case ondatra.JUNIPER:
+		removeJuniperCLIInterfaceDescriptions(t, dut, intfs...)
+	default:
+		t.Fatalf("RemoveCLIInterfaceDescriptions: unsupported vendor %v", dut.Vendor())
+	}
+}
+
+// interfacesWithDescription returns the interfaces among intfs that have a description in
+// state, using one batched gNMI query.
+func interfacesWithDescription(t *testing.T, dut *ondatra.DUTDevice, intfs ...string) []string {
+	t.Helper()
+	batch := gnmi.OCBatch()
+	for _, intf := range intfs {
+		batch.AddPaths(gnmi.OC().Interface(intf).Description())
+	}
+	root, _ := gnmi.Lookup(t, dut, batch.State()).Val()
+	var withDesc []string
+	for _, intf := range intfs {
+		if desc := root.GetInterface(intf).GetDescription(); desc != "" {
+			t.Logf("Interface %s has description %q", intf, desc)
+			withDesc = append(withDesc, intf)
+		}
+	}
+	return withDesc
+}
+
+// juniperCLITimeout bounds a Junos CLI command over SSH, including a commit synchronized to
+// both Routing Engines, so that a stalled command or SSH session fails the test.
+const juniperCLITimeout = 2 * time.Minute
+
+// runJuniperCLI runs Junos CLI commands over SSH and returns the output.
+//
+// Configuration pushed with gNMI (including origin "cli") is stored in the Junos dynamic
+// config-namespace, which cannot read or remove statements of the committed (static)
+// configuration, so the CLI is used instead.  The commands are sent as one line separated by
+// "; ", which the Junos CLI runs in order.  The test fails on any error.
+func runJuniperCLI(t *testing.T, dut *ondatra.DUTDevice, cmds ...string) string {
+	t.Helper()
+	cmd := strings.Join(cmds, "; ")
+	t.Logf("Running CLI command: %s", cmd)
+	ctx, cancel := context.WithTimeout(context.Background(), juniperCLITimeout)
+	defer cancel()
+	res, err := dut.RawAPIs().CLI(t).RunCommand(ctx, cmd)
+	if err != nil {
+		t.Fatalf("CLI command %q failed: %v", cmd, err)
+	}
+	if res.Error() != "" {
+		t.Fatalf("CLI command %q failed: %s, output:\n%s", cmd, res.Error(), res.Output())
+	}
+	return res.Output()
+}
+
+// runJuniperConfigCLI applies Junos configuration-mode commands and commits them.  The commit
+// is retried while the configuration database is locked, for example by a gNMI commit that is
+// still in progress.
+func runJuniperConfigCLI(t *testing.T, dut *ondatra.DUTDevice, cmds ...string) {
+	t.Helper()
+	const attempts = 12
+	for i := 1; ; i++ {
+		out := runJuniperCLI(t, dut, append(append([]string{"configure private"}, cmds...), "commit and-quit")...)
+		t.Logf("CLI output:\n%s", out)
+		if strings.Contains(out, "commit complete") && !strings.Contains(out, "error:") {
+			return
+		}
+		if i == attempts || !strings.Contains(out, "configuration database locked") {
+			t.Fatalf("CLI config %q did not commit, output:\n%s", cmds, out)
+		}
+		t.Logf("Configuration database locked, retrying in 10s (attempt %d of %d)", i, attempts)
+		time.Sleep(10 * time.Second)
+	}
+}
+
+// juniperCLIDescription is a committed CLI description of an interface: the configuration
+// path of the statement (for example "interfaces et-0/0/1 description" or
+// "groups <group> interfaces et-0/0/1 description") and its value as shown by "display set".
+type juniperCLIDescription struct {
+	path  string
+	value string
+}
+
+// juniperCLIInterfaceDescriptions returns the committed CLI descriptions of the given
+// interfaces, whether configured directly or inherited from a configuration group, using one
+// CLI command.
+func juniperCLIInterfaceDescriptions(t *testing.T, dut *ondatra.DUTDevice, intfs ...string) []juniperCLIDescription {
+	t.Helper()
+	wanted := map[string]bool{}
+	for _, intf := range intfs {
+		wanted[intf] = true
+	}
+	var descs []juniperCLIDescription
+	for _, line := range strings.Split(runJuniperCLI(t, dut, "show configuration | display set | match description"), "\n") {
+		f := strings.Fields(line)
+		i := 1 // set interfaces <intf> description <value>
+		if len(f) > 3 && f[1] == "groups" {
+			i = 3 // set groups <group> interfaces <intf> description <value>
+		}
+		if len(f) < i+4 || f[0] != "set" || f[i] != "interfaces" || !wanted[f[i+1]] || f[i+2] != "description" {
+			continue
+		}
+		path := strings.Join(f[1:i+3], " ")
+		descs = append(descs, juniperCLIDescription{
+			path:  path,
+			value: strings.TrimPrefix(strings.TrimSpace(line), "set "+path+" "),
+		})
+	}
+	return descs
+}
+
+// removeJuniperCLIInterfaceDescriptions deletes the committed CLI descriptions of the given
+// interfaces on Junos and restores them when the test finishes.
+func removeJuniperCLIInterfaceDescriptions(t *testing.T, dut *ondatra.DUTDevice, intfs ...string) {
+	t.Helper()
+	descs := juniperCLIInterfaceDescriptions(t, dut, intfs...)
+	if len(descs) == 0 {
+		t.Logf("No CLI configured description found on %v", intfs)
+		return
+	}
+	var delCmds, restoreCmds []string
+	for _, d := range descs {
+		t.Logf("Removing CLI configured description: %s %s", d.path, d.value)
+		delCmds = append(delCmds, "delete "+d.path)
+		restoreCmds = append(restoreCmds, "set "+d.path+" "+d.value)
+	}
+	// Registered before the change so the original descriptions are restored even if it fails.
+	t.Cleanup(func() {
+		t.Logf("Restoring CLI configured descriptions: %v", restoreCmds)
+		runJuniperConfigCLI(t, dut, restoreCmds...)
+	})
+	runJuniperConfigCLI(t, dut, delCmds...)
+}
