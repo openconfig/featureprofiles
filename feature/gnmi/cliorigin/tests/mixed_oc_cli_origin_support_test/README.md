@@ -345,12 +345,12 @@ mapping.
         when `qos_queue_requires_id` is enabled).
     *   **CLI `update`** naming traffic class `target-group-TEST` and queue
         `TEST` (or the equivalent native-model `update`).
-5.  Verify `state` leaves via context-bounded `ygnmi.Watch` (`60 s`) and
-    `config` leaves via context-bounded `ygnmi.Lookup` (`30 s`, using
-    `ygnmi.WithUseGet()` where required): queue `TEST` has `config/name` and
-    `state/name` = `TEST`, and forwarding group `target-group-TEST` has
-    `config/name` and `state/name` = `target-group-TEST`, and
-    `config/output-queue` and `state/output-queue` = `TEST`.
+5.  Verify `config` leaves via context-bounded `ygnmi.Lookup` (`30 s`, using
+    `ygnmi.WithUseGet()` where required), matching the original `gNMI-1.12`
+    contract (do not require `/qos/.../state/*` leaves for these unattached QoS
+    objects): queue `TEST` has `config/name` = `TEST`, and forwarding group
+    `target-group-TEST` has `config/name` = `target-group-TEST` and
+    `config/output-queue` = `TEST`.
 6.  Run **Check A** (subject to the `1.12.1` native-model-only exemption).
 7.  **Self-cleanup:** Delete `target-group-TEST`, delete `TEST` (and any
     native-model queue entry), restore baseline CLI queue names **before** (or
@@ -418,7 +418,7 @@ TODO: Support other vendor CLIs and place examples here.
 #### Pass/Fail Criteria
 
 *   **Pass:** No-op and mixed-origin `/qos` `SetRequest`s return `OK`, all QoS
-    `config`/`state` leaves match, **Check A** passes, and `/qos` is restored.
+    `config` leaves match, **Check A** passes, and `/qos` is restored.
 *   **Fail:** Any RPC fails, any leaf is missing/mismatched, **Check A** fails,
     or `/qos` cleanup fails.
 
@@ -732,9 +732,6 @@ paths:
   /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/state/prefix-length:
   /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/state/ip:
   /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/state/prefix-length:
-  /qos/forwarding-groups/forwarding-group/state/name:
-  /qos/forwarding-groups/forwarding-group/state/output-queue:
-  /qos/queues/queue/state/name:
   /system/state/boot-time:
 
   ## Deviation paths (only when corresponding deviation is enabled):
