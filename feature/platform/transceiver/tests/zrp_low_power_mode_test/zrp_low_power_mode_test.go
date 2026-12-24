@@ -17,6 +17,7 @@ package zrp_low_power_mode_test
 import (
 	"flag"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -41,10 +42,7 @@ const (
 	targetFrequencyToleranceMHz   = 100000
 )
 
-var (
-	operationalModeFlag = flag.Int("operational_mode", 0, "vendor-specific operational-mode for the channel")
-	operationalMode     uint16
-)
+var operationalModeFlag = flag.Int("operational_mode", 0, "vendor-specific operational mode for the channel (0 uses the vendor default)")
 
 func TestMain(m *testing.M) {
 	fptest.RunTests(m)
@@ -91,11 +89,15 @@ func validateOutputPower(t *testing.T, streams map[string]*samplestream.SampleSt
 }
 
 func TestLowPowerMode(t *testing.T) {
+	mode := *operationalModeFlag
+	if mode < 0 || mode > math.MaxUint16 {
+		t.Fatalf("operational_mode %d is outside the range [0, %d]", mode, math.MaxUint16)
+	}
 	dut := ondatra.DUT(t, "dut")
-	operationalMode = uint16(*operationalModeFlag)
-	cfgplugins.InterfaceInitialize(t, dut, operationalMode)
-	cfgplugins.InterfaceConfig(t, dut, dut.Port(t, "port1"))
-	cfgplugins.InterfaceConfig(t, dut, dut.Port(t, "port2"))
+	cfgplugins.InterfaceInitialize(t, dut, uint16(mode))
+	outputPower := cfgplugins.WithTargetOutputPower(targetOutputPowerdBm)
+	cfgplugins.InterfaceConfig(t, dut, dut.Port(t, "port1"), outputPower)
+	cfgplugins.InterfaceConfig(t, dut, dut.Port(t, "port2"), outputPower)
 	for _, port := range []string{"port1", "port2"} {
 		t.Run(fmt.Sprintf("Port:%s", port), func(t *testing.T) {
 			dp := dut.Port(t, port)
