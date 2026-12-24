@@ -67,17 +67,19 @@ const (
 	gnmiTimeout          = time.Minute      // <gnmi_timeout> for every other gNMI.Get
 	unresponsiveLimit    = 3                // <unresponsive_limit>
 	leakStopThreshold    = 16               // <leak_stop_threshold>
-	probeBudgetFactor    = 300              // <probe_budget> = 300 x <effective_interval>
+	probeBudgetFactor    = 300              // <probe_budget> = 300 x <effective_interval>, capped by the test deadline
 	invariantBudget      = 10 * time.Minute // <invariant_budget>
 	cleanupBudget        = 15 * time.Minute // <cleanup_budget>
-	settleTimeout        = 30 * time.Second // <settle_timeout>
-	pollInterval         = 5 * time.Second  // <poll_interval>
+	settleTimeoutMin     = 30 * time.Second // <settle_timeout> = max(30 s, settleFactor x <effective_interval>)
+	settleFactor         = 4                // <settle_timeout> scaling with <effective_interval>
+	pollDivisor          = 6                // <poll_interval> = <settle_timeout> / 6
 	sampleInterval       = 5 * time.Second  // <sample_interval>
+	steadySamples        = 3                // steady-state sentinel samples used to measure <effective_interval>
 	repeatFactor         = 5                // <repeat_factor>
 	burstChannels        = 4                // <burst_channels>
 	baselineSessionLimit = 16               // <baseline_session_limit>
 	sentinelGapFactor    = 3                // <sentinel_gap> = 3 x <effective_interval>
-	stagingTolerance     = 10 * 1024 * 1024 // <staging_tolerance> (10 MiB)
+	stagingTolerance     = 10               // <staging_tolerance>, in megabytes (the unit of mount-point/state/available)
 	maxRemovalPolls      = 7                // bounded gNOI poll: at most 7 calls
 
 	bertOpID           = "gnoi-conformance-nonexistent-bert-op" // <bert_op_id>
@@ -120,12 +122,29 @@ const (
 
 var (
 	// scratchCandidates is the <scratch_dir> candidate order from the README.
-	scratchCandidates = []string{"/tmp", "/var/tmp", "/mnt/flash", "harddisk:", "harddisk:/"}
+	scratchCandidates = []string{"/tmp", "/var/tmp", "/mnt/flash", "/misc/disk1", "harddisk:", "harddisk:/"}
 	// configSubtrees is <config_subtrees>.
 	configSubtrees = []string{"/system/config", "/system/grpc-servers", "/system/aaa"}
 	// usernameLeaves are the leaf names accepted as the session username.
 	usernameLeaves = map[string]bool{"username": true, "user-name": true, "user": true}
+	// sensitiveLeafWords mark leaves that hold credentials (for example
+	// secret-key or password): they are compared like every other leaf, but
+	// their values are never logged (README `Sensitive leaves`).
+	sensitiveLeafWords = []string{"password", "secret", "key"}
+	// errReadDenied reports a <config_subtrees> read that the DUT denied with
+	// PERMISSION_DENIED (for example, because of an authorization policy).
+	errReadDenied = errors.New("read denied (PERMISSION_DENIED)")
 )
+
+// settleFor returns <settle_timeout> for an <effective_interval>: the larger
+// of 30 seconds and 4 x <effective_interval>, so that the oracle can always
+// see an entry leave within it.
+func settleFor(interval time.Duration) time.Duration {
+	if s := settleFactor * interval; s > settleTimeoutMin {
+		return s
+	}
+	return settleTimeoutMin
+}
 
 func TestMain(m *testing.M) {
 	fptest.RunTests(m)
@@ -368,9 +387,11 @@ type probeConn struct {
 	c    gnoigo.Clients
 }
 
-// dialProbe opens a new gNOI channel. Callers must close it.
-func dialProbe(ctx context.Context, t testing.TB, dut *ondatra.DUTDevice) (*probeConn, error) {
-	conn, err := introspect.DUTDialer(t, dut, introspect.GNOI).Dial(ctx)
+// dialProbe opens a new gNOI channel. Callers must close it. It uses the
+// dialer resolved on the test goroutine, so that it never calls t.Fatalf and
+// is safe in the burst goroutines.
+func dialProbe(ctx context.Context, e *testEnv) (*probeConn, error) {
+	conn, err := e.gnoiDialer.Dial(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -579,22 +600,27 @@ type sentinel struct {
 	maxGap    time.Duration
 	err       error
 	interval  time.Duration // <effective_interval>
-	firstTwo  chan struct{}
+	synced    bool          // a sync_response arrived
+	steady    []time.Time   // samples received after the sync_response
+	ready     chan struct{} // closed once steadySamples steady-state samples arrived
 	stopped   chan struct{} // closed when the subscription ends
 	closeOnce sync.Once
 	closed    bool
 }
 
-// startSentinel implements Setup Step 2 on a dedicated gNMI channel.
-func startSentinel(t *testing.T, dut *ondatra.DUTDevice) *sentinel {
+// startSentinel implements Setup Step 2 on a dedicated gNMI channel. It sets
+// <effective_interval> from steady-state samples: the largest gap between the
+// first steadySamples samples after the sync_response, so that the initial
+// sample and startup jitter do not inflate it.
+func startSentinel(t *testing.T, d *introspect.Dialer) *sentinel {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	conn, err := introspect.DUTDialer(t, dut, introspect.GNMI).Dial(ctx)
+	conn, err := d.Dial(ctx)
 	if err != nil {
 		cancel()
 		t.Fatalf("Setup Step 2: dialing the sentinel gNMI channel failed: %v", err)
 	}
-	s := &sentinel{cancel: cancel, conn: conn, firstTwo: make(chan struct{}), stopped: make(chan struct{})}
+	s := &sentinel{cancel: cancel, conn: conn, ready: make(chan struct{}), stopped: make(chan struct{})}
 	stream, err := gpb.NewGNMIClient(conn).Subscribe(ctx)
 	if err == nil {
 		err = stream.Send(sampleSubscription(sampleInterval, &gpb.Path{Origin: "openconfig", Elem: []*gpb.PathElem{
@@ -606,27 +632,46 @@ func startSentinel(t *testing.T, dut *ondatra.DUTDevice) *sentinel {
 	}
 	go s.run(stream)
 	select {
-	case <-s.firstTwo:
+	case <-s.ready:
 	case <-s.stopped:
 		// An immediate Recv error (for example, a rejected subscription) fails
-		// fast instead of waiting for <settle_timeout>.
+		// fast instead of waiting for <rpc_timeout>.
 		s.mu.Lock()
 		err := s.err
 		s.mu.Unlock()
 		s.close()
-		t.Fatalf("Setup Step 2: the sentinel subscription ended before 2 samples: %v", err)
-	case <-time.After(settleTimeout):
-		s.close()
-		t.Fatalf("Setup Step 2: the sentinel did not deliver 2 samples within %v", settleTimeout)
+		t.Fatalf("Setup Step 2: the sentinel subscription ended before %d steady-state samples: %v", steadySamples, err)
+	case <-time.After(rpcTimeout):
+		s.mu.Lock()
+		if !s.synced && len(s.samples) > steadySamples {
+			// No sync_response: the samples after the first one are used.
+			s.steady = append([]time.Time(nil), s.samples[1:steadySamples+1]...)
+			t.Log("Setup Step 2: the sentinel sent no sync_response; <effective_interval> is measured from the samples after the first one")
+		}
+		n := len(s.steady)
+		s.mu.Unlock()
+		if n < steadySamples {
+			s.close()
+			t.Fatalf("Setup Step 2: the sentinel did not deliver %d steady-state samples within %v", steadySamples, rpcTimeout)
+		}
 	}
 	s.mu.Lock()
-	s.interval = s.samples[1].Sub(s.samples[0])
-	if s.interval < sampleInterval {
-		s.interval = sampleInterval
-	}
+	s.interval = steadyInterval(s.steady[:steadySamples])
 	s.mu.Unlock()
 	t.Logf("Setup Step 2: sentinel running; <effective_interval> = %v", s.interval)
 	return s
+}
+
+// steadyInterval returns the largest gap between consecutive samples, and at
+// least <sample_interval>.
+func steadyInterval(samples []time.Time) time.Duration {
+	interval := sampleInterval
+	for i := 1; i < len(samples); i++ {
+		if gap := samples[i].Sub(samples[i-1]); gap > interval {
+			interval = gap
+		}
+	}
+	return interval
 }
 
 func (s *sentinel) run(stream subscribeStream) {
@@ -641,6 +686,12 @@ func (s *sentinel) run(stream subscribeStream) {
 			s.mu.Unlock()
 			return
 		}
+		if resp.GetSyncResponse() {
+			s.mu.Lock()
+			s.synced = true
+			s.mu.Unlock()
+			continue
+		}
 		if resp.GetUpdate() == nil {
 			continue
 		}
@@ -652,8 +703,11 @@ func (s *sentinel) run(stream subscribeStream) {
 			}
 		}
 		s.samples = append(s.samples, now)
-		if len(s.samples) == 2 {
-			close(s.firstTwo)
+		if s.synced {
+			s.steady = append(s.steady, now)
+			if len(s.steady) == steadySamples {
+				close(s.ready)
+			}
 		}
 		s.mu.Unlock()
 	}
@@ -709,8 +763,9 @@ type subscribeStream interface {
 
 type seenEntry struct {
 	lastSeen time.Time
-	address  string // connections
-	username string // sessions
+	src      *oracleStream // the stream that carries the entry
+	address  string        // connections
+	username string        // sessions
 }
 
 // snapshot is the set of entries present at one point in time.
@@ -911,12 +966,12 @@ func startOracle(t *testing.T, dut *ondatra.DUTDevice, gnoiServer string, interv
 		err := o.streamErr()
 		o.close()
 		return nil, fmt.Errorf("Setup Step 4: the oracle subscription ended before its first sample: %v", err)
-	case <-time.After(settleTimeout):
+	case <-time.After(settleFor(interval)):
 		o.close()
-		return nil, fmt.Errorf("Setup Step 4: the oracle subscription delivered no sample within %v", settleTimeout)
+		return nil, fmt.Errorf("Setup Step 4: the oracle subscription delivered no sample within %v", settleFor(interval))
 	}
 	// Wait, on samples, until one full <effective_interval> of samples is in.
-	o.waitUntil(context.Background(), time.Now().Add(settleTimeout), func() bool {
+	o.waitUntil(context.Background(), time.Now().Add(o.settle()), func() bool {
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		return !o.firstUpdate.IsZero() && o.lastUpdate.Sub(o.firstUpdate) >= o.interval
@@ -924,7 +979,34 @@ func startOracle(t *testing.T, dut *ondatra.DUTDevice, gnoiServer string, interv
 	return o, nil
 }
 
-func (o *oracle) window() time.Duration { return o.interval*3/2 + 2*time.Second }
+// presence is how long an entry stays present after its last sighting,
+// measured on the stream that carries it: the entry counts as absent only
+// once that stream has delivered a sample at least 1.5 x
+// <effective_interval> after the entry was last seen. A stalled stream
+// therefore never ages an entry out; the stall is caught by streamErr
+// instead (README `Presence rule`).
+func (o *oracle) presence() time.Duration { return o.interval * 3 / 2 }
+
+// settle returns <settle_timeout>.
+func (o *oracle) settle() time.Duration { return settleFor(o.interval) }
+
+// sampledSince reports whether every oracle stream has delivered a
+// notification after t. Every stream always carries data (the OpenConfig
+// stream its heartbeat, the session stream the oracle's own session), so a
+// stream without data never counts as sampled.
+func (o *oracle) sampledSince(t time.Time) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.streams) == 0 {
+		return false
+	}
+	for _, s := range o.streams {
+		if !s.gotData || !s.lastUpdate.After(t) {
+			return false
+		}
+	}
+	return true
+}
 
 // run receives one oracle stream until it ends; the first stream to end
 // closes o.stopped.
@@ -974,7 +1056,7 @@ func (o *oracle) ingest(s *oracleStream, n *gpb.Notification, now time.Time) {
 		elems := append(append([]*gpb.PathElem{}, n.GetPrefix().GetElem()...), u.GetPath().GetElem()...)
 		if o.connPath != nil {
 			if key, addr, ok := matchList(elems, o.connPath, "address"); ok {
-				o.touch(o.conns, key, now).address = addr
+				o.touch(o.conns, key, s, now).address = addr
 				continue
 			}
 		}
@@ -982,7 +1064,7 @@ func (o *oracle) ingest(s *oracleStream, n *gpb.Notification, now time.Time) {
 			continue
 		}
 		if key, _, ok := matchList(elems, o.sessPath, ""); ok {
-			e := o.touch(o.sessions, key, now)
+			e := o.touch(o.sessions, key, s, now)
 			if leaf := elemName(elems[len(elems)-1].GetName()); usernameLeaves[leaf] {
 				e.username = typedString(u.GetVal())
 			}
@@ -1001,13 +1083,13 @@ func (o *oracle) ingest(s *oracleStream, n *gpb.Notification, now time.Time) {
 	o.markFirstLocked(s)
 }
 
-func (o *oracle) touch(m map[string]*seenEntry, key string, now time.Time) *seenEntry {
+func (o *oracle) touch(m map[string]*seenEntry, key string, s *oracleStream, now time.Time) *seenEntry {
 	e, ok := m[key]
 	if !ok {
 		e = &seenEntry{}
 		m[key] = e
 	}
-	e.lastSeen = now
+	e.lastSeen, e.src = now, s
 	return e
 }
 
@@ -1062,23 +1144,32 @@ func typedString(v *gpb.TypedValue) string {
 	return ""
 }
 
-// snapshot returns the entries seen within the presence window.
-func (o *oracle) snapshot() snapshot {
+// snapshot returns the entries that are present (see presence).
+func (o *oracle) snapshot() snapshot { return o.snapshotSince(time.Time{}) }
+
+// snapshotSince returns the present entries that were seen in a sample
+// received after since.
+func (o *oracle) snapshotSince(since time.Time) snapshot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	cutoff := time.Now().Add(-o.window())
 	s := snapshot{conns: map[string]string{}, sessions: map[string]string{}}
 	for k, e := range o.conns {
-		if e.lastSeen.After(cutoff) {
+		if o.presentLocked(e) && e.lastSeen.After(since) {
 			s.conns[k] = e.address
 		}
 	}
 	for k, e := range o.sessions {
-		if e.lastSeen.After(cutoff) {
+		if o.presentLocked(e) && e.lastSeen.After(since) {
 			s.sessions[k] = e.username
 		}
 	}
 	return s
+}
+
+// presentLocked reports whether e is still present: the stream that carries
+// it has not delivered a sample presence() or more after e was last seen.
+func (o *oracle) presentLocked(e *seenEntry) bool {
+	return e.src == nil || e.src.lastUpdate.Sub(e.lastSeen) < o.presence()
 }
 
 // waitUntil blocks until cond is true, the deadline passes, or the oracle
@@ -1132,10 +1223,10 @@ func (o *oracle) newEntries(pre, cur snapshot) leakResult {
 }
 
 // evaluate applies the leaked-session and leaked-connection rules to a probe
-// (or probe block) whose last channel closed at closedAt. When the oracle
-// subscription has stopped, entries age out of the presence window without
-// being removed on the DUT, so no verdict is given: the result carries err
-// instead of an empty ("no leak") verdict.
+// (or probe block) whose last channel closed at closedAt. Absence is decided
+// only from fresh samples (see presence), and when the oracle subscription
+// has stopped or stalled no verdict is given: the result carries err instead
+// of an empty ("no leak") verdict.
 func (o *oracle) evaluate(ctx context.Context, pre snapshot, closedAt time.Time) leakResult {
 	if o.idle() {
 		return leakResult{}
@@ -1158,8 +1249,11 @@ func (o *oracle) evaluate(ctx context.Context, pre snapshot, closedAt time.Time)
 		// appeared in it), so there is nothing to wait for.
 		return leakResult{}
 	}
-	converged := o.waitUntil(ctx, closedAt.Add(settleTimeout), func() bool {
-		if time.Since(closedAt) < o.window() {
+	converged := o.waitUntil(ctx, closedAt.Add(o.settle()), func() bool {
+		// "No new entry" counts only once every stream has delivered a sample
+		// cycle that started after the close, so that a session the probe
+		// opened but no sample has shown yet cannot be missed.
+		if !o.sampledSince(closedAt.Add(o.interval)) {
 			return false
 		}
 		r := o.newEntries(pre, o.snapshot())
@@ -1173,13 +1267,19 @@ func (o *oracle) evaluate(ctx context.Context, pre snapshot, closedAt time.Time)
 	}
 	first := o.newEntries(pre, o.snapshot())
 	t1 := time.Now()
-	// The second snapshot only holds entries sampled after t1, so an entry in
-	// both snapshots was present in 2 samples after <settle_timeout>.
-	o.waitUntil(ctx, t1.Add(o.window()), func() bool { return time.Since(t1) >= o.window() })
+	// The second snapshot holds only entries seen in a sample received after
+	// t1, at least <effective_interval> later, so an entry in both snapshots
+	// was present in 2 samples after <settle_timeout>.
+	fresh := o.waitUntil(ctx, t1.Add(sentinelGapFactor*o.interval), func() bool {
+		return time.Since(t1) >= o.interval && o.sampledSince(t1.Add(o.interval))
+	})
 	if err := noVerdict(); err != nil {
 		return leakResult{err: err}
 	}
-	second := o.newEntries(pre, o.snapshot())
+	if !fresh {
+		return leakResult{err: fmt.Errorf("no fresh oracle sample within %v of the first leak snapshot", sentinelGapFactor*o.interval)}
+	}
+	second := o.newEntries(pre, o.snapshotSince(t1))
 	return leakResult{
 		sessions:     intersect(first.sessions, second.sessions),
 		connections:  intersect(first.connections, second.connections),
@@ -1232,8 +1332,8 @@ func (o *oracle) streamErr() error {
 		if !s.gotData {
 			continue
 		}
-		// A past gap also invalidates the oracle: entries age out of the
-		// presence window during a stall and could look released.
+		// A past gap also invalidates the oracle: absence could not be
+		// confirmed by fresh samples during a stall.
 		if s.maxGap > limit {
 			return fmt.Errorf("oracle %q stream had a %v gap between samples (limit %v)", s.origin, s.maxGap.Round(time.Second), limit)
 		}
@@ -1249,33 +1349,36 @@ func (o *oracle) streamErr() error {
 // ---------------------------------------------------------------------------
 
 type testEnv struct {
-	dut     *ondatra.DUTDevice
-	yc      *ygnmi.Client
-	sent    *sentinel
-	orc     *oracle
-	led     *ledger
-	brk     *breaker
-	baseSet snapshot
+	dut        *ondatra.DUTDevice
+	yc         *ygnmi.Client
+	gnoiDialer *introspect.Dialer // resolved once on the test goroutine
+	gnmiDialer *introspect.Dialer // resolved once on the test goroutine
+	sent       *sentinel
+	orc        *oracle
+	led        *ledger
+	brk        *breaker
+	baseSet    snapshot
 
-	gnoiServer   string
-	hostname     string
-	bootTime     uint64
-	datetime     string
-	configSnap   map[string]string
-	scratchDir   string
-	runningVer   string
-	standbySnap  *ospb.VerifyStandby
-	bootSnap     []byte // GetBootConfigResponse.boot_config; nil if not recorded
-	bootRecorded bool
-	images       map[string]bool
-	containers   map[string]bool
-	certs        map[string]bool
-	scratchFiles map[string]bool
-	n1aBefore    map[string]fileSig // <scratch_dir> just before N1a; nil if not read
-	mounts       map[string]uint64
-	counters     map[string]uint64
-	counterCalls map[string]int // ledger calls when counters was read
-	containerzOK bool
+	gnoiServer        string
+	hostname          string
+	bootTime          uint64
+	datetime          string
+	configSnap        configSnapshot
+	configNotCompared []string // <config_subtrees> paths gNOI-5.5.3 Step 5 could not compare
+	scratchDir        string
+	runningVer        string
+	standbySnap       *ospb.VerifyStandby
+	bootSnap          []byte // GetBootConfigResponse.boot_config; nil if not recorded
+	bootRecorded      bool
+	images            map[string]bool
+	containers        map[string]bool
+	certs             map[string]bool
+	scratchFiles      map[string]bool
+	n1aBefore         map[string]fileSig // <scratch_dir> just before N1a; nil if not read
+	mounts            map[string]uint64
+	counters          map[string]uint64
+	counterCalls      map[string]int // ledger calls when counters was read
+	containerzOK      bool
 
 	mu            sync.Mutex
 	bertStops     []*dpb.StopBERTRequest // BERTs to stop in Cleanup step 1
@@ -1284,6 +1387,7 @@ type testEnv struct {
 	step7LockOK   bool // the gNOI-5.5.3 Step 7 install lock check passed
 	lockFailed    bool // any install lock release check failed or did not run
 	repetitionRan bool
+	probesSkipped int // probes skipped by runProbe because probing stopped
 	lastClose     time.Time
 }
 
@@ -1305,6 +1409,53 @@ func (e *testEnv) lastCloseTime() time.Time {
 
 // oracleOn reports whether the oracle is available for leak checks.
 func (e *testEnv) oracleOn() bool { return e.orc != nil }
+
+// settle returns <settle_timeout> for the <effective_interval> measured in
+// Setup Step 2.
+func (e *testEnv) settle() time.Duration { return settleFor(e.sent.interval) }
+
+// skippedProbes returns how many probes runProbe skipped so far.
+func (e *testEnv) skippedProbes() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.probesSkipped
+}
+
+// sessionUnverified returns why the session hygiene of the probes was not
+// verified, or "" when the session check ran. The session set is the primary
+// oracle (README `Session set`): without it a subtest is never reported as
+// passed, even when the connection checks ran.
+func (e *testEnv) sessionUnverified() string {
+	switch {
+	case e.orc == nil:
+		return "session-table check NOT RUN: the oracle was not started"
+	case e.orc.sessPath == nil && e.orc.connChecks:
+		return "session-table check NOT RUN: no session source (only the connection checks ran)"
+	case e.orc.sessPath == nil:
+		return "session-table and connection-table checks NOT RUN: no session source and connection list not populated"
+	}
+	return ""
+}
+
+// skipIfUnverified reports a subtest in which nothing failed as skipped,
+// never as passed, when its session hygiene was not verified or probing
+// stopped before all of its probes ran (README subtest `Skipped` criteria).
+// skippedBefore is e.skippedProbes() at the start of the subtest.
+func skipIfUnverified(t *testing.T, e *testEnv, subtest string, skippedBefore int) {
+	if t.Failed() {
+		return
+	}
+	var why []string
+	if n := e.skippedProbes() - skippedBefore; n > 0 {
+		why = append(why, fmt.Sprintf("probing stopped (%s); %d probes or checks of this subtest did not run", e.brk.tripped(), n))
+	}
+	if r := e.sessionUnverified(); r != "" {
+		why = append(why, r)
+	}
+	if len(why) > 0 {
+		t.Skipf("%s: every check that ran held, but the subtest is not reported as passed: %s", subtest, strings.Join(why, "; "))
+	}
+}
 
 func (e *testEnv) recordBERT(req *dpb.StopBERTRequest) {
 	e.mu.Lock()
@@ -1335,7 +1486,8 @@ func longLivedGet(t testing.TB, dut *ondatra.DUTDevice) getFunc {
 }
 
 // getConfigSubtree reads one <config_subtrees> path with data type CONFIG and
-// returns a canonical, order-independent leaf map.
+// returns a canonical, order-independent leaf map. A read that the DUT denies
+// with PERMISSION_DENIED returns errReadDenied.
 func getConfigSubtree(ctx context.Context, get getFunc, p string) (map[string]string, error) {
 	gp, err := ygot.StringToStructuredPath(p)
 	if err != nil {
@@ -1345,8 +1497,11 @@ func getConfigSubtree(ctx context.Context, get getFunc, p string) (map[string]st
 	rctx, cancel := context.WithTimeout(ctx, gnmiConfigTimeout)
 	defer cancel()
 	resp, err := get(rctx, &gpb.GetRequest{Path: []*gpb.Path{gp}, Type: gpb.GetRequest_CONFIG, Encoding: gpb.Encoding_JSON_IETF})
-	if status.Code(err) == codes.NotFound {
+	switch status.Code(err) {
+	case codes.NotFound:
 		return map[string]string{}, nil
+	case codes.PermissionDenied:
+		return nil, errReadDenied
 	}
 	if err != nil {
 		return nil, err
@@ -1354,18 +1509,26 @@ func getConfigSubtree(ctx context.Context, get getFunc, p string) (map[string]st
 	leaves := map[string]string{}
 	for _, n := range resp.GetNotification() {
 		for _, u := range n.GetUpdate() {
-			flattenUpdate(p, u, leaves)
+			flattenUpdate(p, n.GetPrefix(), u, leaves)
 		}
 	}
 	return leaves, nil
 }
 
 // flattenUpdate adds the leaves of an update to out, sorting list entries by
-// their canonical JSON so list order never causes a difference.
-func flattenUpdate(base string, u *gpb.Update, out map[string]string) {
+// their canonical JSON so list order never causes a difference. The leaf key
+// is the full path: the notification prefix followed by the update path. A
+// path that does not start with base (a DUT that answers relative to the
+// requested path) is placed under base.
+func flattenUpdate(base string, prefix *gpb.Path, u *gpb.Update, out map[string]string) {
 	key := base
-	if s, err := ygot.PathToString(u.GetPath()); err == nil && s != "/" {
-		key = base + s
+	full := &gpb.Path{Elem: append(append([]*gpb.PathElem{}, prefix.GetElem()...), u.GetPath().GetElem()...)}
+	if s, err := ygot.PathToString(full); err == nil && s != "/" {
+		if s == base || strings.HasPrefix(s, base+"/") {
+			key = s
+		} else {
+			key = base + s
+		}
 	}
 	var v any
 	if b := u.GetVal().GetJsonIetfVal(); len(b) > 0 && json.Unmarshal(b, &v) == nil {
@@ -1404,38 +1567,108 @@ func flattenJSON(prefix string, v any, out map[string]string) {
 	}
 }
 
-// snapshotConfig reads every <config_subtrees> path.
-func snapshotConfig(ctx context.Context, get getFunc) (map[string]string, error) {
-	all := map[string]string{}
+// configSnapshot holds the leaves of each <config_subtrees> path. A path
+// whose read the DUT denied (PERMISSION_DENIED) maps to nil and is not
+// compared.
+type configSnapshot map[string]map[string]string
+
+// leafCount returns the number of leaves recorded across all paths.
+func (s configSnapshot) leafCount() int {
+	n := 0
+	for _, leaves := range s {
+		n += len(leaves)
+	}
+	return n
+}
+
+// denied returns the paths whose read was denied, in <config_subtrees> order.
+func (s configSnapshot) denied() []string {
+	var out []string
+	for _, p := range configSubtrees {
+		if leaves, ok := s[p]; ok && leaves == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// snapshotConfig reads every <config_subtrees> path. A denied read is
+// recorded as nil instead of failing, so a Pathz policy that blocks
+// /system/aaa leaves the other paths comparable.
+func snapshotConfig(ctx context.Context, get getFunc) (configSnapshot, error) {
+	snap := configSnapshot{}
 	for _, p := range configSubtrees {
 		leaves, err := getConfigSubtree(ctx, get, p)
+		if errors.Is(err, errReadDenied) {
+			snap[p] = nil
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("gNMI.Get(%s, CONFIG): %w", p, err)
 		}
-		for k, v := range leaves {
-			all[k] = v
-		}
+		snap[p] = leaves
 	}
-	return all, nil
+	return snap, nil
 }
 
-// diffConfig returns every leaf whose value differs, was added, or was removed.
-func diffConfig(base, cur map[string]string) []string {
+// diffConfig compares base and cur path by path. It returns every leaf whose
+// value differs, was added, or was removed (sensitive values redacted), and
+// the paths that could not be compared because a read was denied.
+func diffConfig(base, cur configSnapshot) (diffs, notCompared []string) {
+	for _, p := range configSubtrees {
+		b, c := base[p], cur[p]
+		if b == nil || c == nil {
+			notCompared = append(notCompared, p)
+			continue
+		}
+		diffs = append(diffs, diffLeaves(b, c)...)
+	}
+	sort.Strings(diffs)
+	return diffs, notCompared
+}
+
+// diffLeaves returns every leaf whose value differs, was added, or was
+// removed. Values of sensitive leaves are never printed.
+func diffLeaves(base, cur map[string]string) []string {
 	var diffs []string
 	for k, v := range base {
 		if c, ok := cur[k]; !ok {
-			diffs = append(diffs, fmt.Sprintf("%s: removed (baseline %s)", k, v))
+			diffs = append(diffs, fmt.Sprintf("%s: removed (baseline %s)", k, logValue(k, v)))
 		} else if c != v {
-			diffs = append(diffs, fmt.Sprintf("%s: baseline %s, current %s", k, v, c))
+			diffs = append(diffs, fmt.Sprintf("%s: baseline %s, current %s", k, logValue(k, v), logValue(k, c)))
 		}
 	}
 	for k, v := range cur {
 		if _, ok := base[k]; !ok {
-			diffs = append(diffs, fmt.Sprintf("%s: added (current %s)", k, v))
+			diffs = append(diffs, fmt.Sprintf("%s: added (current %s)", k, logValue(k, v)))
 		}
 	}
-	sort.Strings(diffs)
 	return diffs
+}
+
+// isSensitiveLeaf reports whether the leaf at key holds a credential: its
+// name (without list keys, array index, or module prefix) contains one of
+// sensitiveLeafWords.
+func isSensitiveLeaf(key string) bool {
+	name := key[strings.LastIndex(key, "/")+1:]
+	if i := strings.Index(name, "["); i >= 0 {
+		name = name[:i]
+	}
+	name = strings.ToLower(elemName(name))
+	for _, w := range sensitiveLeafWords {
+		if strings.Contains(name, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// logValue returns v for logging, or "<redacted>" for a sensitive leaf.
+func logValue(key, v string) string {
+	if isSensitiveLeaf(key) {
+		return "<redacted>"
+	}
+	return v
 }
 
 // mountAvailable returns /system/mount-points/mount-point/state/available per
@@ -1475,7 +1708,7 @@ func checkStaging(ctx context.Context, t *testing.T, e *testEnv, step string) bo
 	for name, before := range e.mounts {
 		if after, present := cur[name]; present && before > after && before-after > stagingTolerance {
 			ok = false
-			t.Errorf("%s: staging space not released on mount point %s: available %d -> %d bytes", step, name, before, after)
+			t.Errorf("%s: staging space not released on mount point %s: available %d -> %d megabytes", step, name, before, after)
 		}
 	}
 	return ok
@@ -1511,7 +1744,7 @@ func accessAccepts(ctx context.Context, e *testEnv) map[string]uint64 {
 func withProbe(ctx context.Context, t testing.TB, e *testEnv, fn func(context.Context, *probeConn) outcome) (outcome, time.Time) {
 	dctx, dcancel := context.WithTimeout(ctx, rpcTimeout)
 	defer dcancel()
-	pc, err := dialProbe(dctx, t, e.dut)
+	pc, err := dialProbe(dctx, e)
 	if err != nil {
 		o := newOutcome(dctx, err)
 		o.notSent = true
@@ -1729,17 +1962,28 @@ func runGetBERTResult(ctx context.Context, pc *probeConn) outcome {
 	if err != nil || resp == nil {
 		return o // the verdict reads the per-port fields only for OK
 	}
-	o.perPort = len(resp.GetPerPortResponses())
-	o.perPortAllNotOK = true
+	var st []dpb.BertStatus
 	for _, r := range resp.GetPerPortResponses() {
-		if r.GetStatus() == dpb.BertStatus_BERT_STATUS_OK {
-			o.perPortAllNotOK = false
-		}
+		st = append(st, r.GetStatus())
 	}
+	setPerPort(&o, st)
 	return o
 }
 
-func verdictGetBERTResult(o outcome, _ *testEnv) (bool, string) {
+// setPerPort records the per-port BERT statuses of an OK response.
+func setPerPort(o *outcome, statuses []dpb.BertStatus) {
+	o.perPort = len(statuses)
+	o.perPortAllNotOK = true
+	for _, s := range statuses {
+		if s == dpb.BertStatus_BERT_STATUS_OK {
+			o.perPortAllNotOK = false
+		}
+	}
+}
+
+// verdictUnknownBERTID implements U3 (GetBERTResult) and U5 (StopBERT) for an
+// unknown bert_operation_id.
+func verdictUnknownBERTID(o outcome, _ *testEnv) (bool, string) {
 	if codeIn(o.code, codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition, codes.Unimplemented) {
 		return true, ""
 	}
@@ -1786,8 +2030,17 @@ func verdictStartBERT(o outcome, _ *testEnv) (bool, string) {
 }
 
 func runStopBERT(ctx context.Context, pc *probeConn) outcome {
-	_, err := pc.c.Diag().StopBERT(ctx, &dpb.StopBERTRequest{BertOperationId: bertOpID})
-	return newOutcome(ctx, err)
+	resp, err := pc.c.Diag().StopBERT(ctx, &dpb.StopBERTRequest{BertOperationId: bertOpID})
+	o := newOutcome(ctx, err)
+	if err != nil || resp == nil {
+		return o // the verdict reads the per-port fields only for OK
+	}
+	var st []dpb.BertStatus
+	for _, r := range resp.GetPerPortResponses() {
+		st = append(st, r.GetStatus())
+	}
+	setPerPort(&o, st)
+	return o
 }
 
 func runGetCertificates(ctx context.Context, pc *probeConn) outcome {
@@ -1831,10 +2084,10 @@ func unaryProbes(e *testEnv) []probe {
 	return []probe{
 		{id: "U1", rpc: "/gnoi.file.File/TransferToRemote", run: runTransferToRemoteEmpty, verdict: acceptCodes(codes.InvalidArgument, codes.NotFound, codes.Unimplemented)},
 		{id: "U2", rpc: "/gnoi.file.File/TransferToRemote", run: u2, verdict: acceptCodes(codes.InvalidArgument, codes.NotFound, codes.Unimplemented)},
-		{id: "U3", rpc: "/gnoi.diag.Diag/GetBERTResult", run: runGetBERTResult, verdict: verdictGetBERTResult},
+		{id: "U3", rpc: "/gnoi.diag.Diag/GetBERTResult", run: runGetBERTResult, verdict: verdictUnknownBERTID},
 		{id: "U4a", rpc: "/gnoi.diag.Diag/StartBERT", run: runStartBERT(false), verdict: verdictStartBERT},
 		{id: "U4b", rpc: "/gnoi.diag.Diag/StartBERT", run: runStartBERT(true), verdict: verdictStartBERT},
-		{id: "U5", rpc: "/gnoi.diag.Diag/StopBERT", run: runStopBERT, verdict: acceptCodes(codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition, codes.Unimplemented)},
+		{id: "U5", rpc: "/gnoi.diag.Diag/StopBERT", run: runStopBERT, verdict: verdictUnknownBERTID},
 		{id: "U6", rpc: "/gnoi.certificate.CertificateManagement/GetCertificates", run: runGetCertificates, verdict: acceptCodes(codes.OK, codes.Unimplemented)},
 		{id: "U7", rpc: "/gnoi.certificate.CertificateManagement/CanGenerateCSR", run: runCanGenerateCSR(true), verdict: acceptCodes(codes.OK, codes.Unimplemented)},
 		{id: "U8", rpc: "/gnoi.certificate.CertificateManagement/CanGenerateCSR", run: runCanGenerateCSR(false), verdict: verdictCanGenerateUndefined},
@@ -2015,6 +2268,21 @@ func verdictZ1(o outcome, _ *testEnv) (bool, string) {
 
 // verdictZ3 implements Z3 for OS.Install with zero messages.
 func verdictZ3(o outcome, _ *testEnv) (bool, string) {
+	return verdictInstallNoTransfer(o, "OS.Install with zero messages")
+}
+
+// verdictN1c implements N1c for OS.Install with transfer_content first. It
+// accepts the same results as Z3: no TransferRequest was sent in either case.
+func verdictN1c(o outcome, _ *testEnv) (bool, string) {
+	return verdictInstallNoTransfer(o, "OS.Install with transfer_content first")
+}
+
+// verdictInstallNoTransfer implements the Z3 and N1c accepted set:
+// INVALID_ARGUMENT, FAILED_PRECONDITION, UNIMPLEMENTED, or OK with exactly 1
+// InstallResponse whose install_error.type is UNSPECIFIED, PARSE_FAIL, or
+// INCOMPATIBLE. Any other status (including INTERNAL and UNKNOWN) and any
+// other install_error type (including INSTALL_IN_PROGRESS) fail.
+func verdictInstallNoTransfer(o outcome, what string) (bool, string) {
 	if codeIn(o.code, codes.InvalidArgument, codes.FailedPrecondition, codes.Unimplemented) {
 		return true, ""
 	}
@@ -2025,23 +2293,10 @@ func verdictZ3(o outcome, _ *testEnv) (bool, string) {
 		}
 	}
 	if o.code == codes.OK && o.responses == 0 {
-		return false, "explicit failure: OS.Install with zero messages returned OK with zero InstallResponse messages"
+		return false, fmt.Sprintf("explicit failure: %s returned OK with zero InstallResponse messages", what)
 	}
-	return false, fmt.Sprintf("got %v with %d responses (install_error types %v)", o.code, o.responses, o.installErrors)
-}
-
-// verdictN1c implements N1c for OS.Install with transfer_content first.
-func verdictN1c(o outcome, _ *testEnv) (bool, string) {
-	if o.code != codes.OK {
-		return true, ""
-	}
-	if len(o.installErrors) > 0 {
-		return true, ""
-	}
-	if o.responses == 0 {
-		return false, "explicit failure: OS.Install with transfer_content first returned OK with zero InstallResponse messages"
-	}
-	return false, fmt.Sprintf("got OK with %d InstallResponse messages and no install_error", o.responses)
+	return false, fmt.Sprintf("%s got %v with %d responses (install_error types %v), want INVALID_ARGUMENT, FAILED_PRECONDITION, UNIMPLEMENTED, or OK with exactly 1 install_error of type UNSPECIFIED, PARSE_FAIL, or INCOMPATIBLE",
+		what, o.code, o.responses, o.installErrors)
 }
 
 // verdictDeploy implements Z4 and N1d for Containerz.Deploy.
@@ -2266,6 +2521,9 @@ func runProbe(ctx context.Context, t *testing.T, e *testEnv, p probe, m runMode)
 	checkLiveness(e)
 	if reason := e.brk.tripped(); reason != "" && !m.force {
 		t.Logf("%s skipped: %s", p.id, reason)
+		e.mu.Lock()
+		e.probesSkipped++
+		e.mu.Unlock()
 		return false
 	}
 	m.oracle = m.oracle && e.oracleOn()
@@ -2380,9 +2638,8 @@ func reportLeaks(t *testing.T, e *testEnv, id string, r leakResult) {
 
 func setupEnvironment(ctx context.Context, t *testing.T, e *testEnv) {
 	t.Helper()
-	recordBaseline(ctx, t, e)        // Step 1
-	e.sent = startSentinel(t, e.dut) // Step 2
-	e.brk.budget = probeBudgetFactor * e.sent.interval
+	recordBaseline(ctx, t, e)               // Step 1
+	e.sent = startSentinel(t, e.gnmiDialer) // Step 2
 	runtimeGuard(t, e)
 	t.Cleanup(func() { cleanup(t, e) }) // registered before the first gNOI RPC
 	steps := []struct {
@@ -2432,18 +2689,44 @@ func recordBaseline(ctx context.Context, t *testing.T, e *testEnv) {
 	if e.configSnap, err = snapshotConfig(ctx, longLivedGet(t, e.dut)); err != nil {
 		t.Fatalf("Setup Step 1: <config_snapshot> failed: %v", err)
 	}
-	if len(e.configSnap) == 0 {
+	for _, p := range e.configSnap.denied() {
+		t.Logf("Setup Step 1: configuration comparison NOT RUN for %s: the DUT denied the read (PERMISSION_DENIED, for example from an authorization policy)", p)
+	}
+	if e.configSnap.leafCount() == 0 {
 		t.Log("Setup Step 1: <config_snapshot> is empty (the DUT returned no CONFIG data for <config_subtrees>); the configuration comparison has no leaves to compare")
 	}
-	t.Logf("Setup Step 1: hostname %q, boot-time %d, %d configuration leaves recorded", e.hostname, e.bootTime, len(e.configSnap))
+	t.Logf("Setup Step 1: hostname %q, boot-time %d, %d configuration leaves recorded", e.hostname, e.bootTime, e.configSnap.leafCount())
 }
 
-// runtimeGuard implements the Setup Step 2 runtime guard.
+// probeBudget implements <probe_budget>: 300 x <effective_interval>, capped
+// so that <rpc_timeout>, <invariant_budget>, and <cleanup_budget> still fit
+// between the end of probing and the test deadline. Both are measured from
+// start (Setup Step 1). capped reports whether the deadline lowered it.
+func probeBudget(interval time.Duration, start, deadline time.Time, hasDeadline bool) (budget time.Duration, capped bool) {
+	budget = probeBudgetFactor * interval
+	if !hasDeadline {
+		return budget, false
+	}
+	if avail := deadline.Sub(start) - (rpcTimeout + invariantBudget + cleanupBudget); avail < budget {
+		return avail, true
+	}
+	return budget, false
+}
+
+// runtimeGuard implements the Setup Step 2 runtime guard: it caps
+// <probe_budget> against the test deadline, and stops the test when the
+// deadline leaves no time to probe.
 func runtimeGuard(t *testing.T, e *testEnv) {
-	worst := e.brk.budget + rpcTimeout + invariantBudget + cleanupBudget
-	if dl, ok := t.Deadline(); ok && time.Until(dl) < worst {
+	dl, hasDeadline := t.Deadline()
+	budget, capped := probeBudget(e.sent.interval, e.brk.start, dl, hasDeadline)
+	if budget <= time.Since(e.brk.start) {
 		e.sent.close()
-		t.Fatalf("insufficient test timeout: %v remaining, worst case needs %v", time.Until(dl).Round(time.Second), worst)
+		t.Fatalf("insufficient test timeout: %v remaining, but <rpc_timeout> + <invariant_budget> + <cleanup_budget> need %v after probing",
+			time.Until(dl).Round(time.Second), rpcTimeout+invariantBudget+cleanupBudget)
+	}
+	e.brk.budget = budget
+	if capped {
+		t.Logf("Setup Step 2: <probe_budget> capped by the test deadline to %v (300 x <effective_interval> is %v)", budget.Round(time.Second), probeBudgetFactor*e.sent.interval)
 	}
 }
 
@@ -2455,7 +2738,7 @@ func discoverGNOIServer(ctx context.Context, t *testing.T, e *testEnv) error {
 	if err != nil {
 		return fmt.Errorf("reading /system/grpc-servers failed: %v", err)
 	}
-	port := uint16(introspect.DUTDialer(t, e.dut, introspect.GNOI).DevicePort)
+	port := uint16(e.gnoiDialer.DevicePort)
 	cands := filterServers(servers, func(s *oc.System_GrpcServer) bool { return s.GetPort() == port })
 	if len(cands) != 1 {
 		if len(cands) == 0 {
@@ -2545,7 +2828,7 @@ func observeNewChannel(ctx context.Context, t *testing.T, e *testEnv, cands []*o
 	beforeConn := connectionCounts(ctx, e, cands)
 	dctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
-	pc, err := dialProbe(dctx, t, e.dut)
+	pc, err := dialProbe(dctx, e)
 	if err != nil {
 		countTimeout(dctx, e, err)
 		t.Logf("Setup Step 3: tie-break channel failed: %v", err)
@@ -2599,7 +2882,7 @@ func acceptCounts(ctx context.Context, e *testEnv, servers []*oc.System_GrpcServ
 // awaitAcceptIncrease watches the accept counters (event-driven, bounded by
 // <settle_timeout>) until any server in before reports a larger value.
 func awaitAcceptIncrease(ctx context.Context, e *testEnv, before map[string]uint64) {
-	wctx, cancel := context.WithTimeout(ctx, settleTimeout)
+	wctx, cancel := context.WithTimeout(ctx, e.settle())
 	defer cancel()
 	w := ygnmi.WatchAll(wctx, e.yc, gnmi.OC().System().GrpcServerAny().Counters().ConnectionAccepts().State(),
 		func(v *ygnmi.Value[uint64]) error {
@@ -2648,11 +2931,13 @@ func recordSessionBaseline(ctx context.Context, t *testing.T, e *testEnv) error 
 	}
 	learnIdentity(ctx, t, e, preSessions)
 	learnClientAddress(ctx, t, e)
-	// Let the observation channels of Steps 3 and 4 leave the presence window
-	// before the baseline is recorded (event-driven on oracle samples).
+	// Let the observation channels of Steps 3 and 4 leave the baseline: their
+	// entries may be sampled once more after the close and are absent only
+	// once a later sample confirms it (event-driven on oracle samples).
 	settled := e.lastCloseTime()
 	if !settled.IsZero() {
-		e.orc.waitUntil(ctx, settled.Add(settleTimeout), func() bool { return time.Since(settled) >= e.orc.window() })
+		after := settled.Add(e.orc.interval + e.orc.presence())
+		e.orc.waitUntil(ctx, settled.Add(e.orc.settle()), func() bool { return e.orc.sampledSince(after) })
 	}
 	e.baseSet = e.orc.snapshot()
 	t.Logf("Setup Step 4: baseline has %d connections and %d sessions; <client_address> %q; client identity %q",
@@ -2756,9 +3041,9 @@ func learnIdentity(ctx context.Context, t *testing.T, e *testEnv, pre map[string
 // returns the usernames of the sessions that appear while it is open.
 func markerSessionUsers(ctx context.Context, t *testing.T, e *testEnv) map[string]bool {
 	pre := e.orc.snapshot()
-	mctx, cancel := context.WithTimeout(ctx, settleTimeout)
+	mctx, cancel := context.WithTimeout(ctx, e.settle())
 	defer cancel()
-	conn, err := introspect.DUTDialer(t, e.dut, introspect.GNMI).Dial(mctx)
+	conn, err := e.gnmiDialer.Dial(mctx)
 	if err != nil {
 		t.Logf("Setup Step 4: marker channel failed: %v", err)
 		return nil
@@ -2780,7 +3065,7 @@ func markerSessionUsers(ctx context.Context, t *testing.T, e *testEnv) map[strin
 		return nil
 	}
 	users := map[string]bool{}
-	e.orc.waitUntil(mctx, time.Now().Add(settleTimeout), func() bool {
+	e.orc.waitUntil(mctx, time.Now().Add(e.settle()), func() bool {
 		for id, user := range e.orc.snapshot().sessions {
 			if _, ok := pre.sessions[id]; !ok && user != "" {
 				users[user] = true
@@ -2820,7 +3105,7 @@ func observeNewConnections(ctx context.Context, t *testing.T, e *testEnv) map[st
 	pre := e.orc.snapshot()
 	dctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
-	pc, err := dialProbe(dctx, t, e.dut)
+	pc, err := dialProbe(dctx, e)
 	if err != nil {
 		countTimeout(dctx, e, err)
 		return nil
@@ -2834,7 +3119,7 @@ func observeNewConnections(ctx context.Context, t *testing.T, e *testEnv) map[st
 		return nil
 	}
 	newConns := map[string]string{}
-	e.orc.waitUntil(ctx, time.Now().Add(settleTimeout), func() bool {
+	e.orc.waitUntil(ctx, time.Now().Add(e.settle()), func() bool {
 		for k, a := range e.orc.snapshot().conns {
 			if _, ok := pre.conns[k]; !ok {
 				newConns[k] = a
@@ -3069,11 +3354,11 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 	// bounds both the handshake and the wait for the new session.
 	opened := time.Now()
 	// sctx lives as long as the visibility channel. The dial and the first
-	// response are bounded by the same <settle_timeout> deadline (opened +
-	// settleTimeout), so a stalled DUT cannot hang the test, and success does
-	// not cancel the stream.
+	// response are bounded by the same <settle_timeout> deadline, so a
+	// stalled DUT cannot hang the test, and success does not cancel the
+	// stream.
 	sctx, cancel := context.WithCancel(ctx)
-	conn, err := openVisibilityStream(sctx, t, e, opened.Add(settleTimeout))
+	conn, err := openVisibilityStream(sctx, t, e, opened.Add(e.settle()))
 	if err != nil {
 		cancel()
 		if conn != nil {
@@ -3084,7 +3369,7 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		return false
 	}
 	var own []string
-	appeared := e.orc.waitUntil(ctx, opened.Add(settleTimeout), func() bool {
+	appeared := e.orc.waitUntil(ctx, opened.Add(e.settle()), func() bool {
 		own = e.orc.newEntries(pre, e.orc.snapshot()).sessions
 		return len(own) > 0
 	})
@@ -3096,10 +3381,10 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		return false
 	}
 	if !appeared {
-		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v", settleTimeout)
+		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v", e.settle())
 		return false
 	}
-	gone := e.orc.waitUntil(ctx, time.Now().Add(settleTimeout+e.orc.window()), func() bool {
+	gone := e.orc.waitUntil(ctx, time.Now().Add(e.settle()+e.orc.presence()), func() bool {
 		cur := e.orc.snapshot()
 		for _, id := range own {
 			if _, ok := cur.sessions[id]; ok {
@@ -3108,14 +3393,14 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		}
 		return true
 	})
-	// Entries also age out of the presence window when the oracle stream
-	// goes silent, so "gone" counts only while the stream is healthy.
+	// Absence is confirmed only by fresh samples, and a stall makes the
+	// verdict invalid, so "gone" counts only while the stream is healthy.
 	if err := e.orc.streamErr(); err != nil {
 		t.Errorf("gNOI-5.5.1 Step 1: the oracle subscription stopped or stalled while waiting for the session to be released: %v", err)
 		return false
 	}
 	if !gone {
-		t.Errorf("gNOI-5.5.1 Step 1: session(s) %v still present %v after the channel closed", own, settleTimeout)
+		t.Errorf("gNOI-5.5.1 Step 1: session(s) %v still present %v after the channel closed", own, e.settle())
 		return false
 	}
 	return gnoiSessionVisibility(ctx, t, e)
@@ -3133,7 +3418,7 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 	opened := time.Now()
 	dctx, dcancel := context.WithTimeout(ctx, rpcTimeout)
 	defer dcancel()
-	pc, err := dialProbe(dctx, t, e.dut)
+	pc, err := dialProbe(dctx, e)
 	if err != nil {
 		countTimeout(dctx, e, err)
 		t.Errorf("gNOI-5.5.1 Step 1: dialing a gNOI channel failed: %v", err)
@@ -3157,7 +3442,7 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 	var own []string
 	var endErr error
 	streamEnded := false
-	e.orc.waitUntil(ctx, opened.Add(settleTimeout), func() bool {
+	e.orc.waitUntil(ctx, opened.Add(e.settle()), func() bool {
 		select {
 		case endErr = <-ended:
 			streamEnded = true
@@ -3195,10 +3480,10 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 			t.Logf("gNOI-5.5.1 Step 1: gNOI session visibility check NOT RUN: system.System.Ping ended with %v before a session was observed", o.code)
 			return true
 		}
-		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v while a gNOI stream was open", settleTimeout)
+		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v while a gNOI stream was open", e.settle())
 		return false
 	}
-	gone := e.orc.waitUntil(ctx, time.Now().Add(settleTimeout+e.orc.window()), func() bool {
+	gone := e.orc.waitUntil(ctx, time.Now().Add(e.settle()+e.orc.presence()), func() bool {
 		cur := e.orc.snapshot()
 		for _, id := range own {
 			if _, ok := cur.sessions[id]; ok {
@@ -3212,7 +3497,7 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		return false
 	}
 	if !gone {
-		t.Errorf("gNOI-5.5.1 Step 1: gNOI session(s) %v still present %v after the client canceled the stream", own, settleTimeout)
+		t.Errorf("gNOI-5.5.1 Step 1: gNOI session(s) %v still present %v after the client canceled the stream", own, e.settle())
 		return false
 	}
 	t.Logf("gNOI-5.5.1 Step 1: gNOI session %v appeared and was released", own)
@@ -3226,7 +3511,7 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 func openVisibilityStream(ctx context.Context, t *testing.T, e *testEnv, deadline time.Time) (*grpc.ClientConn, error) {
 	dctx, dcancel := context.WithDeadline(ctx, deadline)
 	defer dcancel()
-	conn, err := introspect.DUTDialer(t, e.dut, introspect.GNMI).Dial(dctx)
+	conn, err := e.gnmiDialer.Dial(dctx)
 	if err != nil {
 		return nil, fmt.Errorf("dialing a new gRPC channel failed: %v", err)
 	}
@@ -3249,7 +3534,7 @@ func openVisibilityStream(ctx context.Context, t *testing.T, e *testEnv, deadlin
 	select {
 	case err = <-first:
 	case <-timer.C:
-		err = fmt.Errorf("no response within %v of opening the channel", settleTimeout)
+		err = fmt.Errorf("no response within %v of opening the channel", e.settle())
 	case <-ctx.Done():
 		err = ctx.Err()
 	}
@@ -3283,6 +3568,7 @@ func testUnaryErrorPaths(ctx context.Context, t *testing.T, e *testEnv) {
 	if reason := e.brk.tripped(); reason != "" {
 		t.Skipf("probing stopped: %s", reason)
 	}
+	skippedBefore := e.skippedProbes()
 	t.Log("gNOI-5.5.1 Step 1 - Oracle visibility check")
 	if !oracleVisibility(ctx, t, e) {
 		e.brk.trip("oracle invalid")
@@ -3303,6 +3589,7 @@ func testUnaryErrorPaths(ctx context.Context, t *testing.T, e *testEnv) {
 	for _, p := range unaryProbes(e) {
 		runProbe(ctx, t, e, p, runMode{oracle: true})
 	}
+	skipIfUnverified(t, e, "gNOI-5.5.1", skippedBefore)
 }
 
 // installLockProbe is the gNOI-5.5.2 Step 4 install lock release check.
@@ -3399,6 +3686,7 @@ func testStreamingErrorPaths(ctx context.Context, t *testing.T, e *testEnv) {
 	if reason := e.brk.tripped(); reason != "" {
 		t.Skipf("probing stopped: %s", reason)
 	}
+	skippedBefore := e.skippedProbes()
 	lockMode := runMode{oracle: true}
 	t.Log("gNOI-5.5.2 Step 1 - Zero-message half-close")
 	for _, p := range zeroMessageProbes() {
@@ -3426,6 +3714,7 @@ func testStreamingErrorPaths(ctx context.Context, t *testing.T, e *testEnv) {
 	runInstallLockCheck(ctx, t, e, lockMode, "gNOI-5.5.2 Step 4 - Install lock release check (after N3)")
 	t.Log("gNOI-5.5.2 Step 5 - The oracle was applied after every probe of Steps 1 to 4 (see each probe above)")
 	logAdmissionCounters(ctx, t, e)
+	skipIfUnverified(t, e, "gNOI-5.5.2", skippedBefore)
 }
 
 // cancelPutProbe is N2.
@@ -3453,8 +3742,8 @@ func cancelPutProbe(e *testEnv) probe {
 // watched with gNMI).
 func checkCancelFileRemoved(ctx context.Context, t *testing.T, e *testEnv) bool {
 	cf := filePath(e.scratchDir, cancelFile)
-	deadline := time.Now().Add(settleTimeout)
-	ticker := time.NewTicker(pollInterval)
+	deadline := time.Now().Add(e.settle())
+	ticker := time.NewTicker(e.settle() / pollDivisor)
 	defer ticker.Stop()
 	var last codes.Code
 	for i := 0; i < maxRemovalPolls; i++ {
@@ -3478,7 +3767,7 @@ func checkCancelFileRemoved(ctx context.Context, t *testing.T, e *testEnv) bool 
 			return false
 		}
 	}
-	t.Errorf("N2 non-mutation: partial <cancel_file> %s remains (File.Stat(%s) %v, still listed or not readable, after %v)", cf, e.scratchDir, last, settleTimeout)
+	t.Errorf("N2 non-mutation: partial <cancel_file> %s remains (File.Stat(%s) %v, still listed or not readable, after %v)", cf, e.scratchDir, last, e.settle())
 	return false
 }
 
@@ -3630,8 +3919,9 @@ func logRepetitionSummary(t *testing.T, skipped string, done, notDone []string) 
 }
 
 // reportRepetitionOutcome logs which gNOI-5.5.3 steps ran. When Steps 2 to 4
-// were skipped and no check failed, it reports the subtest as skipped with
-// the reason, because its repetition and burst did not run; a failure in
+// were skipped, the session check did not run, or a <config_subtrees> path
+// could not be compared, and no check failed, it reports the subtest as
+// skipped with the reasons, because part of it was not verified; a failure in
 // Steps 5 to 8 still fails the subtest (a failed test is never turned into a
 // skip).
 func reportRepetitionOutcome(t *testing.T, e *testEnv, skipped string) {
@@ -3642,9 +3932,15 @@ func reportRepetitionOutcome(t *testing.T, e *testEnv, skipped string) {
 	} else {
 		done = []string{"Step 5", "Step 6", "Step 7", "Step 8"}
 	}
+	if len(e.configNotCompared) > 0 {
+		notDone = append(notDone, fmt.Sprintf("Step 5 configuration comparison of %v (read denied)", e.configNotCompared))
+	}
+	if r := e.sessionUnverified(); r != "" {
+		notDone = append(notDone, "Step 8 "+r)
+	}
 	ran, notRun := logRepetitionSummary(t, skipped, done, notDone)
-	if skipped != "" && !t.Failed() {
-		t.Skipf("gNOI-5.5.3: the checks that ran (%s) held, but the repetition and burst did not run; not run: %s",
+	if (skipped != "" || len(notDone) > 0) && !t.Failed() {
+		t.Skipf("gNOI-5.5.3: the checks that ran (%s) held, but the subtest is not reported as passed; not run: %s",
 			strings.Join(ran, ", "), strings.Join(notRun, "; "))
 	}
 }
@@ -3745,7 +4041,7 @@ func burstChannel(ctx context.Context, t *testing.T, e *testEnv, ch int) {
 		return
 	}
 	dctx, dcancel := context.WithTimeout(ctx, rpcTimeout)
-	pc, err := dialProbe(dctx, t, e.dut)
+	pc, err := dialProbe(dctx, e)
 	if err != nil {
 		// As in withProbe: a dial that does not end within <rpc_timeout>
 		// counts toward <unresponsive_limit>.
@@ -3807,8 +4103,15 @@ func verifyNoRestartNoChange(ctx context.Context, t *testing.T, e *testEnv) {
 	cur, err := snapshotConfig(ctx, longLivedGet(t, e.dut))
 	if err != nil {
 		t.Errorf("gNOI-5.5.3 Step 5: configuration read failed: %v", err)
-	} else if d := diffConfig(e.configSnap, cur); len(d) > 0 {
-		t.Errorf("gNOI-5.5.3 Step 5: configuration changed:\n%s", strings.Join(d, "\n"))
+	} else {
+		d, notCompared := diffConfig(e.configSnap, cur)
+		e.configNotCompared = notCompared
+		for _, p := range notCompared {
+			t.Logf("gNOI-5.5.3 Step 5: configuration comparison NOT RUN for %s: the read was denied (PERMISSION_DENIED)", p)
+		}
+		if len(d) > 0 {
+			t.Errorf("gNOI-5.5.3 Step 5: configuration changed (sensitive values redacted):\n%s", strings.Join(d, "\n"))
+		}
 	}
 	t.Log("gNOI-5.5.3 Step 5: optional process start-time check skipped: OpenConfig does not link <gnoi_server> to a process")
 }
@@ -3963,17 +4266,21 @@ func cleanup(t *testing.T, e *testEnv) {
 	steps := []struct {
 		name string
 		fn   func(context.Context, *testing.T, *testEnv)
+		// always marks a step that needs no RPC and runs even after
+		// <cleanup_budget> expired, so subscriptions and channels are
+		// always closed.
+		always bool
 	}{
-		{"1 StopBERT", cleanupBERT},
-		{"2 boot configuration", cleanupBootConfig},
-		{"3 test files", cleanupFiles},
-		{"4 install lock", cleanupInstallLock},
-		{"5 configuration", cleanupConfig},
-		{"6 close subscriptions", cleanupClose},
-		{"7 health", cleanupHealth},
+		{"1 StopBERT", cleanupBERT, false},
+		{"2 boot configuration", cleanupBootConfig, false},
+		{"3 test files", cleanupFiles, false},
+		{"4 install lock", cleanupInstallLock, false},
+		{"5 configuration", cleanupConfig, false},
+		{"6 close subscriptions", cleanupClose, true},
+		{"7 health", cleanupHealth, false},
 	}
 	for _, s := range steps {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !s.always {
 			t.Errorf("Cleanup step %s not completed: <cleanup_budget> %v expired", s.name, cleanupBudget)
 			continue
 		}
@@ -4098,8 +4405,12 @@ func cleanupConfig(ctx context.Context, t *testing.T, e *testEnv) {
 		t.Errorf("Cleanup step 5: configuration read failed: %v", err)
 		return
 	}
-	if d := diffConfig(e.configSnap, cur); len(d) > 0 {
-		t.Errorf("Cleanup step 5: configuration differs from <config_snapshot>; not reverted (the test pushes no configuration), review these paths:\n%s", strings.Join(d, "\n"))
+	d, notCompared := diffConfig(e.configSnap, cur)
+	for _, p := range notCompared {
+		t.Logf("Cleanup step 5: configuration comparison NOT RUN for %s: the read was denied (PERMISSION_DENIED)", p)
+	}
+	if len(d) > 0 {
+		t.Errorf("Cleanup step 5: configuration differs from <config_snapshot>; not reverted (the test pushes no configuration), review these paths (sensitive values redacted):\n%s", strings.Join(d, "\n"))
 	}
 }
 
@@ -4109,7 +4420,7 @@ func cleanupConfig(ctx context.Context, t *testing.T, e *testEnv) {
 func dialGNMIBounded(ctx context.Context, t *testing.T, e *testEnv) (*grpc.ClientConn, error) {
 	dctx, cancel := context.WithTimeout(ctx, gnmiTimeout)
 	defer cancel()
-	return introspect.DUTDialer(t, e.dut, introspect.GNMI).Dial(dctx)
+	return e.gnmiDialer.Dial(dctx)
 }
 
 func cleanupClose(_ context.Context, _ *testing.T, e *testEnv) {
@@ -4163,8 +4474,13 @@ func TestGNOINegativeRPCSessionHygiene(t *testing.T) {
 	e := &testEnv{
 		dut: dut,
 		yc:  yc,
-		led: &ledger{calls: map[string]int{}},
-		brk: &breaker{start: time.Now()},
+		// The dialers are resolved here, on the test goroutine, because
+		// introspect.DUTDialer calls t.Fatalf on failure and must never run
+		// in the burst goroutines.
+		gnoiDialer: introspect.DUTDialer(t, dut, introspect.GNOI),
+		gnmiDialer: introspect.DUTDialer(t, dut, introspect.GNMI),
+		led:        &ledger{calls: map[string]int{}},
+		brk:        &breaker{start: time.Now()},
 	}
 	ctx := context.Background()
 	setupEnvironment(ctx, t, e)

@@ -13,3 +13,11 @@ platform_exceptions: {
     grpc_aaa_session_state_native_path: "native:/system/aaa/authentication/session"
   }
 }
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    system_mount_point_state_ft: "ciscoxr-mount-ft"
+  }
+}
