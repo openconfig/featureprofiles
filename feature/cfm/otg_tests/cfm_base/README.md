@@ -2,28 +2,36 @@
 
 ## Summary
 
-This test verifies CFM "DOWN MEP" can be established over "EthoCWoMPLSoGRE" dataplane.
+This test verifies CFM "UP MEP" can be established over "EthoCWoMPLSoGRE" dataplane.
+
 ## Testbed type
 
-*  [`featureprofiles/topologies/atedut_8.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_8.testbed)
+* [`featureprofiles/topologies/dutdut_1link_ate_4links.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/dutdut_1link_ate_4links.testbed)
+
+  A 2-DUT topology is required because OTG/ATE does not emulate IEEE 802.1ag CFM UP MEPs or Y.1731 DMM/SLM peers over EthoCWoMPLSoGRE. Using 1-member customer LAGs and removing the unused ATE link from the 8-link testbed cuts ATE port usage from 7 ports to 4 ports while keeping symmetric SPAN captures on both DUTs.
 
 ## Procedure
 
 ### Test environment setup
 
 ```text
-DUT has an ingress and 2 egress aggregate interfaces.
-                         
-    [ ATE Port 1 ]----| Port1  :DUT1:  Port2 | ---- |Port2 :DUT2: Port1 | ---- |ATE Port 2 |  
+DUT1 and DUT2 are connected serially via a transit aggregate, with one customer
+aggregate and one SPAN capture port per DUT (4 ATE links + 1 DUT-DUT link):
+
+    [ ATE Port 1 ]----| Port1  :DUT1:  Port2 | ---- |Port2 :DUT2: Port1 |----[ ATE Port 2 ]
+                               :DUT1:  Port3 | ---- [ ATE Port 3 (DUT1 SPAN capture) ]
+                               :DUT2:  Port3 | ---- [ ATE Port 4 (DUT2 SPAN capture) ]
 ```
 
 Test uses aggregate 802.3ad bundled interfaces (Aggregate Interfaces).
 
-* Ingress Port: nTraffic is generated from Aggregate1 (ATE Ports 1).
+* Ingress Port: Traffic is generated from Aggregate1 (ATE Port 1 <-> DUT1 Port 1).
 
-* Egress Ports: Aggregate2 (ATE Port 2) is used as the destination ports for encapsulated traffic.
+* Egress Ports: Aggregate2 (ATE Port 2 <-> DUT2 Port 1) is used as the destination port for encapsulated traffic.
 
-* Transit Ports: Aggregate3 (DUT1 port 2 and DUT2 Port 2)
+* Transit Ports: Aggregate3 (DUT1 Port 2 <-> DUT2 Port 2).
+
+* Capture Ports: DUT1 Port 3 <-> ATE Port 3 and DUT2 Port 3 <-> ATE Port 4 mirror each DUT's transit aggregate for EthoCWoMPLSoGRE CCM verification.
 
 ### CFM-1.1.1: Generate DUT Configuration
 
@@ -104,7 +112,7 @@ Port mode will have Link loss forwarding enabled while sub-interface mode may no
 
 ### Routing
 
-* Create static route for tunnel destination pointing towards Aggregate 2. 
+* Create static route for tunnel destination pointing towards Aggregate 3. 
 * Static mapping of MPLS label for encapsulation must be configurable
 
 ### MPLS Label
@@ -222,6 +230,10 @@ Verify:
 Verify:
 
 * TODO: Device Health and soak for at least 6 hrs.
+
+### Cleanup
+
+* Restore DUT and ATE interfaces, remove temporary CFM maintenance domains, performance measurement profiles, pseudowire scale entries, and monitor sessions so both DUTs return to their baseline operational state.
 
 ## Canonical OC  
 
