@@ -120,6 +120,31 @@
                 This prevents initial packets from being dropped due to unresolved
                 neighbor entries and makes traffic validation deterministic.
 
+    *   **Hardware FIB Readiness (AFT Verification Before Traffic) (CRITICAL / HIGH PRIORITY):**
+        *   **Anti-pattern:** Assuming that control-plane convergence (`VerifyDUTBGPEstablished`, BGP `SessionState_ESTABLISHED`, BGP RIB/Loc-RIB counters, IS-IS `MustAdjacency` / `AdjacencyState_UP`, static route protocol state, or gRIBI `InstalledInRIB`), a static `time.Sleep`, or a one-shot `gnmi.Get` on `.Afts()` guarantees hardware forwarding readiness before calling `StartTraffic()`. Also calling `otg.PushConfig` + `otg.StartProtocols` inside per-subtest flow helpers *after* route verification, which tears down and restarts protocol sessions right before traffic.
+        *   **Correction:** Explicitly watch the DUT's OpenConfig Abstract Forwarding Table (`.Afts()`) via `cfgplugins` helpers (or `gnmi.Watch`) after control-plane convergence / route programming and before every `StartTraffic()` phase:
+            - **Initial route installation (<=50 routes):** Call `cfgplugins.VerifyRoutes(t, dut, routes, cfgplugins.VerifyRoutesOptions{Fatal: true})`.
+            - **Route withdrawal / policy rejection / gRIBI flush / GR expiry:** Call `cfgplugins.VerifyRoutesAbsent(t, dut, routes, cfgplugins.VerifyRoutesOptions{Fatal: true})`.
+            - **Failover / ECMP / policy preference switch (prefix already exists in AFT):** Call `cfgplugins.VerifyRouteNextHops(...)` or `cfgplugins.VerifyRouteNextHopCount(...)` rather than `VerifyRoutes` (prefix presence alone returns immediately on stale next-hops).
+            - **MPLS static LSPs:** Call `cfgplugins.VerifyMPLSLabels(t, dut, vrf, labels, cfgplugins.VerifyRoutesOptions{Fatal: true})`.
+            - **Scale tests (>50 routes):** Call `cfgplugins.VerifyAFTSummaryCount(...)` (handles `deviations.AFTSummaryOCUnsupported` automatically).
+            - **Avoid mid-test protocol resets:** Do not call `PushConfig` + `StartProtocols` between route verification and `StartTraffic` without re-verifying ARP/ND, protocol sessions, and AFT readiness.
+        *   **BAD (Do not do this):**
+            ```go
+            cfgplugins.VerifyDUTBGPEstablished(t, dut)
+            time.Sleep(30 * time.Second) // Flaky: control-plane ESTABLISHED != hardware FIB programmed
+            ate.OTG().StartTraffic(t)
+            ```
+        *   **GOOD (Do this instead):**
+            ```go
+            cfgplugins.VerifyDUTBGPEstablished(t, dut)
+            otgutils.WaitForARP(t, ate.OTG(), config, "IPv4")
+            cfgplugins.VerifyRoutes(t, dut, map[string]cfgplugins.RouteInfo{
+                "198.51.100.0/24": {IPType: cfgplugins.IPv4},
+            }, cfgplugins.VerifyRoutesOptions{Fatal: true})
+            ate.OTG().StartTraffic(t)
+            ```
+
 *   **Handling Stale Process PID Telemetry Post-Reset:**
     *   **Anti-pattern:** Querying a process PID from telemetry and immediately attempting to kill or restart it without retrying on failure. Telemetry may briefly report a stale PID right after a device startup or reset, leading to intermittent failures.
     *   **Correction:** Implement a retry loop with a backoff when attempting to kill or restart a process based on telemetry-derived PIDs, allowing the telemetry state to refresh.
