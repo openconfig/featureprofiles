@@ -489,6 +489,9 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 		fptest.AssignToNetworkInstance(t, dut, p1.Name(), deviations.DefaultNetworkInstance(dut), 0)
 		fptest.AssignToNetworkInstance(t, dut, p2.Name(), deviations.DefaultNetworkInstance(dut), 0)
 	}
+	t.Cleanup(func() {
+		gnmi.Replace(t, dut, gnmi.OC().Lldp().Enabled().Config(), true)
+	})
 	gnmi.Replace(t, dut, gnmi.OC().Lldp().Enabled().Config(), false)
 
 	if deviations.GRIBIMACOverrideStaticARPStaticRoute(dut) {
@@ -517,6 +520,7 @@ func configureDeviceID(t *testing.T, dut *ondatra.DUTDevice) {
 		t.Fatal("Couldn't find P4RT Node for port: port1")
 	}
 	t.Logf("Configuring P4RT Node: %s", p4rtNode)
+	p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
 	c := oc.Component{}
 	c.Name = ygot.String(p4rtNode)
 	c.IntegratedCircuit = &oc.Component_IntegratedCircuit{}
@@ -648,6 +652,7 @@ func TestP4rtPerformance(t *testing.T) {
 		top:    top,
 	}
 
+	p4rtutils.RegisterClientCleanup(t, args.leader, streamName)
 	if err := setupP4RTClient(args); err != nil {
 		t.Fatalf("Could not setup p4rt client: %v", err)
 	}

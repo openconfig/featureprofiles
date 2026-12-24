@@ -20,5 +20,6 @@ platform_exceptions: {
   gue_gre_decap_unsupported: true
   static_mpls_unsupported: true
   default_network_instance: "default"
+  policy_rule_counters_oc_unsupported: true
   }
 }

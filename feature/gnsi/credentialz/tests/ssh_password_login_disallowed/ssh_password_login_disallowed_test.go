@@ -78,10 +78,35 @@ func TestCredentialz(t *testing.T) {
 	password := credz.GeneratePassword()
 	credz.RotateUserPassword(t, dut, username, password, credz.GenerateVersion(), uint64(time.Now().Unix()))
 
+	t.Cleanup(func() {
+		// Cleanup to remove previous policy which only allowed key auth to make sure we don't
+		// leave dut in a state where we can't reset config for further tests.
+		credz.RotateAuthenticationTypes(t, dut, []cpb.AuthenticationType{
+			cpb.AuthenticationType_AUTHENTICATION_TYPE_PASSWORD,
+			cpb.AuthenticationType_AUTHENTICATION_TYPE_PUBKEY,
+			cpb.AuthenticationType_AUTHENTICATION_TYPE_KBDINTERACTIVE,
+		})
+	})
+
 	credz.RotateTrustedUserCA(t, dut, dir)
 	credz.RotateAuthenticationTypes(t, dut, []cpb.AuthenticationType{
 		cpb.AuthenticationType_AUTHENTICATION_TYPE_PUBKEY,
 	})
+
+	switch dut.Vendor() {
+	case ondatra.JUNIPER:
+		// On Junos per-user authorized principals are mutually exclusive with the HIBA authorized
+		// principals command (configured by hiba_authentication). Clear any HIBA command left
+		// behind by a previous test before configuring the user principal.
+		t.Logf("Juniper vendor, clearing residual HIBA authorized principals command before configuring principal for user %s", username)
+		credz.RotateAuthorizedPrincipalCheck(t, dut, cpb.AuthorizedPrincipalCheckRequest_TOOL_UNSPECIFIED)
+
+		t.Cleanup(func() {
+			// Remove the user principal so that it does not conflict with HIBA in subsequent tests.
+			t.Logf("Juniper vendor, removing authorized principals of user %s", username)
+			credz.RemoveAuthorizedPrincipals(t, dut, username)
+		})
+	}
 	credz.RotateAuthorizedPrincipal(t, dut, username, userPrincipal)
 
 	t.Run("auth should fail ssh password authentication disallowed", func(t *testing.T) {
@@ -205,15 +230,5 @@ func TestCredentialz(t *testing.T) {
 		if !foundRecord {
 			t.Fatalf("Did not find accounting record for %s", username)
 		}
-	})
-
-	t.Cleanup(func() {
-		// Cleanup to remove previous policy which only allowed key auth to make sure we don't
-		// leave dut in a state where we can't reset config for further tests.
-		credz.RotateAuthenticationTypes(t, dut, []cpb.AuthenticationType{
-			cpb.AuthenticationType_AUTHENTICATION_TYPE_PASSWORD,
-			cpb.AuthenticationType_AUTHENTICATION_TYPE_PUBKEY,
-			cpb.AuthenticationType_AUTHENTICATION_TYPE_KBDINTERACTIVE,
-		})
 	})
 }

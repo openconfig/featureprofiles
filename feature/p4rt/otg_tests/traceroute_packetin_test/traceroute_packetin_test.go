@@ -18,10 +18,9 @@ package traceroute_packetin_test
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"testing"
-
-	"flag"
 
 	"github.com/cisco-open/go-p4/p4rt_client"
 	"github.com/cisco-open/go-p4/utils"
@@ -139,6 +138,9 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 		fptest.AssignToNetworkInstance(t, dut, p1.Name(), deviations.DefaultNetworkInstance(dut), 0)
 		fptest.AssignToNetworkInstance(t, dut, p2.Name(), deviations.DefaultNetworkInstance(dut), 0)
 	}
+	t.Cleanup(func() {
+		gnmi.Replace(t, dut, gnmi.OC().Lldp().Enabled().Config(), true)
+	})
 	gnmi.Replace(t, dut, gnmi.OC().Lldp().Enabled().Config(), false)
 }
 
@@ -163,6 +165,7 @@ func configureDeviceID(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice
 		t.Fatal("Couldn't find P4RT Node for port: port1")
 	}
 	t.Logf("Configuring P4RT Node: %s", p4rtNode)
+	p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
 	c := oc.Component{}
 	c.Name = ygot.String(p4rtNode)
 	c.IntegratedCircuit = &oc.Component_IntegratedCircuit{}
@@ -216,10 +219,12 @@ func setupP4RTLeaderAndFollower(ctx context.Context, t *testing.T, dut *ondatra.
 	if err := leader.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
 		return nil, nil, fmt.Errorf("could not initialize p4rt client: %v", err)
 	}
+	p4rtutils.RegisterClientCleanup(t, leader, streamName)
 	follower := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
 	if err := follower.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
 		return nil, nil, fmt.Errorf("could not initialize p4rt client: %v", err)
 	}
+	p4rtutils.RegisterClientCleanup(t, follower, streamName)
 	// Send ClientArbitration message on both p4rt leader and follower clients.
 	clients := []*p4rt_client.P4RTClient{leader, follower}
 	for index, client := range clients {

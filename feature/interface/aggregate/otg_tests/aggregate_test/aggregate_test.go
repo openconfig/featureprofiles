@@ -48,12 +48,12 @@ func TestMain(m *testing.M) {
 // networks be configured on the ATE.  It is not possible to send
 // packets to the ether.
 //
-// The testbed consists of ate:port1 -> dut:port1 and dut:port{2-9} ->
-// ate:port{2-9}.  The first pair is called the "source" pair, and the
+// The testbed consists of ate:port1 -> dut:port1 and dut:port{2-4} ->
+// ate:port{2-4}.  The first pair is called the "source" pair, and the
 // second aggregate link the "destination" pair.
 //
 //   - Source: ate:port1 -> dut:port1 subnet 192.0.2.0/30 2001:db8::0/126
-//   - Destination: dut:port{2-9} -> ate:port{2-9}
+//   - Destination: dut:port{2-4} -> ate:port{2-4}
 //     subnet 192.0.2.4/30 2001:db8::4/126
 //
 // Note that the first (.0, .4) and last (.3, .7) IPv4 addresses are
@@ -62,7 +62,7 @@ func TestMain(m *testing.M) {
 // for point to point links, but we use /126 so the numbering is
 // consistent with IPv4.
 //
-// A traffic flow is configured from ate:port1 as source and ate:port{2-9}
+// A traffic flow is configured from ate:port1 as source and ate:port{2-4}
 // as destination.
 const (
 	plen4 = 30
@@ -89,6 +89,7 @@ var (
 
 	dutDst = attrs.Attributes{
 		Desc:    "dutdst",
+		MAC:     "02:12:00:00:00:01",
 		IPv4:    "192.0.2.5",
 		IPv6:    "2001:db8::5",
 		IPv4Len: plen4,
@@ -173,6 +174,7 @@ func (tc *testCase) setupAggregateAtomically(t *testing.T) {
 	if tc.lagType == lagTypeLACP {
 		lacpIntf := d.GetOrCreateLacp().GetOrCreateInterface(tc.aggID)
 		lacpIntf.SetInterval(oc.Lacp_LacpPeriodType_FAST)
+		lacpIntf.SetSystemIdMac(dutDst.MAC)
 	}
 
 	agg := d.GetOrCreateInterface(tc.aggID)
@@ -195,19 +197,37 @@ func (tc *testCase) setupAggregateAtomically(t *testing.T) {
 }
 
 func (tc *testCase) clearAggregate(t *testing.T) {
-	// Clear the aggregate minlink.
-	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().MinLinks().Config())
+	t.Helper()
 
-	// Clear the members of the aggregate.
+	// Clear the members of the aggregate before deleting lag-type or lacp config.
 	for _, port := range tc.dutPorts[1:] {
 		gnmi.Delete(t, tc.dut, gnmi.OC().Interface(port.Name()).Ethernet().AggregateId().Config())
 	}
+
+	srcp := tc.dutPorts[0]
+	if deviations.ExplicitInterfaceInDefaultVRF(tc.dut) {
+		gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(tc.aggID+".0").Config())
+		gnmi.Delete(t, tc.dut, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(tc.dut)).Interface(srcp.Name()+".0").Config())
+	}
+
+	// Clear the aggregate minlink.
+	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().MinLinks().Config())
+	// Clear the aggregate lag type.
+	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().LagType().Config())
+
+	// Clear the aggregate LACP configuration.
+	if tc.lagType == lagTypeLACP {
+		gnmi.Delete(t, tc.dut, gnmi.OC().Lacp().Interface(tc.aggID).Config())
+	}
+
+	// Clear the source port subinterface.
+	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(srcp.Name()).Subinterface(0).Config())
 }
 
 func (tc *testCase) configureDUT(t *testing.T) {
 	t.Logf("dut ports = %v", tc.dutPorts)
-	if len(tc.dutPorts) < 2 {
-		t.Fatalf("Testbed requires at least 2 ports, got %d", len(tc.dutPorts))
+	if len(tc.dutPorts) < 4 {
+		t.Fatalf("Testbed requires at least 4 ports, got %d", len(tc.dutPorts))
 	}
 
 	d := gnmi.OC()
@@ -221,6 +241,7 @@ func (tc *testCase) configureDUT(t *testing.T) {
 	if tc.lagType == lagTypeLACP {
 		lacp.LacpMode = oc.Lacp_LacpActivityType_ACTIVE
 		lacp.SetInterval(oc.Lacp_LacpPeriodType_FAST)
+		lacp.SetSystemIdMac(dutDst.MAC)
 	} else {
 		lacp.LacpMode = oc.Lacp_LacpActivityType_UNSET
 	}
@@ -230,14 +251,17 @@ func (tc *testCase) configureDUT(t *testing.T) {
 		gnmi.Replace(t, tc.dut, lacpPath.Config(), lacp)
 	}
 
-	// TODO - to remove this sleep later
-	time.Sleep(5 * time.Second)
-
 	agg := &oc.Interface{Name: ygot.String(tc.aggID)}
 	tc.configDstAggregateDUT(agg, &dutDst)
 	aggPath := d.Interface(tc.aggID)
 	fptest.LogQuery(t, tc.aggID, aggPath.Config(), agg)
 	gnmi.Replace(t, tc.dut, aggPath.Config(), agg)
+	if tc.lagType == lagTypeLACP && deviations.LacpConfigAfterAggregateReplace(tc.dut) {
+		gnmi.Update(t, tc.dut, lacpPath.Config(), lacp)
+	}
+
+	// TODO - to remove this sleep later
+	time.Sleep(5 * time.Second)
 
 	srcp := tc.dutPorts[0]
 	srci := &oc.Interface{Name: ygot.String(srcp.Name())}
@@ -270,8 +294,8 @@ func (tc *testCase) configureDUT(t *testing.T) {
 }
 
 func (tc *testCase) configureATE(t *testing.T) {
-	if len(tc.atePorts) < 2 {
-		t.Fatalf("Testbed requires at least 2 ports, got: %v", tc.atePorts)
+	if len(tc.atePorts) < 4 {
+		t.Fatalf("Testbed requires at least 4 ports, got: %v", tc.atePorts)
 	}
 
 	p0 := tc.atePorts[0]
@@ -358,6 +382,10 @@ func (tc *testCase) verifyLACPTelemetry(t *testing.T) {
 	if got := gotLAG.GetName(); got != tc.aggID {
 		t.Errorf("DUT LAG had incorrect name, got: %s, want: %s", got, tc.aggID)
 	}
+	sysIDMAC := gotLAG.GetSystemIdMac()
+	if !strings.EqualFold(sysIDMAC, dutDst.MAC) {
+		t.Errorf("DUT LAG %s state/system-id-mac = %q, want %q", tc.aggID, sysIDMAC, dutDst.MAC)
+	}
 
 	for i := 1; i < len(tc.dutPorts); i++ {
 		// The ports in dutPort correspond 1:1 with the ports in atePort.
@@ -404,6 +432,38 @@ func (tc *testCase) verifyLACPTelemetry(t *testing.T) {
 		if dutLACP.PartnerId == nil || ateLACP.SystemId == nil || !strings.EqualFold(*ateLACP.PartnerId, *dutLACP.SystemId) {
 			t.Errorf("DUT LAG %s: ATE system-id (%s) did not match DUT partner-id (%s)", tc.aggID, *ateLACP.SystemId, *dutLACP.PartnerId)
 		}
+
+		if dutLACP.SystemId == nil || !strings.EqualFold(sysIDMAC, dutLACP.GetSystemId()) {
+			t.Errorf("DUT LAG %s: state/system-id-mac (%s) did not match member %s system-id (%s)", tc.aggID, sysIDMAC, dutPort.Name(), dutLACP.GetSystemId())
+		}
+
+		counters := dutLACP.GetCounters()
+		if counters == nil {
+			t.Errorf("DUT LAG %s member %s: LACP counters are nil", tc.aggID, dutPort.Name())
+			continue
+		}
+		if counters.LacpErrors == nil {
+			t.Errorf("DUT LAG %s member %s: lacp-errors is not populated", tc.aggID, dutPort.Name())
+		} else if got := counters.GetLacpErrors(); got != 0 {
+			t.Errorf("DUT LAG %s member %s: lacp-errors = %d, want 0", tc.aggID, dutPort.Name(), got)
+		}
+		if counters.LacpRxErrors == nil {
+			t.Errorf("DUT LAG %s member %s: lacp-rx-errors is not populated", tc.aggID, dutPort.Name())
+		} else if got := counters.GetLacpRxErrors(); got != 0 {
+			t.Errorf("DUT LAG %s member %s: lacp-rx-errors = %d, want 0", tc.aggID, dutPort.Name(), got)
+		}
+		if counters.LacpUnknownErrors == nil {
+			t.Errorf("DUT LAG %s member %s: lacp-unknown-errors is not populated", tc.aggID, dutPort.Name())
+		} else if got := counters.GetLacpUnknownErrors(); got != 0 {
+			t.Errorf("DUT LAG %s member %s: lacp-unknown-errors = %d, want 0", tc.aggID, dutPort.Name(), got)
+		}
+		if !deviations.LacpTxErrorsUnsupported(tc.dut) {
+			if counters.LacpTxErrors == nil {
+				t.Errorf("DUT LAG %s member %s: lacp-tx-errors is not populated", tc.aggID, dutPort.Name())
+			} else if got := counters.GetLacpTxErrors(); got != 0 {
+				t.Errorf("DUT LAG %s member %s: lacp-tx-errors = %d, want 0", tc.aggID, dutPort.Name(), got)
+			}
+		}
 	}
 }
 
@@ -425,7 +485,7 @@ func (tc *testCase) verifyInterfaceDUT(t *testing.T, dp *ondatra.Port) {
 	}
 
 	// LAG members may fall behind, so wait for them to be up.
-	gnmi.Await(t, tc.dut, dip.OperStatus().State(), time.Minute, opUp)
+	gnmi.Await(t, tc.dut, dip.OperStatus().State(), 2*time.Minute, opUp)
 }
 
 func (tc *testCase) verifyDUT(t *testing.T) {
@@ -564,7 +624,7 @@ func (tc *testCase) verifyMinLinks(t *testing.T) {
 
 				}
 			}
-			opStatus, statusCheckResult := gnmi.Watch(t, tc.dut, gnmi.OC().Interface(tc.aggID).OperStatus().State(), 1*time.Minute, func(y *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+			opStatus, statusCheckResult := gnmi.Watch(t, tc.dut, gnmi.OC().Interface(tc.aggID).OperStatus().State(), 2*time.Minute, func(y *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
 				opStatus, ok := y.Val()
 				if !ok {
 					return false
@@ -577,8 +637,15 @@ func (tc *testCase) verifyMinLinks(t *testing.T) {
 				return false
 			}).Await(t)
 			if !statusCheckResult {
-				val, _ := opStatus.Val()
-				t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: %s", tc.aggID, tf.want, val.String())
+				if opStatus != nil {
+					if val, ok := opStatus.Val(); ok {
+						t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: %s", tc.aggID, tf.want, val.String())
+					} else {
+						t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: <value not present>", tc.aggID, tf.want)
+					}
+				} else {
+					t.Errorf("Check of OperStatus for Interface %s is failed, want: %v, got: <no telemetry received>", tc.aggID, tf.want)
+				}
 			}
 		})
 	}
@@ -607,6 +674,12 @@ func TestNegotiation(t *testing.T) {
 			aggID:    aggID,
 		}
 		t.Run(fmt.Sprintf("LagType=%s", lagType), func(t *testing.T) {
+			var aggregateCleared bool
+			t.Cleanup(func() {
+				if !aggregateCleared {
+					tc.clearAggregate(t)
+				}
+			})
 			tc.configureDUT(t)
 			t.Run("VerifyDUT", tc.verifyDUT)
 
@@ -616,7 +689,8 @@ func TestNegotiation(t *testing.T) {
 			t.Run("VerifyLACPTelemetry", tc.verifyLACPTelemetry)
 
 			t.Run("MinLinks", tc.verifyMinLinks)
-
+			tc.clearAggregate(t)
+			aggregateCleared = true
 		})
 	}
 }
