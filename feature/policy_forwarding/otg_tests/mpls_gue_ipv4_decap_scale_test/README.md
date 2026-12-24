@@ -4,23 +4,24 @@
 This test verifies scaling of MPLSoGUE decapsulation of IP traffic using static MPLS LSP configuration. MPLSoGUE Traffic on ingress to the DUT is decapsulated and IPV4/IPV6 payload is forwarded towards the IPV4/IPV6 egress nexthop.
 
 ## Testbed type
-* [`featureprofiles/topologies/atedut_8.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_8.testbed)
+
+* [`featureprofiles/topologies/atedut_4.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_4.testbed)
 
 ## Procedure
 ### Test environment setup
 
 ```
-DUT has 2 ingress aggregate interfaces and 1 egress aggregate interface.
+DUT has 2 ingress aggregate interfaces (1 member each) and 1 egress aggregate interface (2 members).
 
-                         |         | --eBGP-- | ATE Ports 3,4 |
-    [ ATE Ports 1,2 ]----|   DUT   |          |               |
-                         |         | --eBGP-- | ATE Port 5,6  |
+                         |         | --eBGP-- | ATE Port 3 |
+    [ ATE Ports 1,2 ]----|   DUT   |          |            |
+                         |         | --eBGP-- | ATE Port 4 |
 ```
 
 Test uses aggregate 802.3ad bundled interfaces (Aggregate Interfaces).
 
 * Ingress Ports: Aggregate2 and Aggregate3
-    * Aggregate2 (ATE Ports 3,4) and Aggregate3 (ATE Ports 5,6) are used as the source ports for encapsulated traffic.
+    * Aggregate2 (ATE Port 3) and Aggregate3 (ATE Port 4) are 1-member LACP aggregates used as the source ports for encapsulated traffic.
 
 * Egress Ports: Aggregate1
     * Traffic is forwarded (egress) on Aggregate1 (ATE Ports 1,2) .
@@ -29,7 +30,7 @@ Test uses aggregate 802.3ad bundled interfaces (Aggregate Interfaces).
 Please generate config using PF-1.5.1
 
 ## PF-1.20.2: Verify IPV4/IPV6 traffic scale 
-Generate traffic on ATE Ports 3,4,5,6 having:
+Generate traffic on ATE Ports 3,4 having:
 * Outer source address: random combination of 1000+ IPV4 source addresses from 100.64.0.0/22
 * Outer destination address: Traffic must fall within the configured IPV4 unicast decap prefix range for MPLSoGUE traffic on the device
 * MPLS Labels: Configure streams that map to every egress interface by having associated IPV4/IPV6/Multicast static MPLS labels in the MPLSoGUE header
@@ -124,6 +125,13 @@ Establish a `gNMI Subscribe` to monitor device health and egress packet rates:
 *   **Fail Criteria:**
     *   `gNMI Set` rejects the configuration due to hardware resource or TCAM exhaustion for the IPv6 decapsulation rules.
     *   Packet loss is observed on any specific streams, indicating incomplete hardware programming or processing failures for scaled traffic.
+
+### Cleanup
+
+*   Stop traffic, packet captures, and OTG protocols, remove the static routes,
+    IPv4/IPv6 outer-header decapsulation policies/groups, and loopback address
+    configured during the test, and restore the DUT to its baseline operational
+    state.
 
 ## OpenConfig Path and RPC Coverage
 TODO: Finalize and update the below paths after the review and testing on any vendor device.
