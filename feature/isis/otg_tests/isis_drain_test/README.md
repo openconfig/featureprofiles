@@ -33,7 +33,7 @@ Verify that traffic can be drained out of DUT trunk interfaces by changing ISIS 
 * Step 3 - Send transit traffic from ATE Port-1 destined to the networks advertised by ATE Port-2. Concurrently, send local traffic from ATE Port-1 destined to the DUT's Loopback IP.
 * Step 4 - Set the ISIS Overload bit to `true` via gNMI Set on path `/network-instances/network-instance/protocols/protocol/isis/global/lsp-bit/overload-bit/config/set-bit`.
 * Step 5 - Use gNMI Get to verify the telemetry state `/network-instances/network-instance/protocols/protocol/isis/global/lsp-bit/overload-bit/state/set-bit` reflects the `true` configuration.
-* Step 6 - Wait for convergence. Verify that transit traffic to ATE Port-2 drops to 0. (Because the DUT is no longer valid for transit routing and there are no alternate paths in this topology, ATE Port-1 will stop forwarding this traffic).
+* Step 6 - Wait for convergence. Verify via the IS-IS link-state database that ATE learns the DUT's Level-2 LSP with the `OVERLOAD` flag set.
 * Step 7 - Verify that local traffic (and the iBGP session) to the DUT loopback experiences 0% loss (The overload bit prevents transit routing, but the DUT itself remains reachable).
 * Step 8 - Verify that setting the overload bit does not flap or reset the existing IS-IS adjacencies by checking that the state path `/network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/adjacencies/adjacency/state/adjacency-state` remains `UP` (Adjacency Stability).
 * Step 9 - Clear the ISIS Overload bit by setting it to `false` via gNMI Set on path `/network-instances/network-instance/protocols/protocol/isis/global/lsp-bit/overload-bit/config/set-bit`.
@@ -90,6 +90,20 @@ paths:
   /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/prefix-length:
   /interfaces/interface/subinterfaces/subinterface/ipv6/config/enabled:
   /network-instances/network-instance/afts/ipv4-unicast/ipv4-entry/state/next-hop-group:
+  /network-instances/network-instance/afts/ipv6-unicast/ipv6-entry/state/next-hop-group:
+  /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/global/config/as:
+  /network-instances/network-instance/protocols/protocol/bgp/global/config/router-id:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/neighbor-address:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/peer-as:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/config/peer-group:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/established-transitions:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/state/session-state:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/transport/config/local-address:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/afi-safis/afi-safi/config/enabled:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/config/peer-as:
+  /network-instances/network-instance/protocols/protocol/bgp/peer-groups/peer-group/config/peer-group-name:
   /network-instances/network-instance/protocols/protocol/config/enabled:
   /network-instances/network-instance/protocols/protocol/isis/global/afi-safi/af/config/enabled:
   /network-instances/network-instance/protocols/protocol/isis/global/config/instance:
@@ -101,6 +115,7 @@ paths:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/afi-safi/af/config/enabled:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/config/circuit-type:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/config/enabled:
+  /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/config/passive:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/interface-ref/config/interface:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/interface-ref/config/subinterface:
   /network-instances/network-instance/protocols/protocol/isis/interfaces/interface/levels/level/adjacencies/adjacency/state/adjacency-state:
