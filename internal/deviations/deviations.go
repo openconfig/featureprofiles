@@ -2695,3 +2695,8 @@ func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
 }
+
+// TrafficValidationUponOORUnsupported returns true if traffic validation upon OOR (Out Of Resource) is unsupported.
+func TrafficValidationUponOORUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetTrafficValidationUponOorUnsupported()
+}
