@@ -67,6 +67,7 @@ const (
 	Metadata_TESTBED_DUT_1_LOOP_800G          Metadata_Testbed = 23
 	Metadata_TESTBED_DUT_DUT_2LINKS           Metadata_Testbed = 24
 	Metadata_TESTBED_DUT_2_LOOP_100G          Metadata_Testbed = 25
+	Metadata_TESTBED_DUT_DUT_1LINK_ATE_4LINKS Metadata_Testbed = 26
 )
 
 // Enum value maps for Metadata_Testbed.
@@ -98,6 +99,7 @@ var (
 		23: "TESTBED_DUT_1_LOOP_800G",
 		24: "TESTBED_DUT_DUT_2LINKS",
 		25: "TESTBED_DUT_2_LOOP_100G",
+		26: "TESTBED_DUT_DUT_1LINK_ATE_4LINKS",
 	}
 	Metadata_Testbed_value = map[string]int32{
 		"TESTBED_UNSPECIFIED":              0,
@@ -126,6 +128,7 @@ var (
 		"TESTBED_DUT_1_LOOP_800G":          23,
 		"TESTBED_DUT_DUT_2LINKS":           24,
 		"TESTBED_DUT_2_LOOP_100G":          25,
+		"TESTBED_DUT_DUT_1LINK_ATE_4LINKS": 26,
 	}
 )
 
@@ -724,6 +727,7 @@ type Metadata_Deviations struct {
 	// Skip setting isis-actions set-metric-style-type while configuring
 	// routing-policy statement action
 	// Cisco b/456075095
+	// Juniper b/532844352
 	SkipIsisSetMetricStyleType bool `protobuf:"varint,145,opt,name=skip_isis_set_metric_style_type,json=skipIsisSetMetricStyleType,proto3" json:"skip_isis_set_metric_style_type,omitempty"`
 	// Skip setting disable-metric-propagation while configuring
 	// table-connection
@@ -1463,6 +1467,7 @@ type Metadata_Deviations struct {
 	PerFlowLoadBalancingUnsupported bool `protobuf:"varint,422,opt,name=per_flow_load_balancing_unsupported,json=perFlowLoadBalancingUnsupported,proto3" json:"per_flow_load_balancing_unsupported,omitempty"`
 	// Devices that do not support multipath under bgp peer-group
 	// Cisco: https://partnerissuetracker.corp.google.com/issues/512818868
+	// Nokia: https://issuetracker.google.com/issues/598388673
 	BgpMultipathPathsUnderPeerGroupUnsupported bool `protobuf:"varint,423,opt,name=bgp_multipath_paths_under_peer_group_unsupported,json=bgpMultipathPathsUnderPeerGroupUnsupported,proto3" json:"bgp_multipath_paths_under_peer_group_unsupported,omitempty"`
 	// Functional translator for Cisco XR vendor drop counters.
 	CiscoxrVendordropFt string `protobuf:"bytes,424,opt,name=ciscoxr_vendordrop_ft,json=ciscoxrVendordropFt,proto3" json:"ciscoxr_vendordrop_ft,omitempty"`
@@ -1757,11 +1762,16 @@ type Metadata_Deviations struct {
 	// Device does not support subinterface counters OutErrors
 	// Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 	SubinterfaceCountersOutErrorsUnsupported bool `protobuf:"varint,502,opt,name=subinterface_counters_out_errors_unsupported,json=subinterfaceCountersOutErrorsUnsupported,proto3" json:"subinterface_counters_out_errors_unsupported,omitempty"`
+	// Device leaves AFT origin-protocol as BGP instead of updating it to STATIC
+	// when a floating static route sharing the exact same next-hops as an eBGP
+	// route becomes preferred via a static preference update or deletion.
+	// Juniper: https://issuetracker.google.com/issues/596908291
+	AftOriginProtocolStaleOnSharedNhPrefChange bool `protobuf:"varint,503,opt,name=aft_origin_protocol_stale_on_shared_nh_pref_change,json=aftOriginProtocolStaleOnSharedNhPrefChange,proto3" json:"aft_origin_protocol_stale_on_shared_nh_pref_change,omitempty"`
 	// Device does not support gNMI Subscribe during switchover recovery and
 	// requires gNMI Get polling instead.
 	// Arista: https://partnerissuetracker.corp.google.com/issues/573824242
 	// Cisco:  https://partnerissuetracker.corp.google.com/issues/574372534
-	SwitchoverSubscribeUnsupported bool `protobuf:"varint,503,opt,name=switchover_subscribe_unsupported,json=switchoverSubscribeUnsupported,proto3" json:"switchover_subscribe_unsupported,omitempty"`
+	SwitchoverSubscribeUnsupported bool `protobuf:"varint,504,opt,name=switchover_subscribe_unsupported,json=switchoverSubscribeUnsupported,proto3" json:"switchover_subscribe_unsupported,omitempty"`
 	unknownFields                  protoimpl.UnknownFields
 	sizeCache                      protoimpl.SizeCache
 }
@@ -5037,6 +5047,13 @@ func (x *Metadata_Deviations) GetSubinterfaceCountersOutErrorsUnsupported() bool
 	return false
 }
 
+func (x *Metadata_Deviations) GetAftOriginProtocolStaleOnSharedNhPrefChange() bool {
+	if x != nil {
+		return x.AftOriginProtocolStaleOnSharedNhPrefChange
+	}
+	return false
+}
+
 func (x *Metadata_Deviations) GetSwitchoverSubscribeUnsupported() bool {
 	if x != nil {
 		return x.SwitchoverSubscribeUnsupported
@@ -5100,7 +5117,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xb9\x9f\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"Ƞ\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5112,7 +5129,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\x91\x93\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xfa\x93\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5581,14 +5598,15 @@ const file_metadata_proto_rawDesc = "" +
 	"-subinterface_counters_in_discards_unsupported\x18\xf3\x03 \x01(\bR)subinterfaceCountersInDiscardsUnsupported\x12]\n" +
 	"+subinterface_counters_in_errors_unsupported\x18\xf4\x03 \x01(\bR'subinterfaceCountersInErrorsUnsupported\x12c\n" +
 	".subinterface_counters_out_discards_unsupported\x18\xf5\x03 \x01(\bR*subinterfaceCountersOutDiscardsUnsupported\x12_\n" +
-	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupported\x12I\n" +
-	" switchover_subscribe_unsupported\x18\xf7\x03 \x01(\bR\x1eswitchoverSubscribeUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupported\x12g\n" +
+	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf7\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChange\x12I\n" +
+	" switchover_subscribe_unsupported\x18\xf8\x03 \x01(\bR\x1eswitchoverSubscribeUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
 	"\n" +
 	"deviations\x18\x02 \x01(\v2'.openconfig.testing.Metadata.DeviationsR\n" +
-	"deviations\"\xf4\x05\n" +
+	"deviations\"\x9a\x06\n" +
 	"\aTestbed\x12\x17\n" +
 	"\x13TESTBED_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vTESTBED_DUT\x10\x01\x12\x1a\n" +
@@ -5616,7 +5634,8 @@ const file_metadata_proto_rawDesc = "" +
 	"\x17TESTBED_DUT_1_LOOP_400G\x10\x16\x12\x1b\n" +
 	"\x17TESTBED_DUT_1_LOOP_800G\x10\x17\x12\x1a\n" +
 	"\x16TESTBED_DUT_DUT_2LINKS\x10\x18\x12\x1b\n" +
-	"\x17TESTBED_DUT_2_LOOP_100G\x10\x19\"m\n" +
+	"\x17TESTBED_DUT_2_LOOP_100G\x10\x19\x12$\n" +
+	" TESTBED_DUT_DUT_1LINK_ATE_4LINKS\x10\x1a\"m\n" +
 	"\x04Tags\x12\x14\n" +
 	"\x10TAGS_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10TAGS_AGGREGATION\x10\x01\x12\x18\n" +

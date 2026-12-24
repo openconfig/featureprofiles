@@ -20,11 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"testing"
 
 	"github.com/cisco-open/go-p4/p4rt_client"
 	"github.com/cisco-open/go-p4/utils"
 	"github.com/open-traffic-generator/snappi/gosnappi"
+	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/p4rtutils"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
@@ -123,23 +125,30 @@ func getTracerouteParameter(t *testing.T) PacketIO {
 
 // testPacket setup p4RT client, table entry and send traffic and returns the
 // percentage of packets sent out of each egress port
+// registerP4RTCleanup registers top-level P4RT stream/client, node-id, and
+// election ID state cleanup for TestTraceRoute where leader and follower are
+// shared across subtests.
+func registerP4RTCleanup(t *testing.T, dut *ondatra.DUTDevice, leader, follower *p4rt_client.P4RTClient) {
+	t.Helper()
+	nodes := p4rtutils.P4RTNodesByPort(t, dut)
+	if p4rtNode, ok := nodes["port1"]; ok {
+		p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
+	}
+	p4rtutils.RegisterClientCleanup(t, leader, streamName)
+	p4rtutils.RegisterClientCleanup(t, follower, streamName)
+}
+
 func testPacket(t *testing.T, args *testArgs, flowValues []*flowArgs, EgressPortMap map[string]bool) []float64 {
 	dut := ondatra.DUT(t, "dut")
 	ctx := context.Background()
 	ate := ondatra.ATE(t, "ate")
-	top := args.otgConfig
-	top.Flows().Clear()
 
 	configureDeviceID(ctx, t, dut)
 
-	args = &testArgs{
-		ctx:      ctx,
-		leader:   args.leader,
-		follower: args.follower,
-		dut:      dut,
-		ate:      ate,
-		top:      top,
-	}
+	args.ctx = ctx
+	args.dut = dut
+	args.ate = ate
+	args.top = args.otgConfig
 
 	if err := setupP4RTClient(ctx, args); err != nil {
 		t.Fatalf("Could not setup p4rt client: %v", err)
@@ -188,11 +197,20 @@ func (traceroute *TraceroutePacketIO) GetPacketTemplate() *PacketIOPacket {
 	return &traceroute.PacketIOPacket
 }
 
-func addUDPEntropyHeader(flow gosnappi.Flow) {
+func randRange(seed int64, min, max, count int) []uint32 {
+	rng := rand.New(rand.NewSource(seed))
+	vals := make([]uint32, count)
+	for i := range vals {
+		vals[i] = uint32(rng.Intn(max-min+1) + min)
+	}
+	return vals
+}
+
+func addUDPEntropyHeader(flow gosnappi.Flow, seed int64) {
 	udpHeader := flow.Packet().Add().Udp()
-	// Use distinct ranges and steps for src/dst ports to avoid symmetric XOR cancellation.
-	udpHeader.SrcPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
-	udpHeader.DstPort().Increment().SetStart(10001).SetCount(18000).SetStep(3)
+	// Use deterministic random ports to avoid linear hash correlation across flows.
+	udpHeader.SrcPort().SetValues(randRange(seed, 1024, 65535, targetPkts))
+	udpHeader.DstPort().SetValues(randRange(seed+1, 1024, 65535, targetPkts))
 }
 
 func (traceroute *TraceroutePacketIO) GetTrafficFlow(ate *ondatra.ATEDevice, dstMac string, isIpv4 bool,
@@ -212,7 +230,7 @@ func (traceroute *TraceroutePacketIO) GetTrafficFlow(ate *ondatra.ATEDevice, dst
 		ipHeader.Priority().Dscp().Phb().SetValues(flowValues.outHdrDscp)
 	}
 	if flowValues.udp {
-		addUDPEntropyHeader(flow)
+		addUDPEntropyHeader(flow, 1+flowValues.entropySeedOffset)
 	}
 
 	if flowValues.proto != 0 {
@@ -227,13 +245,16 @@ func (traceroute *TraceroutePacketIO) GetTrafficFlow(ate *ondatra.ATEDevice, dst
 			innerIPHdr.Src().SetValue(flowValues.InnHdrSrcIP)
 			innerIPHdr.Dst().SetValue(flowValues.InnHdrDstIP)
 			innerIPHdr.Priority().Dscp().Phb().SetValue(flowValues.innHdrDscp)
-			addUDPEntropyHeader(flow)
+			addUDPEntropyHeader(flow, 3+flowValues.entropySeedOffset)
 		} else {
 			innerIpv6Hdr := flow.Packet().Add().Ipv6()
 			innerIpv6Hdr.Src().SetValue(flowValues.InnHdrSrcIPv6)
 			innerIpv6Hdr.Dst().SetValue(flowValues.InnHdrDstIPv6)
 			innerIpv6Hdr.TrafficClass().SetValue(flowValues.innHdrDscp << 2)
-			addUDPEntropyHeader(flow)
+			if !deviations.ATEIPv6FlowLabelUnsupported(ate) {
+				innerIpv6Hdr.FlowLabel().SetValues(randRange(5+flowValues.entropySeedOffset, 1, 0xFFFFF, targetPkts))
+			}
+			addUDPEntropyHeader(flow, 3+flowValues.entropySeedOffset)
 		}
 	}
 

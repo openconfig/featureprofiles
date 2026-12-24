@@ -17,6 +17,7 @@ package singleton_test
 import (
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -130,42 +131,154 @@ func (tc *testCase) configInterfaceDUT(i *oc.Interface, dp *ondatra.Port, a *att
 	s6.Mtu = ygot.Uint32(uint32(tc.mtu))
 }
 
-func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) *oc.Component_Port_BreakoutMode_Group {
+type breakoutGroup struct {
+	index        uint8
+	numBreakouts uint8
+}
+
+func defaultBreakoutGroupIndex(dut *ondatra.DUTDevice) uint8 {
+	// Decide which group index to use based on the device vendor.
+	switch dut.Vendor() {
+	case ondatra.ARISTA, ondatra.NOKIA:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func sortedBreakoutPhysicals(breakoutPorts map[string][]string) []string {
+	physicals := make([]string, 0, len(breakoutPorts))
+	for physical := range breakoutPorts {
+		if physical != "" {
+			physicals = append(physicals, physical)
+		}
+	}
+	slices.Sort(physicals)
+	return physicals
+}
+
+func groupNumBreakouts(bm *oc.Component_Port_BreakoutMode, groupIdx uint8) (uint8, bool) {
+	if bm == nil {
+		return 0, false
+	}
+	if g := bm.GetGroup(groupIdx); g != nil && g.GetNumBreakouts() > 0 {
+		return g.GetNumBreakouts(), true
+	}
+	return 0, false
+}
+
+func selectBreakoutGroup(bm *oc.Component_Port_BreakoutMode, preferredIdx uint8) (breakoutGroup, bool) {
+	if bm == nil || len(bm.Group) == 0 {
+		return breakoutGroup{}, false
+	}
+	if n, ok := groupNumBreakouts(bm, preferredIdx); ok {
+		return breakoutGroup{index: preferredIdx, numBreakouts: n}, true
+	}
+	var (
+		found bool
+		best  breakoutGroup
+	)
+	for idx, g := range bm.Group {
+		if g == nil || g.GetNumBreakouts() == 0 {
+			continue
+		}
+		if !found || idx < best.index {
+			found = true
+			best = breakoutGroup{index: idx, numBreakouts: g.GetNumBreakouts()}
+		}
+	}
+	return best, found
+}
+
+func lookupBreakoutModesState(t *testing.T, dut *ondatra.DUTDevice, physicals []string) map[string]*oc.Component_Port_BreakoutMode {
+	t.Helper()
+	res := make(map[string]*oc.Component_Port_BreakoutMode, len(physicals))
+	if len(physicals) == 0 {
+		return res
+	}
+	d := gnmi.OC()
+	batch := gnmi.OCBatch()
+	for _, physical := range physicals {
+		batch.AddPaths(d.Component(physical).Port().BreakoutMode())
+	}
+	if root, ok := gnmi.Lookup(t, dut, batch.State()).Val(); ok && root != nil {
+		for _, physical := range physicals {
+			if bm := root.GetComponent(physical).GetPort().GetBreakoutMode(); bm != nil {
+				res[physical] = bm
+			}
+		}
+	}
+	return res
+}
+
+func lookupBreakoutWithFallback(t *testing.T, dut *ondatra.DUTDevice, physical string, stateBM *oc.Component_Port_BreakoutMode, match func(*oc.Component_Port_BreakoutMode) (breakoutGroup, bool)) (breakoutGroup, bool) {
+	t.Helper()
+	if grp, ok := match(stateBM); ok {
+		return grp, true
+	}
+	cfgBM, ok := gnmi.Lookup(t, dut, gnmi.OC().Component(physical).Port().BreakoutMode().Config()).Val()
+	if !ok {
+		return breakoutGroup{}, false
+	}
+	return match(cfgBM)
+}
+
+func (tc *testCase) configureDUTBreakout(t *testing.T, dut *ondatra.DUTDevice) map[string]breakoutGroup {
 	t.Helper()
 	d := gnmi.OC()
-	var breakoutGroupIndex uint8
-	// Decide which group index to use based on the device vendor
-	switch dut.Vendor() {
-	case ondatra.NOKIA:
-		breakoutGroupIndex = 1
-	default:
-		breakoutGroupIndex = 0
-	}
+	defaultIdx := defaultBreakoutGroupIndex(dut)
 	tc.breakoutPorts = make(map[string][]string)
 
-	for _, dp := range tc.dut.Ports() {
+	batch := gnmi.OCBatch()
+	var breakoutCandidatePorts []*ondatra.Port
+	for _, dp := range dut.Ports() {
 		// TODO(liulk): figure out a better way to detect breakout port.
 		if dp.PMD() != ondatra.PMD100GBASEFR {
 			continue
 		}
-		parent := gnmi.Get(t, tc.dut, gnmi.OC().Interface(dp.Name()).HardwarePort().State())
-		tc.breakoutPorts[parent] = append(tc.breakoutPorts[parent], dp.Name())
+		batch.AddPaths(d.Interface(dp.Name()).HardwarePort())
+		breakoutCandidatePorts = append(breakoutCandidatePorts, dp)
 	}
-	var group *oc.Component_Port_BreakoutMode_Group
-	for physical := range tc.breakoutPorts {
+	if len(breakoutCandidatePorts) > 0 {
+		if results, ok := gnmi.Lookup(t, dut, batch.State()).Val(); ok && results != nil {
+			for _, dp := range breakoutCandidatePorts {
+				parent := results.GetInterface(dp.Name()).GetHardwarePort()
+				if parent == "" {
+					continue
+				}
+				tc.breakoutPorts[parent] = append(tc.breakoutPorts[parent], dp.Name())
+			}
+		}
+	}
+
+	physicals := sortedBreakoutPhysicals(tc.breakoutPorts)
+	stateBMs := lookupBreakoutModesState(t, dut, physicals)
+	wantBreakouts := make(map[string]breakoutGroup, len(physicals))
+	for _, physical := range physicals {
+		grp, ok := lookupBreakoutWithFallback(t, dut, physical, stateBMs[physical], func(bm *oc.Component_Port_BreakoutMode) (breakoutGroup, bool) {
+			return selectBreakoutGroup(bm, defaultIdx)
+		})
+		if ok {
+			t.Logf("Keeping existing breakout configuration on %s: group=%d num-breakouts=%d", physical, grp.index, grp.numBreakouts)
+			wantBreakouts[physical] = grp
+			continue
+		}
+
+		const defaultNumBreakouts = 4
 		comp := &oc.Component{
 			Name: ygot.String(physical),
 		}
 		bmode := comp.GetOrCreatePort().GetOrCreateBreakoutMode()
-		group = bmode.GetOrCreateGroup(breakoutGroupIndex)
+		group := bmode.GetOrCreateGroup(defaultIdx)
 		// TODO(liulk): use one of the logical port.Speed().
 		group.BreakoutSpeed = oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB
-		group.NumBreakouts = ygot.Uint8(4)
+		group.NumBreakouts = ygot.Uint8(defaultNumBreakouts)
 
 		compPath := d.Component(physical)
-		gnmi.Replace(t, tc.dut, compPath.Config(), comp)
+		gnmi.Replace(t, dut, compPath.Config(), comp)
+		wantBreakouts[physical] = breakoutGroup{index: defaultIdx, numBreakouts: defaultNumBreakouts}
 	}
-	return group
+	return wantBreakouts
 }
 
 func (tc *testCase) configureDUT(t *testing.T) {
@@ -245,6 +358,35 @@ const (
 	dynamic        = oc.IfIp_NeighborOrigin_DYNAMIC
 )
 
+// watchNeighborLeaf starts a gNMI Watch on a neighbor state leaf so multiple
+// leaves can converge concurrently within the same timeout window.
+func watchNeighborLeaf[T any](t *testing.T, dut *ondatra.DUTDevice, q ygnmi.SingletonQuery[T], timeout time.Duration, match func(T) bool) *gnmi.Watcher[T] {
+	t.Helper()
+	return gnmi.Watch(t, dut, q, timeout, func(val *ygnmi.Value[T]) bool {
+		if val == nil {
+			return false
+		}
+		got, present := val.Val()
+		return present && match(got)
+	})
+}
+
+// awaitNeighborLeaf waits for a neighbor state watch to satisfy its predicate
+// and returns a descriptive mismatch or timeout error if it does not.
+func awaitNeighborLeaf[T any](t *testing.T, w *gnmi.Watcher[T], timeout time.Duration, want T) error {
+	t.Helper()
+	val, ok := w.Await(t)
+	if ok {
+		return nil
+	}
+	if val != nil {
+		if got, present := val.Val(); present {
+			return fmt.Errorf("got %v, want %v", got, want)
+		}
+	}
+	return fmt.Errorf("not present after %v, want %v", timeout, want)
+}
+
 func (tc *testCase) verifyInterfaceDUT(
 	t *testing.T,
 	dp *ondatra.Port,
@@ -304,29 +446,46 @@ func (tc *testCase) verifyInterfaceDUT(
 	}
 
 	if !deviations.IPNeighborMissing(tc.dut) {
-		// IPv4 neighbor discovered by ARP.
-		dis4np := disp.Ipv4().Neighbor(atea.IPv4)
-		if got := gnmi.Get(t, tc.dut, dis4np.Origin().State()); got != dynamic {
-			t.Errorf("%s IPv4 neighbor %s origin got %v, want %v", dp, atea.IPv4, got, dynamic)
-		}
+		// Wait for DUT neighbor telemetry to converge; otgutils.WaitForARP only
+		// checks OTG and IPv6 link-local ND can satisfy it before global unicast
+		// ND entries populate on the DUT.
+		const neighborTimeout = time.Minute
+		isDynamic := func(got oc.E_IfIp_NeighborOrigin) bool { return got == dynamic }
 
-		// IPv6 neighbor discovered by ARP.
+		dis4np := disp.Ipv4().Neighbor(atea.IPv4)
 		dis6np := disp.Ipv6().Neighbor(atea.IPv6)
-		if got := gnmi.Get(t, tc.dut, dis6np.Origin().State()); got != dynamic {
-			t.Errorf("%s IPv6 neighbor %s origin got %v, want %v", dp, atea.IPv6, got, dynamic)
+
+		w4Origin := watchNeighborLeaf(t, tc.dut, dis4np.Origin().State(), neighborTimeout, isDynamic)
+		defer w4Origin.Cancel()
+		w6Origin := watchNeighborLeaf(t, tc.dut, dis6np.Origin().State(), neighborTimeout, isDynamic)
+		defer w6Origin.Cancel()
+		w6IP := watchNeighborLeaf(t, tc.dut, dis6np.Ip().State(), neighborTimeout, func(got string) bool {
+			return strings.EqualFold(got, atea.IPv6)
+		})
+		defer w6IP.Cancel()
+		w6MAC := watchNeighborLeaf(t, tc.dut, dis6np.LinkLayerAddress().State(), neighborTimeout, func(got string) bool {
+			return strings.EqualFold(got, atea.MAC)
+		})
+		defer w6MAC.Cancel()
+
+		if err := awaitNeighborLeaf(t, w4Origin, neighborTimeout, dynamic); err != nil {
+			t.Errorf("%s IPv4 neighbor %s origin %v", dp, atea.IPv4, err)
 		}
-		if got := gnmi.Get(t, tc.dut, dis6np.Ip().State()); !strings.EqualFold(got, atea.IPv6) {
-			t.Errorf("%s IPv6 neighbor %s ip got %v, want %v", dp, atea.IPv6, got, atea.IPv6)
+		if err := awaitNeighborLeaf(t, w6Origin, neighborTimeout, dynamic); err != nil {
+			t.Errorf("%s IPv6 neighbor %s origin %v", dp, atea.IPv6, err)
 		}
-		if got := gnmi.Get(t, tc.dut, dis6np.LinkLayerAddress().State()); !strings.EqualFold(got, atea.MAC) {
-			t.Errorf("%s IPv6 neighbor %s link-layer-address got %v, want %v", dp, atea.IPv6, got, atea.MAC)
+		if err := awaitNeighborLeaf(t, w6IP, neighborTimeout, atea.IPv6); err != nil {
+			t.Errorf("%s IPv6 neighbor %s ip %v", dp, atea.IPv6, err)
+		}
+		if err := awaitNeighborLeaf(t, w6MAC, neighborTimeout, atea.MAC); err != nil {
+			t.Errorf("%s IPv6 neighbor %s link-layer-address %v", dp, atea.IPv6, err)
 		}
 	}
 }
 
 // verifyDUT checks the telemetry against the parameters set by
 // configureDUT().
-func (tc *testCase) verifyDUT(t *testing.T, breakoutGroup *oc.Component_Port_BreakoutMode_Group) {
+func (tc *testCase) verifyDUT(t *testing.T, wantBreakouts map[string]breakoutGroup) {
 	t.Run("Port1", func(t *testing.T) {
 		tc.verifyInterfaceDUT(t, tc.dut.Port(t, "port1"), tc.duti1, &ateSrc)
 	})
@@ -334,14 +493,23 @@ func (tc *testCase) verifyDUT(t *testing.T, breakoutGroup *oc.Component_Port_Bre
 		tc.verifyInterfaceDUT(t, tc.dut.Port(t, "port2"), tc.duti2, &ateDst)
 	})
 	t.Run("Breakout", func(t *testing.T) {
-		for physical := range tc.breakoutPorts {
-			if physical == "" {
-				continue // Not a breakout.
+		physicals := sortedBreakoutPhysicals(tc.breakoutPorts)
+		stateBMs := lookupBreakoutModesState(t, tc.dut, physicals)
+		for _, physical := range physicals {
+			want := wantBreakouts[physical]
+			got, ok := lookupBreakoutWithFallback(t, tc.dut, physical, stateBMs[physical], func(bm *oc.Component_Port_BreakoutMode) (breakoutGroup, bool) {
+				n, ok := groupNumBreakouts(bm, want.index)
+				if !ok {
+					return breakoutGroup{}, false
+				}
+				return breakoutGroup{index: want.index, numBreakouts: n}, true
+			})
+			if !ok {
+				t.Errorf("component %s breakout group %d num-breakouts not present, want = %v", physical, want.index, want.numBreakouts)
+				continue
 			}
-			const want = 4
-			got := breakoutGroup.GetNumBreakouts()
-			if got != want {
-				t.Errorf("number of brekaoutports  = %v, want = %v", got, want)
+			if got.numBreakouts != want.numBreakouts {
+				t.Errorf("component %s breakout group %d num-breakouts = %v, want = %v", physical, want.index, got.numBreakouts, want.numBreakouts)
 			}
 		}
 	})
@@ -556,9 +724,9 @@ func (tc *testCase) testFlow(t *testing.T, packetSize uint16, configIPHeader otg
 func (tc *testCase) testMTU(t *testing.T) {
 	tc.configureDUT(t)
 	tc.configureATE(t)
-	breakoutGroup := tc.configureDUTBreakout(t, tc.dut)
+	wantBreakouts := tc.configureDUTBreakout(t, tc.dut)
 
-	t.Run("VerifyDUT", func(t *testing.T) { tc.verifyDUT(t, breakoutGroup) })
+	t.Run("VerifyDUT", func(t *testing.T) { tc.verifyDUT(t, wantBreakouts) })
 	t.Run("VerifyATE", func(t *testing.T) { tc.verifyATE(t) })
 
 	for _, c := range []struct {

@@ -2232,6 +2232,7 @@ func PerFlowLoadBalancingUnsupported(dut *ondatra.DUTDevice) bool {
 }
 
 // BgpMultipathPathsUnderPeerGroupUnsupported returns true if the device does not support BGP multipath paths under peer group
+// Nokia: https://issuetracker.google.com/issues/598388673
 func BgpMultipathPathsUnderPeerGroupUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpMultipathPathsUnderPeerGroupUnsupported()
 }
@@ -2693,4 +2694,13 @@ func SubinterfaceCountersOutDiscardsUnsupported(dut *ondatra.DUTDevice) bool {
 // Juniper: https://partnerissuetracker.corp.google.com/issues/595915068
 func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetSubinterfaceCountersOutErrorsUnsupported()
+}
+
+// AFTOriginProtocolStaleOnSharedNHPrefChange returns true if the device leaves
+// AFT origin-protocol as BGP instead of updating it to STATIC when a floating
+// static route sharing the exact same next-hops as an eBGP route becomes
+// preferred via a static preference update or deletion.
+// Juniper: https://issuetracker.google.com/issues/596908291
+func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
 }
