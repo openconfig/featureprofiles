@@ -6,6 +6,13 @@ This is to test the functionality of decapsulation of GUEv1 to IPv4 or IPv6 payl
 GUEv1 decapsulation matching destination-address-prefix-set and TTL and DSCP behavior test is documented in [#4178](https://github.com/openconfig/featureprofiles/pull/4178).
 
 ## Topology
+* [`featureprofiles/topologies/atedut_4.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_4.testbed)
+
+Four physical DUT–ATE links (`Port1`–`Port4`) host all five logical ATE roles using 802.1Q VLAN subinterfaces on shared egress ports:
+* `DUT:Port1 <-> ATE:Port1`: `ATE1` (eBGP AS200 + IS-IS).
+* `DUT:Port2 <-> ATE:Port2`: `ATE2` (VLAN 10, iBGP AS100 + IS-IS) and `ATE5` (VLAN 20, eBGP AS200).
+* `DUT:Port3,Port4 <-> ATE:Port3,Port4` (`LAG1`): `ATE3` (VLAN 10, iBGP AS100 + IS-IS + static MPLS LSP) and `ATE4` (VLAN 20, eBGP AS200).
+
 ```mermaid
 graph LR; 
 subgraph DUT [DUT]
@@ -13,31 +20,24 @@ subgraph DUT [DUT]
     B2[Port2]
     B3[Port3]
     B4[Port4]
-    B5[Port5]
-    B6[Port6]
-    B7[Port7]
 end
-subgraph ATE2 [ATE2]
-    N1[Port1]
+subgraph ATE2 [ATE2 - Port2 VLAN 10]
+    N1[Port2.10]
 end
-subgraph ATE3 [ATE3]
-    N21[Port2]
-    N22[Port3]
+subgraph ATE3 [ATE3 - LAG1 VLAN 10]
+    N21[Port3/Port4.10]
 end
-subgraph ATE4 [ATE4]
-    N31[Port4]
-    N32[Port5]
+subgraph ATE4 [ATE4 - LAG1 VLAN 20]
+    N31[Port3/Port4.20]
 end
-subgraph ATE5 [ATE5]
-    N4[Port6]
+subgraph ATE5 [ATE5 - Port2 VLAN 20]
+    N4[Port2.20]
 end
 A1[ATE1:Port1] <--EBGP--> B1; 
-B2 <--IBGP--> N1; 
-B3 <-- [LAG1] IBGP --> N21;
-B4 <-- [LAG1] IBGP --> N22;
-B5 <-- [LAG2] EBGP --> N31; 
-B6 <-- [LAG2] EBGP --> N32;
-B7 <-- EBGP --> N4; 
+B2 <-- [VLAN 10] IBGP --> N1;
+B3 & B4 <-- [LAG1 VLAN 10] IBGP --> N21;
+B3 & B4 <-- [LAG1 VLAN 20] EBGP --> N31;
+B2 <-- [VLAN 20] EBGP --> N4;
 ```
 
 ## Configuration generation of DUT and ATE
@@ -77,7 +77,7 @@ B7 <-- EBGP --> N4;
 | ATE1           | EBGP                   | Loopback[1-10]v4/32 | IPv4 DUT <--> ATE1                     | ATE1LO[1-10]v4   |
 | ATE2 and ATE3  | IBGP                   | IPv4prefix11-20/24  | IPv4 DUT <--> ATE2 and DUT <--> ATE3   | Host2v4         |
 | ATE2 and ATE3  | IBGP                   | IPv6prefix11-20/64  | IPv6 DUT <--> ATE2 and DUT <--> ATE3   | Host2v6         |
-| ATE3           | IBGP                   | IPv4prefix21-30/24  | IPv4 DUT <--> ATE2 and DUT <--> ATE3   | Host3v4         |
+| ATE3           | IBGP                   | IPv4prefix21-30/24  | IPv4 DUT <--> ATE3 (LAG1 VLAN 10)      | Host3v4         |
 | ATE4 and ATE5  | EBGP                   | IPv4prefix31-40/24  | IPv4 DUT <--> ATE4 and DUT <--> ATE5   | Host4v4         |
 | ATE4 and ATE5  | EBGP                   | IPv6prefix31-40/64  | IPv6 DUT <--> ATE4 and DUT <--> ATE5   | Host4v6         |
 
@@ -171,26 +171,26 @@ B7 <-- EBGP --> N4;
    traffic (UDP 6080) matches the configured UDP decap port criteria
 -  Therefore, DUT will decapsulate the outer header and perform a lookup based on the inner IP address
 -  The following traffic distribution validations are applicable as per the flow-type that is being tested
-    - Flow#1 for H3 should be load-balanced across the lag members via ATE3
-    - Flow#2 for H2 should be load-balanced via ATE2 and ATE3
-        - Traffic via ATE3 should be load-balanced across the lag members 
-    - Flow#3 for H2 should be load-balanced via ATE2 and ATE3
-        - Traffic via ATE3 should be load-balanced across the lag members
-    - Flow#4 for H4 should be load-balanced via ATE4 and ATE5
-        - Traffic forwarded towards ATE4 (via LAG2) should be load-balanced across the LAG members
-    - Flow#5 for H4 should be load-balanced via ATE4 and ATE5
-        - Traffic forwarded towards ATE4 (via LAG2) should be load-balanced across the LAG members
-    - Flow#6 for H3 should be load-balanced across the lag members via ATE3
-    - Flow#7 for H2 should be load-balanced via ATE2 and ATE3
-        - Traffic via ATE3 should be load-balanced across the lag members 
-    - Flow#8 for H2 should be load-balanced via ATE2 and ATE3
-        - Traffic via ATE3 should be load-balanced across the lag members
-    - Flow#9 for H4 should be load-balanced via ATE4 and ATE5
-        - Traffic forwarded towards ATE4 (via LAG2) should be load-balanced across the LAG members
-    - Flow#10 for H4 should be load-balanced via ATE4 and ATE5
-        - Traffic forwarded towards ATE4 (via LAG2) should be load-balanced across the LAG members
+    - Flow#1 for H3 should be load-balanced across the LAG members (`Port3` and `Port4`) via ATE3 (LAG1 VLAN 10)
+    - Flow#2 for H2 should be load-balanced via ATE2 (Port2 VLAN 10) and ATE3 (LAG1 VLAN 10)
+        - Traffic via ATE3 should be load-balanced across the LAG members (`Port3` and `Port4`)
+    - Flow#3 for H2 should be load-balanced via ATE2 (Port2 VLAN 10) and ATE3 (LAG1 VLAN 10)
+        - Traffic via ATE3 should be load-balanced across the LAG members (`Port3` and `Port4`)
+    - Flow#4 for H4 should be load-balanced via ATE4 (LAG1 VLAN 20) and ATE5 (Port2 VLAN 20)
+        - Traffic forwarded towards ATE4 (via LAG1 VLAN 20) should be load-balanced across the LAG members (`Port3` and `Port4`)
+    - Flow#5 for H4 should be load-balanced via ATE4 (LAG1 VLAN 20) and ATE5 (Port2 VLAN 20)
+        - Traffic forwarded towards ATE4 (via LAG1 VLAN 20) should be load-balanced across the LAG members (`Port3` and `Port4`)
+    - Flow#6 for H3 should be load-balanced across the LAG members (`Port3` and `Port4`) via ATE3 (LAG1 VLAN 10)
+    - Flow#7 for H2 should be load-balanced via ATE2 (Port2 VLAN 10) and ATE3 (LAG1 VLAN 10)
+        - Traffic via ATE3 should be load-balanced across the LAG members (`Port3` and `Port4`)
+    - Flow#8 for H2 should be load-balanced via ATE2 (Port2 VLAN 10) and ATE3 (LAG1 VLAN 10)
+        - Traffic via ATE3 should be load-balanced across the LAG members (`Port3` and `Port4`)
+    - Flow#9 for H4 should be load-balanced via ATE4 (LAG1 VLAN 20) and ATE5 (Port2 VLAN 20)
+        - Traffic forwarded towards ATE4 (via LAG1 VLAN 20) should be load-balanced across the LAG members (`Port3` and `Port4`)
+    - Flow#10 for H4 should be load-balanced via ATE4 (LAG1 VLAN 20) and ATE5 (Port2 VLAN 20)
+        - Traffic forwarded towards ATE4 (via LAG1 VLAN 20) should be load-balanced across the LAG members (`Port3` and `Port4`)
     - No packet loss should be observed
-    - Port traffic counters will be leveraged to verify the loab-balance behavior
+    - Port traffic counters will be leveraged to verify the load-balance behavior
 
 ### PF-1.22.2: GUE Decapsulation over non-matching ipv6 decap address [Negative]
 - Configure the DUT and ATE as stated above
