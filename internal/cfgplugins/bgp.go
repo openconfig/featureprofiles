@@ -182,6 +182,10 @@ type BGPSession struct {
 
 // BGPConfig holds all parameters needed to configure BGP on the DUT.
 type BGPConfig struct {
+	// BGPName is the BGP protocol instance name. Defaults to "BGP" when empty.
+	BGPName string
+	// Replace uses a replace operation instead of an update for the BGP protocol.
+	Replace bool
 	// DutAS is the AS number of the DUT.
 	DutAS uint32
 	// ECMPMaxPath is the maximum number of paths to advertise per prefix for both iBGP and eBGP.
@@ -937,9 +941,13 @@ func ConfigureDUTBGP(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetBatch,
 	t.Helper()
 	d := gnmi.OC()
 
-	dutBgpConfPath := d.NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP")
+	name := cfg.BGPName
+	if name == "" {
+		name = "BGP"
+	}
+	dutBgpConfPath := d.NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, name)
 	// Create BGP config
-	dutBgpConf := &oc.NetworkInstance_Protocol{Identifier: oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, Name: ygot.String("BGP"), Bgp: &oc.NetworkInstance_Protocol_Bgp{}}
+	dutBgpConf := &oc.NetworkInstance_Protocol{Identifier: oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, Name: ygot.String(name), Bgp: &oc.NetworkInstance_Protocol_Bgp{}}
 	bgp := dutBgpConf.Bgp
 	global := bgp.GetOrCreateGlobal()
 	global.As = ygot.Uint32(cfg.DutAS)
@@ -994,7 +1002,11 @@ func ConfigureDUTBGP(t *testing.T, dut *ondatra.DUTDevice, batch *gnmi.SetBatch,
 			}
 		}
 	}
-	gnmi.BatchUpdate(batch, dutBgpConfPath.Config(), dutBgpConf)
+	if cfg.Replace {
+		gnmi.BatchReplace(batch, dutBgpConfPath.Config(), dutBgpConf)
+	} else {
+		gnmi.BatchUpdate(batch, dutBgpConfPath.Config(), dutBgpConf)
+	}
 	return dutBgpConf
 }
 
