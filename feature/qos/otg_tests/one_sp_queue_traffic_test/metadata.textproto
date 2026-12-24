@@ -19,6 +19,7 @@ platform_exceptions: {
   }
   deviations: {
     interface_ref_interface_id_format: true
+    ecn_profile_required_definition: true
   }
 }
 platform_exceptions: {
