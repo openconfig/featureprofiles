@@ -20,17 +20,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
-	"os"
 	"sort"
 	"strconv"
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/pcap"
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
@@ -38,15 +32,15 @@ import (
 	baseScenario "github.com/openconfig/featureprofiles/internal/encapfrr"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/gribi"
-	"github.com/openconfig/featureprofiles/internal/helpers"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/featureprofiles/internal/vrfpolicy"
-	"github.com/openconfig/gribigo/chk"
+	gribiclient "github.com/openconfig/gribigo/client"
 	"github.com/openconfig/gribigo/constants"
 	"github.com/openconfig/gribigo/fluent"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
 	"github.com/openconfig/ondatra/otg"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
@@ -56,17 +50,25 @@ func TestMain(m *testing.M) {
 	fptest.RunTests(m)
 }
 
-// Settings for configuring the baseline testbed with the test
-// topology.
+// 4-link testbed topology (TESTBED_DUT_ATE_4LINKS):
 //
-// ATE port-1 <------> port-1 DUT
-// DUT port-2 <------> port-2 ATE
-// DUT port-3 <------> port-3 ATE
-// DUT port-4 <------> port-4 ATE
-// DUT port-5 <------> port-5 ATE
-// DUT port-6 <------> port-6 ATE
-// DUT port-7 <------> port-7 ATE
-// DUT port-8 <------> port-8 ATE
+//	ATE port-1 <------> port-1 DUT  Bidirectional native L3 link (always UP):
+//	                                - ATE -> DUT (Rx): test ingress (DSCP 10 -> ENCAP_TE_VRF_A)
+//	                                - DUT <-> ATE (Tx/Rx): DEFAULT VRF IS-IS L2 + iBGP (203.0.113.10)
+//	                                - DUT -> ATE (Tx): unencapsulated DEFAULT VRF decap fallback
+//	DUT port-2..4 <---> port-2..4 ATE  Egress links with 8 pre-allocated (port, MAC) slots.
+//
+// Per-subtest NH#11..NH#16 bindings (baseScenario.ConfigureBaseGribiRoutes4Links):
+//   - LayoutBaseline (Test-1..Test-9):
+//     port2={NH#11:M1, NH#12:M2, NH#13:M3}, port3={NH#15:M1}, port4={NH#14:M1, NH#16:M2}
+//   - LayoutPartialCumulative (monotonic 3->2->1, no flush):
+//     port2={NH#11:M1}, port3={NH#12:M1, NH#16:M2}, port4={NH#13:M3, NH#14:M1, NH#15:M2}
+//   - LayoutPartialToBackup (monotonic 3->1->0, no flush):
+//     port2={NH#12:M2, NH#13:M3}, port3={NH#11:M1, NH#16:M2}, port4={NH#14:M1, NH#15:M2}
+//   - LayoutBackupIndepA (T1 backup on port4, T2 decap on port1):
+//     port2={NH#12:M2, NH#13:M3, NH#15:M1}, port3={NH#11:M1, NH#16:M2}, port4={NH#14:M1}
+//   - LayoutBackupIndepB (T1 decap on port1, T2 backup on port4):
+//     port2={NH#11:M1, NH#12:M2, NH#13:M3}, port3={NH#14:M2, NH#15:M1}, port4={NH#16:M2}
 
 const (
 	plenIPv4               = 30
@@ -80,11 +82,10 @@ const (
 	niEncapTeVrfA          = "ENCAP_TE_VRF_A"
 	niRepairVrf            = "REPAIR_VRF"
 	tolerancePct           = 2
-	tolerance              = 0.2
+	tolerance              = 0.05
 	encapFlow              = "encapFlow"
+	noMatchEncapFlow       = "noMatchEncapFlow"
 	correspondingHopLimit  = 64
-	magicIP                = "192.168.1.1"
-	magicMAC               = "02:00:00:00:00:01"
 	maskLen24              = "24"
 	maskLen32              = "32"
 	gribiIPv4EntryDefVRF1  = "192.0.2.101"
@@ -112,11 +113,12 @@ const (
 	otgSysID1      = "640000000001"
 	isisInstance   = "DEFAULT"
 
-	otgIsisPort8LoopV4 = "203.0.113.10"
-	otgIsisPort8LoopV6 = "2001:db8::203:0:113:10"
+	otgIsisPort1LoopV4 = "203.0.113.10"
+	otgIsisPort1LoopV6 = "2001:db8::203:0:113:10"
 
-	dutAS        = 65501
-	peerGrpName1 = "BGP-PEER-GROUP1"
+	dutAS           = 65501
+	peerGrpName1    = "BGP-PEER-GROUP1"
+	otgBgp4PeerName = "port1.BGP4.peer"
 
 	ateSrcPort       = "ate:port1"
 	ateSrcPortMac    = "02:00:01:01:01:01"
@@ -126,9 +128,6 @@ const (
 	ateSrcNetFirstIP = "198.51.100.1"
 	ateSrcNetCount   = 250
 	ipOverIPProtocol = 4
-
-	checkEncap = true
-	wantLoss   = true
 )
 
 var (
@@ -144,18 +143,6 @@ var (
 
 		"dut:port4": "192.0.2.13",
 		"ate:port4": "192.0.2.14",
-
-		"dut:port5": "192.0.2.17",
-		"ate:port5": "192.0.2.18",
-
-		"dut:port6": "192.0.2.21",
-		"ate:port6": "192.0.2.22",
-
-		"dut:port7": "192.0.2.25",
-		"ate:port7": "192.0.2.26",
-
-		"dut:port8": "192.0.2.29",
-		"ate:port8": "192.0.2.30",
 	}
 	portsIPv6 = map[string]string{
 		"dut:port1": "2001:db8::192:0:2:1",
@@ -169,18 +156,6 @@ var (
 
 		"dut:port4": "2001:db8::192:0:2:d",
 		"ate:port4": "2001:db8::192:0:2:e",
-
-		"dut:port5": "2001:db8::192:0:2:11",
-		"ate:port5": "2001:db8::192:0:2:12",
-
-		"dut:port6": "2001:db8::192:0:2:15",
-		"ate:port6": "2001:db8::192:0:2:16",
-
-		"dut:port7": "2001:db8::192:0:2:19",
-		"ate:port7": "2001:db8::192:0:2:1a",
-
-		"dut:port8": "2001:db8::192:0:2:1d",
-		"ate:port8": "2001:db8::192:0:2:1e",
 	}
 	otgPortDevices []gosnappi.Device
 	dutlo0Attrs    = attrs.Attributes{
@@ -203,13 +178,15 @@ func awaitTimeout(ctx context.Context, t testing.TB, c *fluent.GRIBIClient, time
 }
 
 type testArgs struct {
-	client     *fluent.GRIBIClient
-	dut        *ondatra.DUTDevice
-	ate        *ondatra.ATEDevice
-	otgConfig  gosnappi.Config
-	top        gosnappi.Config
-	electionID gribi.Uint128
-	otg        *otg.OTG
+	client      *fluent.GRIBIClient
+	dut         *ondatra.DUTDevice
+	ate         *ondatra.ATEDevice
+	otgConfig   gosnappi.Config
+	electionID  gribi.Uint128
+	otg         *otg.OTG
+	flowStarted map[string]bool
+	// fullBaselineDone records layouts already fully PCAP-verified in this run.
+	fullBaselineDone map[baseScenario.Layout]bool
 }
 
 // incrementMAC increments the MAC by i. Returns error if the mac cannot be parsed or overflows the mac address space
@@ -297,43 +274,49 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, dutPortList []*ondatra.P
 		}
 	}
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-		for _, dp := range dut.Ports() {
+		for _, dp := range dutPortList {
 			fptest.AssignToNetworkInstance(t, dut, dp.Name(), deviations.DefaultNetworkInstance(dut), 0)
 		}
 	}
 	if deviations.ExplicitPortSpeed(dut) {
-		for _, dp := range dut.Ports() {
+		for _, dp := range dutPortList {
 			fptest.SetPortSpeed(t, dp)
 		}
 	}
 
-	loopbackIntfName = helpers.GetOrCreateLoopback(t, dut, 0, 0, &dutlo0Attrs)
+	var loSubif uint32
+	loopbackIntfName, loSubif = baseScenario.ResolveOrCreateLoopback(t, dut, &dutlo0Attrs)
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-		fptest.AssignToNetworkInstance(t, dut, loopbackIntfName, deviations.DefaultNetworkInstance(dut), 0)
+		fptest.AssignToNetworkInstance(t, dut, loopbackIntfName, deviations.DefaultNetworkInstance(dut), loSubif)
 	}
 	if deviations.GRIBIMACOverrideWithStaticARP(dut) {
-		baseScenario.StaticARPWithSpecificIP(t, dut)
+		baseScenario.StaticARPWithSpecificIP4Links(t, dut)
 	}
 }
 
-// configureGribiRoute configures Gribi route as per the requirements
-func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, client *fluent.GRIBIClient) {
+// configureGribiRoute configures gRIBI routes for the requested 4-link layout.
+func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice, client *fluent.GRIBIClient, layout baseScenario.Layout) {
 	t.Helper()
 
-	baseScenario.ConfigureBaseGribiRoutes(ctx, t, dut, client)
+	baseScenario.ConfigureBaseGribiRoutes4Links(ctx, t, dut, client, layout)
 
 	// Programming AFT entries for backup NHG
+	startIdx := len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(2000).WithDecapsulateHeader(fluent.IPinIP).WithNextHopNetworkInstance(deviations.DefaultNetworkInstance(dut)),
 		fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithID(2000).AddNextHop(2000, 1),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program NH/NHG 2000 entries via client: %v", err)
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, nil); err != nil {
+		t.Fatalf("NH/NHG 2000 programming failed: %v", err)
 	}
 
 	// Programming AFT entries for prefixes in TE_VRF_222
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(3).WithIPAddress(gribiIPv4EntryDefVRF3),
@@ -351,23 +334,25 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.IPv4Entry().WithNetworkInstance(niTEVRF222).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithPrefix(gribiIPv4EntryVRF2225+"/"+maskLen32).WithNextHopGroup(4),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program TE_VRF_222 entries via client: %v", err)
 	}
 
 	teVRF222IPList := []string{gribiIPv4EntryVRF2221, gribiIPv4EntryVRF2222, gribiIPv4EntryVRF2225}
-	for ip := range teVRF222IPList {
-		chk.HasResult(t, client.Results(t),
-			fluent.OperationResult().
-				WithIPv4Operation(teVRF222IPList[ip]+"/32").
-				WithOperationType(constants.Add).
-				WithProgrammingResult(fluent.InstalledInFIB).
-				AsResult(),
-			chk.IgnoreOperationID(),
-		)
+	teVRF222Wants := make([]*gribiclient.OpResult, 0, len(teVRF222IPList))
+	for _, ip := range teVRF222IPList {
+		teVRF222Wants = append(teVRF222Wants, fluent.OperationResult().
+			WithIPv4Operation(ip+"/32").
+			WithOperationType(constants.Add).
+			WithProgrammingResult(fluent.InstalledInFIB).
+			AsResult())
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, teVRF222Wants); err != nil {
+		t.Fatalf("TE_VRF_222 programming failed: %v", err)
 	}
 
 	// Programming AFT entries for backup NHG
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(1000).WithDecapsulateHeader(fluent.IPinIP).WithEncapsulateHeader(fluent.IPinIP).
@@ -392,11 +377,15 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithID(3000).AddNextHop(3000, 1),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program NH/NHG 1000-1004/3000 entries via client: %v", err)
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, nil); err != nil {
+		t.Fatalf("NH/NHG 1000-1004/3000 programming failed: %v", err)
 	}
 
 	// Programming AFT entries for prefixes in TE_VRF_111
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(1).WithIPAddress(gribiIPv4EntryDefVRF1),
@@ -419,34 +408,40 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.IPv4Entry().WithNetworkInstance(niRepairVrf).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithPrefix(gribiIPv4EntryVRF1112+"/"+maskLen32).WithNextHopGroup(1001),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program TE_VRF_111/REPAIR_VRF entries via client: %v", err)
 	}
 
 	teVRF111IPList := []string{gribiIPv4EntryVRF1111, gribiIPv4EntryVRF1112}
-	for ip := range teVRF111IPList {
-		chk.HasResult(t, client.Results(t),
-			fluent.OperationResult().
-				WithIPv4Operation(teVRF111IPList[ip]+"/32").
-				WithOperationType(constants.Add).
-				WithProgrammingResult(fluent.InstalledInFIB).
-				AsResult(),
-			chk.IgnoreOperationID(),
-		)
+	teVRF111Wants := make([]*gribiclient.OpResult, 0, len(teVRF111IPList))
+	for _, ip := range teVRF111IPList {
+		teVRF111Wants = append(teVRF111Wants, fluent.OperationResult().
+			WithIPv4Operation(ip+"/32").
+			WithOperationType(constants.Add).
+			WithProgrammingResult(fluent.InstalledInFIB).
+			AsResult())
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, teVRF111Wants); err != nil {
+		t.Fatalf("TE_VRF_111/REPAIR_VRF programming failed: %v", err)
 	}
 
 	// Programming AFT entries for backup NHG
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(2001).WithNextHopNetworkInstance(deviations.DefaultNetworkInstance(dut)),
 		fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithID(2001).AddNextHop(2001, 1),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program NH/NHG 2001 entries via client: %v", err)
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, nil); err != nil {
+		t.Fatalf("NH/NHG 2001 programming failed: %v", err)
 	}
 
 	// Programming AFT entries for prefixes in ENCAP_TE_VRF_A
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(101).WithEncapsulateHeader(fluent.IPinIP).
@@ -461,19 +456,22 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.IPv4Entry().WithNetworkInstance(niEncapTeVrfA).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithPrefix(gribiIPv4EntryEncapVRF+"/"+maskLen24).WithNextHopGroup(101),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program ENCAP_TE_VRF_A entries via client: %v", err)
 	}
 
-	chk.HasResult(t, client.Results(t),
+	encapWant := []*gribiclient.OpResult{
 		fluent.OperationResult().
-			WithIPv4Operation(gribiIPv4EntryEncapVRF+"/24").
+			WithIPv4Operation(gribiIPv4EntryEncapVRF + "/24").
 			WithOperationType(constants.Add).
 			WithProgrammingResult(fluent.InstalledInFIB).
 			AsResult(),
-		chk.IgnoreOperationID(),
-	)
+	}
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, encapWant); err != nil {
+		t.Fatalf("ENCAP_TE_VRF_A programming failed: %v", err)
+	}
 	// Add Fallback route in ENCAP_TE_VRF_A as precondition
+	startIdx = len(client.Results(t))
 	client.Modify().AddEntry(t,
 		fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
 			WithIndex(1003).WithNextHopNetworkInstance(deviations.DefaultNetworkInstance(dut)),
@@ -482,49 +480,19 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.IPv4Entry().WithNetworkInstance(niEncapTeVrfA).
 			WithPrefix("0.0.0.0/0").WithNextHopGroup(1003).WithNextHopGroupNetworkInstance(deviations.DefaultNetworkInstance(dut)),
 	)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
-		t.Logf("Could not program entries via client, got err, check error codes: %v", err)
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Could not program ENCAP_TE_VRF_A default route via client: %v", err)
 	}
-}
-
-// configStaticArp configures static arp entries
-func configStaticArp(p string, ipv4addr string, macAddr string) *oc.Interface {
-	i := &oc.Interface{Name: ygot.String(p)}
-	i.Type = oc.IETFInterfaces_InterfaceType_ethernetCsmacd
-	s := i.GetOrCreateSubinterface(0)
-	s4 := s.GetOrCreateIpv4()
-	n4 := s4.GetOrCreateNeighbor(ipv4addr)
-	n4.LinkLayerAddress = ygot.String(macAddr)
-	return i
-}
-
-func staticARPWithMagicUniversalIP(t *testing.T, dut *ondatra.DUTDevice) {
-	t.Helper()
-	sb := &gnmi.SetBatch{}
-	p2 := dut.Port(t, "port2")
-	p3 := dut.Port(t, "port3")
-	p4 := dut.Port(t, "port4")
-	p5 := dut.Port(t, "port5")
-	p6 := dut.Port(t, "port6")
-	p7 := dut.Port(t, "port7")
-	portList := []*ondatra.Port{p2, p3, p4, p5, p6, p7}
-	for idx, p := range portList {
-		s := &oc.NetworkInstance_Protocol_Static{
-			Prefix: ygot.String(magicIP + "/32"),
-			NextHop: map[string]*oc.NetworkInstance_Protocol_Static_NextHop{
-				strconv.Itoa(idx): {
-					Index: ygot.String(strconv.Itoa(idx)),
-					InterfaceRef: &oc.NetworkInstance_Protocol_Static_NextHop_InterfaceRef{
-						Interface: ygot.String(p.Name()),
-					},
-				},
-			},
-		}
-		sp := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut))
-		gnmi.BatchUpdate(sb, sp.Static(magicIP+"/32").Config(), s)
-		gnmi.BatchUpdate(sb, gnmi.OC().Interface(p.Name()).Config(), configStaticArp(p.Name(), magicIP, magicMAC))
+	defaultWant := []*gribiclient.OpResult{
+		fluent.OperationResult().
+			WithIPv4Operation("0.0.0.0/0").
+			WithOperationType(constants.Add).
+			WithProgrammingResult(fluent.InstalledInFIB).
+			AsResult(),
 	}
-	sb.Set(t, dut)
+	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, defaultWant); err != nil {
+		t.Fatalf("ENCAP_TE_VRF_A default route programming failed: %v", err)
+	}
 }
 
 func configureISIS(t *testing.T, dut *ondatra.DUTDevice, intfName, dutAreaAddress, dutSysID string) {
@@ -582,7 +550,7 @@ func bgpCreateNbr(localAs uint32, dut *ondatra.DUTDevice) *oc.NetworkInstance_Pr
 	pg1 := bgp.GetOrCreatePeerGroup(peerGrpName1)
 	pg1.PeerAs = ygot.Uint32(localAs)
 
-	bgpNbr := bgp.GetOrCreateNeighbor(otgIsisPort8LoopV4)
+	bgpNbr := bgp.GetOrCreateNeighbor(otgIsisPort1LoopV4)
 	bgpNbr.PeerGroup = ygot.String(peerGrpName1)
 	bgpNbr.PeerAs = ygot.Uint32(localAs)
 	bgpNbr.Enabled = ygot.Bool(true)
@@ -624,7 +592,7 @@ func verifyBgpTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Logf("Verifying BGP state.")
 	bgpPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp()
 
-	nbrPath := bgpPath.Neighbor(otgIsisPort8LoopV4)
+	nbrPath := bgpPath.Neighbor(otgIsisPort1LoopV4)
 	// Get BGP adjacency state.
 	t.Logf("Waiting for BGP neighbor to establish...")
 	var status *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]
@@ -637,15 +605,38 @@ func verifyBgpTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 		t.Fatal("No BGP neighbor formed")
 	}
 	state, _ := status.Val()
-	t.Logf("BGP adjacency for %s: %v", otgIsisPort8LoopV4, state)
+	t.Logf("BGP adjacency for %s: %v", otgIsisPort1LoopV4, state)
 	if want := oc.Bgp_Neighbor_SessionState_ESTABLISHED; state != want {
-		t.Errorf("BGP peer %s status got %d, want %d", otgIsisPort8LoopV4, state, want)
+		t.Errorf("BGP peer %s status got %d, want %d", otgIsisPort1LoopV4, state, want)
+	}
+	if err := baseScenario.AwaitDefaultVRFIPv4Routes(t, dut, []string{ipv4InnerDst + "/32", noMatchEncapDest + "/32"}); err != nil {
+		t.Fatalf("Default VRF BGP routes unavailable: %v", err)
 	}
 }
 
-// configureOTG configures the topology of the ATE.
-func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
+func verifyOTGBgpTelemetry(t *testing.T, otgDev *otg.OTG) {
 	t.Helper()
+	t.Logf("Waiting for OTG BGP peer %s to establish...", otgBgp4PeerName)
+	peerPath := gnmi.OTG().BgpPeer(otgBgp4PeerName).SessionState().State()
+	lastVal, ok := gnmi.Watch(t, otgDev, peerPath, 2*time.Minute, func(val *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
+		state, present := val.Val()
+		return present && state == otgtelemetry.BgpPeer_SessionState_ESTABLISHED
+	}).Await(t)
+	if !ok {
+		var got otgtelemetry.E_BgpPeer_SessionState
+		if lastVal != nil {
+			got, _ = lastVal.Val()
+		}
+		t.Fatalf("OTG BGP peer %s did not reach ESTABLISHED (last state: %v)", otgBgp4PeerName, got)
+	}
+	t.Logf("OTG BGP peer %s: ESTABLISHED", otgBgp4PeerName)
+}
+
+// configureOTG configures the topology of the ATE.
+func configureOTG(t *testing.T, dut *ondatra.DUTDevice, dutPorts []*ondatra.Port, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi.Config {
+	t.Helper()
+	atePortNamelist = nil
+	otgPortDevices = nil
 	config := gosnappi.NewConfig()
 	pmd100GFRPorts := []string{}
 	for i, ap := range atePorts {
@@ -671,11 +662,11 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 			SetPrefix(plenIPv6)
 
 		otgPortDevices = append(otgPortDevices, dev)
-		if i == 7 {
-			iDut8LoopV4 := dev.Ipv4Loopbacks().Add().SetName("Port8LoopV4").SetEthName(eth.Name())
-			iDut8LoopV4.SetAddress(otgIsisPort8LoopV4)
-			iDut8LoopV6 := dev.Ipv6Loopbacks().Add().SetName("Port8LoopV6").SetEthName(eth.Name())
-			iDut8LoopV6.SetAddress(otgIsisPort8LoopV6)
+		if ap.ID() == "port1" {
+			iDut1LoopV4 := dev.Ipv4Loopbacks().Add().SetName("Port1LoopV4").SetEthName(eth.Name())
+			iDut1LoopV4.SetAddress(otgIsisPort1LoopV4)
+			iDut1LoopV6 := dev.Ipv6Loopbacks().Add().SetName("Port1LoopV6").SetEthName(eth.Name())
+			iDut1LoopV6.SetAddress(otgIsisPort1LoopV6)
 			isisDut := dev.Isis().SetName("ISIS1").SetSystemId(otgSysID1)
 			isisDut.Basic().SetIpv4TeRouterId(portsIPv4[ateid]).SetHostname(isisDut.Name()).SetLearnedLspFilter(true)
 			isisDut.Interfaces().Add().SetEthName(dev.Ethernets().Items()[0].Name()).
@@ -683,19 +674,19 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 				SetLevelType(gosnappi.IsisInterfaceLevelType.LEVEL_2).
 				SetNetworkType(gosnappi.IsisInterfaceNetworkType.POINT_TO_POINT)
 
-			// Advertise OTG Port8 loopback address via ISIS.
-			isisPort2V4 := dev.Isis().V4Routes().Add().SetName("ISISPort8V4").SetLinkMetric(10)
-			isisPort2V4.Addresses().Add().SetAddress(otgIsisPort8LoopV4).SetPrefix(32)
-			isisPort2V6 := dev.Isis().V6Routes().Add().SetName("ISISPort8V6").SetLinkMetric(10)
-			isisPort2V6.Addresses().Add().SetAddress(otgIsisPort8LoopV6).SetPrefix(uint32(128))
-			iDutBgp := dev.Bgp().SetRouterId(otgIsisPort8LoopV4)
-			iDutBgp4Peer := iDutBgp.Ipv4Interfaces().Add().SetIpv4Name(iDut8LoopV4.Name()).Peers().Add().SetName(ap.ID() + ".BGP4.peer")
+			// Advertise OTG Port1 loopback address via IS-IS on the bidirectional link.
+			isisPort1V4 := dev.Isis().V4Routes().Add().SetName("ISISPort1V4").SetLinkMetric(10)
+			isisPort1V4.Addresses().Add().SetAddress(otgIsisPort1LoopV4).SetPrefix(32)
+			isisPort1V6 := dev.Isis().V6Routes().Add().SetName("ISISPort1V6").SetLinkMetric(10)
+			isisPort1V6.Addresses().Add().SetAddress(otgIsisPort1LoopV6).SetPrefix(uint32(128))
+			iDutBgp := dev.Bgp().SetRouterId(otgIsisPort1LoopV4)
+			iDutBgp4Peer := iDutBgp.Ipv4Interfaces().Add().SetIpv4Name(iDut1LoopV4.Name()).Peers().Add().SetName(otgBgp4PeerName)
 			iDutBgp4Peer.SetPeerAddress(dutlo0Attrs.IPv4).SetAsNumber(dutAS).SetAsType(gosnappi.BgpV4PeerAsType.IBGP)
 			iDutBgp4Peer.Capability().SetIpv4Unicast(true).SetIpv6Unicast(true)
 			iDutBgp4Peer.LearnedInformationFilter().SetUnicastIpv4Prefix(true).SetUnicastIpv6Prefix(true)
 
 			bgpNeti1Bgp4PeerRoutes := iDutBgp4Peer.V4Routes().Add().SetName(port.Name() + ".BGP4.Route")
-			bgpNeti1Bgp4PeerRoutes.SetNextHopIpv4Address(otgIsisPort8LoopV4).
+			bgpNeti1Bgp4PeerRoutes.SetNextHopIpv4Address(otgIsisPort1LoopV4).
 				SetNextHopAddressType(gosnappi.BgpV4RouteRangeNextHopAddressType.IPV4).
 				SetNextHopMode(gosnappi.BgpV4RouteRangeNextHopMode.MANUAL).
 				Advanced().SetLocalPreference(100).SetIncludeLocalPreference(true)
@@ -704,11 +695,9 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 			bgpNeti1Bgp4PeerRoutes.Addresses().Add().SetAddress(noMatchEncapDest).SetPrefix(32).
 				SetCount(1).SetStep(1)
 		}
-
 	}
 	config.Captures().Add().SetName("packetCapture").
-		SetPortNames([]string{atePortNamelist[1], atePortNamelist[2], atePortNamelist[3], atePortNamelist[4],
-			atePortNamelist[5], atePortNamelist[6], atePortNamelist[7]}).
+		SetPortNames(atePortNamelist).
 		SetFormat(gosnappi.CaptureFormat.PCAP)
 
 	// Disable FEC for 100G-FR ports because Novus does not support it.
@@ -719,30 +708,38 @@ func configureOTG(t testing.TB, otg *otg.OTG, atePorts []*ondatra.Port) gosnappi
 		autoNegotiate.SetRsFec(false)
 	}
 
+	setEncapFlows(config)
+
 	otg.PushConfig(t, config)
-	time.Sleep(30 * time.Second)
 	otg.StartProtocols(t)
-	time.Sleep(30 * time.Second)
+	allPortsUp := true
+	for _, dp := range dutPorts {
+		if got, ok := baseScenario.AwaitPortOperStatus(t, dut, dp.ID(), dp.Name(), oc.Interface_OperStatus_UP); !ok {
+			t.Errorf("Get(DUT %v oper status before WaitForARP): got %v, want %v", dp.ID(), got, oc.Interface_OperStatus_UP)
+			allPortsUp = false
+		}
+	}
+	if !allPortsUp {
+		t.Fatalf("DUT ports failed to reach OperStatus UP before WaitForARP")
+	}
+	otgutils.WaitForARP(t, otg, config, "IPv4")
 	pb, _ := config.Marshal().ToProto()
 	t.Log(pb.GetCaptures())
 	return config
 }
 
-func createFlow(t *testing.T, config gosnappi.Config, otg *otg.OTG, trafficDestIP string) {
-	t.Helper()
-
-	config.Flows().Clear()
-
-	flow1 := gosnappi.NewFlow().SetName(encapFlow)
+func addEncapFlow(config gosnappi.Config, name, trafficDestIP string) {
+	flow1 := gosnappi.NewFlow().SetName(name)
 	flow1.Metrics().SetEnable(true)
 	flow1.TxRx().Device().
 		SetTxNames([]string{otgPortDevices[0].Name() + ".IPv4"}).
-		SetRxNames([]string{otgPortDevices[1].Name() + ".IPv4", otgPortDevices[2].Name() + ".IPv4", otgPortDevices[3].Name() + ".IPv4",
-			otgPortDevices[4].Name() + ".IPv4", otgPortDevices[5].Name() + ".IPv4", otgPortDevices[6].Name() + ".IPv4",
-			otgPortDevices[7].Name() + ".IPv4",
+		SetRxNames([]string{
+			otgPortDevices[1].Name() + ".IPv4",
+			otgPortDevices[2].Name() + ".IPv4",
+			otgPortDevices[3].Name() + ".IPv4",
 		})
 	flow1.Size().SetFixed(512)
-	flow1.Rate().SetPps(100)
+	flow1.Rate().SetPps(1000)
 	flow1.Duration().Continuous()
 
 	ethHeader1 := flow1.Packet().Add().Ethernet()
@@ -758,101 +755,218 @@ func createFlow(t *testing.T, config gosnappi.Config, otg *otg.OTG, trafficDestI
 	UDPHeader.SrcPort().Increment().SetStart(1).SetCount(50000).SetStep(1)
 
 	config.Flows().Append(flow1)
-
-	t.Logf("Pushing traffic flows to OTG and starting protocols...")
-	otg.PushConfig(t, config)
-	time.Sleep(30 * time.Second)
-	otg.StartProtocols(t)
-	time.Sleep(30 * time.Second)
 }
 
-func startCapture(t *testing.T, args *testArgs, capturePortList []string) gosnappi.ControlState {
+func setEncapFlows(config gosnappi.Config) {
+	config.Flows().Clear()
+	addEncapFlow(config, encapFlow, ipv4InnerDst)
+	addEncapFlow(config, noMatchEncapFlow, noMatchEncapDest)
+}
+
+func flowNameForDest(t *testing.T, trafficDestIP string) string {
 	t.Helper()
-	args.otgConfig.Captures().Clear()
-	args.otgConfig.Captures().Add().SetName("packetCapture").
-		SetPortNames(capturePortList).
-		SetFormat(gosnappi.CaptureFormat.PCAP)
-	args.otg.PushConfig(t, args.otgConfig)
-	time.Sleep(30 * time.Second)
-	args.otg.StartProtocols(t)
-	time.Sleep(30 * time.Second)
-	return otgutils.StartCapture(t, args.otg)
+	switch trafficDestIP {
+	case ipv4InnerDst:
+		return encapFlow
+	case noMatchEncapDest:
+		return noMatchEncapFlow
+	default:
+		t.Fatalf("Unknown traffic destination IP %q", trafficDestIP)
+		return ""
+	}
 }
 
-func sendTraffic(t *testing.T, args *testArgs, capturePortList []string, cs gosnappi.ControlState) {
+func sendTraffic(t *testing.T, args *testArgs, flowName string, cs gosnappi.ControlState) (baseScenario.TrafficCounters, baseScenario.TrafficCounters, error) {
 	t.Helper()
 	defer otgutils.StopCapture(t, args.otg, cs)
-	otgutils.WaitForARP(t, args.otg, args.top, "IPv4")
-	t.Logf("Starting traffic")
-	args.otg.StartTraffic(t)
-	time.Sleep(15 * time.Second)
-	t.Logf("Stop traffic")
-	args.otg.StopTraffic(t)
+	// Keep parity with otg.StartTraffic's pre-transmit settling delay.
+	time.Sleep(2 * time.Second)
+	allowMissingFlow := !args.flowStarted[flowName]
+	before, err := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, allowMissingFlow, 3)
+	if err != nil {
+		return before, baseScenario.TrafficCounters{}, fmt.Errorf("pre-burst counters: %w", err)
+	}
+	t.Logf("Starting traffic on flow %s", flowName)
+	startState := gosnappi.NewControlState()
+	startState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.START)
+	args.otg.SetControlState(t, startState)
+	args.flowStarted[flowName] = true
+	stopped := false
+	stopTraffic := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		t.Logf("Stopping traffic on flow %s", flowName)
+		stopState := gosnappi.NewControlState()
+		stopState.Traffic().FlowTransmit().SetFlowNames([]string{flowName}).SetState(gosnappi.StateTrafficFlowTransmitState.STOP)
+		args.otg.SetControlState(t, stopState)
+	}
+	defer stopTraffic()
+	time.Sleep(2 * time.Second)
+	mid, err := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, false, 3)
+	if err != nil {
+		return before, mid, fmt.Errorf("mid-burst counters: %w", err)
+	}
+	time.Sleep(4 * time.Second)
+	stopTraffic()
+	return before, mid, nil
 }
 
-func verifyTraffic(t *testing.T, args *testArgs, capturePortList []string, loadBalancePercent []float64, wantLoss, checkEncap bool, headerDstIP map[string][]string) {
+func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp baseScenario.StepExpectation) {
 	t.Helper()
-	waitForFlowMetricsReady(t, args.otg, encapFlow, 1*time.Minute)
-	if wantLoss {
-		otgutils.ExpectedTrafficLoss(t, args.otg, encapFlow, float64(100-tolerancePct), 100)
+	filter := baseScenario.CaptureFilter{
+		IgnoreSrcMAC: ateSrcPortMac,
+		IgnorePeerIP: otgIsisPort1LoopV4,
+	}
+	for _, capturePort := range exp.CapturePorts {
+		cs := gosnappi.NewControlState()
+		cs.Port().Capture().SetPortNames([]string{capturePort}).SetState(gosnappi.StatePortCaptureState.START)
+		args.otg.SetControlState(t, cs)
+		t.Cleanup(func() {
+			otgutils.StopCapture(t, args.otg, cs)
+		})
+
+		before, mid, err := sendTraffic(t, args, flowName, cs)
+		if err != nil {
+			t.Errorf("Traffic counter measurement failed for %s (%s capture): %v", flowName, capturePort, err)
+			continue
+		}
+		waitForTrafficMetricsReady(t, args.otg, flowName, atePortNamelist, metricsSettleTimeout)
+
+		check, ok := exp.PortChecks[capturePort]
+		if !ok {
+			t.Errorf("No PCAP check configured for capture port %s", capturePort)
+			continue
+		}
+		pcapBytes := args.otg.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(capturePort))
+		matchedPkts, pcapErr := baseScenario.ValidatePortCapture(pcapBytes, check, filter, tolerance)
+		if pcapErr != nil {
+			t.Errorf("PCAP validation failed on %s: %v", capturePort, pcapErr)
+		}
+
+		after, err := baseScenario.ReadTrafficCounters(t, args.otg, flowName, atePortNamelist, false, 3)
+		if err != nil {
+			t.Errorf("Post-burst counter measurement failed for %s (%s capture): %v", flowName, capturePort, err)
+		} else {
+			burst := baseScenario.BurstCounters(before, mid, after)
+			t.Logf("Port InFrames [port1..port4] (%s capture): %v (flow %s burst tx=%d rx=%d matched=%d)", capturePort, burst.PortInFrames, flowName, burst.Tx, burst.Rx, matchedPkts)
+			verifyTrafficMetrics(t, flowName, capturePort, burst, exp, matchedPkts, pcapErr == nil)
+		}
+	}
+}
+
+func verifyTrafficMetrics(t *testing.T, flowName, capturePort string, burst baseScenario.TrafficCounters, exp baseScenario.StepExpectation, matchedPkts uint64, pcapOK bool) {
+	t.Helper()
+	if burst.Tx == 0 {
+		t.Errorf("Traffic validation failed: burst tx=0 for flow %s (portInFrames=%v)", flowName, burst.PortInFrames)
+		return
+	}
+	loadBalancePercent := exp.LoadBalancePercent
+	maxLossPct := float64(tolerancePct) + 0.99
+	if loadBalancePercent[0] > 0 {
+		// port1 is excluded from OTG flow RxNames because it is also the Tx port.
+		// Verify fallback loss on the port1 capture using PCAP-matched test packets
+		// (excluding BGP/IS-IS/ARP/LLDP control-plane frames) plus flow Rx on ports 2-4.
+		if capturePort == atePortNamelist[0] {
+			if pcapOK {
+				lossPct, err := baseScenario.ValidateFallbackLoss(burst.Tx, burst.Rx, matchedPkts, maxLossPct, maxLossPct)
+				t.Logf("Fallback traffic accounting for flow %s: flowTx=%d flowRx=%d port1Matched=%d totalRx=%d lossPct=%.2f%%",
+					flowName, burst.Tx, burst.Rx, matchedPkts, burst.Rx+matchedPkts, lossPct)
+				if err != nil {
+					t.Errorf("%v (portInFrames=%v)", err, burst.PortInFrames)
+				}
+			}
+		} else {
+			// Non-port1 capture bursts cannot account port1 fallback packets
+			// exactly; apply a one-sided InFrames floor to still catch large loss.
+			if burst.Rx > burst.Tx {
+				t.Errorf("Traffic validation anomaly for flow %s: burst rx=%d > tx=%d", flowName, burst.Rx, burst.Tx)
+			}
+			if err := baseScenario.ValidateMinInFrames(burst.Tx, burst.PortInFrames, maxLossPct); err != nil {
+				t.Errorf("Flow %s (%s capture): %v", flowName, capturePort, err)
+			}
+		}
 	} else {
-		otgutils.ExpectedTrafficLoss(t, args.otg, encapFlow, 0, float64(tolerancePct)+0.99)
+		if burst.Rx > burst.Tx {
+			t.Errorf("Traffic validation anomaly for flow %s: burst rx=%d > tx=%d", flowName, burst.Rx, burst.Tx)
+		} else {
+			lossPct := float64(burst.Tx-burst.Rx) * 100.0 / float64(burst.Tx)
+			t.Logf("Flow %s burst loss: %.2f%% (tx=%d rx=%d)", flowName, lossPct, burst.Tx, burst.Rx)
+			if lossPct > maxLossPct+0.01 {
+				t.Errorf("Flow %s burst loss got %.2f%%, want <= %.2f%% (tx=%d rx=%d)", flowName, lossPct, maxLossPct, burst.Tx, burst.Rx)
+			}
+		}
+	}
+	distTol := tolerance
+	if exp.Tolerance > 0 {
+		distTol = exp.Tolerance
 	}
 	t.Log("Verify packet load balancing as per the programmed weight")
-	validateTrafficDistribution(t, args.ate, loadBalancePercent)
-	var pcapFileList []string
-	for _, capturePort := range capturePortList {
-		bytes := args.otg.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(capturePort))
-		pcapFileName, err := os.CreateTemp("", "pcap")
-		if err != nil {
-			t.Errorf("ERROR: Could not create temporary pcap file: %v\n", err)
-		}
-		if _, err := pcapFileName.Write(bytes); err != nil {
-			t.Errorf("ERROR: Could not write bytes to pcap file: %v\n", err)
-		}
-		pcapFileName.Close()
-		pcapFileList = append(pcapFileList, pcapFileName.Name())
+	gotWeights, err := baseScenario.ValidateTrafficDistribution(burst.PortInFrames, loadBalancePercent, distTol)
+	t.Log("got ratio [port1..port4]:", gotWeights)
+	t.Log("want ratio [port1..port4]:", loadBalancePercent)
+	if err != nil {
+		t.Errorf("Traffic distribution check failed: %v", err)
 	}
-	validatePackets(t, pcapFileList, checkEncap, headerDstIP)
-	args.otgConfig.Captures().Clear()
-	args.otg.PushConfig(t, args.otgConfig)
-	time.Sleep(30 * time.Second)
 }
 
-// waitForFlowMetricsReady waits until a flow's TX/RX counters stop changing, or fails after timeout.
-func waitForFlowMetricsReady(t *testing.T, otgDev *otg.OTG, flowName string, timeout time.Duration) {
-	const pollInterval = time.Second
-	const stableReads = 2 // Require N consecutive identical reads to reduce jitter.
+// metricsSettleTimeout bounds how long a burst may take to drain. A healthy
+// burst settles in 2-3 seconds, so a stuck counter fails the burst quickly
+// instead of holding the run.
+const metricsSettleTimeout = 20 * time.Second
 
-	type counters struct {
-		tx uint64
-		rx uint64
-	}
+// waitForTrafficMetricsReady waits until the flow TX/RX counters stop changing
+// and every port InFrames counter grows by no more than background
+// control-plane frames, or fails after timeout with the counter that is still
+// moving.
+func waitForTrafficMetricsReady(t *testing.T, otgDev *otg.OTG, flowName string, portNames []string, timeout time.Duration) {
+	t.Helper()
+	const pollInterval = time.Second
+	const stableReads = 2 // Require N consecutive settled reads to reduce jitter.
 
 	deadline := time.Now().Add(timeout)
 	var (
-		prev      counters
-		havePrev  bool
-		stableCnt int
-		last      counters
+		prev       baseScenario.TrafficCounters
+		havePrev   bool
+		stableCnt  int
+		last       baseScenario.TrafficCounters
+		lastReason = "no complete counter read"
 	)
 
 	for time.Now().Before(deadline) {
-		flowMetric := gnmi.Get(t, otgDev, gnmi.OTG().Flow(flowName).State())
-		cur := counters{
-			tx: flowMetric.GetCounters().GetOutPkts(),
-			rx: flowMetric.GetCounters().GetInPkts(),
+		fc, flowOK := gnmi.Lookup(t, otgDev, gnmi.OTG().Flow(flowName).Counters().State()).Val()
+		ports := make([]uint64, len(portNames))
+		allPortsOK := true
+		for i, p := range portNames {
+			in, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Port(p).Counters().InFrames().State()).Val()
+			if !ok {
+				allPortsOK = false
+				continue
+			}
+			ports[i] = in
 		}
+		if !flowOK || fc == nil || !allPortsOK {
+			stableCnt = 0
+			havePrev = false
+			lastReason = "flow or port counters missing"
+			time.Sleep(pollInterval)
+			continue
+		}
+		cur := baseScenario.TrafficCounters{Tx: fc.GetOutPkts(), Rx: fc.GetInPkts(), PortInFrames: ports}
 		last = cur
 
-		if havePrev && cur == prev {
-			stableCnt++
-			if stableCnt >= stableReads {
-				t.Logf("Flow %q metrics stabilized: tx=%d rx=%d", flowName, cur.tx, cur.rx)
-				return
+		if havePrev {
+			if ok, reason := baseScenario.MetricsSettled(prev, cur, baseScenario.MaxControlPlaneFramesPerPoll); ok {
+				stableCnt++
+				if stableCnt >= stableReads {
+					t.Logf("Flow %q and port metrics settled: tx=%d rx=%d portInFrames=%v", flowName, cur.Tx, cur.Rx, cur.PortInFrames)
+					return
+				}
+			} else {
+				stableCnt = 0
+				lastReason = reason
 			}
-		} else {
-			stableCnt = 0
 		}
 
 		prev = cur
@@ -860,95 +974,24 @@ func waitForFlowMetricsReady(t *testing.T, otgDev *otg.OTG, flowName string, tim
 		time.Sleep(pollInterval)
 	}
 
-	t.Fatalf("Flow %q metrics did not stabilize within %s (last tx=%d rx=%d)", flowName, timeout, last.tx, last.rx)
+	t.Fatalf("Flow %q / port metrics did not settle within %s: %s (ports %v, last tx=%d rx=%d portInFrames=%v)", flowName, timeout, lastReason, portNames, last.Tx, last.Rx, last.PortInFrames)
 }
 
-func validatePackets(t *testing.T, filename []string, checkEncap bool, headerDstIP map[string][]string) {
+func verifyPortStatus(t *testing.T, args *testArgs, portList []string, portStatus bool) bool {
 	t.Helper()
-	for index, file := range filename {
-		fileStat, err := os.Stat(file)
-		if err != nil {
-			t.Errorf("Filestat for pcap file failed %s", err)
-		}
-		fileSize := fileStat.Size()
-		if fileSize > 0 {
-			handle, err := pcap.OpenOffline(file)
-			if err != nil {
-				t.Errorf("Unable to open the pcap file, error: %s", err)
-			} else {
-				packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-				if checkEncap {
-					validateTrafficEncap(t, packetSource, headerDstIP, index)
-				}
-			}
-			defer handle.Close()
-		}
-	}
-}
-
-func validateTrafficEncap(t *testing.T, packetSource *gopacket.PacketSource, headerDstIP map[string][]string, index int) {
-	t.Helper()
-	for packet := range packetSource.Packets() {
-		ipLayer := packet.Layer(layers.LayerTypeIPv4)
-		if ipLayer == nil {
-			continue
-		}
-		ipPacket, _ := ipLayer.(*layers.IPv4)
-		encapHeaderListLength := len(headerDstIP["outerIP"])
-		if index <= encapHeaderListLength-1 {
-			innerPacket := gopacket.NewPacket(ipPacket.Payload, ipPacket.NextLayerType(), gopacket.Default)
-			ipInnerLayer := innerPacket.Layer(layers.LayerTypeIPv4)
-			if ipInnerLayer != nil {
-				destIP := ipPacket.DstIP.String()
-				t.Logf("Outer dest ip in received packet %s", destIP)
-				expectedDstIP := headerDstIP["outerIP"][index]
-				outerDstIPAllowed := destIP == expectedDstIP || (expectedDstIP == gribiIPv4EntryVRF2222 && destIP == gribiIPv4EntryVRF2225)
-				if !outerDstIPAllowed {
-					t.Errorf("Packets have incorrect outer destination IP, got %s, want %s", destIP, expectedDstIP)
-				}
-				ipInnerPacket, _ := ipInnerLayer.(*layers.IPv4)
-				if ipInnerPacket.DstIP.String() != headerDstIP["innerIP"][index] {
-					t.Errorf("Packets are not encapsulated")
-				}
-				t.Logf("Traffic for encap routes passed.")
-				break
-			} else {
-				t.Errorf("Packet is not encapsulated")
-			}
-		} else if index >= encapHeaderListLength || encapHeaderListLength == 0 {
-			if ipPacket.DstIP.String() == otgIsisPort8LoopV4 {
-				continue
-			} else if ipPacket.DstIP.String() != headerDstIP["innerIP"][0] {
-				destIP := ipPacket.DstIP.String()
-				t.Logf("Dest ip in received packet %s", destIP)
-				t.Errorf("Packets are encapsulated which is not expected")
-			} else {
-				t.Logf("Traffic for non-encap routes passed.")
-				break
-			}
-		}
-	}
-}
-
-func verifyPortStatus(t *testing.T, args *testArgs, portList []string, portStatus bool) {
 	wantStatus := oc.Interface_OperStatus_UP
 	if !portStatus {
 		wantStatus = oc.Interface_OperStatus_DOWN
 	}
+	allOK := true
 	for _, port := range portList {
 		p := args.dut.Port(t, port)
-		t.Logf("Checking OperStatus for port %s", port)
-		operStatus := gnmi.Watch(t, args.dut, gnmi.OC().Interface(p.Name()).OperStatus().State(), 2*time.Minute, func(val *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
-			if v, ok := val.Val(); ok {
-				return v == wantStatus
-			}
-			return false
-		},
-		)
-		if got, ok := operStatus.Await(t); !ok {
+		if got, ok := baseScenario.AwaitPortOperStatus(t, args.dut, port, p.Name(), wantStatus); !ok {
 			t.Errorf("Get(DUT %v oper status): got %v, want %v", port, got, wantStatus)
+			allOK = false
 		}
 	}
+	return allOK
 }
 
 // setDUTInterfaceState sets the admin state on the dut interface
@@ -984,29 +1027,6 @@ func portState(t *testing.T, args *testArgs, portList []string, portEnabled bool
 			portStateAction.Port().Link().SetPortNames(portNames).SetState(gosnappi.StatePortLinkState.DOWN)
 		}
 		args.ate.OTG().SetControlState(t, portStateAction)
-	}
-}
-
-func normalize(xs []uint64) (ys []float64, sum uint64) {
-	for _, x := range xs {
-		sum += x
-	}
-	ys = make([]float64, len(xs))
-	for i, x := range xs {
-		ys[i] = float64(x) / float64(sum)
-	}
-	return ys, sum
-}
-
-func validateTrafficDistribution(t *testing.T, ate *ondatra.ATEDevice, wantWeights []float64) {
-	inFramesAllPorts := gnmi.GetAll(t, ate.OTG(), gnmi.OTG().PortAny().Counters().InFrames().State())
-	// Skip source port, Port1.
-	gotWeights, _ := normalize(inFramesAllPorts[1:])
-
-	t.Log("got ratio:", gotWeights)
-	t.Log("want ratio:", wantWeights)
-	if diff := cmp.Diff(wantWeights, gotWeights, cmpopts.EquateApprox(0, tolerance)); diff != "" {
-		t.Errorf("Packet distribution ratios -want,+got:\n%s", diff)
 	}
 }
 
@@ -1063,16 +1083,20 @@ func validateEncapNHTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 }
 
-// TestEncapFrr is to test Test FRR behaviors with encapsulation scenarios
+// TestEncapFrr tests FRR behaviors with re-encap REPAIR_VRF on TESTBED_DUT_ATE_4LINKS.
 func TestEncapFrr(t *testing.T) {
 	ctx := context.Background()
 	dut := ondatra.DUT(t, "dut")
 
 	gribic := dut.RawAPIs().GRIBI(t)
 	ate := ondatra.ATE(t, "ate")
-	top := gosnappi.NewConfig()
-	dutPorts := sortPorts(dut.Ports())[0:8]
-	atePorts := sortPorts(ate.Ports())[0:8]
+	allDUTPorts := sortPorts(dut.Ports())
+	allATEPorts := sortPorts(ate.Ports())
+	if len(allDUTPorts) < 4 || len(allATEPorts) < 4 {
+		t.Fatalf("Need at least 4 DUT and 4 ATE ports, got DUT=%d ATE=%d", len(allDUTPorts), len(allATEPorts))
+	}
+	dutPorts := allDUTPorts[:4]
+	atePorts := allATEPorts[:4]
 
 	t.Log("Configure Default Network Instance")
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
@@ -1097,12 +1121,12 @@ func TestEncapFrr(t *testing.T) {
 	vrfpolicy.ConfigureVRFSelectionPolicy(t, dut, vrfpolicy.VRFPolicyC)
 
 	if deviations.GRIBIMACOverrideStaticARPStaticRoute(dut) {
-		staticARPWithMagicUniversalIP(t, dut)
+		baseScenario.StaticARPWithMagicUniversalIP4Links(t, dut)
 	}
 
-	t.Log("Install BGP route resolved by ISIS.")
+	t.Log("Install BGP route resolved by ISIS on bidirectional DUT port-1.")
 	t.Log("Configure ISIS on DUT")
-	configureISIS(t, dut, dut.Port(t, "port8").Name(), dutAreaAddress, dutSysID)
+	configureISIS(t, dut, dut.Port(t, "port1").Name(), dutAreaAddress, dutSysID)
 
 	dutConfPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP")
 	gnmi.Delete(t, dut, dutConfPath.Config())
@@ -1111,9 +1135,10 @@ func TestEncapFrr(t *testing.T) {
 	fptest.LogQuery(t, "DUT BGP Config", dutConfPath.Config(), gnmi.Get(t, dut, dutConfPath.Config()))
 
 	otg := ate.OTG()
-	otgConfig := configureOTG(t, otg, atePorts)
+	otgConfig := configureOTG(t, dut, dutPorts, otg, atePorts)
 
-	verifyISISTelemetry(t, dut, dutPorts[7].Name())
+	verifyOTGBgpTelemetry(t, otg)
+	verifyISISTelemetry(t, dut, dut.Port(t, "port1").Name())
 	verifyBgpTelemetry(t, dut)
 
 	// Connect gRIBI client to DUT referred to as gRIBI - using PRESERVE persistence and
@@ -1132,208 +1157,285 @@ func TestEncapFrr(t *testing.T) {
 	}()
 
 	client.StartSending(ctx, t)
-	if err := awaitTimeout(ctx, t, client, time.Minute); err != nil {
+	if err := awaitTimeout(ctx, t, client, baseScenario.GRIBIAwaitTimeout); err != nil {
 		t.Fatalf("Await got error during session negotiation for clientA: %v", err)
 	}
 	eID := gribi.BecomeLeader(t, client)
 
 	args := &testArgs{
-		client:     client,
-		dut:        dut,
-		ate:        ate,
-		otgConfig:  otgConfig,
-		top:        top,
-		electionID: eID,
-		otg:        otg,
+		client:           client,
+		dut:              dut,
+		ate:              ate,
+		otgConfig:        otgConfig,
+		electionID:       eID,
+		otg:              otg,
+		flowStarted:      make(map[string]bool),
+		fullBaselineDone: make(map[baseScenario.Layout]bool),
 	}
 
-	testCases := baseScenario.TestCases(atePortNamelist, ipv4InnerDst)
+	p1 := atePortNamelist[0]
+	testCases, err := baseScenario.BaseTestCases4Links(atePortNamelist, ipv4InnerDst, true)
+	if err != nil {
+		t.Fatalf("BaseTestCases4Links: %v", err)
+	}
 	testCases = append(testCases,
 		&baseScenario.TestCase{
-			Desc:                   "Test-8: no match in TE_VRF_222",
-			DownPortList:           []string{"port2", "port3", "port4", "port6"},
-			CapturePortList:        []string{atePortNamelist[7]},
-			EncapHeaderOuterIPList: []string{},
-			EncapHeaderInnerIPList: []string{ipv4InnerDst},
-			TrafficDestIP:          ipv4InnerDst,
-			LoadBalancePercent:     []float64{0, 0, 0, 0, 0, 0, 1},
-			TestID:                 "teVrf222NoMatch",
+			Desc:          "Test-8: no match in TE_VRF_222",
+			TestID:        "teVrf222NoMatch",
+			Layout:        baseScenario.LayoutBaseline,
+			TrafficDestIP: ipv4InnerDst,
+			Steps: []baseScenario.Step{{
+				ID:           "teVrf222NoMatch",
+				DownPortList: []string{"port2", "port3"},
+				Expect: baseScenario.StepExpectation{
+					CapturePorts:       []string{p1},
+					LoadBalancePercent: []float64{1, 0, 0, 0},
+					PortChecks: map[string]baseScenario.PortCheck{
+						p1: {
+							Desc:     "Test-8 port1 unencapsulated DEFAULT VRF fallback",
+							InnerDst: ipv4InnerDst,
+							Unencap:  true,
+						},
+					},
+				},
+			}},
 		},
 		&baseScenario.TestCase{
-			Desc:                   "Test-9: no match in TE_VRF_111",
-			DownPortList:           []string{"port2", "port3", "port4", "port6"},
-			CapturePortList:        []string{atePortNamelist[7]},
-			EncapHeaderOuterIPList: []string{},
-			EncapHeaderInnerIPList: []string{ipv4InnerDst},
-			TrafficDestIP:          ipv4InnerDst,
-			LoadBalancePercent:     []float64{0, 0, 0, 0, 0, 0, 1},
-			TestID:                 "teVrf111NoMatch",
+			Desc:          "Test-9: no match in TE_VRF_111",
+			TestID:        "teVrf111NoMatch",
+			Layout:        baseScenario.LayoutBaseline,
+			TrafficDestIP: ipv4InnerDst,
+			Steps: []baseScenario.Step{{
+				ID:           "teVrf111NoMatch",
+				DownPortList: []string{"port2", "port3"},
+				Expect: baseScenario.StepExpectation{
+					CapturePorts:       []string{p1},
+					LoadBalancePercent: []float64{1, 0, 0, 0},
+					PortChecks: map[string]baseScenario.PortCheck{
+						p1: {
+							Desc:     "Test-9 port1 unencapsulated DEFAULT VRF fallback",
+							InnerDst: ipv4InnerDst,
+							Unencap:  true,
+						},
+					},
+				},
+			}},
 		},
 	)
+	parityCases, err := baseScenario.ParityTestCases4Links(atePortNamelist, ipv4InnerDst, true)
+	if err != nil {
+		t.Fatalf("ParityTestCases4Links: %v", err)
+	}
+	testCases = append(testCases, parityCases...)
 	t.Run("Validate encap next-hop AFT telemetry", func(t *testing.T) {
-		if err := gribi.FlushAll(client); err != nil {
+		if err := baseScenario.FlushAllAndWait(t, dut, client); err != nil {
 			t.Fatal(err)
 		}
-		configureGribiRoute(ctx, t, dut, args.client)
+		configureGribiRoute(ctx, t, dut, args.client, baseScenario.LayoutBaseline)
 		validateEncapNHTelemetry(t, dut)
 	})
 	for _, tc := range testCases {
 		t.Run(tc.Desc, func(t *testing.T) {
-			t.Log("Verify whether the ports are in up state")
-			portList := []string{"port2", "port3", "port4", "port5", "port6", "port7", "port8"}
-			verifyPortStatus(t, args, portList, true)
-
-			t.Log("Flush existing gRIBI routes before test.")
-			if err := gribi.FlushAll(client); err != nil {
-				t.Fatal(err)
-			}
-			baseCapturePortList := []string{atePortNamelist[1], atePortNamelist[5]}
-			configureGribiRoute(ctx, t, dut, args.client)
-			createFlow(t, otgConfig, otg, ipv4InnerDst)
-			captureState := startCapture(t, args, baseCapturePortList)
-			defer otgutils.StopCapture(t, args.otg, captureState)
-			sendTraffic(t, args, baseCapturePortList, captureState)
-			baseHeaderDstIP := map[string][]string{"outerIP": {gribiIPv4EntryVRF1111, gribiIPv4EntryVRF1112}, "innerIP": {ipv4InnerDst, ipv4InnerDst}}
-			baseLoadBalancePercent := []float64{0.0156, 0.0468, 0.1875, 0, 0.75, 0, 0}
-			verifyTraffic(t, args, baseCapturePortList, baseLoadBalancePercent, !wantLoss, checkEncap, baseHeaderDstIP)
-
-			if tc.TestID == "primaryBackupRoutingSingle" {
-				args.client.Modify().AddEntry(t,
-					fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithIndex(1100).WithDecapsulateHeader(fluent.IPinIP).
-						WithNextHopNetworkInstance(deviations.DefaultNetworkInstance(dut)),
-					fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithID(1000).AddNextHop(1100, 1),
-				)
-				if err := awaitTimeout(ctx, t, args.client, 2*time.Minute); err != nil {
-					t.Logf("Could not program entries via client, got err, check error codes: %v", err)
-				}
-			}
-			if tc.TestID == "primaryBackupRoutingAll" {
-				args.client.Modify().AddEntry(t,
-					fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithIndex(1200).WithDecapsulateHeader(fluent.IPinIP).
-						WithNextHopNetworkInstance(deviations.DefaultNetworkInstance(dut)),
-					fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithIndex(1201).WithDecapsulateHeader(fluent.IPinIP).
-						WithNextHopNetworkInstance(deviations.DefaultNetworkInstance(dut)),
-					fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithID(1000).AddNextHop(1200, 1),
-					fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithID(1001).AddNextHop(1201, 1),
-				)
-				if err := awaitTimeout(ctx, t, args.client, 2*time.Minute); err != nil {
-					t.Logf("Could not program entries via client, got err, check error codes: %v", err)
-				}
-			}
-			if tc.TestID == "encapNoMatch" {
-				createFlow(t, otgConfig, otg, noMatchEncapDest)
-			}
-			if tc.TestID == "teVrf222NoMatch" {
-				args.client.Modify().AddEntry(t,
-					fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithIndex(1300).WithDecapsulateHeader(fluent.IPinIP).WithEncapsulateHeader(fluent.IPinIP).
-						WithIPinIP(ipv4OuterSrc222Addr, gribiIPv4EntryVRF2223).WithNextHopNetworkInstance(niTEVRF222),
-					fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithIndex(1301).WithDecapsulateHeader(fluent.IPinIP).WithEncapsulateHeader(fluent.IPinIP).
-						WithIPinIP(ipv4OuterSrc222Addr, gribiIPv4EntryVRF2224).WithNextHopNetworkInstance(niTEVRF222),
-					fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithID(1000).AddNextHop(1300, 1),
-					fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithID(1001).AddNextHop(1301, 1),
-				)
-				if err := awaitTimeout(ctx, t, args.client, 2*time.Minute); err != nil {
-					t.Logf("Could not program entries via client, got err, check error codes: %v", err)
-				}
-				res := args.client.Results(t)
-				operIndexList := []uint64{1000, 1001}
-				for _, operIndex := range operIndexList {
-					chk.HasResult(t, res,
-						fluent.OperationResult().
-							WithOperationType(constants.Add).
-							WithNextHopOperation(operIndex).
-							WithProgrammingResult(fluent.InstalledInFIB).
-							AsResult(),
-						chk.IgnoreOperationID(),
-					)
-					chk.HasResult(t, res,
-						fluent.OperationResult().
-							WithOperationType(constants.Add).
-							WithNextHopGroupOperation(operIndex).
-							WithProgrammingResult(fluent.InstalledInFIB).
-							AsResult(),
-						chk.IgnoreOperationID(),
-					)
-				}
-			}
-			if tc.TestID == "teVrf111NoMatch" {
-				args.client.Modify().AddEntry(t,
-					fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithIndex(201).WithEncapsulateHeader(fluent.IPinIP).WithIPinIP(ipv4OuterSrc111Addr, gribiIPv4EntryVRF1113).
-						WithNextHopNetworkInstance(niTEVRF111),
-					fluent.NextHopEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithIndex(202).WithEncapsulateHeader(fluent.IPinIP).WithIPinIP(ipv4OuterSrc111Addr, gribiIPv4EntryVRF1114).
-						WithNextHopNetworkInstance(niTEVRF111),
-					fluent.NextHopGroupEntry().WithNetworkInstance(deviations.DefaultNetworkInstance(dut)).
-						WithID(101).AddNextHop(201, 1).AddNextHop(202, 3).WithBackupNHG(2001),
-				)
-				if err := awaitTimeout(ctx, t, args.client, 2*time.Minute); err != nil {
-					t.Logf("Could not program entries via client, got err, check error codes: %v", err)
-				}
-				res := args.client.Results(t)
-				chk.HasResult(t, res,
-					fluent.OperationResult().
-						WithOperationType(constants.Add).
-						WithNextHopOperation(201).
-						WithProgrammingResult(fluent.InstalledInFIB).
-						AsResult(),
-					chk.IgnoreOperationID(),
-				)
-				chk.HasResult(t, res,
-					fluent.OperationResult().
-						WithOperationType(constants.Add).
-						WithNextHopOperation(202).
-						WithProgrammingResult(fluent.InstalledInFIB).
-						AsResult(),
-					chk.IgnoreOperationID(),
-				)
-				chk.HasResult(t, res,
-					fluent.OperationResult().
-						WithOperationType(constants.Add).
-						WithNextHopGroupOperation(101).
-						WithProgrammingResult(fluent.InstalledInFIB).
-						AsResult(),
-					chk.IgnoreOperationID(),
-				)
-			}
-
-			if deviations.ReducedEcmpSetOnMixedEncapDecapNh(dut) {
-				if tc.TestID == "primaryBackupSingle" || tc.TestID == "primaryBackupRoutingSingle" {
-					tc.CapturePortList = []string{atePortNamelist[5]}
-					tc.LoadBalancePercent = []float64{0, 0, 0, 0, 1, 0, 0}
-				}
-			}
-
-			captureState = startCapture(t, args, tc.CapturePortList)
-			defer otgutils.StopCapture(t, args.otg, captureState)
-			if len(tc.DownPortList) > 0 {
-				t.Logf("Bring down ports %s", tc.DownPortList)
-				portState(t, args, tc.DownPortList, false)
-				defer portState(t, args, tc.DownPortList, true)
-				t.Log("Verify the port status after bringing down the ports")
-				verifyPortStatus(t, args, tc.DownPortList, false)
-			}
-			sendTraffic(t, args, tc.CapturePortList, captureState)
-			headerDstIP := map[string][]string{"outerIP": tc.EncapHeaderOuterIPList, "innerIP": tc.EncapHeaderInnerIPList}
-
-			if deviations.EncapTunnelShutBackupNhgZeroTraffic(dut) {
-				if tc.TestID == "primarySingle" || tc.TestID == "primaryBackupSingle" || tc.TestID == "primaryBackupRoutingSingle" {
-					tc.LoadBalancePercent = []float64{0, 0, 0, 0, 1, 0, 0}
-				} else if tc.TestID == "primaryAll" {
-					tc.LoadBalancePercent = []float64{0, 0, 0, 0, 0, 0, 1}
-				}
-			}
-			verifyTraffic(t, args, tc.CapturePortList, tc.LoadBalancePercent, !wantLoss, checkEncap, headerDstIP)
+			runEncapFrrSubtest(ctx, t, args, tc)
 		})
+	}
+}
+
+func runEncapFrrSubtest(ctx context.Context, t *testing.T, args *testArgs, tc *baseScenario.TestCase) {
+	t.Helper()
+	t.Log("Verify whether all 4 ports are in UP state")
+	if !verifyPortStatus(t, args, []string{"port1", "port2", "port3", "port4"}, true) {
+		t.Fatal("Not all 4 DUT ports are UP before starting subtest")
+	}
+
+	t.Log("Flush existing gRIBI routes before test.")
+	if err := baseScenario.FlushAllAndWait(t, args.dut, args.client); err != nil {
+		t.Fatal(err)
+	}
+	configureGribiRoute(ctx, t, args.dut, args.client, tc.Layout)
+	verifyBaselineForLayout(t, args, tc.Layout)
+	applySubtestMutations(ctx, t, args, tc)
+
+	var allDownPorts []string
+	t.Cleanup(func() {
+		if len(allDownPorts) == 0 {
+			return
+		}
+		t.Logf("Restoring ports %v", allDownPorts)
+		portState(t, args, allDownPorts, true)
+		verifyPortStatus(t, args, allDownPorts, true)
+	})
+
+	devOpts := baseScenario.DeviationOptions{
+		ReducedECMPOnMixedEncapDecap:     deviations.ReducedEcmpSetOnMixedEncapDecapNh(args.dut),
+		EncapTunnelShutBackupZeroTraffic: deviations.EncapTunnelShutBackupNhgZeroTraffic(args.dut),
+		AllowSecondaryT2OuterIP:          true,
+	}
+	runStep := func(st *testing.T, step baseScenario.Step) bool {
+		st.Helper()
+		if len(step.DownPortList) > 0 {
+			allDownPorts = append(allDownPorts, step.DownPortList...)
+			st.Logf("Bring down ports %v (cumulative down: %v)", step.DownPortList, allDownPorts)
+			portState(st, args, step.DownPortList, false)
+			st.Log("Verify the port status after bringing down the ports")
+			if !verifyPortStatus(st, args, step.DownPortList, false) {
+				return false
+			}
+		}
+		exp, err := baseScenario.ResolveStepExpectation(step, atePortNamelist, tc.TrafficDestIP, allDownPorts, devOpts)
+		if err != nil {
+			st.Fatalf("ResolveStepExpectation(%q): %v", step.ID, err)
+		}
+		captureAndVerifyTraffic(st, args, flowNameForDest(st, tc.TrafficDestIP), exp)
+		return true
+	}
+
+	if len(tc.Steps) == 1 {
+		runStep(t, tc.Steps[0])
+		return
+	}
+	for _, step := range tc.Steps {
+		var completed bool
+		t.Run(step.Desc, func(st *testing.T) {
+			completed = runStep(st, step)
+		})
+		if !completed {
+			t.Logf("Stopping remaining steps in %q because %q did not complete", tc.TestID, step.ID)
+			break
+		}
+	}
+}
+
+// verifyBaselineForLayout checks the pre-failure traffic after every gRIBI
+// flush and reprogram. The first time a layout is seen in a run, every port is
+// PCAP-verified. Later subtests on the same layout use one port1 capture burst
+// plus flow loss and port ratio checks, which is enough to catch a failed or
+// partial install (that traffic falls back to the DEFAULT VRF on port1).
+func verifyBaselineForLayout(t *testing.T, args *testArgs, layout baseScenario.Layout) {
+	t.Helper()
+	baseExp, err := baseScenario.BaselineExpectation4Links(layout, atePortNamelist, ipv4InnerDst, true)
+	if err != nil {
+		t.Fatalf("BaselineExpectation4Links(%q): %v", layout, err)
+	}
+	if args.fullBaselineDone[layout] {
+		quickExp, err := baseScenario.QuickBaselineExpectation(baseExp, atePortNamelist[0])
+		if err != nil {
+			t.Fatalf("QuickBaselineExpectation(%q): %v", layout, err)
+		}
+		t.Logf("Layout %q was fully PCAP-verified earlier in this run; running quick baseline (port1 capture, loss and port ratios)", layout)
+		captureAndVerifyTraffic(t, args, encapFlow, quickExp)
+		return
+	}
+	captureAndVerifyTraffic(t, args, encapFlow, baseExp)
+	if !t.Failed() {
+		args.fullBaselineDone[layout] = true
+	}
+}
+
+func applySubtestMutations(ctx context.Context, t *testing.T, args *testArgs, tc *baseScenario.TestCase) {
+	t.Helper()
+	defNI := deviations.DefaultNetworkInstance(args.dut)
+	switch tc.TestID {
+	case "primaryBackupRoutingSingle":
+		startIdx := len(args.client.Results(t))
+		args.client.Modify().AddEntry(t,
+			fluent.NextHopEntry().WithNetworkInstance(defNI).
+				WithIndex(1100).WithDecapsulateHeader(fluent.IPinIP).
+				WithNextHopNetworkInstance(defNI),
+			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
+				WithID(1000).AddNextHop(1100, 1),
+		)
+		if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+			t.Fatalf("Could not program NH/NHG 1000 routing fallback via client: %v", err)
+		}
+		if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, nil); err != nil {
+			t.Fatalf("NH/NHG 1000 routing fallback programming failed: %v", err)
+		}
+	case "primaryBackupRoutingAll":
+		startIdx := len(args.client.Results(t))
+		args.client.Modify().AddEntry(t,
+			fluent.NextHopEntry().WithNetworkInstance(defNI).
+				WithIndex(1200).WithDecapsulateHeader(fluent.IPinIP).
+				WithNextHopNetworkInstance(defNI),
+			fluent.NextHopEntry().WithNetworkInstance(defNI).
+				WithIndex(1201).WithDecapsulateHeader(fluent.IPinIP).
+				WithNextHopNetworkInstance(defNI),
+			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
+				WithID(1000).AddNextHop(1200, 1),
+			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
+				WithID(1001).AddNextHop(1201, 1),
+		)
+		if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+			t.Fatalf("Could not program NH/NHG 1000-1001 routing fallback via client: %v", err)
+		}
+		if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, nil); err != nil {
+			t.Fatalf("NH/NHG 1000-1001 routing fallback programming failed: %v", err)
+		}
+	case "teVrf222NoMatch":
+		startIdx := len(args.client.Results(t))
+		args.client.Modify().AddEntry(t,
+			fluent.NextHopEntry().WithNetworkInstance(defNI).
+				WithIndex(1300).WithDecapsulateHeader(fluent.IPinIP).WithEncapsulateHeader(fluent.IPinIP).
+				WithIPinIP(ipv4OuterSrc222Addr, gribiIPv4EntryVRF2223).WithNextHopNetworkInstance(niTEVRF222),
+			fluent.NextHopEntry().WithNetworkInstance(defNI).
+				WithIndex(1301).WithDecapsulateHeader(fluent.IPinIP).WithEncapsulateHeader(fluent.IPinIP).
+				WithIPinIP(ipv4OuterSrc222Addr, gribiIPv4EntryVRF2224).WithNextHopNetworkInstance(niTEVRF222),
+			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
+				WithID(1000).AddNextHop(1300, 1),
+			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
+				WithID(1001).AddNextHop(1301, 1),
+		)
+		if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+			t.Fatalf("Could not program teVrf222NoMatch entries via client: %v", err)
+		}
+		var wants []*gribiclient.OpResult
+		for _, nhIndex := range []uint64{1300, 1301} {
+			wants = append(wants, fluent.OperationResult().
+				WithOperationType(constants.Add).
+				WithNextHopOperation(nhIndex).
+				WithProgrammingResult(fluent.InstalledInFIB).
+				AsResult())
+		}
+		for _, nhgIndex := range []uint64{1000, 1001} {
+			wants = append(wants, fluent.OperationResult().
+				WithOperationType(constants.Add).
+				WithNextHopGroupOperation(nhgIndex).
+				WithProgrammingResult(fluent.InstalledInFIB).
+				AsResult())
+		}
+		if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, wants); err != nil {
+			t.Fatalf("teVrf222NoMatch programming failed: %v", err)
+		}
+	case "teVrf111NoMatch":
+		startIdx := len(args.client.Results(t))
+		args.client.Modify().AddEntry(t,
+			fluent.NextHopEntry().WithNetworkInstance(defNI).
+				WithIndex(201).WithEncapsulateHeader(fluent.IPinIP).WithIPinIP(ipv4OuterSrc111Addr, gribiIPv4EntryVRF1113).
+				WithNextHopNetworkInstance(niTEVRF111),
+			fluent.NextHopEntry().WithNetworkInstance(defNI).
+				WithIndex(202).WithEncapsulateHeader(fluent.IPinIP).WithIPinIP(ipv4OuterSrc111Addr, gribiIPv4EntryVRF1114).
+				WithNextHopNetworkInstance(niTEVRF111),
+			fluent.NextHopGroupEntry().WithNetworkInstance(defNI).
+				WithID(101).AddNextHop(201, 1).AddNextHop(202, 3).WithBackupNHG(2001),
+		)
+		if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+			t.Fatalf("Could not program teVrf111NoMatch entries via client: %v", err)
+		}
+		var wants []*gribiclient.OpResult
+		for _, operIndex := range []uint64{201, 202} {
+			wants = append(wants, fluent.OperationResult().
+				WithOperationType(constants.Add).
+				WithNextHopOperation(operIndex).
+				WithProgrammingResult(fluent.InstalledInFIB).
+				AsResult())
+		}
+		wants = append(wants, fluent.OperationResult().
+			WithOperationType(constants.Add).
+			WithNextHopGroupOperation(101).
+			WithProgrammingResult(fluent.InstalledInFIB).
+			AsResult())
+		if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, wants); err != nil {
+			t.Fatalf("teVrf111NoMatch programming failed: %v", err)
+		}
 	}
 }
