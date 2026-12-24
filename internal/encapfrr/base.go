@@ -852,6 +852,31 @@ func ValidateFallbackLoss(flowTxPkts, flowRxPkts, port1MatchedPkts uint64, maxLo
 	return lossPct, nil
 }
 
+// ValidateMinInFrames is a one-sided loss floor for capture bursts that cannot
+// do exact fallback accounting (non-port1 capture bursts in steps where port1
+// carries decapsulated fallback traffic). It requires the sum of per-port
+// InFrames deltas to be at least flowTxPkts reduced by maxLossPct. Raw InFrames
+// also count control-plane frames, which can only raise the sum, so the check
+// never fails a healthy burst and still catches large data-plane loss. Exact
+// fallback loss accounting stays on the port1 capture burst
+// (ValidateFallbackLoss).
+func ValidateMinInFrames(flowTxPkts uint64, portInFrames []uint64, maxLossPct float64) error {
+	if flowTxPkts == 0 {
+		return fmt.Errorf("InFrames loss floor check failed: flowTx=0 (portInFrames=%v)", portInFrames)
+	}
+	var sum uint64
+	for _, v := range portInFrames {
+		sum += v
+	}
+	floor := float64(flowTxPkts) * (1 - maxLossPct/100.0)
+	if float64(sum) < floor {
+		lossPct := float64(flowTxPkts-sum) * 100.0 / float64(flowTxPkts)
+		return fmt.Errorf("InFrames loss floor check failed: sum(portInFrames)=%d < %.0f (flowTx=%d, loss>=%.2f%%, max %.2f%%; portInFrames=%v)",
+			sum, floor, flowTxPkts, lossPct, maxLossPct, portInFrames)
+	}
+	return nil
+}
+
 // nestedIPv4EncapChain peels additional IP-in-IP headers inside cur (up to
 // maxEncapInspectionDepth) and returns any intermediate outer destination IPs
 // leading to wantDst when wantDst appears inside a nested IPv4 header.

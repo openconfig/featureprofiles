@@ -1299,3 +1299,28 @@ func TestFlowPktCounters(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMinInFrames(t *testing.T) {
+	tests := []struct {
+		desc       string
+		tx         uint64
+		inFrames   []uint64
+		maxLossPct float64
+		wantErr    bool
+	}{
+		{desc: "50% loss fails", tx: 7000, inFrames: []uint64{3500, 0, 0, 0}, maxLossPct: 2.99, wantErr: true},
+		{desc: "4.3% loss fails", tx: 7000, inFrames: []uint64{6700, 0, 0, 0}, maxLossPct: 2.99, wantErr: true},
+		{desc: "2.86% loss passes", tx: 7000, inFrames: []uint64{6800, 0, 0, 0}, maxLossPct: 2.99, wantErr: false},
+		{desc: "split burst passes", tx: 7148, inFrames: []uint64{1765, 0, 5388, 0}, maxLossPct: 2.99, wantErr: false},
+		{desc: "tx plus control-plane frames passes", tx: 7000, inFrames: []uint64{7006, 0, 0, 1}, maxLossPct: 2.99, wantErr: false},
+		{desc: "zero tx fails", tx: 0, inFrames: []uint64{10, 0, 0, 0}, maxLossPct: 2.99, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			err := ValidateMinInFrames(tc.tx, tc.inFrames, tc.maxLossPct)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("ValidateMinInFrames(%d, %v, %.2f) error = %v, wantErr %v", tc.tx, tc.inFrames, tc.maxLossPct, err, tc.wantErr)
+			}
+		})
+	}
+}

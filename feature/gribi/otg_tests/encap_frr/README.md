@@ -408,7 +408,10 @@ At the start of each of the following scenarios, ensure:
     computed on the `port-1` capture by adding PCAP-matched test packets on
     `port-1` (excluding BGP, IS-IS, ARP, and LLDP control-plane frames) to the
     flow `Rx` count on ports 2-4 and comparing against flow `Tx`, failing on
-    excessive loss or excess `Rx` (> `2.99%` above/below `Tx`).
+    excessive loss or excess `Rx` (> `2.99%` above/below `Tx`). For other capture
+    bursts in fallback steps, the sum of per-port `InFrames` must be at least
+    the flow `Tx` minus the loss budget (control-plane frames can only raise
+    this sum).
 *   Any UP port with expected weight `0` (even if not otherwise captured) is
     captured and must carry zero test packets (control-plane frames are
     ignored). Port-counter ratios on idle ports remain capped at 3%.

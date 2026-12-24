@@ -877,8 +877,15 @@ func verifyTrafficMetrics(t *testing.T, flowName, capturePort string, burst base
 					t.Errorf("%v (portInFrames=%v)", err, burst.PortInFrames)
 				}
 			}
-		} else if burst.Rx > burst.Tx {
-			t.Errorf("Traffic validation anomaly for flow %s: burst rx=%d > tx=%d", flowName, burst.Rx, burst.Tx)
+		} else {
+			// Non-port1 capture bursts cannot account port1 fallback packets
+			// exactly; apply a one-sided InFrames floor to still catch large loss.
+			if burst.Rx > burst.Tx {
+				t.Errorf("Traffic validation anomaly for flow %s: burst rx=%d > tx=%d", flowName, burst.Rx, burst.Tx)
+			}
+			if err := baseScenario.ValidateMinInFrames(burst.Tx, burst.PortInFrames, maxLossPct); err != nil {
+				t.Errorf("Flow %s (%s capture): %v", flowName, capturePort, err)
+			}
 		}
 	} else {
 		if burst.Rx > burst.Tx {
