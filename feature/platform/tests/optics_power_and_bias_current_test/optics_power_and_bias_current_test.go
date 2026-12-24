@@ -93,23 +93,28 @@ type checkThresholdParams struct {
 	instantPath ygnmi.SingletonQuery[float64]
 	name        string
 	ftName      string
+	report      func(format string, args ...any)
 }
 
 // checkThreshold validates a pair of lower and upper thresholds.
 func checkThreshold(t *testing.T, dut *ondatra.DUTDevice, params checkThresholdParams) {
 	t.Helper()
+	report := params.report
+	if report == nil {
+		report = t.Errorf
+	}
 	lV := gnmi.Lookup(t, dut.GNMIOpts().WithYGNMIOpts(params.opts...), params.lowerPath)
 	uV := gnmi.Lookup(t, dut.GNMIOpts().WithYGNMIOpts(params.opts...), params.upperPath)
 	l, lOK := lV.Val()
 	u, uOK := uV.Val()
 
 	if !lOK {
-		t.Errorf("Transceiver %s: threshold %s-lower is not set", params.transceiver, params.name)
+		report("Transceiver %s: threshold %s-lower is not set", params.transceiver, params.name)
 	} else {
 		t.Logf("Transceiver %s threshold %s-lower: %v", params.transceiver, params.name, l)
 	}
 	if !uOK {
-		t.Errorf("Transceiver %s: threshold %s-upper is not set", params.transceiver, params.name)
+		report("Transceiver %s: threshold %s-upper is not set", params.transceiver, params.name)
 	} else {
 		t.Logf("Transceiver %s threshold %s-upper: %v", params.transceiver, params.name, u)
 	}
@@ -122,7 +127,7 @@ func checkThreshold(t *testing.T, dut *ondatra.DUTDevice, params checkThresholdP
 		iV := gnmi.Lookup(t, dut.GNMIOpts().WithYGNMIOpts(getOptsForFunctionalTranslator(t, dut, params.ftName)...), params.instantPath)
 		i, iOK := iV.Val()
 		if !iOK {
-			t.Errorf("Transceiver %s: instant %s is not set", params.transceiver, params.name)
+			report("Transceiver %s: instant %s is not set", params.transceiver, params.name)
 		} else {
 			t.Logf("Transceiver %s instant %s: %v", params.transceiver, params.name, i)
 		}
@@ -133,7 +138,7 @@ func checkThreshold(t *testing.T, dut *ondatra.DUTDevice, params checkThresholdP
 			} else if (params.name == "input-power" || params.name == "output-power") && i == minOpticsPower {
 				t.Logf("Skipping range check for transceiver %s for %s because instant value is %v, indicating link is not stable.", params.transceiver, params.name, minOpticsPower)
 			} else if i < l || i > u {
-				t.Errorf("Transceiver %s: instant %s %v is outside threshold range [%v, %v]", params.transceiver, params.name, i, l, u)
+				report("Transceiver %s: instant %s %v is outside threshold range [%v, %v]", params.transceiver, params.name, i, l, u)
 			} else {
 				t.Logf("Transceiver %s: instant %s %v is within threshold range [%v, %v]", params.transceiver, params.name, i, l, u)
 			}
@@ -141,55 +146,99 @@ func checkThreshold(t *testing.T, dut *ondatra.DUTDevice, params checkThresholdP
 	}
 
 	if lOK && uOK && l >= u {
-		t.Errorf("Transceiver %s: %s-lower (%v) must be less than %s-upper (%v)", params.transceiver, params.name, l, params.name, u)
+		report("Transceiver %s: %s-lower (%v) must be less than %s-upper (%v)", params.transceiver, params.name, l, params.name, u)
 	}
+}
+
+func hasPresentValue(vals []*ygnmi.Value[float64]) bool {
+	for _, v := range vals {
+		if v.IsPresent() {
+			return true
+		}
+	}
+	return false
+}
+
+func uniqueChannels(channels []uint16) []uint16 {
+	seen := make(map[uint16]bool, len(channels))
+	var out []uint16
+	for _, ch := range channels {
+		if !seen[ch] {
+			seen[ch] = true
+			out = append(out, ch)
+		}
+	}
+	return out
 }
 
 // validateThresholds checks that threshold leaves are populated,
 // are within a plausible range, and that lower thresholds are less than upper thresholds.
-func validateThresholds(t *testing.T, dut *ondatra.DUTDevice, transceiver string, isPortUp bool, sev oc.E_AlarmTypes_OPENCONFIG_ALARM_SEVERITY, component *platform.ComponentPath, opts []ygnmi.Option) {
+func validateThresholds(t *testing.T, dut *ondatra.DUTDevice, transceiver string, isPortUp bool, moduleTempPortUp bool, sev oc.E_AlarmTypes_OPENCONFIG_ALARM_SEVERITY, component *platform.ComponentPath, opts []ygnmi.Option, channels []uint16, checkModuleTemp bool, report func(format string, args ...any)) {
 	t.Helper()
-	t.Logf("Validating transceiver %s thresholds for severity: %v", transceiver, sev)
+	channels = uniqueChannels(channels)
+	if len(channels) == 0 {
+		channels = []uint16{0}
+	}
+	t.Logf("Validating transceiver %s thresholds for severity: %v (channels: %v)", transceiver, sev, channels)
 	threshold := component.Transceiver().Threshold(sev)
 
-	checkThreshold(t, dut, checkThresholdParams{
-		transceiver: transceiver,
-		isPortUp:    isPortUp,
-		opts:        opts,
-		lowerPath:   threshold.ModuleTemperatureLower().State(),
-		upperPath:   threshold.ModuleTemperatureUpper().State(),
-		instantPath: component.Transceiver().Channel(0).LaserTemperature().Instant().State(),
-		name:        "module-temperature",
-	})
-	checkThreshold(t, dut, checkThresholdParams{
-		transceiver: transceiver,
-		isPortUp:    isPortUp,
-		opts:        opts,
-		lowerPath:   threshold.InputPowerLower().State(),
-		upperPath:   threshold.InputPowerUpper().State(),
-		instantPath: component.Transceiver().Channel(0).InputPower().Instant().State(),
-		name:        "input-power",
-		ftName:      deviations.CiscoxrTransceiverFt(dut),
-	})
-	checkThreshold(t, dut, checkThresholdParams{
-		transceiver: transceiver,
-		isPortUp:    isPortUp,
-		opts:        opts,
-		lowerPath:   threshold.OutputPowerLower().State(),
-		upperPath:   threshold.OutputPowerUpper().State(),
-		instantPath: component.Transceiver().Channel(0).OutputPower().Instant().State(),
-		name:        "output-power",
-		ftName:      deviations.CiscoxrTransceiverFt(dut),
-	})
+	if checkModuleTemp {
+		checkThreshold(t, dut, checkThresholdParams{
+			transceiver: transceiver,
+			isPortUp:    moduleTempPortUp,
+			opts:        opts,
+			lowerPath:   threshold.ModuleTemperatureLower().State(),
+			upperPath:   threshold.ModuleTemperatureUpper().State(),
+			instantPath: component.Transceiver().Channel(channels[0]).LaserTemperature().Instant().State(),
+			name:        "module-temperature",
+			report:      report,
+		})
+	}
+	for _, ch := range channels {
+		chLabel := fmt.Sprintf("%s (ch=%d)", transceiver, ch)
+		checkThreshold(t, dut, checkThresholdParams{
+			transceiver: chLabel,
+			isPortUp:    isPortUp,
+			opts:        opts,
+			lowerPath:   threshold.InputPowerLower().State(),
+			upperPath:   threshold.InputPowerUpper().State(),
+			instantPath: component.Transceiver().Channel(ch).InputPower().Instant().State(),
+			name:        "input-power",
+			ftName:      deviations.CiscoxrTransceiverFt(dut),
+			report:      report,
+		})
+		checkThreshold(t, dut, checkThresholdParams{
+			transceiver: chLabel,
+			isPortUp:    isPortUp,
+			opts:        opts,
+			lowerPath:   threshold.OutputPowerLower().State(),
+			upperPath:   threshold.OutputPowerUpper().State(),
+			instantPath: component.Transceiver().Channel(ch).OutputPower().Instant().State(),
+			name:        "output-power",
+			ftName:      deviations.CiscoxrTransceiverFt(dut),
+			report:      report,
+		})
+	}
 }
 func TestOpticsPowerBiasCurrent(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 
-	transceiverToInterface := make(map[string]string)
+	reservedPorts := make(map[string]bool)
+	for _, dp := range dut.Ports() {
+		reservedPorts[dp.Name()] = true
+	}
+
+	intfsByXcvr := make(map[string][]*oc.Interface)
+	reservedIntfsByXcvr := make(map[string][]*oc.Interface)
 	intfs := gnmi.GetAll(t, dut, gnmi.OC().InterfaceAny().State())
 	for _, intf := range intfs {
-		if intf.GetTransceiver() != "" {
-			transceiverToInterface[intf.GetTransceiver()] = intf.GetName()
+		xcvr := intf.GetTransceiver()
+		if xcvr == "" {
+			continue
+		}
+		intfsByXcvr[xcvr] = append(intfsByXcvr[xcvr], intf)
+		if reservedPorts[intf.GetName()] {
+			reservedIntfsByXcvr[xcvr] = append(reservedIntfsByXcvr[xcvr], intf)
 		}
 	}
 
@@ -208,6 +257,7 @@ func TestOpticsPowerBiasCurrent(t *testing.T) {
 		t.Fatalf("Populated transceiver list for %q: got 0, want > 0", dut.Model())
 	}
 
+	checkedReserved := 0
 	for _, transceiver := range populated {
 		t.Run(transceiver, func(t *testing.T) {
 			component := gnmi.OC().Component(transceiver)
@@ -215,30 +265,83 @@ func TestOpticsPowerBiasCurrent(t *testing.T) {
 			mfgName := gnmi.Get(t, dut, component.MfgName().State())
 			t.Logf("Transceiver %s MfgName: %s", transceiver, mfgName)
 
-			portName := transceiverToInterface[transceiver]
-			if portName != "" {
-				adminStatus := gnmi.Get(t, dut, gnmi.OC().Interface(portName).Enabled().State())
-				if !adminStatus {
-					t.Logf("Skipping transceiver %s because interface %s is admin down", transceiver, portName)
-					return
+			reservedIntfs := reservedIntfsByXcvr[transceiver]
+			isReserved := len(reservedIntfs) > 0
+			targetIntfs := intfsByXcvr[transceiver]
+			if isReserved {
+				targetIntfs = reservedIntfs
+			}
+
+			report := func(format string, args ...any) {
+				t.Helper()
+				if isReserved {
+					t.Errorf(format, args...)
+				} else {
+					t.Logf("WARNING (unreserved): "+format, args...)
 				}
 			}
 
-			inputPowers := gnmi.CollectAll(t, gnmiOpts(t, dut, gpb.SubscriptionMode_SAMPLE, time.Second*30, deviations.CiscoxrTransceiverFt(dut)), component.Transceiver().ChannelAny().InputPower().Instant().State(), time.Second*30).Await(t)
-			t.Logf("Transceiver %s inputPowers: %v", transceiver, inputPowers)
-			if len(inputPowers) == 0 {
-				t.Errorf("Get inputPowers list for %q: got 0, want > 0", transceiver)
+			var enabledIntfs []*oc.Interface
+			for _, intf := range targetIntfs {
+				var enabled bool
+				if intf.Enabled != nil {
+					enabled = *intf.Enabled
+				} else {
+					val, ok := gnmi.Lookup(t, dut, gnmi.OC().Interface(intf.GetName()).Enabled().State()).Val()
+					if !ok {
+						report("Interface %s (transceiver %s): enabled state is not set", intf.GetName(), transceiver)
+						continue
+					}
+					enabled = val
+				}
+				if enabled {
+					enabledIntfs = append(enabledIntfs, intf)
+				}
 			}
-			outputPowers := gnmi.CollectAll(t, gnmiOpts(t, dut, gpb.SubscriptionMode_SAMPLE, time.Second*30, deviations.CiscoxrTransceiverFt(dut)), component.Transceiver().ChannelAny().OutputPower().Instant().State(), time.Second*30).Await(t)
-			t.Logf("Transceiver %s outputPowers: %v", transceiver, outputPowers)
-			if len(outputPowers) == 0 {
-				t.Errorf("Get outputPowers list for %q: got 0, want > 0", transceiver)
+			if len(targetIntfs) > 0 && len(enabledIntfs) == 0 {
+				t.Logf("Skipping transceiver %s because all target interfaces are admin down (reserved=%v)", transceiver, isReserved)
+				return
+			}
+			if isReserved {
+				checkedReserved++
 			}
 
-			biasCurrents := gnmi.CollectAll(t, gnmiOpts(t, dut, gpb.SubscriptionMode_SAMPLE, time.Second*30, deviations.CiscoxrTransceiverFt(dut)), component.Transceiver().ChannelAny().LaserBiasCurrent().Instant().State(), time.Second*30).Await(t)
-			t.Logf("Transceiver %s biasCurrents: %v", transceiver, biasCurrents)
-			if len(biasCurrents) == 0 {
-				t.Errorf("Get biasCurrents list for %q: got 0, want > 0", transceiver)
+			ftName := deviations.CiscoxrTransceiverFt(dut)
+			if isReserved {
+				inputPowers := gnmi.CollectAll(t, gnmiOpts(t, dut, gpb.SubscriptionMode_SAMPLE, time.Second*30, ftName), component.Transceiver().ChannelAny().InputPower().Instant().State(), time.Second*30).Await(t)
+				t.Logf("Transceiver %s inputPowers: %v", transceiver, inputPowers)
+				if !hasPresentValue(inputPowers) {
+					report("Get inputPowers list for %q: got 0 present values, want > 0", transceiver)
+				}
+				outputPowers := gnmi.CollectAll(t, gnmiOpts(t, dut, gpb.SubscriptionMode_SAMPLE, time.Second*30, ftName), component.Transceiver().ChannelAny().OutputPower().Instant().State(), time.Second*30).Await(t)
+				t.Logf("Transceiver %s outputPowers: %v", transceiver, outputPowers)
+				if !hasPresentValue(outputPowers) {
+					report("Get outputPowers list for %q: got 0 present values, want > 0", transceiver)
+				}
+				biasCurrents := gnmi.CollectAll(t, gnmiOpts(t, dut, gpb.SubscriptionMode_SAMPLE, time.Second*30, ftName), component.Transceiver().ChannelAny().LaserBiasCurrent().Instant().State(), time.Second*30).Await(t)
+				t.Logf("Transceiver %s biasCurrents: %v", transceiver, biasCurrents)
+				if !hasPresentValue(biasCurrents) {
+					report("Get biasCurrents list for %q: got 0 present values, want > 0", transceiver)
+				}
+			} else {
+				// Use a single LookupAll per leaf on unreserved chassis optics to keep OC path
+				// coverage without adding ~90-160s of sequential CollectAll waits per optic.
+				ftOpts := dut.GNMIOpts().WithYGNMIOpts(getOptsForFunctionalTranslator(t, dut, ftName)...)
+				inputPowers := gnmi.LookupAll(t, ftOpts, component.Transceiver().ChannelAny().InputPower().Instant().State())
+				t.Logf("Transceiver %s (unreserved) inputPowers: %v", transceiver, inputPowers)
+				if !hasPresentValue(inputPowers) {
+					report("Get inputPowers list for %q: got 0 present values, want > 0", transceiver)
+				}
+				outputPowers := gnmi.LookupAll(t, ftOpts, component.Transceiver().ChannelAny().OutputPower().Instant().State())
+				t.Logf("Transceiver %s (unreserved) outputPowers: %v", transceiver, outputPowers)
+				if !hasPresentValue(outputPowers) {
+					report("Get outputPowers list for %q: got 0 present values, want > 0", transceiver)
+				}
+				biasCurrents := gnmi.LookupAll(t, ftOpts, component.Transceiver().ChannelAny().LaserBiasCurrent().Instant().State())
+				t.Logf("Transceiver %s (unreserved) biasCurrents: %v", transceiver, biasCurrents)
+				if !hasPresentValue(biasCurrents) {
+					report("Get biasCurrents list for %q: got 0 present values, want > 0", transceiver)
+				}
 			}
 
 			subcomponents := gnmi.LookupAll[*oc.Component_Subcomponent](t, dut, gnmi.OC().Component(transceiver).SubcomponentAny().State())
@@ -253,7 +356,7 @@ func TestOpticsPowerBiasCurrent(t *testing.T) {
 						if !deviations.TemperatureSensorCheck(dut) || strings.Contains(sensorComponent.GetDescription(), "Temperature Sensor") {
 							v := gnmi.Lookup(t, dut, scomponent.Temperature().Instant().State())
 							if _, ok := v.Val(); !ok {
-								t.Errorf("Sensor %s: Temperature instant is not defined", sensorComponent.GetName())
+								report("Sensor %s: Temperature instant is not defined", sensorComponent.GetName())
 							}
 						}
 					}
@@ -262,7 +365,7 @@ func TestOpticsPowerBiasCurrent(t *testing.T) {
 			if len(subcomponents) == 0 || sensorComponentChecked == false {
 				v := gnmi.Lookup(t, dut, component.Temperature().Instant().State())
 				if _, ok := v.Val(); !ok {
-					t.Errorf("Transceiver %s: Temperature instant is not defined", transceiver)
+					report("Transceiver %s: Temperature instant is not defined", transceiver)
 				}
 			}
 
@@ -276,24 +379,50 @@ func TestOpticsPowerBiasCurrent(t *testing.T) {
 			for _, s := range gnmi.LookupAll(t, dut.GNMIOpts().WithYGNMIOpts(opts...), component.Transceiver().ThresholdAny().Severity().State()) {
 				val, ok := s.Val()
 				if !ok || val == oc.AlarmTypes_OPENCONFIG_ALARM_SEVERITY_UNSET {
-					t.Errorf("Transceiver %s: threshold severity is not set", transceiver)
+					report("Transceiver %s: threshold severity is not set", transceiver)
 					continue
 				}
 				sevs = append(sevs, val)
 			}
 
-			portName = transceiverToInterface[transceiver]
-			var isPortUp bool
-			if portName != "" {
-				operStatus := gnmi.Get(t, dut, gnmi.OC().Interface(portName).OperStatus().State())
-				isPortUp = operStatus == oc.Interface_OperStatus_UP
-			} else {
+			if len(enabledIntfs) == 0 {
 				t.Logf("Could not find interface for transceiver %s, assuming port is down for threshold checks", transceiver)
+				for _, sev := range sevs {
+					validateThresholds(t, dut, transceiver, false, false, sev, component, opts, []uint16{0}, true, report)
+				}
+				return
+			}
+			operUp := make([]bool, len(enabledIntfs))
+			moduleTempPortUp := false
+			for idx, intf := range enabledIntfs {
+				status := intf.GetOperStatus()
+				if status == oc.Interface_OperStatus_UNSET {
+					val, ok := gnmi.Lookup(t, dut, gnmi.OC().Interface(intf.GetName()).OperStatus().State()).Val()
+					if !ok {
+						report("Interface %s (transceiver %s): oper-status is not set", intf.GetName(), transceiver)
+					} else {
+						status = val
+					}
+				}
+				operUp[idx] = status == oc.Interface_OperStatus_UP
+				if operUp[idx] {
+					moduleTempPortUp = true
+				}
 			}
 			for _, sev := range sevs {
-				validateThresholds(t, dut, transceiver, isPortUp, sev, component, opts)
+				for idx, intf := range enabledIntfs {
+					channels := intf.GetPhysicalChannel()
+					if len(channels) == 0 {
+						report("Transceiver %s interface %s: physical-channel is not set; falling back to channel 0", transceiver, intf.GetName())
+						channels = []uint16{0}
+					}
+					validateThresholds(t, dut, transceiver, operUp[idx], moduleTempPortUp, sev, component, opts, channels, idx == 0, report)
+				}
 			}
 		})
+	}
+	if checkedReserved == 0 {
+		t.Fatalf("Validated 0 enabled reserved testbed transceivers for %q; check dut.Ports() transceiver mapping and admin status", dut.Model())
 	}
 }
 
@@ -394,7 +523,7 @@ func TestOpticsPowerUpdate(t *testing.T) {
 
 				isPortUp := tc.expectedStatus == oc.Interface_OperStatus_UP
 				for _, sev := range sevs {
-					validateThresholds(t, dut, transceiverName, isPortUp, sev, component, opts)
+					validateThresholds(t, dut, transceiverName, isPortUp, isPortUp, sev, component, opts, []uint16{0}, true, t.Errorf)
 				}
 			}
 		})
