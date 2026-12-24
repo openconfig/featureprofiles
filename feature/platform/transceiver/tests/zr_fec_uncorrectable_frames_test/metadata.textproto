@@ -19,7 +19,6 @@ platform_exceptions: {
     missing_port_to_optical_channel_component_mapping: true
     channel_assignment_rate_class_parameters_unsupported: true
     terminal_device_channel_admin_state_unsupported: true
-    transceiver_config_enable_unsupported: true
     skip_plq_interface_oper_status_check: true
     interface_mac_address_from_hardware_required: true
   }
@@ -36,13 +35,13 @@ platform_exceptions: {
     eth_channel_assignment_cisco_numbering: true
     otn_channel_assignment_cisco_numbering: true
     terminal_device_channel_admin_state_unsupported: true
-    transceiver_config_enable_unsupported: true
     skip_plq_interface_oper_status_check: true
     plq_reflector_stats_unsupported: true
     terminal_device_eth_fec_uncorrectable_blocks_unsupported: true
-    # Cisco 8202 limits, validated on 8202 400ZR hardware.
-    plq_generator_capabilities_max_mtu: 512
-    plq_generator_capabilities_max_pps: 40000000
+    # Cisco 8202 (single NPU) reports max_mtu=577 and max_pps=13643000,
+    # giving max_bps = 577 * 13643000 * 8 = 62976088000.
+    plq_generator_capabilities_max_mtu: 577
+    plq_generator_capabilities_max_pps: 13643000
     plq_generator_capabilities_max_bps: 62976088000
   }
 }
@@ -58,7 +57,6 @@ platform_exceptions: {
     eth_channel_assignment_cisco_numbering: true
     otn_channel_assignment_cisco_numbering: true
     terminal_device_channel_admin_state_unsupported: true
-    transceiver_config_enable_unsupported: true
     skip_plq_interface_oper_status_check: true
     plq_reflector_stats_unsupported: true
     terminal_device_eth_fec_uncorrectable_blocks_unsupported: true

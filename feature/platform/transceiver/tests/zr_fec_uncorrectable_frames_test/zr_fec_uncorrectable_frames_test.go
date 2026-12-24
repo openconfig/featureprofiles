@@ -16,13 +16,13 @@ package zr_fec_uncorrectable_frames_test
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 	"time"
-
-	"flag"
 
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/components"
@@ -47,7 +47,9 @@ const (
 	samplePollInterval = time.Second
 	intUpdateTime      = 10 * time.Minute
 	linkUpTimeout      = 5 * time.Minute
-	ipStateTimeout     = 30 * time.Second
+	// ipStateTimeout is long because some platforms take about a minute to answer each gNMI Get.
+	ipStateTimeout      = 3 * time.Minute
+	ipStatePollInterval = 5 * time.Second
 
 	targetOutputPowerdBm          = -10.0
 	targetOutputPowerTolerancedBm = 1.0
@@ -72,14 +74,19 @@ const (
 	plqPacketSize      = uint32(8184)
 	plqFrameOverhead   = uint64(20) // Preamble, start-of-frame delimiter and inter-frame gap.
 	// plqLineRatePercent leaves headroom for clock (ppm) offset and control-plane frames.
-	plqLineRatePercent   = uint64(99)
-	plqMinSetup          = 30 * time.Second
-	plqMinTeardown       = 30 * time.Second
-	plqGeneratorPreSync  = 10 * time.Second
-	plqDuration          = 60 * time.Second
-	plqReflectorPostSync = 30 * time.Second
-	plqStatePollInterval = 2 * time.Second
-	plqDeleteTimeout     = 30 * time.Second
+	plqLineRatePercent  = uint64(99)
+	plqMinSetup         = 30 * time.Second
+	plqMinTeardown      = 30 * time.Second
+	plqGeneratorPreSync = 10 * time.Second
+	// Cisco WBB WAN ports enforce a 180s carrier-delay up timer and need the reflector to wait
+	// before enabling PMD loopback (b/529815281, b/568225273). These floors match
+	// ciscoMinSetupDuration and ciscoRefPreSync in internal/gnoi/plq, used by gNOI-2.2.
+	plqCiscoMinSetup         = 210 * time.Second
+	plqCiscoReflectorPreSync = 30 * time.Second
+	plqDuration              = 180 * time.Second
+	plqReflectorPostSync     = 30 * time.Second
+	plqStatePollInterval     = 2 * time.Second
+	plqDeleteTimeout         = 30 * time.Second
 
 	otnFECPath = "/terminal-device/logical-channels/channel/otn/state/fec-uncorrectable-blocks"
 	ethFECPath = "/terminal-device/logical-channels/channel/ethernet/state/fec-uncorrectable-blocks"
@@ -386,6 +393,29 @@ func awaitOperStatus(t *testing.T, dut *ondatra.DUTDevice, name string, want oc.
 	gnmi.Await(t, dut, gnmi.OC().Interface(name).OperStatus().State(), timeout, want)
 }
 
+// awaitTransceiverOff waits for the interface oper-status to become DOWN or NOT_PRESENT after its
+// transceiver is disabled. Setting /components/component/transceiver/config/enabled to false
+// powers the transceiver off, and some platforms treat the power-off as a transceiver removal.
+func awaitTransceiverOff(t *testing.T, dut *ondatra.DUTDevice, name string, timeout time.Duration) {
+	t.Helper()
+	want := []oc.E_Interface_OperStatus{oc.Interface_OperStatus_DOWN, oc.Interface_OperStatus_NOT_PRESENT}
+	got, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(name).OperStatus().State(), timeout, func(v *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+		st, present := v.Val()
+		return present && slices.Contains(want, st)
+	}).Await(t)
+	if !ok {
+		last := "no value"
+		if got != nil {
+			if st, present := got.Val(); present {
+				last = st.String()
+			}
+		}
+		t.Fatalf("Interface %s oper-status after disabling its transceiver: got %s, want one of %v within %v", name, last, want, timeout)
+	}
+	st, _ := got.Val()
+	t.Logf("Interface %s oper-status after disabling its transceiver: %v", name, st)
+}
+
 // restorePorts brings any port that is not UP back to the baseline configuration. Every down port
 // is configured before waiting for any of them, because the two ports are looped back to each
 // other and neither link can come UP until both ports are configured.
@@ -559,8 +589,11 @@ func TestZrFecPMIntervalSemantics(t *testing.T) {
 		t.Logf("Skipping the transceiver toggle: deviation TransceiverConfigEnableUnsupported is set")
 		return
 	}
+	// Re-enable the transceiver even if this step fails before doing so: restorePorts skips a port
+	// that is still UP, so it would not undo a disable that the DUT accepted but did not act on.
+	t.Cleanup(func() { setTransceiverEnabled(t, dut, p1.tr, true) })
 	setTransceiverEnabled(t, dut, p1.tr, false)
-	awaitOperStatus(t, dut, p1.name, oc.Interface_OperStatus_DOWN, linkUpTimeout)
+	awaitTransceiverOff(t, dut, p1.name, linkUpTimeout)
 	setTransceiverEnabled(t, dut, p1.tr, true)
 	for _, p := range ports {
 		awaitOperStatus(t, dut, p.name, oc.Interface_OperStatus_UP, linkUpTimeout)
@@ -570,10 +603,13 @@ func TestZrFecPMIntervalSemantics(t *testing.T) {
 
 // plqPlan holds the PLQ parameters derived from the DUT capabilities.
 type plqPlan struct {
-	packetSize  uint32
-	packetRate  uint64
-	usePMD      bool
-	setup       time.Duration
+	packetSize uint32
+	packetRate uint64
+	usePMD     bool
+	setup      time.Duration
+	// refPreSync delays the reflector, and the generator by the same amount, so that the
+	// generator still finishes its setup plqGeneratorPreSync after the reflector.
+	refPreSync  time.Duration
 	teardown    time.Duration
 	completedBy time.Duration
 }
@@ -646,6 +682,11 @@ func planPLQ(t *testing.T, dut *ondatra.DUTDevice) *plqPlan {
 		t.Fatalf("DUT %s does not report ASIC or PMD loopback reflector capabilities: %v", dut.Name(), ref)
 	}
 	setup := maxDuration(plqMinSetup, gen.GetMinSetupDuration().AsDuration(), refSetup)
+	var refPreSync time.Duration
+	if dut.Vendor() == ondatra.CISCO {
+		setup = maxDuration(setup, plqCiscoMinSetup)
+		refPreSync = plqCiscoReflectorPreSync
+	}
 	teardown := maxDuration(plqMinTeardown, gen.GetMinTeardownDuration().AsDuration(), refTeardown)
 	return &plqPlan{
 		packetSize:  packetSize,
@@ -653,7 +694,8 @@ func planPLQ(t *testing.T, dut *ondatra.DUTDevice) *plqPlan {
 		usePMD:      usePMD,
 		setup:       setup,
 		teardown:    teardown,
-		completedBy: plqGeneratorPreSync + setup + plqDuration + plqReflectorPostSync + teardown + 2*time.Minute,
+		refPreSync:  refPreSync,
+		completedBy: refPreSync + plqGeneratorPreSync + setup + plqDuration + plqReflectorPostSync + teardown + 2*time.Minute,
 	}
 }
 
@@ -664,7 +706,7 @@ func createPLQ(t *testing.T, dut *ondatra.DUTDevice, gen, ref *zrPort, plan *plq
 		InterfaceName: ref.name,
 		Timing: &plqpb.QualificationConfiguration_Rpc{
 			Rpc: &plqpb.RPCSyncedTiming{
-				PreSyncDuration:  durationpb.New(0),
+				PreSyncDuration:  durationpb.New(plan.refPreSync),
 				SetupDuration:    durationpb.New(plan.setup),
 				Duration:         durationpb.New(plqDuration),
 				PostSyncDuration: durationpb.New(plqReflectorPostSync),
@@ -682,7 +724,7 @@ func createPLQ(t *testing.T, dut *ondatra.DUTDevice, gen, ref *zrPort, plan *plq
 		InterfaceName: gen.name,
 		Timing: &plqpb.QualificationConfiguration_Rpc{
 			Rpc: &plqpb.RPCSyncedTiming{
-				PreSyncDuration:  durationpb.New(plqGeneratorPreSync),
+				PreSyncDuration:  durationpb.New(plan.refPreSync + plqGeneratorPreSync),
 				SetupDuration:    durationpb.New(plan.setup),
 				Duration:         durationpb.New(plqDuration),
 				PostSyncDuration: durationpb.New(0),
@@ -836,21 +878,39 @@ func cleanupPLQ(t *testing.T, dut *ondatra.DUTDevice, ports []*zrPort) {
 	}
 }
 
-// verifyIPState fails the test if the configured IPv4 or IPv6 address is missing from state.
+// verifyIPState fails the test if the configured IPv4 or IPv6 address is missing from state. It
+// polls the address lists of subinterface 0 with gNMI Get instead of subscribing to the address
+// leaf, because some platforms answer a subscription to that leaf too slowly.
 func verifyIPState(t *testing.T, dut *ondatra.DUTDevice, p *zrPort, phase string) {
 	t.Helper()
 	sub := gnmi.OC().Interface(p.name).Subinterface(0)
-	if _, ok := gnmi.Watch(t, dut, sub.Ipv4().Address(p.ipv4).Ip().State(), ipStateTimeout, func(v *ygnmi.Value[string]) bool {
-		ip, present := v.Val()
-		return present && ip == p.ipv4
-	}).Await(t); !ok {
-		t.Errorf("%s: port %s IPv4 address %s is not present in state", phase, p.name, p.ipv4)
+	ips := func(vals []*ygnmi.Value[string]) []string {
+		var out []string
+		for _, v := range vals {
+			if ip, ok := v.Val(); ok {
+				out = append(out, ip)
+			}
+		}
+		return out
 	}
-	if _, ok := gnmi.Watch(t, dut, sub.Ipv6().Address(p.ipv6).Ip().State(), ipStateTimeout, func(v *ygnmi.Value[string]) bool {
-		ip, present := v.Val()
-		return present && ip == p.ipv6
-	}).Await(t); !ok {
-		t.Errorf("%s: port %s IPv6 address %s is not present in state", phase, p.name, p.ipv6)
+	deadline := time.Now().Add(ipStateTimeout)
+	for {
+		v4 := ips(gnmi.LookupAll(t, dut, sub.Ipv4().AddressAny().Ip().State()))
+		v6 := ips(gnmi.LookupAll(t, dut, sub.Ipv6().AddressAny().Ip().State()))
+		has4, has6 := slices.Contains(v4, p.ipv4), slices.Contains(v6, p.ipv6)
+		if has4 && has6 {
+			return
+		}
+		if time.Now().After(deadline) {
+			if !has4 {
+				t.Errorf("%s: port %s IPv4 address %s is not present in state within %v; state has %v", phase, p.name, p.ipv4, ipStateTimeout, v4)
+			}
+			if !has6 {
+				t.Errorf("%s: port %s IPv6 address %s is not present in state within %v; state has %v", phase, p.name, p.ipv6, ipStateTimeout, v6)
+			}
+			return
+		}
+		time.Sleep(ipStatePollInterval)
 	}
 }
 
@@ -941,11 +1001,11 @@ func TestZrLinkQualification(t *testing.T) {
 	createPLQ(t, dut, ports[0], ports[1], plan)
 	if !deviations.SkipPlqInterfaceOperStatusCheck(dut) {
 		for _, p := range ports {
-			awaitOperStatus(t, dut, p.name, oc.Interface_OperStatus_TESTING, plqGeneratorPreSync+plan.setup+time.Minute)
+			awaitOperStatus(t, dut, p.name, oc.Interface_OperStatus_TESTING, plan.refPreSync+plqGeneratorPreSync+plan.setup+time.Minute)
 		}
 	}
 	// Check FEC only once the generator is sending packets.
-	awaitPLQStates(t, dut, plqpb.QualificationState_QUALIFICATION_STATE_RUNNING, plqGeneratorPreSync+plan.setup+time.Minute, nearEndQualID)
+	awaitPLQStates(t, dut, plqpb.QualificationState_QUALIFICATION_STATE_RUNNING, plan.refPreSync+plqGeneratorPreSync+plan.setup+time.Minute, nearEndQualID)
 	if got := plqState(t, dut, nearEndQualID); got != plqpb.QualificationState_QUALIFICATION_STATE_RUNNING {
 		t.Errorf("PLQ session %s state before the during-PLQ FEC check: got %v, want QUALIFICATION_STATE_RUNNING", nearEndQualID, got)
 	}

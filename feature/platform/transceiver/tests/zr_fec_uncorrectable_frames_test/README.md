@@ -27,6 +27,10 @@ The following setup applies to the base test and to every subtest below.
 *   Associate `DUT port 2` (`Ethernet2`) with transceiver component
     `Ethernet2-Transceiver`, optical channel component `Ethernet2-Optical0`,
     OTN logical channel `4001`, and Ethernet logical channel `40001`.
+*   Look up the transceiver component of each port at
+    `/interfaces/interface/state/transceiver` and the optical channel
+    component associated with its physical channel at
+    `/components/component/transceiver/physical-channels/channel/state/associated-optical-channel`.
 *   Establish the point-to-point 400ZR link on both ports using `gNMI.Set`:
     *   Interfaces: administrative state `ENABLED` at
         `/interfaces/interface/config/enabled`, type `ethernetCsmacd` at
@@ -129,7 +133,9 @@ non-zero, is allowed; the value must not be missing (`nil`) or invalid.
         ports to be `UP`.
     *   Toggle `Ethernet1-Transceiver` using
         `/components/component/transceiver/config/enabled` (`false`, wait for
-        `DOWN`, then `true`) and wait for both ports to be `UP`.
+        `DOWN` or `NOT_PRESENT`, then `true`) and wait for both ports to be
+        `UP`. Either state is accepted because a platform may treat powering
+        off the transceiver as a transceiver removal.
     *   After each disturbance, verify the next 2 PM intervals once the link is
         `UP`.
     *   **Pass/Fail Criteria**:
@@ -418,14 +424,18 @@ the purpose of this subtest.
         *   `DUT port 1` (`Ethernet1`) as the packet generator, qualification ID
             `"qual-400zr-near"`, and `RPCSyncedTiming` `PreSyncDuration: 10s`,
             `SetupDuration` = the largest of `30s` and the generator and
-            reflector `min_setup_duration`, `Duration: 60s`,
+            reflector `min_setup_duration`, `Duration: 180s`,
             `PostSyncDuration: 0s`, and `TeardownDuration` = the largest of
             `30s` and the generator and reflector `min_teardown_duration`.
         *   `DUT port 2` (`Ethernet2`) as the reflector, using `AsicLoopback`
             when supported and `PmdLoopback` otherwise, qualification ID
             `"qual-400zr-far"`, and `RPCSyncedTiming` `PreSyncDuration: 0s`,
-            the same `SetupDuration`, `Duration: 60s`, `PostSyncDuration: 30s`,
+            the same `SetupDuration`, `Duration: 180s`, `PostSyncDuration: 30s`,
             and the same `TeardownDuration`.
+        *   On Cisco, whose WBB WAN ports enforce a 180-second carrier-delay up
+            timer, use a `SetupDuration` of at least `210s`, set the reflector
+            `PreSyncDuration` to `30s`, and add the same `30s` to the generator
+            `PreSyncDuration`, matching gNOI-2.2.
     *   While the qualification is active, verify that
         `/interfaces/interface/state/oper-status` reports `TESTING` on both
         ports.

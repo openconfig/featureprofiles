@@ -981,7 +981,7 @@ message Metadata {
     bool syslog_oc_unsupported = 335;
 
     // Devices that do not support transceiver config enable leaf
-    // Nokia b/414842051
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/600074727
     bool transceiver_config_enable_unsupported = 336;
 
     // Devices that do not support aft summary oc path

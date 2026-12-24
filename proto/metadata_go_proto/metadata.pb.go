@@ -1205,7 +1205,7 @@ type Metadata_Deviations struct {
 	// Cisco: b/447513282
 	SyslogOcUnsupported bool `protobuf:"varint,335,opt,name=syslog_oc_unsupported,json=syslogOcUnsupported,proto3" json:"syslog_oc_unsupported,omitempty"`
 	// Devices that do not support transceiver config enable leaf
-	// Nokia b/414842051
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/600074727
 	TransceiverConfigEnableUnsupported bool `protobuf:"varint,336,opt,name=transceiver_config_enable_unsupported,json=transceiverConfigEnableUnsupported,proto3" json:"transceiver_config_enable_unsupported,omitempty"`
 	// Devices that do not support aft summary oc path
 	// Cisco: https://issuetracker.google.com/450898206
