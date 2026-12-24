@@ -2700,7 +2700,7 @@ func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
 // BGP neighbor route-reflector-client config leaf and instead makes the
 // neighbor a route-reflector client when route-reflector-cluster-id is
 // configured.
-// Juniper: https://partnerissuetracker.corp.google.com/issues/534122367
+// Juniper: https://issuetracker.google.com/534122367
 func BgpRouteReflectorClientViaClusterID(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpRouteReflectorClientViaClusterId()
 }

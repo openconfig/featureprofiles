@@ -1771,7 +1771,7 @@ type Metadata_Deviations struct {
 	// neighbor a route-reflector client when
 	// route-reflector/config/route-reflector-cluster-id is configured (state
 	// route-reflector-client then reports true).
-	// Juniper: https://partnerissuetracker.corp.google.com/issues/534122367
+	// Juniper: https://issuetracker.google.com/534122367
 	BgpRouteReflectorClientViaClusterId bool `protobuf:"varint,504,opt,name=bgp_route_reflector_client_via_cluster_id,json=bgpRouteReflectorClientViaClusterId,proto3" json:"bgp_route_reflector_client_via_cluster_id,omitempty"`
 	unknownFields                       protoimpl.UnknownFields
 	sizeCache                           protoimpl.SizeCache
