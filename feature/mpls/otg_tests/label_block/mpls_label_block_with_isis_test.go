@@ -83,6 +83,7 @@ func configureSRGBViaMplsGlobalPath(LowerBoundLabel int, UpperBoundLabel int) *o
 
 	netInstance := d.GetOrCreateNetworkInstance("DEFAULT")
 	netInstance.Name = ygot.String("DEFAULT")
+	netInstance.Type = oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_DEFAULT_INSTANCE
 	mplsGlobal := netInstance.GetOrCreateMpls().GetOrCreateGlobal()
 
 	rlb := mplsGlobal.GetOrCreateReservedLabelBlock(SRReservedLabelblockName)
