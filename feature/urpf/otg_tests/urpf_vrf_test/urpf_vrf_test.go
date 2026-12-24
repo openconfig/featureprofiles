@@ -30,6 +30,7 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ondatra/netutil"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -46,7 +47,7 @@ const (
 	exportCommunity    = "65001:100"
 	loopbackIntfName   = "loopback0"
 	udpDestPort        = 6080
-	trafficDuration    = 20 * time.Second
+	trafficDuration    = 35 * time.Second
 	ratePPS            = 100
 	flowSize           = 512
 	packetsToSend      = 3000
@@ -502,7 +503,7 @@ func TestURPFNonDefaultNI(t *testing.T) {
 			p1 := dut.Port(t, "port1")
 			if tc.verifyCounters {
 				// TODO: No support for UrpfDropPkts yet; validating drops using InUnicastPkts for now. Will update once support is added.
-				initialDropCount := gnmi.Get(t, dut, gnmi.OC().Interface(p1.Name()).Counters().InUnicastPkts().State())
+				initialDropCount = gnmi.Get(t, dut, gnmi.OC().Interface(p1.Name()).Counters().InUnicastPkts().State())
 				t.Logf("Initial uRPF drop count: %d", initialDropCount)
 			}
 			flow := createFlow(t, dut, otgConfig, tc.flowName, tc.srcIP, tc.dstIP, tc.isV4)
@@ -520,11 +521,28 @@ func TestURPFNonDefaultNI(t *testing.T) {
 func verifyURPFCounters(t *testing.T, dut *ondatra.DUTDevice, initialDropCount uint64) {
 	t.Helper()
 	p1 := dut.Port(t, "port1")
+	const timeout = time.Minute
+	minDelta := uint64(float64(packetsToSend) * 0.9)
+	wantCount := initialDropCount + minDelta
 	// TODO: No support for UrpfDropPkts yet; validating drops using InUnicastPkts for now. Will update once support is added.
-	newDropCount := gnmi.Get(t, dut, gnmi.OC().Interface(p1.Name()).Counters().InUnicastPkts().State())
+	val, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(p1.Name()).Counters().InUnicastPkts().State(), timeout, func(v *ygnmi.Value[uint64]) bool {
+		pkts, present := v.Val()
+		return present && pkts >= wantCount
+	}).Await(t)
+	var newDropCount uint64
+	if val != nil && val.IsPresent() {
+		newDropCount, _ = val.Val()
+	}
+	if !ok {
+		t.Logf("Warning: %s InUnicastPkts did not reach %d within %v (last got %d)", p1.Name(), wantCount, timeout, newDropCount)
+	}
+	if newDropCount < initialDropCount {
+		t.Errorf("uRPF drop counter decreased: got %d, want >= %d", newDropCount, initialDropCount)
+		return
+	}
 	dropCount := newDropCount - initialDropCount
-	if dropCount < initialDropCount+(packetsToSend*0.9) { // Allow some tolerance
-		t.Errorf("uRPF drop counter did not increment sufficiently. Got: %d, want approx: %d", dropCount, packetsToSend)
+	if dropCount < minDelta { // Allow some tolerance
+		t.Errorf("uRPF drop counter did not increment sufficiently. Got: %d, want >= %d (target %d)", dropCount, minDelta, packetsToSend)
 	} else {
 		t.Logf("uRPF drop counter incremented as expected by %d packets.", dropCount)
 	}

@@ -556,6 +556,12 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/tests/p4rt_device_down_test/p4rt_device_down_test.go"
 }
 test: {
+  id: "P4RT-1.4"
+  description: "P4RT PacketIn and gRIBI Get Continuity across Supervisor Switchover"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/p4rt_supervisor_switchover_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/p4rt_supervisor_switchover_test/p4rt_supervisor_switchover_test.go"
+}
+test: {
   id: "P4RT-2.1"
   description: "P4RT Election"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/tests/p4rt_election/README.md"
@@ -612,6 +618,11 @@ test: {
   description: "Traceroute: PacketIn With VRF Selection"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/traceroute_packetin_with_vrf_selection_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/traceroute_packetin_with_vrf_selection_test/packetin_test.go"
+}
+test: {
+  id: "P4RT-5.4"
+  description: "Traceroute: PacketIn Egress Port Validation over ECMP and LAG"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/traceroute_packetin_ecmp_lag_test/README.md"
 }
 test: {
   id: "P4RT-6.1"
@@ -908,11 +919,6 @@ test: {
   description: "BGP TCP MSS and PMTUD"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/otg_tests/bgp_tcp_mss_path_mtu/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/otg_tests/bgp_tcp_mss_path_mtu/bgp_tcp_mss_path_mtu_test.go"
-}
-test: {
-  id: "RT-1.22"
-  description: "BGP TCP MSS"
-  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/bgp/otg_tests/bgp_tcp_mss/README.md"
 }
 test: {
   id: "RT-1.23"
@@ -2308,6 +2314,11 @@ test: {
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnmi/otg_tests/telemetry_under_churn_test/README.md"
 }
 test: {
+  id: "gNMI-1.31"
+  description: "Telemetry: Host/ASIC KP4 FEC Uncorrectable Blocks"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/interface/otg_tests/telemetry_kp4_fec_uncorrectable_blocks_test/README.md"
+}
+test: {
   id: "gNMI-1.4"
   description: "Telemetry: Inventory"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/platform/tests/telemetry_inventory_test/README.md"
@@ -2373,6 +2384,12 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_800g_test/packet_link_qualification_800g_test.go"
 }
 test: {
+  id: "gNOI-2.4"
+  description: "Concurrent Packet-based Link Qualification on two 100G links"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/packet_link_qualification/tests/packet_link_qualification_test/packet_link_qualification_test.go"
+}
+test: {
   id: "gNOI-3.1"
   description: "Complete Chassis Reboot"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/system/tests/complete_chassis_reboot/README.md"
@@ -2424,6 +2441,7 @@ test: {
   id: "gNOI-5.4"
   description: "gNOI File Put and Stat Protocol Conformance"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/system/tests/gnoi_file_conformance_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/system/tests/gnoi_file_conformance_test/gnoi_file_conformance_test.go"
 }
 test: {
   id: "gNOI-6.1"
@@ -2441,4 +2459,9 @@ test: {
   description: "Sampling and Subscription Check"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnpsi/otg_tests/sampling_test/README.md"
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnpsi/otg_tests/sampling_test/sampling_and_subscription_check_test.go"
+}
+test: {
+  id: "gNPSI-2"
+  description: "gNPSI Packet Sampling for Tunneled Traffic"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnpsi/otg_tests/tunneled_sampling_test/README.md"
 }
