@@ -2695,18 +2695,3 @@ func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
 }
-
-// ATELAGMemberCaptureUnsupported returns true for traffic generators that
-// cannot capture packets on ports that are members of a LAG.
-// Tracking: https://issuetracker.google.com/issues/598145047
-func ATELAGMemberCaptureUnsupported(ate *ondatra.ATEDevice) bool {
-	return lookupATEDeviations(ate).GetAteLagMemberCaptureUnsupported()
-}
-
-// ATELAGMemberPortFlowsUnsupported returns true for traffic generators that
-// cannot transmit port-level (raw) flows on a port that is an active member of
-// a LAG.
-// Tracking: https://issuetracker.google.com/issues/598145047
-func ATELAGMemberPortFlowsUnsupported(ate *ondatra.ATEDevice) bool {
-	return lookupATEDeviations(ate).GetAteLagMemberPortFlowsUnsupported()
-}

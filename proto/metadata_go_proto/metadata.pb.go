@@ -726,7 +726,6 @@ type Metadata_Deviations struct {
 	// Skip setting isis-actions set-metric-style-type while configuring
 	// routing-policy statement action
 	// Cisco b/456075095
-	// Juniper b/532844352
 	SkipIsisSetMetricStyleType bool `protobuf:"varint,145,opt,name=skip_isis_set_metric_style_type,json=skipIsisSetMetricStyleType,proto3" json:"skip_isis_set_metric_style_type,omitempty"`
 	// Skip setting disable-metric-propagation while configuring
 	// table-connection
@@ -1219,8 +1218,8 @@ type Metadata_Deviations struct {
 	// Device does not support sid_per_interface_counter_unsupported
 	// Cisco b/447350490
 	SidPerInterfaceCounterUnsupported bool `protobuf:"varint,340,opt,name=sid_per_interface_counter_unsupported,json=sidPerInterfaceCounterUnsupported,proto3" json:"sid_per_interface_counter_unsupported,omitempty"`
-	// Juniper does not support localhost yet
-	// b/448173472
+	//  Juniper does not support localhost yet
+	//  b/448173472
 	LocalhostForContainerz bool `protobuf:"varint,341,opt,name=localhost_for_containerz,json=localhostForContainerz,proto3" json:"localhost_for_containerz,omitempty"`
 	// Juniper: b/434633267
 	// Devices that do not support oc path for aggregate bandwidth policy
@@ -1766,17 +1765,8 @@ type Metadata_Deviations struct {
 	// route becomes preferred via a static preference update or deletion.
 	// Juniper: https://issuetracker.google.com/issues/596908291
 	AftOriginProtocolStaleOnSharedNhPrefChange bool `protobuf:"varint,503,opt,name=aft_origin_protocol_stale_on_shared_nh_pref_change,json=aftOriginProtocolStaleOnSharedNhPrefChange,proto3" json:"aft_origin_protocol_stale_on_shared_nh_pref_change,omitempty"`
-	// ATE cannot capture packets on ports that are members of a LAG. Tests
-	// determine the egress port of a flow from DUT interface counters instead.
-	// Tracking: https://issuetracker.google.com/issues/598145047
-	AteLagMemberCaptureUnsupported bool `protobuf:"varint,504,opt,name=ate_lag_member_capture_unsupported,json=ateLagMemberCaptureUnsupported,proto3" json:"ate_lag_member_capture_unsupported,omitempty"`
-	// ATE cannot transmit port-level (raw) flows on a port that is an active
-	// member of a LAG. Tests transmit LAG-level flows instead and force the
-	// member by disabling the other members on the DUT.
-	// Tracking: https://issuetracker.google.com/issues/598145047
-	AteLagMemberPortFlowsUnsupported bool `protobuf:"varint,505,opt,name=ate_lag_member_port_flows_unsupported,json=ateLagMemberPortFlowsUnsupported,proto3" json:"ate_lag_member_port_flows_unsupported,omitempty"`
-	unknownFields                    protoimpl.UnknownFields
-	sizeCache                        protoimpl.SizeCache
+	unknownFields                              protoimpl.UnknownFields
+	sizeCache                                  protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -5057,20 +5047,6 @@ func (x *Metadata_Deviations) GetAftOriginProtocolStaleOnSharedNhPrefChange() bo
 	return false
 }
 
-func (x *Metadata_Deviations) GetAteLagMemberCaptureUnsupported() bool {
-	if x != nil {
-		return x.AteLagMemberCaptureUnsupported
-	}
-	return false
-}
-
-func (x *Metadata_Deviations) GetAteLagMemberPortFlowsUnsupported() bool {
-	if x != nil {
-		return x.AteLagMemberPortFlowsUnsupported
-	}
-	return false
-}
-
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5127,7 +5103,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\x9c\xa1\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xfd\x9f\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5139,7 +5115,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1aΔ\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xaf\x93\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5609,9 +5585,7 @@ const file_metadata_proto_rawDesc = "" +
 	"+subinterface_counters_in_errors_unsupported\x18\xf4\x03 \x01(\bR'subinterfaceCountersInErrorsUnsupported\x12c\n" +
 	".subinterface_counters_out_discards_unsupported\x18\xf5\x03 \x01(\bR*subinterfaceCountersOutDiscardsUnsupported\x12_\n" +
 	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupported\x12g\n" +
-	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf7\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChange\x12K\n" +
-	"\"ate_lag_member_capture_unsupported\x18\xf8\x03 \x01(\bR\x1eateLagMemberCaptureUnsupported\x12P\n" +
-	"%ate_lag_member_port_flows_unsupported\x18\xf9\x03 \x01(\bR ateLagMemberPortFlowsUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf7\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChangeJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
