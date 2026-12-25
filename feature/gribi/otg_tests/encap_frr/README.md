@@ -620,45 +620,57 @@ primary and backup while Tunnel 2's backup stays UP.
 
 ### Additional setup for FRR TTL / Hop Limit tests (`TE-16.2.8`–`TE-16.2.10`)
 
-`TE-16.2.1`–`TE-16.2.7` and the 4-link parity scenarios above keep their
-existing baseline parameters unchanged. `TE-16.2.8`–`TE-16.2.10` run on the
-same 4-link topology using `LayoutBaseline` (`port-2`: `NH#11 (M1)`,
-`NH#12 (M2)`, `NH#13 (M3)`; `port-3`: `NH#15 (M1)`; `port-4`: `NH#14 (M1)`,
-`NH#16 (M2)`) with the following additions:
+`TE-16.2.1`–`TE-16.2.7` (`Test-1`–`Test-7` above) and the 4-link parity
+scenarios keep their existing baseline parameters unchanged.
+`TE-16.2.8`–`TE-16.2.10` run on the same 4-link topology using `LayoutBaseline`
+(`port-2`: `NH#11 (M1)`, `NH#12 (M2)`, `NH#13 (M3)`; `port-3`: `NH#15 (M1)`;
+`port-4`: `NH#14 (M1)`, `NH#16 (M2)`) with the following additions:
 
 1.  **IPv6 IS-IS and MP-BGP over the existing IPv4 iBGP session (`port-1`):**
     *   Reuse the existing `port-1` dual-stack link addresses
         (`192.0.2.1/30` ↔ `192.0.2.2/30`,
         `2001:db8::192:0:2:1/126` ↔ `2001:db8::192:0:2:2/126`), DUT loopback
-        (`203.0.113.11/32`, `2001:db8::203:0:113:1/128`), and `ATE port-1`
-        loopback (`203.0.113.10/32`, `2001:db8::203:0:113:10/128`).
+        (`203.0.113.11/32` — or the DUT's pre-existing loopback address if
+        already provisioned — and `2001:db8::203:0:113:1/128`), and
+        `ATE port-1` loopback (`203.0.113.10/32`, `2001:db8::203:0:113:10/128`).
     *   Enable `IPV6` `UNICAST` in DUT IS-IS (global and Level-2 on `port-1`,
         metric `200`) so the DUT learns `ATE port-1`'s advertised
         `2001:db8::203:0:113:10/128` loopback route. Apply
-        `isis_single_topology_required` where required for IPv6 IS-IS
-        (alongside existing `isis_level_enabled`,
+        `isis_single_topology_required` where required for IPv6 IS-IS (setting
+        `isis/global/afi-safi/af[IPV6, UNICAST]/multi-topology` to `IPV4` /
+        `UNICAST`), alongside existing `isis_level_enabled`,
         `isis_instance_enabled_required`, `isis_interface_afi_unsupported`,
-        `missing_isis_interface_afi_safi_enable`,
+        `missing_isis_interface_afi_safi_enable` (in `encap_frr`, **omit**
+        `levels/level/afi-safi/af/config/enabled` rather than setting `true`),
         `interface_ref_interface_id_format`, and
-        `explicit_interface_in_default_vrf` deviations).
+        `explicit_interface_in_default_vrf` deviations.
     *   Reuse the existing IPv4 iBGP session (`203.0.113.11` ↔ `203.0.113.10`,
         AS `65501`, `BGP-PEER-GROUP1`, honoring
         `use_interface_name_for_ibgp_neighbor_transport_ipv4_local_address`),
         which already enables both `IPV4_UNICAST` and `IPV6_UNICAST` MP-BGP
         address families on DUT and OTG; no separate IPv6 iBGP neighbor is
-        required. From `ATE port-1`, advertise `2001:db8:138:11::/64` over
-        `IPV6_UNICAST` with IPv6 next-hop `2001:db8::203:0:113:10` and
-        `local-preference = 100`, resolved recursively via IPv6 IS-IS out
-        bidirectional `DUT port-1`.
+        required. From `ATE port-1`'s `BgpV4Peer`, advertise
+        `2001:db8:138:11::/64` over `IPV6_UNICAST` with
+        `SetNextHopMode(MANUAL)`, `SetNextHopAddressType(IPV6)`, IPv6 next-hop
+        `2001:db8::203:0:113:10` (otherwise OTG defaults to `LOCAL_IP` and
+        advertises IPv4-mapped `::ffff:203.0.113.10`, which fails recursive
+        IPv6 RIB resolution), and `local-preference = 100`, resolved
+        recursively via IPv6 IS-IS out bidirectional `DUT port-1`.
     *   **Readiness waits (no static sleeps):** Before transmitting traffic,
         confirm all 4 DUT ports report `oper-status == UP` and assigned
-        IPv4/IPv6 state addresses; wait for **ATE-side** IPv4 ARP **and** IPv6
-        ND resolution (e.g., `otgutils.WaitForARP` for both `"IPv4"` and
-        `"IPv6"`) plus **DUT-side** `port-1` IPv4 ARP and IPv6 ND neighbor
-        `link-layer-address` entries (`port-2`–`port-4` carry only
-        IPv4-encapsulated traffic addressed to `magic_mac_1`–`magic_mac_3` and
-        do not require IPv6 ND); wait via `gNMI.Subscribe` (`ON_CHANGE`,
-        `1`–`2` min timeout) for IS-IS adjacency `UP` on `port-1` and iBGP
+        IPv4/IPv6 state addresses. Wait for **ATE-side** IPv4 ARP via
+        `otgutils.WaitForARP(..., "IPv4")`, and wait for **ATE-side** IPv6 ND
+        **only on `ATE port-1`** (e.g., passing a `port-1`-only config or
+        watching `atePort1.Eth` `Ipv6NeighborAny`; do **not** call
+        `otgutils.WaitForARP(..., "IPv6")` across all 4 ports because
+        `port-2`–`port-4` carry only IPv4-encapsulated traffic addressed to
+        `magic_mac_1`–`magic_mac_3` and run no IPv6 routing protocol). On
+        **DUT-side** `port-1`, wait for IPv4 ARP and **any** resolved IPv6 ND
+        neighbor `link-layer-address` entry (including link-local `fe80::...`,
+        since IPv6 IS-IS installs `2001:db8::203:0:113:10/128` via link-local
+        next-hop rather than global `2001:db8::192:0:2:2`), guarded by
+        `ip_neighbor_missing`. Wait via `gNMI.Subscribe` (`ON_CHANGE`, `1`–`2`
+        min timeout) for IS-IS adjacency `UP` on `port-1` and iBGP
         `ESTABLISHED` (both DUT and OTG); and confirm `DEFAULT` VRF AFT
         contains `203.0.113.10/32`, `2001:db8::203:0:113:10/128`,
         `138.0.11.8/32`, and `2001:db8:138:11::/64`.
@@ -666,19 +678,28 @@ same 4-link topology using `LayoutBaseline` (`port-2`: `NH#11 (M1)`,
     *   Use `persistence = PRESERVE`, `redundancy = SINGLE_PRIMARY`, leader
         election ID incremented past any prior session, and
         **`RIB_AND_FIB_ACK`** requested (await `FIB_PROGRAMMED` on every
-        `AFTOperation`, treating errors as fatal).
+        `AFTOperation` — or `RIB_PROGRAMMED` under `gribi_riback_only` —
+        treating errors as fatal).
     *   When running `TE-16.2.8`–`TE-16.2.10` sequentially, an intact
-        `LayoutBaseline` verified via `gRIBI.Get` may be reused instead of
-        flushing and reinstalling; flush across all network instances and
-        reprogram bottom-up on standalone execution or after drift/failure.
+        `LayoutBaseline` may be reused instead of flushing and reinstalling
+        **only** if `gRIBI.Get` confirms `NH#11`–`NH#16` bindings match
+        `LayoutBaseline`, `NHG#1000 -> NH#1000`, `NHG#1001 -> NH#1001`, and
+        none of `NH#1100`, `NH#1200`, or `NH#1201` are present (note that the
+        preceding parity subtest leaves `LayoutBackupIndepB`); otherwise flush
+        across all network instances and reprogram bottom-up.
     *   When overriding backup NHGs to route directly to `DEFAULT` (`9c` and
         `10b`), `ADD` temporary decap-only next-hops (`NH#1100`, `NH#1200`,
-        `NH#1201`) and await `FIB_PROGRAMMED`, then `REPLACE` `NHG#1000` /
-        `NHG#1001` while their primary links are `UP` and await
-        `FIB_PROGRAMMED`. On teardown, restore primary links `UP` first,
-        `REPLACE` `NHG#1000` / `NHG#1001` back to `NH#1000` / `NH#1001` and
-        await `FIB_PROGRAMMED`, then `DELETE` the temporary next-hops and await
-        `FIB_PROGRAMMED`.
+        `NH#1201`) and `REPLACE` (or `ADD` to overwrite an existing NHG, per
+        `gribi.proto:174-182`) `NHG#1000` / `NHG#1001` with `weight: 1` while
+        their primary links are `oper-status == UP`. `ADD NH#<tmp>` and
+        `REPLACE NHG#<id>` may be batched in one `gRIBI.Modify` RPC; under
+        `unreferenced_aft_fib_ack_unsupported`, accept `RIB_PROGRAMMED` (no
+        error) for unreferenced temporary `NH` `ADD`/`DELETE` operations. On
+        teardown, restore primary links `UP` and wait for `oper-status == UP`
+        first, `REPLACE` `NHG#1000` / `NHG#1001` back to `NH#1000` / `NH#1001`
+        (`weight: 1`), then `DELETE` the temporary next-hops if present. Because
+        Go `t.Cleanup` runs LIFO, register gRIBI restore **before** port
+        restore (or wrap all three steps inside one `t.Cleanup` closure).
     *   **Normative check:** `gRIBI.Get` is **normative** for confirming
         installed entries, NHG IDs, weights, `backup_next_hop_group`,
         `encapsulate_header`, `decapsulate_header`, and `ip_in_ip` endpoints.
@@ -686,18 +707,20 @@ same 4-link topology using `LayoutBaseline` (`port-2`: `NH#11 (M1)`,
         `next-hop-group` pointers if a platform remaps gRIBI IDs internally)
         must be guarded by existing deviations:
         `aft_next_hop_origin_protocol_unsupported` (`origin-protocol`),
-        `aft_next_hop_encapsulate_header_unsupported` (`encapsulate-header`),
+        `aft_next_hop_encapsulate_header_unsupported` (`encapsulate-header` and
+        `ip-in-ip/state/{src-ip,dst-ip}`),
         `aft_next_hop_group_backup_nhg_unsupported` (`backup-next-hop-group`),
         and `gribi_mac_override_with_static_arp` /
         `gribi_mac_override_static_arp_static_route` (`mac-address`). Verify
-        `decapsulate-header` normatively via `gRIBI.Get` (and via gNMI AFT
-        `state` where supported).
+        `decapsulate-header` normatively via `gRIBI.Get`, and check it via gNMI
+        AFT `state` only when present.
     *   On platforms enabling `pf_require_sequential_order_pbr_rules` or
         `pf_require_match_default_rule`, `vrf_selection_policy_c` rules
         `10`–`16` may be renumbered (`910`–`916`) and rule `17` split
         (`917`–`918`); match rules by match/action attributes rather than
         relying solely on `sequence-id`.
-3.  **Uniform-mode TTL / Hop Limit contract (per RFC 3443 / `TE-16.1`):**
+3.  **Uniform-mode TTL / Hop Limit contract (uniform-mode TTL terminology per
+    RFC 3443 / `TE-16.1`; IP-in-IP per RFC 2003/4213):**
     *   Use `50` (`< 128`, avoiding default `64` so a `64 -> 63` reset cannot
         false-pass and staying distinct from transit inner `100`) and `200`
         (`>= 128`). All values stay well above `2` to avoid CPU-bound
@@ -739,42 +762,79 @@ same 4-link topology using `LayoutBaseline` (`port-2`: `NH#11 (M1)`,
         protocol-only `PushConfig` + `StartProtocols` + `WaitForARP` before
         pushing the full flow config once and re-verifying readiness (never
         mid-test).
-    *   **Burst size (`< 4 MiB` per PCAP):** Transmit the 4 flows in a set
-        concurrently at `1,000` pps and `2,500` packets per flow (`10,000`
-        packets total: `5,000` IPv4 and `5,000` IPv6; `4,000` pps aggregate,
-        `2.5` s burst) using `256`-byte ingress frames (max `276` B egress
-        after adding a `20`-byte outer IPv4 header; well above the `86`-byte
-        max header `[14 Eth + 20 outer IPv4 + 40 inner IPv6 + 8 UDP + 4 FCS]`).
-        Even when `100%` of packets hit a single port, an unsliced PCAP is
-        `10,000 × (276 + 16) + 24 ≈ 2.92 MB` (`2.78 MiB`), strictly under
-        `4 MiB`. Where supported by the ATE, also configure a capture slice of
-        `<= 128` bytes (still `>= 86` B max header; `≈ 1.37 MiB`). Always keep
-        any PCAP burst under `4 MiB` via a smaller burst or `<= 128`-byte slice.
+    *   **Burst size (`< 4 MiB` per PCAP, including bidirectional TX + RX):**
+        Configure each flow with `Duration().FixedPackets().SetPackets(1500)`
+        and transmit the 4 flows in a set concurrently at `1,000` pps
+        (`6,000` packets total: `3,000` IPv4 and `3,000` IPv6; `4,000` pps
+        aggregate, `1.5` s burst) using `256`-byte ingress frames (max `276` B
+        egress after adding a `20`-byte outer IPv4 header; well above the
+        `86`-byte max header
+        `[14 Eth + 20 outer IPv4 + 40 inner IPv6 + 8 UDP + 4 FCS]`). This
+        stays strictly under the `4 MiB` (`4,194,304` B) unary gRPC
+        `GetCapture` limit even without byte trimming and even on ATEs that
+        capture both TX and RX on bidirectional `port-1`:
+        *   `9b` / `9c` (`port-1` TX + RX): `12,000 × (256 + 16) + 24 ≈ 3.26 MB`
+            (`3.11 MiB`).
+        *   `10b` (`port-1` TX + RX): `6,000 × 272 + 6,000 × 252 + 24 ≈ 3.14 MB`
+            (`3.00 MiB`; `3.23 MiB` even if pre-encap TX is `276` B).
+        *   `8b` (`port-4` RX-only): `6,000 × (276 + 16) + 24 ≈ 1.75 MB`
+            (`1.67 MiB`).
+        Where supported by the ATE, also configure per-packet byte snaplen via
+        `Capture.SetPacketSize(128)` (still `>= 86` B max header; do **not**
+        use `CaptureRequest` packet-count `CaptureSlice`) and an Ethernet
+        `eth.src != ATE port-1 MAC` capture filter on `port-1`.
     *   **Entropy and tolerance:** Cycle UDP source ports across
-        `49152`–`51651` (`2,500` distinct 5-tuples per flow) and source IPs
-        across `198.51.100.1`–`198.51.100.100` (IPv4, avoiding `.111`/`.222`)
-        or `2001:db8:100::1`–`2001:db8:100::64` (IPv6). Use `±5%` absolute share
-        tolerance (`> 5.7` sigma for `2,500`-packet per-flow `25%`/`75%`
-        checks).
-    *   **Counters and PCAP share accounting:** Stop traffic and call
-        `StopCapture` before `GetCapture`. Wait for OTG counters to settle
-        using the baseline polling rule and verify DUT physical
+        `49152`–`51651` (`1,500` distinct 5-tuples per flow) and **inner**
+        source IPs across `198.51.100.1`–`198.51.100.100` (IPv4, avoiding
+        `.111`/`.222`) or `2001:db8:100::1`–`2001:db8:100::64` (IPv6); in
+        `TE-16.2.10`, outer `src = 198.51.100.111` stays fixed. Use `±5%`
+        absolute share tolerance (`4.47σ` per flow, `8.94σ` aggregate for
+        `1,500`-packet per-flow `25%`/`75%` checks; `~94` packets on the `1/64`
+        aggregate baseline share, matching baseline).
+    *   **Counters and PCAP share accounting:** Snapshot DUT counter `C_before`
+        before starting traffic. Wait for `Flow().Transmit().State() == false`
+        (do not call `StopTraffic` prematurely) before calling `StopCapture`
+        and `GetCapture`. Wait for OTG counters to settle using the baseline
+        polling rule and align steady-state loss/excess tolerance with baseline
+        (`loss <= 0.0299`, i.e., `<= 2.99%`). Verify DUT physical
         `/interfaces/interface/state/counters/out-pkts` deltas via
-        `gNMI.Subscribe` (`SAMPLE`, `10` s interval, `1`–`2` min timeout;
-        subinterface IPv4/IPv6 `out-pkts` optional where supported). Compute
-        loss and **cross-port** `25%`/`75%` shares from OTG flow/port counters
-        (plus untruncated `port-1` PCAP match counts per the baseline `port-1`
-        rule); **never** compute cross-port `25%`/`75%` shares from truncated
-        PCAPs.
+        `gNMI.Subscribe` (`SAMPLE`, `10` s interval, `1`–`2` min timeout):
+        after traffic stops, wait across at least one full `10` s sample
+        interval until `C_after - C_before` enters the expected range and
+        stabilizes (two consecutive unchanged ticks). Measure every `out-pkts`
+        delta per **single** burst (never summed across sequential per-port
+        capture bursts). Let `tx` be actual transmitted packets (nominal
+        `6,000`), `loss = 0.0299`, and `cp = max(100, 5 × elapsed_s)` per-port
+        control-plane allowance (`elapsed_s` seconds from `C_before` to
+        `C_after`):
+        *   `100%` egress port: `[tx × (1 - loss), tx + cp]` (e.g., for
+            `tx = 6,000`, `elapsed_s = 30` s → `[5,821, 6,150]`).
+        *   Share `s` (`0.25` or `0.75`, `±0.05`):
+            `[tx × (s - 0.05) × (1 - loss), tx × (s + 0.05) + cp]`; combined
+            across two active ports: `[tx × (1 - loss), tx + 2 × cp]`.
+        *   Optional per-AF (`IPv4`/`IPv6`) subinterface `out-pkts` (where
+            supported): substitute `tx_af` (nominal `3,000`) and `cp_af = cp/2`.
+        Honor `default_subinterface_ip_counters_unsupported`,
+        `subinterface_packet_counters_missing`,
+        `default_subinterface_packet_counters_missing`,
+        `interface_counters_from_container`, and
+        `interface_counters_update_delayed` as applicable. Compute loss and
+        **cross-port** `25%`/`75%` shares from OTG flow/port counters (plus
+        untruncated `port-1` PCAP match counts per the baseline `port-1` rule);
+        **never** compute cross-port `25%`/`75%` shares from truncated PCAPs.
         Use untruncated per-port PCAP `(outerDstIP, dstMAC)` buckets for
         intra-port splits (`port-2` baseline `NH#11`/`12`/`13`, `port-4` `8b`
         `NH#14`/`16`) and TTL/Hop Limit checks, requiring `>= 1` matched packet
-        per flow per expected bucket (ignoring BGP/IS-IS/ARP/ND/LLDP frames)
-        and failing on any mismatched packet. On `port-1`, inspect received
-        frames from `DUT port-1` (no outer IP-in-IP header; `eth.src == DUT
-        port-1 MAC` when distinguishing from TX). If an ATE cannot capture
-        concurrently on ports sharing a card/resource group, run identical
-        bursts sequentially per port.
+        per flow per expected bucket (or across the specified MAC union in
+        `TE-16.2.10` baseline), ignoring BGP/IS-IS/ARP/ND/LLDP frames and
+        failing on any mismatched packet. On `port-1`, first exclude TX-echoed
+        frames via `eth.src != ATE port-1 MAC` (preferable to
+        `== DUT port-1 MAC` when a platform transmits with a chassis MAC); then
+        fail on matched test packets of **any** encapsulation state on steps
+        expecting `0` packets on `port-1`, and explicitly assert no outer
+        IP-in-IP header on steps expecting decapsulated egress. If an ATE
+        cannot capture concurrently on ports sharing a card/resource group, run
+        identical bursts sequentially per port.
     *   **Native TTL flow set (`TE-16.2.8` and `TE-16.2.9`, DSCP `10`):**
         *   `V4-50`: IPv4 `dst = 138.0.11.8`, UDP `dst-port = 50000`,
             `TTL = 50`.
@@ -784,8 +844,9 @@ same 4-link topology using `LayoutBaseline` (`port-2`: `NH#11 (M1)`,
             `Hop Limit = 50`.
         *   `V6-200`: IPv6 `dst = 2001:db8:138:11::8`, UDP `dst-port = 50003`,
             `Hop Limit = 200`.
-    *   **Transit TTL flow set (`TE-16.2.10`, outer `src = 198.51.100.111`,
-        outer `dst = 203.0.113.1`, outer and inner DSCP `30`):**
+    *   **Transit TTL flow set (`TE-16.2.10`, outer `src = 198.51.100.111`
+        fixed, outer `dst = 203.0.113.1`, outer and inner DSCP `30`; inner
+        source IP swept per above):**
         *   `Transit-4in4-A`: outer `TTL = 50` (proto `4`), inner IPv4
             `dst = 138.0.11.8`, UDP `dst-port = 50010`, `TTL = 100`.
         *   `Transit-4in4-B`: outer `TTL = 200` (proto `4`), inner IPv4
@@ -797,16 +858,26 @@ same 4-link topology using `LayoutBaseline` (`port-2`: `NH#11 (M1)`,
             `dst = 2001:db8:138:11::8`, UDP `dst-port = 50013`,
             `Hop Limit = 220`.
 5.  **Deviations, `ChassisReboot`, and safety notes:**
+    *   All `"DEFAULT"` network-instance references (gNMI paths,
+        policy-forwarding `post-decap-network-instance`, and gRIBI
+        `network_instance` / `next_hop_network_instance`) use
+        `default_network_instance`. `TE-16.2.8`–`TE-16.2.10` also inherit
+        `static_protocol_name`, `vendor_pre_config_required`, and
+        `backup_nhg_requires_vrf_with_decap` from baseline setup.
+    *   Link-down operations shut down the **ATE** port by default, and toggle
+        DUT `config/enabled = false` only under
+        `ate_port_link_state_operations_unsupported` (matching baseline
+        `portState()`).
     *   `encap_tunnel_shut_backup_nhg_zero_traffic`: on affected platforms,
         **zero** traffic flows to the backup NHG when an encapsulation tunnel
-        is shut.
+        is shut; see per-subtest expectations in `TE-16.2.8`–`TE-16.2.10`.
     *   `reduced_ecmp_set_on_mixed_encap_decap_nh`: applied in `TE-16.2.9` `9a`
         (matching `Test-2`).
     *   `/system/state/boot-time` and `/system/state/current-datetime` in
         `## OpenConfig Path and RPC Coverage` are retained for the existing
-        Cisco `ChassisReboot` executed at `TestEncapFrr` startup in
-        `encap_frr_test.go`; `TE-16.2.8`–`TE-16.2.10` require no additional
-        reboot.
+        platform-specific startup `ChassisReboot` workaround executed at
+        `TestEncapFrr` startup in `encap_frr_test.go`; `TE-16.2.8`–`TE-16.2.10`
+        require no additional reboot.
     *   Never shut down `port-1`, the loopback, or management; never replace or
         delete `/interfaces`, `/system`, `/network-instances`, or the `DEFAULT`
         root; register deferred port restoration before issuing link-down.
@@ -822,46 +893,59 @@ and re-encapsulated onto a backup tunnel after primary NHG failure satisfies
 the uniform-mode TTL/Hop Limit contract (`50 -> 49`, `200 -> 199`).
 
 1.  **Ensure IPv6 entry and verify state:** Confirm all 4 DUT ports are `UP`
-    and `LayoutBaseline` is installed. Idempotently `ADD`
-    `IPv6Entry {2001:db8:138:11::/64 (ENCAP_TE_VRF_A)} -> NHG#101 (DEFAULT VRF)`
-    via `gRIBI.Modify` (`FIB_PROGRAMMED`). Verify programmed entries
-    normatively via `gRIBI.Get` (plus guarded gNMI AFT `state` checks and
-    `gNMI.Get` on `vrf_selection_policy_c` native IPv4/IPv6 encap rules for
-    `dscp-set = [10, 18]` → `ENCAP_TE_VRF_A`, no `protocol`/`source-address`).
+    and `LayoutBaseline` is installed. Idempotently `ADD` (if not already
+    present) `IPv6Entry {2001:db8:138:11::/64 (ENCAP_TE_VRF_A)} -> NHG#101
+    (DEFAULT VRF)` via `gRIBI.Modify` (awaiting ACK per setup step 2). Verify
+    programmed entries normatively via `gRIBI.Get` (plus guarded gNMI AFT
+    `state` checks and `gNMI.Get` on `vrf_selection_policy_c` native IPv4/IPv6
+    encap rules for `dscp-set = [10, 18]` → `ENCAP_TE_VRF_A`, no
+    `protocol`/`source-address`).
 2.  **Baseline (all 4 ports UP):** Capture on `port-1`–`port-4` and send the 4
-    native TTL flows (`V4-50`, `V4-200`, `V6-50`, `V6-200`). Confirm `0%`
-    loss, `port-2` `25%` (`NH#11 M1` `1/64`, `NH#12 M2` `3/64`, `NH#13 M3`
-    `12/64`, outer `203.0.113.1`, `src = 198.51.100.111`), `port-3` `75%`
-    (`NH#15 M1`, outer `203.0.113.2`, `src = 198.51.100.111`), `0` test packets
-    on `port-1` and `port-4`, outer proto `4` (`V4-*`) / `41` (`V6-*`), outer
+    native TTL flows (`V4-50`, `V4-200`, `V6-50`, `V6-200`). Confirm
+    `<= 2.99%` loss, `port-2` `25%` (`±5%`; `NH#11:NH#12:NH#13 = 1:3:12` within
+    `port-2`, i.e., `1/64`, `3/64`, `12/64` of total traffic, checked in
+    **aggregate** across all 4 flows; outer `203.0.113.1`,
+    `src = 198.51.100.111`), `port-3` `75%` (`±5%`; `NH#15 M1`, outer
+    `203.0.113.2`, `src = 198.51.100.111`), `0` matched test packets on
+    `port-1` and `port-4`, outer proto `4` (`V4-*`) / `41` (`V6-*`), outer
     `TTL == 49` / `199`, and inner `TTL`/`Hop Limit` in `{49, 50}` /
-    `{199, 200}`.
-3.  **Sub-case 8a — Single-tunnel FRR re-encapsulation:** Shut down `DUT port-2`
-    and wait for `oper-status == DOWN`. Capture on `port-1`, `port-3`, and
+    `{199, 200}`. Verify single-burst DUT physical `out-pkts` deltas match the
+    setup step 4 `tx`/`loss`/`cp` formula (`port-2` `s = 0.25`, `port-3`
+    `s = 0.75`, combined `100%`).
+3.  **Sub-case 8a — Single-tunnel FRR re-encapsulation:** Shut down `port-2`
+    and wait for DUT `oper-status == DOWN`. Capture on `port-1`, `port-3`, and
     `port-4`, and transmit the 4 native TTL flows.
-4.  **Sub-case 8b — All-tunnels FRR re-encapsulation:** With `DUT port-2` still
-    `DOWN`, also shut down `DUT port-3` and wait for `oper-status == DOWN`.
+4.  **Sub-case 8b — All-tunnels FRR re-encapsulation:** With `port-2` still
+    `DOWN`, also shut down `port-3` and wait for DUT `oper-status == DOWN`.
     Capture on `port-1` and `port-4`, and transmit the 4 native TTL flows.
 5.  **Pass/Fail criteria:**
-    *   `0%` steady-state packet loss across all 4 flows in both sub-cases.
+    *   `<= 2.99%` steady-state packet loss across all 4 flows in both
+        sub-cases (using the `tx`/`loss`/`cp` single-burst `out-pkts` formula
+        from setup step 4).
     *   **Sub-case 8a:** `25%` (`±5%`) egresses `port-4` (`203.0.113.100`,
         `magic_mac_1`, `src = 198.51.100.222`; `0` packets on `NH#16` /
         `magic_mac_2`), `75%` (`±5%`) egresses `port-3` (`203.0.113.2`,
-        `magic_mac_1`, `src = 198.51.100.111`), and `0` test packets on
-        `port-1`. DUT physical `out-pkts` deltas (allowing up to `+100`
-        control-plane frames/port): `port-4` `2,000`–`3,100`, `port-3`
-        `7,000`–`8,100`, combined `10,000`–`10,200`.
-    *   **Sub-case 8b:** `100%` egresses `port-4` (`0` test packets on
+        `magic_mac_1`, `src = 198.51.100.111`), and `0` matched test packets on
+        `port-1`. DUT physical `out-pkts` deltas: `port-4` `s = 0.25`, `port-3`
+        `s = 0.75`, combined `100%`. *(Under
+        `encap_tunnel_shut_backup_nhg_zero_traffic`, expect `100%` on `port-3`
+        and `0` matched test packets on `port-4` and `port-1`.)*
+    *   **Sub-case 8b:** `100%` egresses `port-4` (`0` matched test packets on
         `port-1`), split via untruncated `port-4` PCAP buckets into `25%`
         (`±5%`) `(203.0.113.100, magic_mac_1)` and `75%` (`±5%`)
         `(203.0.113.101, magic_mac_2)` (both `src = 198.51.100.222`). `port-4`
-        physical `out-pkts` delta: `10,000`–`10,100`.
+        physical `out-pkts` delta: `100%` formula. *(Under
+        `encap_tunnel_shut_backup_nhg_zero_traffic`, skip backup-NHG TTL
+        assertions on `port-4` — `0%` reaches `port-4`; IPv4 falls back via
+        `ENCAP_TE_VRF_A` `0.0.0.0/0 -> NHG#1003` to `port-1`, while IPv6 drops
+        unless `::/0 -> NHG#1003` is also installed in `ENCAP_TE_VRF_A`.)*
     *   Every matched packet carries outer proto `4` (`V4-*`) / `41` (`V6-*`),
         strictly outer `TTL == 49` (`*-50`) or `199` (`*-200`), and inner
         `TTL`/`Hop Limit` equal to `T - 1` or `T` (`49`/`50` or `199`/`200`).
-6.  **Subtest cleanup:** Restore `DUT port-2` and `DUT port-3` to `UP` via
-    deferred cleanup. `IPv6Entry {2001:db8:138:11::/64}` may be retained for
-    `TE-16.2.9` and deleted in `TE-16.2.9` cleanup (or final suite cleanup).
+6.  **Subtest cleanup:** Restore `port-2` and `port-3` to `UP` and wait for DUT
+    `oper-status == UP` via deferred cleanup. `IPv6Entry
+    {2001:db8:138:11::/64}` may be retained for `TE-16.2.9` and deleted in
+    `TE-16.2.9` cleanup (or final suite cleanup).
 
 #### TE-16.2.9 - TTL and Hop Limit copy during encapsulation FRR decapsulation fallback
 
@@ -875,45 +959,55 @@ all-tunnels double failure (`9b`), and all-tunnels direct backup-to-routing
     installed (`NHG#2` and `NHG#4` → `backup_next_hop_group: 2000`), and
     IS-IS plus MP-BGP IPv4/IPv6 routes are installed (`DEFAULT` VRF).
     Idempotently `ADD` `IPv6Entry {2001:db8:138:11::/64 (ENCAP_TE_VRF_A)} ->
-    NHG#101` (`FIB_PROGRAMMED`) if not already present.
+    NHG#101` (awaiting ACK per setup step 2) if not already present.
 2.  **Sub-case 9a — Single-tunnel double failure (`NHG#2000`):** Shut down
-    `DUT port-2` and `DUT port-4` (`oper-status == DOWN`). Capture on `port-1`
-    and `port-3`, and transmit the 4 native TTL flows.
+    `port-2` and `port-4` (wait for DUT `oper-status == DOWN`). Capture on
+    `port-1` and `port-3`, and transmit the 4 native TTL flows.
 3.  **Sub-case 9b — All-tunnels double failure (`NHG#2000`):** With `port-2`
-    and `port-4` still `DOWN`, also shut down `DUT port-3`
-    (`oper-status == DOWN`). Capture on `port-1` and transmit the 4 native TTL
+    and `port-4` still `DOWN`, also shut down `port-3` (wait for DUT
+    `oper-status == DOWN`). Capture on `port-1` and transmit the 4 native TTL
     flows.
 4.  **Sub-case 9c — All-tunnels direct backup-to-routing (`NHG#1000`,
-    `NHG#1001`):** Restore `DUT port-2`–`port-4` to `UP`. `ADD` `NH#1200` and
-    `NH#1201`
+    `NHG#1001`):** Restore `port-2`–`port-4` to `UP` and wait for DUT
+    `oper-status == UP`. `ADD` `NH#1200` and `NH#1201`
     (`decapsulate_header = OPENCONFIGAFTTYPESENCAPSULATIONHEADERTYPE_IPV4`,
-    `network_instance = "DEFAULT"`, `FIB_PROGRAMMED`), and `REPLACE`
-    `NHG#1000 -> NH#1200` and `NHG#1001 -> NH#1201` (`FIB_PROGRAMMED`). Verify
-    via `gRIBI.Get`. Shut down `DUT port-2` and `DUT port-3` (leaving `port-4`
-    `UP` for the leak check). Capture on `port-1` and `port-4`, and transmit
-    the 4 native TTL flows.
+    `network_instance = "DEFAULT"`), and `REPLACE` (or `ADD` overwrite)
+    `NHG#1000 -> NH#1200` and `NHG#1001 -> NH#1201` (both `weight: 1`; may be
+    batched per setup step 2). Verify via `gRIBI.Get`. Shut down `port-2` and
+    `port-3` (wait for DUT `oper-status == DOWN`, leaving `port-4` `UP` for the
+    leak check). Capture on `port-1` and `port-4`, and transmit the 4 native
+    TTL flows.
 5.  **Pass/Fail criteria:**
-    *   `0%` steady-state packet loss across all 4 flows in all three sub-cases.
+    *   `<= 2.99%` steady-state packet loss across all 4 flows in all three
+        sub-cases (using the `tx`/`loss`/`cp` single-burst `out-pkts` formula
+        from setup step 4; optional per-AF uses `tx_af` and `cp_af`).
     *   **Sub-case 9a:** `25%` (`±5%`) egresses `port-1` decapsulated and `75%`
         (`±5%`) egresses `port-3` encapsulated (`203.0.113.2`, `magic_mac_1`,
         `src = 198.51.100.111`, outer `TTL == 49`/`199`, inner in
         `{49, 50}`/`{199, 200}`). Physical `out-pkts` deltas: `port-1`
-        `2,000`–`3,100` (optional per-AF `1,000`–`1,550`), `port-3`
-        `7,000`–`8,100`, combined `10,000`–`10,200`. *(Under
+        `s = 0.25`, `port-3` `s = 0.75`, combined `100%`. *(Under
         `reduced_ecmp_set_on_mixed_encap_decap_nh`, expect `100%` on `port-3`
-        [`10,000`–`10,100`] and `0` decapsulated test packets on `port-1`;
-        decapsulated TTL checks are then covered by `9b` and `9c`.)*
+        and `0` matched test packets on `port-1`; decapsulated TTL checks are
+        then covered by `9b` and `9c`. Under
+        `encap_tunnel_shut_backup_nhg_zero_traffic`, also expect `100%` on
+        `port-3` and `0` matched test packets on `port-1`.)*
     *   **Sub-cases 9b and 9c:** `100%` egresses `port-1` decapsulated (and `0`
-        test packets leak to `port-4` in `9c`). `port-1` physical `out-pkts`
-        delta: `10,000`–`10,100` (optional per-AF `5,000`–`5,050`).
+        matched test packets leak to `port-4` in `9c`). `port-1` physical
+        `out-pkts` delta: `100%` formula. *(Under
+        `encap_tunnel_shut_backup_nhg_zero_traffic`, skip backup-NHG TTL
+        assertions — `0%` reaches `NHG#1000`/`NHG#1001`; IPv4 falls back via
+        `ENCAP_TE_VRF_A` `0.0.0.0/0 -> NHG#1003` while IPv6 drops unless `::/0`
+        is also installed.)*
     *   Every matched packet on `port-1` is **decapsulated** (single IPv4
         `dst = 138.0.11.8` or single IPv6 `dst = 2001:db8:138:11::8`; no outer
         IP-in-IP header) with **strict** `TTL`/`Hop Limit == 49` (`*-50`) or
         `199` (`*-200`).
-6.  **Subtest cleanup:** Restore `DUT port-2`–`port-4` to `UP`, `REPLACE`
-    `NHG#1000` and `NHG#1001` back to `NH#1000` and `NH#1001`
-    (`FIB_PROGRAMMED`), `DELETE` `NH#1200` and `NH#1201` (`FIB_PROGRAMMED`),
-    and `DELETE` `IPv6Entry {2001:db8:138:11::/64}` (`FIB_PROGRAMMED`).
+6.  **Subtest cleanup:** Execute in order (respecting LIFO `t.Cleanup` per
+    setup step 2): restore `port-2`–`port-4` to `UP` and wait for DUT
+    `oper-status == UP`, `REPLACE` `NHG#1000` and `NHG#1001` back to `NH#1000`
+    and `NH#1001` (`weight: 1`), `DELETE` `NH#1200` and `NH#1201` if present,
+    and `DELETE` `IPv6Entry {2001:db8:138:11::/64}` if present (awaiting ACKs
+    per setup step 2).
 
 #### TE-16.2.10 - TTL and Hop Limit copy during transit pre-encapsulated FRR
 
@@ -925,78 +1019,101 @@ Verify uniform-mode TTL/Hop Limit propagation when already-encapsulated transit
     installed (`NHG#1000 -> NH#1000`; no `IPv6Entry` in `ENCAP_TE_VRF_A` is
     required), and IS-IS plus MP-BGP IPv4/IPv6 routes are installed. Confirm
     via `gNMI.Get` that the `vrf_selection_policy_c` rules matching
-    `(protocol = 4/41, source-address = 198.51.100.111/32, no dscp-set)`
-    (canonically `11` and `12`) set `decap-network-instance = DECAP_TE_VRF`,
+    `(protocol = 4 [or IP_IN_IP] / 41, source-address = 198.51.100.111/32, no
+    dscp-set)` (canonically `11` and `12`) set
+    `decap-network-instance = DECAP_TE_VRF`,
     `post-decap-network-instance = DEFAULT`, and
     `decap-fallback-network-instance = TE_VRF_111`. Confirm via `gRIBI.Get`
     that `203.0.113.1/32` is **absent** from `DECAP_TE_VRF`.
 2.  **Baseline pure-transit sanity check (all 4 ports UP):** Capture on
     `port-1`–`port-4` and transmit the 4 transit TTL flows (`Transit-4in4-A/B`,
-    `Transit-6in4-A/B`). Confirm `100%` (`0%` loss) egresses `port-2` across
-    the `{magic_mac_1, magic_mac_2, magic_mac_3}` union (`>= 1` matched packet
-    per flow across the union; do not fail if outer-only hashing picks one
-    MAC), `0` test packets on `port-1`, `port-3`, and `port-4`, outer
-    `src = 198.51.100.111`, outer `dst = 203.0.113.1`, strictly outer
+    `Transit-6in4-A/B`). Confirm `100%` (`<= 2.99%` loss) egresses `port-2`
+    across the `{magic_mac_1, magic_mac_2, magic_mac_3}` union (`>= 1` matched
+    packet per flow across the union; do not fail if outer-only hashing picks
+    one MAC), `0` matched test packets on `port-1`, `port-3`, and `port-4`,
+    outer `src = 198.51.100.111`, outer `dst = 203.0.113.1`, strictly outer
     `TTL == 49` (`*-A`) / `199` (`*-B`), and strictly inner `TTL`/`Hop Limit ==
-    100` (`*-A`) / `220` (`*-B`).
+    100` (`*-A`) / `220` (`*-B`). Verify single-burst `port-2` physical
+    `out-pkts` delta matches the `100%` formula from setup step 4.
 3.  **Sub-case 10a — Transit FRR decap-and-re-encapsulation:** Shut down
-    `DUT port-2` (`oper-status == DOWN`). Capture on `port-1`, `port-3`, and
-    `port-4`, and transmit the 4 transit TTL flows.
+    `port-2` (wait for DUT `oper-status == DOWN`). Capture on `port-1`,
+    `port-3`, and `port-4`, and transmit the 4 transit TTL flows.
 4.  **Sub-case 10b — Transit FRR decap-to-DEFAULT fallback:**
     *   **Double failure (`NHG#2000`):** With `port-2` still `DOWN`, also shut
-        down `DUT port-4` (`oper-status == DOWN`). Capture on `port-1` and
-        `port-3`, and transmit the 4 transit TTL flows.
+        down `port-4` (wait for DUT `oper-status == DOWN`). Capture on `port-1`
+        and `port-3`, and transmit the 4 transit TTL flows.
     *   **Single failure with direct backup-to-routing (`NHG#1000`):** Restore
-        `DUT port-2` and `DUT port-4` to `UP`. `ADD` `NH#1100`
+        `port-2` and `port-4` to `UP` and wait for DUT `oper-status == UP`.
+        `ADD` `NH#1100`
         (`decapsulate_header = OPENCONFIGAFTTYPESENCAPSULATIONHEADERTYPE_IPV4`,
-        `network_instance = "DEFAULT"`, `FIB_PROGRAMMED`) and `REPLACE`
-        `NHG#1000 -> NH#1100` (`FIB_PROGRAMMED`). Verify via `gRIBI.Get`. Shut
-        down `DUT port-2` (leaving `port-3` and `port-4` `UP` for leak checks).
-        Capture on `port-1`, `port-3`, and `port-4`, and transmit the 4 transit
-        TTL flows.
+        `network_instance = "DEFAULT"`) and `REPLACE` (or `ADD` overwrite)
+        `NHG#1000 -> NH#1100` (`weight: 1`; may be batched per setup step 2).
+        Verify via `gRIBI.Get`. Shut down `port-2` (wait for DUT
+        `oper-status == DOWN`, leaving `port-3` and `port-4` `UP` for leak
+        checks). Capture on `port-1`, `port-3`, and `port-4`, and transmit the
+        4 transit TTL flows.
 5.  **Pass/Fail criteria:**
-    *   **Sub-case 10a:** `100%` (`0%` loss) egresses `port-4` with
+    *   *(Under `encap_tunnel_shut_backup_nhg_zero_traffic`, skip `10a` and
+        `10b` backup-NHG TTL assertions: `TE_VRF_111` has no second tunnel or
+        default route, so zero traffic to backup `NHG#1000` blackholes transit
+        FRR traffic.)*
+    *   **Sub-case 10a:** `100%` (`<= 2.99%` loss) egresses `port-4` with
         `(203.0.113.100, magic_mac_1)` and outer `src = 198.51.100.222` (proto
         `4` for `4in4-*`, `41` for `6in4-*`; `0` packets on `magic_mac_2`,
         `port-1`, and `port-3`). Every matched packet carries **strictly**
         outer `TTL == 49` (`*-A`) or `199` (`*-B`), and inner `TTL`/`Hop Limit`
         equal to `T_out - 1` or `T_in` (`49`/`100` for `*-A`, `199`/`220` for
         `*-B`; fail on `99`/`219`, `64`/`63`, `127`, `255`, `48`/`198`).
-        `port-4` physical `out-pkts` delta: `10,000`–`10,100`.
-    *   **Sub-case 10b (both runs):** `100%` (`0%` loss) egresses `port-1`
-        **decapsulated** (single IPv4 `dst = 138.0.11.8` or single IPv6
-        `dst = 2001:db8:138:11::8`; no outer IP-in-IP header), with `0` test
-        packets on `port-3` (and `0` on `port-4` in the direct-backup run).
-        Every matched packet carries **strictly** `TTL`/`Hop Limit == 49`
-        (`*-A`) or `199` (`*-B`). `port-1` physical `out-pkts` delta per run:
-        `10,000`–`10,100` (optional per-AF `5,000`–`5,050`).
-6.  **Subtest cleanup:** Restore `DUT port-2` and `DUT port-4` to `UP`,
-    `REPLACE` `NHG#1000 -> NH#1000` (`FIB_PROGRAMMED`), and `DELETE` `NH#1100`
-    (`FIB_PROGRAMMED`).
+        `port-4` single-burst physical `out-pkts` delta: `100%` formula.
+    *   **Sub-case 10b (both runs):** `100%` (`<= 2.99%` loss) egresses
+        `port-1` **decapsulated** (single IPv4 `dst = 138.0.11.8` or single
+        IPv6 `dst = 2001:db8:138:11::8`; no outer IP-in-IP header), with `0`
+        matched test packets on `port-3` (and `0` on `port-4` in the
+        direct-backup run). Every matched packet carries **strictly**
+        `TTL`/`Hop Limit == 49` (`*-A`) or `199` (`*-B`). `port-1` single-burst
+        physical `out-pkts` delta per run: `100%` formula (optional per-AF uses
+        `tx_af` and `cp_af`).
+6.  **Subtest cleanup:** Execute in order (respecting LIFO `t.Cleanup` per
+    setup step 2): restore `port-2` and `port-4` to `UP` and wait for DUT
+    `oper-status == UP`, `REPLACE` `NHG#1000 -> NH#1000` (`weight: 1`), and
+    `DELETE` `NH#1100` if present (awaiting ACKs per setup step 2).
 
 ### Cleanup
 
 *   Each subtest registers a `t.Cleanup` handler that brings all ports shut down
     during the subtest back UP in one operation and verifies their DUT
-    `OperStatus` returns to `UP`.
+    `OperStatus` returns to `UP` (before any `REPLACE` / `DELETE` of temporary
+    gRIBI backup-NHG overrides, honoring LIFO order).
 *   Each per-port OTG capture is stopped idempotently after traffic completes
     (and guarded by `t.Cleanup`) and parsed in memory via `pcapgo` without
     writing temporary PCAP files.
-*   At the end of `TestEncapFrr`, a deferred `gRIBI.Flush` clears all programmed
-    gRIBI entries before stopping the gRIBI client.
+*   At the end of `TestEncapFrr`, a deferred `gRIBI.Flush` **must complete**
+    (clearing all programmed gRIBI entries) **before** deleting any temporary
+    VRF or stopping the gRIBI client.
 *   When reverting temporary gNMI configuration in dependency order (unbind
     `vrf_selection_policy_c` before deleting the policy; remove test BGP/IS-IS
-    config, deviation static ARP/secondary `/29`/static routes, and test
-    `L3VRF` instances), delete **only** the test IP addresses on a pre-existing
-    system loopback (`lo0`) rather than deleting `lo0` itself (and never delete
-    physical `/interfaces/interface` entries). On platforms requiring
-    `<intf>.0` interface keys (`explicit_interface_in_default_vrf`,
+    config, deviation static ARP/secondary `/29`/static routes, and all 8
+    `L3VRF` instances created by `vrfpolicy.BuildVRFSelectionPolicyC`:
+    `DECAP_TE_VRF`, `ENCAP_TE_VRF_A`, `ENCAP_TE_VRF_B`, `ENCAP_TE_VRF_C`,
+    `ENCAP_TE_VRF_D`, `TE_VRF_111`, `TE_VRF_222`, and `REPAIR_VRF`), delete
+    **only** the IP addresses **added by the test** on the resolved DUT
+    loopback (such as a pre-existing system `lo0`) rather than deleting a
+    pre-existing loopback IP or the loopback itself (and never delete physical
+    `/interfaces/interface` entries). On platforms requiring `<intf>.0`
+    interface keys (`explicit_interface_in_default_vrf`,
     `interface_ref_interface_id_format`,
     `interface_id_format_required_for_policy_forwarding`), delete the exact
     `<intf>.0` keys when removing `DEFAULT` VRF, IS-IS, or policy-forwarding
     interface entries.
 
 #### Canonical OC
+
+*Canonical excerpt for `port-1` (`Ethernet1`), `Loopback0`, and `TE-16.2.8`–`10`
+policy/routing additions (`port-2`–`port-4` and remaining policy rules/VRFs
+omitted). `isis.global.config.instance` is set under
+`isis_instance_enabled_required`; `isis.levels.level.config.enabled`
+(`isis_level_enabled`) is omitted; `/interfaces/interface/config/description`
+in the YAML coverage below is inherited from baseline setup.*
 
 ```json
 {
@@ -1041,6 +1158,56 @@ Verify uniform-mode TTL/Hop Limit propagation when already-encapsulated transit
                         "prefix-length": 126
                       },
                       "ip": "2001:db8::192:0:2:1"
+                    }
+                  ]
+                },
+                "config": {
+                  "enabled": true
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "config": {
+          "enabled": true,
+          "name": "Loopback0",
+          "type": "iana-if-type:softwareLoopback"
+        },
+        "name": "Loopback0",
+        "subinterfaces": {
+          "subinterface": [
+            {
+              "config": {
+                "index": 0
+              },
+              "index": 0,
+              "ipv4": {
+                "addresses": {
+                  "address": [
+                    {
+                      "config": {
+                        "ip": "203.0.113.11",
+                        "prefix-length": 32
+                      },
+                      "ip": "203.0.113.11"
+                    }
+                  ]
+                },
+                "config": {
+                  "enabled": true
+                }
+              },
+              "ipv6": {
+                "addresses": {
+                  "address": [
+                    {
+                      "config": {
+                        "ip": "2001:db8::203:0:113:1",
+                        "prefix-length": 128
+                      },
+                      "ip": "2001:db8::203:0:113:1"
                     }
                   ]
                 },
@@ -1554,5 +1721,7 @@ rpcs:
 
 ## Required DUT platform
 
--   vRX *(Use `FFF` or `MFF` when the virtual platform does not support gRIBI
-    `RIB_AND_FIB_ACK` or ASIC-level IP-in-IP backup NHG TTL propagation.)*
+-   vRX
+
+*(Use `FFF` or `MFF` when the virtual platform does not support gRIBI
+`RIB_AND_FIB_ACK` or ASIC-level IP-in-IP backup NHG TTL propagation.)*
