@@ -5,3 +5,52 @@ uuid: "e5eb1829-9860-4493-a211-ec9b62d558bd"
 plan_id: "P4RT-5.4"
 description: "Traceroute: PacketIn Egress Port Validation over ECMP and LAG"
 testbed: TESTBED_DUT_ATE_4LINKS
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    aft_next_hop_group_backup_nhg_unsupported: true
+    aggregate_atomic_update: true
+    default_network_instance: "default"
+    interface_enabled: true
+    isis_instance_enabled_required: true
+    isis_mpls_unsupported: true
+    static_protocol_name: "STATIC"
+    unreferenced_aft_fib_ack_unsupported: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    interface_id_format_required_for_policy_forwarding: true
+    isis_single_topology_required: true
+    missing_isis_interface_afi_safi_enable: true
+    pf_require_match_default_rule: true
+    skip_interface_name_check: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
+  }
+  deviations: {
+    interface_ref_interface_id_format: true
+    isis_level_enabled: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    explicit_interface_in_default_vrf: true
+    interface_enabled: true
+    isis_mpls_unsupported: true
+    max_ecmp_paths: true
+    missing_isis_interface_afi_safi_enable: true
+    static_protocol_name: "static"
+  }
+}
