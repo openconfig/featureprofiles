@@ -726,6 +726,7 @@ type Metadata_Deviations struct {
 	// Skip setting isis-actions set-metric-style-type while configuring
 	// routing-policy statement action
 	// Cisco b/456075095
+	// Juniper b/532844352
 	SkipIsisSetMetricStyleType bool `protobuf:"varint,145,opt,name=skip_isis_set_metric_style_type,json=skipIsisSetMetricStyleType,proto3" json:"skip_isis_set_metric_style_type,omitempty"`
 	// Skip setting disable-metric-propagation while configuring
 	// table-connection
@@ -1204,7 +1205,7 @@ type Metadata_Deviations struct {
 	// Cisco: b/447513282
 	SyslogOcUnsupported bool `protobuf:"varint,335,opt,name=syslog_oc_unsupported,json=syslogOcUnsupported,proto3" json:"syslog_oc_unsupported,omitempty"`
 	// Devices that do not support transceiver config enable leaf
-	// Nokia b/414842051
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/600074727
 	TransceiverConfigEnableUnsupported bool `protobuf:"varint,336,opt,name=transceiver_config_enable_unsupported,json=transceiverConfigEnableUnsupported,proto3" json:"transceiver_config_enable_unsupported,omitempty"`
 	// Devices that do not support aft summary oc path
 	// Cisco: https://issuetracker.google.com/450898206
@@ -1765,8 +1766,27 @@ type Metadata_Deviations struct {
 	// route becomes preferred via a static preference update or deletion.
 	// Juniper: https://issuetracker.google.com/issues/596908291
 	AftOriginProtocolStaleOnSharedNhPrefChange bool `protobuf:"varint,503,opt,name=aft_origin_protocol_stale_on_shared_nh_pref_change,json=aftOriginProtocolStaleOnSharedNhPrefChange,proto3" json:"aft_origin_protocol_stale_on_shared_nh_pref_change,omitempty"`
-	unknownFields                              protoimpl.UnknownFields
-	sizeCache                                  protoimpl.SizeCache
+	// Devices that do not report
+	// /terminal-device/logical-channels/channel/ethernet/state/fec-uncorrectable-blocks
+	// for 400ZR Ethernet logical channels.
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/592037019
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/445292377
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/592024814
+	TerminalDeviceEthFecUncorrectableBlocksUnsupported bool `protobuf:"varint,504,opt,name=terminal_device_eth_fec_uncorrectable_blocks_unsupported,json=terminalDeviceEthFecUncorrectableBlocksUnsupported,proto3" json:"terminal_device_eth_fec_uncorrectable_blocks_unsupported,omitempty"`
+	// Devices that do not report
+	// /components/component/optical-channel/state/fec-uncorrectable-blocks for
+	// 400ZR optical channels.
+	// Juniper: https://partnerissuetracker.corp.google.com/issues/592442476
+	// Nokia: https://partnerissuetracker.corp.google.com/issues/592020432
+	OpticalChannelFecUncorrectableBlocksUnsupported bool `protobuf:"varint,505,opt,name=optical_channel_fec_uncorrectable_blocks_unsupported,json=opticalChannelFecUncorrectableBlocksUnsupported,proto3" json:"optical_channel_fec_uncorrectable_blocks_unsupported,omitempty"`
+	// Devices that use one system MAC address on every routed port and need
+	// /interfaces/interface/ethernet/config/mac-address set to the port's
+	// hardware MAC address so that two ports looped back on the same device
+	// do not fail IPv6 duplicate address detection.
+	// Arista: https://partnerissuetracker.corp.google.com/issues/592038080
+	InterfaceMacAddressFromHardwareRequired bool `protobuf:"varint,506,opt,name=interface_mac_address_from_hardware_required,json=interfaceMacAddressFromHardwareRequired,proto3" json:"interface_mac_address_from_hardware_required,omitempty"`
+	unknownFields                           protoimpl.UnknownFields
+	sizeCache                               protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -5047,6 +5067,27 @@ func (x *Metadata_Deviations) GetAftOriginProtocolStaleOnSharedNhPrefChange() bo
 	return false
 }
 
+func (x *Metadata_Deviations) GetTerminalDeviceEthFecUncorrectableBlocksUnsupported() bool {
+	if x != nil {
+		return x.TerminalDeviceEthFecUncorrectableBlocksUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetOpticalChannelFecUncorrectableBlocksUnsupported() bool {
+	if x != nil {
+		return x.OpticalChannelFecUncorrectableBlocksUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetInterfaceMacAddressFromHardwareRequired() bool {
+	if x != nil {
+		return x.InterfaceMacAddressFromHardwareRequired
+	}
+	return false
+}
+
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5103,7 +5144,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xfd\x9f\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"Ģ\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5115,7 +5156,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xaf\x93\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xf6\x95\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5585,7 +5626,10 @@ const file_metadata_proto_rawDesc = "" +
 	"+subinterface_counters_in_errors_unsupported\x18\xf4\x03 \x01(\bR'subinterfaceCountersInErrorsUnsupported\x12c\n" +
 	".subinterface_counters_out_discards_unsupported\x18\xf5\x03 \x01(\bR*subinterfaceCountersOutDiscardsUnsupported\x12_\n" +
 	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupported\x12g\n" +
-	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf7\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChangeJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf7\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChange\x12u\n" +
+	"8terminal_device_eth_fec_uncorrectable_blocks_unsupported\x18\xf8\x03 \x01(\bR2terminalDeviceEthFecUncorrectableBlocksUnsupported\x12n\n" +
+	"4optical_channel_fec_uncorrectable_blocks_unsupported\x18\xf9\x03 \x01(\bR/opticalChannelFecUncorrectableBlocksUnsupported\x12^\n" +
+	",interface_mac_address_from_hardware_required\x18\xfa\x03 \x01(\bR'interfaceMacAddressFromHardwareRequiredJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
