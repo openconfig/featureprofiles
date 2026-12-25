@@ -1,0 +1,7 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "079bd09d-8a92-4f08-b94f-79b88aae0d1e"
+plan_id: "gNOI-5.5"
+description: "gNOI Negative RPC Error-Path and Management Session Hygiene"
+testbed: TESTBED_DUT

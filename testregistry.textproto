@@ -2444,6 +2444,11 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/system/tests/gnoi_file_conformance_test/gnoi_file_conformance_test.go"
 }
 test: {
+  id: "gNOI-5.5"
+  description: "gNOI Negative RPC Error-Path and Management Session Hygiene"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/system/tests/gnoi_negative_rpc_session_hygiene_test/README.md"
+}
+test: {
   id: "gNOI-6.1"
   description: "Factory Reset"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnoi/factory_reset/tests/factory_reset_test/README.md"
