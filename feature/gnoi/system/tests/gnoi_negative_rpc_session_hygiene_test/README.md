@@ -94,7 +94,7 @@ family is the one provided by the testbed.
 | `<burst_total>` | `142` error-path RPCs issued by the repetition steps of gNOI-5.5.3 |
 | `<sentinel_gap>` | `3` x `<effective_interval>` (`15` seconds when the DUT honours the requested `5`-second interval): longest allowed gap between sentinel samples |
 | `<staging_tolerance>` | `10` megabytes (the unit of `/system/mount-points/mount-point/state/available`): largest allowed decrease of free space on the OS staging mount point |
-| `<scratch_dir>` | The first of `/tmp`, `/var/tmp`, `/mnt/flash`, `/misc/disk1`, `harddisk:`, and `harddisk:/` to which `<probe_file>` can be written with `file.File.Put`, in which `file.File.Stat` then lists it, and from which it can be removed with `file.File.Remove` (Setup Step 6) |
+| `<scratch_dir>` | The first of `harddisk:`, `harddisk:/`, `/misc/disk1`, `/tmp`, `/var/tmp`, and `/mnt/flash` (the gNOI-5.4 candidate order) to which `<probe_file>` can be written with `file.File.Put`, in which `file.File.Stat` then lists it, and from which it can be removed with `file.File.Remove` (Setup Step 6) |
 | `<probe_file>` | `<scratch_dir>/gnoi_conformance_scratch_probe.txt` with contents `"scratch-probe"` |
 | `<bert_op_id>` | `"gnoi-conformance-nonexistent-bert-op"` |
 | `<nonexistent_file>` | `<scratch_dir>/gnoi_conformance_nonexistent_file.txt` |
@@ -437,8 +437,8 @@ baseline.
     *   **Validation**: the RPC returns `OK` with a non-zero `time` (nanoseconds
         since the Unix epoch).
 *   **Step 6 - Discover `<scratch_dir>` and clean up stale test files**:
-    *   For each candidate `/tmp`, `/var/tmp`, `/mnt/flash`, `/misc/disk1`,
-        `harddisk:`, and `harddisk:/` in that order, write `<probe_file>` with `file.File.Put`
+    *   For each candidate `harddisk:`, `harddisk:/`, `/misc/disk1`, `/tmp`,
+        `/var/tmp`, and `/mnt/flash` in that order (as in gNOI-5.4), write `<probe_file>` with `file.File.Put`
         (open with `permissions: 644`, contents, and its SHA-256 `hash`
         message); if it returns `OK`, invoke `file.File.Stat` on the
         candidate, then remove `<probe_file>` with `file.File.Remove`.
@@ -550,12 +550,19 @@ without ports, and certificate queries do not change state.
         probe fails or shows a non-zero delta, the oracle is invalid and the
         test stops with the error `oracle invalid` (Cleanup still runs) rather
         than continuing with checks that would pass vacuously.
-*   **Step 3 - Unary error-path probes**, each on its own channel:
+*   **Step 3 - Unary error-path probes**, each on its own channel. U1 and U2
+    repeat the `file.File.TransferToRemote` cases of gNOI-5.4 (U2 names
+    `<nonexistent_file>` as `local_path` instead of an existing file, because
+    this test creates no files). gNOI-5.4 owns their status semantics, so they
+    accept the same results as gNOI-5.4: any status other than `OK`, except
+    the results that this test never accepts (`DEADLINE_EXCEEDED` or no end
+    within `<rpc_timeout>`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, and
+    authorization denials):
 
     | Probe ID | RPC | Request | Accepted result |
     | --- | --- | --- | --- |
-    | U1 | `file.File.TransferToRemote` | `TransferToRemoteRequest{}` (no `local_path`, no `remote_download`) | `INVALID_ARGUMENT`, `NOT_FOUND`, `UNIMPLEMENTED` |
-    | U2 | `file.File.TransferToRemote` | `TransferToRemoteRequest{local_path: <nonexistent_file>}` (no `remote_download`) | `INVALID_ARGUMENT`, `NOT_FOUND`, `UNIMPLEMENTED` |
+    | U1 | `file.File.TransferToRemote` | `TransferToRemoteRequest{}` (no `local_path`, no `remote_download`) | Any status other than `OK`, as in gNOI-5.4 (for example `INVALID_ARGUMENT`, `NOT_FOUND`, or `UNIMPLEMENTED`) |
+    | U2 | `file.File.TransferToRemote` | `TransferToRemoteRequest{local_path: <nonexistent_file>}` (no `remote_download`) | Any status other than `OK`, as in gNOI-5.4 (for example `INVALID_ARGUMENT`, `NOT_FOUND`, or `UNIMPLEMENTED`) |
     | U3 | `diag.Diag.GetBERTResult` | `GetBERTResultRequest{bert_operation_id: <bert_op_id>}` | `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, `UNIMPLEMENTED`, or `OK` with `per_port_responses` empty or with every `per_port_responses[*].status` other than `BERT_STATUS_OK` |
     | U4a | `diag.Diag.StartBERT` | `StartBERTRequest{}` (no `bert_operation_id`, no `per_port_requests`) | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNIMPLEMENTED`, or `OK` with `per_port_responses` empty |
     | U4b | `diag.Diag.StartBERT` | `StartBERTRequest{bert_operation_id: <bert_op_id>}` (no `per_port_requests`) | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNIMPLEMENTED`, or `OK` with `per_port_responses` empty |
@@ -601,10 +608,15 @@ must end the RPC with an error rather than report success, must not change DUT
 state recorded in Setup Step 7, and must release the session allocated when the
 stream was opened.
 
-Z1, N1a, and N2 repeat `file.File.Put` cases of gNOI-5.4 (a stream without
-the trailing hash, and data before the open message). gNOI-5.4 owns their
-status and file semantics; they are repeated here only to apply the session
-and connection oracle to these exit paths.
+N1a repeats gNOI-5.4.5 Step 1 (data before the open message), and Z1 is the
+zero-message variant of gNOI-5.4.2 (a stream closed without the trailing
+hash). gNOI-5.4 owns their status and file semantics, so they accept the same
+results as gNOI-5.4: any status other than `OK`, except `UNIMPLEMENTED`
+(`file.File.Put` is implemented: Setup Step 6 used it) and the results that
+this test never accepts (`DEADLINE_EXCEEDED` or no end within
+`<rpc_timeout>`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, and authorization
+denials). They are repeated here only to apply the session and connection
+oracle to these exit paths. N2 (client cancel) has no gNOI-5.4 counterpart.
 
 *   **Step 1 - Zero-message half-close**: open each streaming RPC on its own
     channel, half-close immediately with zero request messages, then read until
@@ -612,7 +624,7 @@ and connection oracle to these exit paths.
 
     | Probe ID | RPC | Streaming type | Accepted result | Explicit failure |
     | --- | --- | --- | --- | --- |
-    | Z1 | `file.File.Put` | client-streaming | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, or `ABORTED`. Per `gnoi/file/file.proto`, a final message carrying the hash must be sent, and if no checksum is received the target must treat the operation as incomplete. | `OK` (`PutResponse{}`); any other status, including `INTERNAL` and `UNKNOWN` |
+    | Z1 | `file.File.Put` | client-streaming | Any status other than `OK` or `UNIMPLEMENTED`, as in gNOI-5.4 (for example `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ABORTED`, or `UNKNOWN`). Per `gnoi/file/file.proto`, a final message carrying the hash must be sent, and if no checksum is received the target must treat the operation as incomplete. | `OK` (`PutResponse{}`); `UNIMPLEMENTED` |
     | Z2 | `system.System.SetPackage` | client-streaming | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNIMPLEMENTED`; no `package` message was sent. | `OK` |
     | Z3 | `os.OS.Install` | bidirectional-streaming | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNIMPLEMENTED`, or `OK` with exactly `1` `InstallResponse` whose `install_error.type` is `UNSPECIFIED`, `PARSE_FAIL`, or `INCOMPATIBLE`. Per `gnoi/os/os.proto`, the target answers a `TransferRequest` with `TransferReady` or `InstallError`, and no `TransferRequest` was sent. | `OK` with zero `InstallResponse` messages; any other status, including `INTERNAL` and `UNKNOWN` |
     | Z4 | `containerz.Containerz.Deploy` | bidirectional-streaming | `INVALID_ARGUMENT`, or `OK` with a `DeployResponse` whose `image_transfer_error.code` is `3` (`INVALID_ARGUMENT`); `UNIMPLEMENTED` only if Containerz is not supported. Per `gnoi/containerz/containerz.proto`, `InvalidArgument` is returned if no image file is associated with the transfer. | `OK` without `image_transfer_error` |
@@ -631,7 +643,7 @@ and connection oracle to these exit paths.
 
     | Probe ID | RPC | First and only message | Accepted result | Explicit failure | Non-mutation check |
     | --- | --- | --- | --- | --- | --- |
-    | N1a | `file.File.Put` | `PutRequest{contents: "contents-before-open"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION` | `OK`; no end within `<rpc_timeout>` | `file.File.Stat` on `<scratch_dir>` lists no `gnoi_conformance_*` entry beyond those recorded in Setup Step 7, and no entry of `20` bytes (the length of `contents-before-open`) that is new or whose size or `last_modified` changed compared with a `file.File.Stat` snapshot of `<scratch_dir>` taken just before the probe (DUT clock only); if that snapshot cannot be taken, the check fails |
+    | N1a | `file.File.Put` | `PutRequest{contents: "contents-before-open"}` | Any status other than `OK` or `UNIMPLEMENTED`, as in gNOI-5.4 (for example `INVALID_ARGUMENT` or `FAILED_PRECONDITION`) | `OK`; `UNIMPLEMENTED`; no end within `<rpc_timeout>` | `file.File.Stat` on `<scratch_dir>` lists no `gnoi_conformance_*` entry beyond those recorded in Setup Step 7, and no entry of `20` bytes (the length of `contents-before-open`) that is new or whose size or `last_modified` changed compared with a `file.File.Stat` snapshot of `<scratch_dir>` taken just before the probe (DUT clock only); if that snapshot cannot be taken, the check fails |
     | N1b | `system.System.SetPackage` | `SetPackageRequest{contents: "unexpected-package-bytes"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNIMPLEMENTED` | `OK` | `os.OS.Verify` returns `<running_version>` |
     | N1c | `os.OS.Install` | `InstallRequest{transfer_content: "unexpected-os-content"}` | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNIMPLEMENTED`, or `OK` with exactly `1` `InstallResponse` whose `install_error.type` is `UNSPECIFIED`, `PARSE_FAIL`, or `INCOMPATIBLE` (as Z3; no `TransferRequest` was sent) | `OK` with zero `InstallResponse` messages; any other status, including `INTERNAL` and `UNKNOWN`; any other `install_error` type, including `INSTALL_IN_PROGRESS` | Install lock released (Step 4) |
     | N1d | `containerz.Containerz.Deploy` | `DeployRequest{content: "unexpected-image-chunk"}` | `INVALID_ARGUMENT`, or `OK` with `image_transfer_error.code` `3`; `UNIMPLEMENTED` only if Containerz is not supported | `OK` without `image_transfer_error` | `containerz.Containerz.ListImage` returns the same set as Setup Step 7 |
