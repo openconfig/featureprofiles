@@ -2298,12 +2298,13 @@ func verdictN1c(o outcome, _ *testEnv) (bool, string) {
 }
 
 // verdictInstallNoTransfer implements the Z3 and N1c accepted set:
-// INVALID_ARGUMENT, FAILED_PRECONDITION, UNIMPLEMENTED, or OK with exactly 1
-// InstallResponse whose install_error.type is UNSPECIFIED, PARSE_FAIL, or
-// INCOMPATIBLE. Any other status (including INTERNAL and UNKNOWN) and any
-// other install_error type (including INSTALL_IN_PROGRESS) fail.
+// INVALID_ARGUMENT, FAILED_PRECONDITION, ABORTED, UNIMPLEMENTED, or OK with
+// exactly 1 InstallResponse whose install_error.type is UNSPECIFIED,
+// PARSE_FAIL, or INCOMPATIBLE. Any other status (including INTERNAL and
+// UNKNOWN) and any other install_error type (including INSTALL_IN_PROGRESS)
+// fail. ABORTED is a clear rejection of the stream, as for Z1 and Z5.
 func verdictInstallNoTransfer(o outcome, what string) (bool, string) {
-	if codeIn(o.code, codes.InvalidArgument, codes.FailedPrecondition, codes.Unimplemented) {
+	if codeIn(o.code, codes.InvalidArgument, codes.FailedPrecondition, codes.Aborted, codes.Unimplemented) {
 		return true, ""
 	}
 	if o.code == codes.OK && o.responses == 1 && len(o.installErrors) == 1 {
@@ -2315,7 +2316,7 @@ func verdictInstallNoTransfer(o outcome, what string) (bool, string) {
 	if o.code == codes.OK && o.responses == 0 {
 		return false, fmt.Sprintf("explicit failure: %s returned OK with zero InstallResponse messages", what)
 	}
-	return false, fmt.Sprintf("%s got %v with %d responses (install_error types %v), want INVALID_ARGUMENT, FAILED_PRECONDITION, UNIMPLEMENTED, or OK with exactly 1 install_error of type UNSPECIFIED, PARSE_FAIL, or INCOMPATIBLE",
+	return false, fmt.Sprintf("%s got %v with %d responses (install_error types %v), want INVALID_ARGUMENT, FAILED_PRECONDITION, ABORTED, UNIMPLEMENTED, or OK with exactly 1 install_error of type UNSPECIFIED, PARSE_FAIL, or INCOMPATIBLE",
 		what, o.code, o.responses, o.installErrors)
 }
 
@@ -2340,10 +2341,15 @@ func verdictDeploy(o outcome, e *testEnv) (bool, string) {
 
 var verdictBootVerified = acceptCodes(codes.InvalidArgument, codes.FailedPrecondition, codes.Aborted, codes.Unimplemented)
 
+// verdictSetPackage implements Z2 and N1b. gnoi/system/system.proto uses the
+// same wording for SetPackage as gnoi/file/file.proto does for File.Put (no
+// hash means the operation is incomplete), so ABORTED is accepted as for Z1.
+var verdictSetPackage = acceptCodes(codes.InvalidArgument, codes.FailedPrecondition, codes.Aborted, codes.Unimplemented)
+
 func zeroMessageProbes() []probe {
 	return []probe{
 		{id: "Z1", rpc: "/gnoi.file.File/Put", run: putStream(), verdict: acceptNonOK("File.Put with zero messages", false)},
-		{id: "Z2", rpc: "/gnoi.system.System/SetPackage", run: setPackageStream(), verdict: acceptCodes(codes.InvalidArgument, codes.FailedPrecondition, codes.Unimplemented)},
+		{id: "Z2", rpc: "/gnoi.system.System/SetPackage", run: setPackageStream(), verdict: verdictSetPackage},
 		{id: "Z3", rpc: "/gnoi.os.OS/Install", run: installStream(), verdict: verdictZ3},
 		{id: "Z4", rpc: "/gnoi.containerz.Containerz/Deploy", run: deployStream(), verdict: verdictDeploy},
 		{id: "Z5", rpc: bootConfigSetVerifiedMethod, run: setVerifiedStream("zero"), verdict: verdictBootVerified},
@@ -2355,7 +2361,7 @@ func outOfOrderProbes() []probe {
 		{id: "N1a", rpc: "/gnoi.file.File/Put", run: putStream(&fpb.PutRequest{Request: &fpb.PutRequest_Contents{Contents: []byte(contentsBeforeOpen)}}),
 			verdict: acceptNonOK("File.Put with contents before open", false), nonMutation: checkN1aScratch, prepare: snapshotN1aScratch},
 		{id: "N1b", rpc: "/gnoi.system.System/SetPackage", run: setPackageStream(&spb.SetPackageRequest{Request: &spb.SetPackageRequest_Contents{Contents: []byte(unexpectedPackageBytes)}}),
-			verdict: acceptCodes(codes.InvalidArgument, codes.FailedPrecondition, codes.Unimplemented), nonMutation: checkRunningVersion},
+			verdict: verdictSetPackage, nonMutation: checkRunningVersion},
 		{id: "N1c", rpc: "/gnoi.os.OS/Install", run: installStream(&ospb.InstallRequest{Request: &ospb.InstallRequest_TransferContent{TransferContent: []byte(unexpectedOSContent)}}),
 			verdict: verdictN1c},
 		{id: "N1d", rpc: "/gnoi.containerz.Containerz/Deploy", run: deployStream(&cpb.DeployRequest{Request: &cpb.DeployRequest_Content{Content: []byte(unexpectedImageChunk)}}),
