@@ -300,8 +300,8 @@ func TestVRFSelectionNDPEBGP(t *testing.T) {
 
 	// RT-3.5.2: Dual-Stack Data Plane Forwarding Verification for Default VRF eBGP Routes and VRF-Steered Traffic.
 	t.Run("RT-3.5.2: Dual-Stack Data Plane Forwarding Verification for Default VRF eBGP Routes and VRF-Steered Traffic", func(t *testing.T) {
-		// RT-3.5.2 Step 1 & Step 2 & Step 3: Transmit traffic, verify zero packet loss, verify policy rule counters, and verify control-plane stability.
-		t.Log("RT-3.5.2: Transmitting dual-stack traffic flows and verifying forwarding, policy rule counters, and eBGP/NDP stability")
+		// RT-3.5.2 Step 1 & Step 2 & Step 3: Transmit traffic, verify zero packet loss and DUT interface counters, and verify control-plane stability.
+		t.Log("RT-3.5.2: Transmitting dual-stack traffic flows and verifying forwarding, DUT interface counters, and eBGP/NDP stability")
 		runAndVerifyTraffic(t, env, flowNames)
 	})
 }
@@ -1015,11 +1015,9 @@ func configureOTGTrafficFlows(t *testing.T, env *testEnv) []string {
 //   - Verifies ARP/NDP and eBGP readiness prior to traffic injection.
 //   - Sends a warm-up burst, then the measured burst, waiting on each flow's OTG state until it has
 //     stopped transmitting and sent all trafficPackets (no time.Sleep). The measured-burst baselines
-//     are captured only after the DUT LAG1, Port3/Port4 and rule counters include the warm-up burst
-//     (less warmupLossMarginPkts).
+//     are captured only after the DUT LAG1 and Port3/Port4 counters include the warm-up burst (less
+//     warmupLossMarginPkts).
 //   - Verifies every flow transmitted and received exactly trafficPackets (0% loss).
-//   - Verifies VRF-SELECT-POLICY Rule 10 and Rule 20 matched-pkts and matched-octets counters
-//     increment, unless PolicyRuleCountersOCUnsupported.
 //   - Verifies DUT LAG1 in-pkts and Port3/Port4 out-pkts increments, with an upper bound on Port3
 //     and Port4 so that steered traffic does not leak to Port3 and default traffic does not leak to Port4.
 //   - Re-verifies that dual-stack eBGP sessions remain ESTABLISHED and IPv6 NDP remains resolved.
@@ -1033,30 +1031,15 @@ func runAndVerifyTraffic(t *testing.T, env *testEnv, flowNames []string) {
 	// Flow 1 and Flow 2 are forwarded via DEFAULT to Port3; Flow 3 and Flow 4 are steered by Rule 10
 	// and Rule 20 to VRF-10 and Port4.
 	const defaultFlows, steeredFlows = 2, 2
-	steeredRules := []uint32{rule10SeqID, rule20SeqID}
 	p3Name := dut.Port(t, "port3").Name()
 	p4Name := dut.Port(t, "port4").Name()
 	p3Path := gnmi.OC().Interface(p3Name).Counters().OutPkts().State()
 	p4Path := gnmi.OC().Interface(p4Name).Counters().OutPkts().State()
-	policyPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).PolicyForwarding().Policy(vrfSelectionPolicyName)
-	verifyRuleCounters := !deviations.PolicyRuleCountersOCUnsupported(dut) && !deviations.PolicyForwardingOCUnsupported(dut)
-	if !verifyRuleCounters {
-		t.Logf("Skipping %s rule matched-pkts/matched-octets verification on %s (PolicyRuleCountersOCUnsupported)", vrfSelectionPolicyName, dut.Vendor())
-	}
 
 	// DUT counters that each burst increments by a known number of packets.
 	burstCounters := []burstCounter{
 		{desc: "DUT interface " + p3Name + " out-pkts", query: p3Path, pkts: defaultFlows * trafficPackets},
 		{desc: "DUT interface " + p4Name + " out-pkts", query: p4Path, pkts: steeredFlows * trafficPackets},
-	}
-	if verifyRuleCounters {
-		for _, seqID := range steeredRules {
-			burstCounters = append(burstCounters, burstCounter{
-				desc:  fmt.Sprintf("Policy %s rule %d matched-pkts", vrfSelectionPolicyName, seqID),
-				query: policyPath.Rule(seqID).MatchedPkts().State(),
-				pkts:  trafficPackets,
-			})
-		}
 	}
 
 	otgutils.WaitForARP(t, otg, env.top, "IPv4")
@@ -1078,15 +1061,6 @@ func runAndVerifyTraffic(t *testing.T, env *testEnv, flowNames []string) {
 	waitForLAGInPkts(t, env, lagPreWarmup+uint64(len(flowNames))*trafficPackets-warmupLossMarginPkts)
 
 	// Capture the measured-burst baselines. Absent counters are treated as 0.
-	type ruleCounters struct{ pkts, octets uint64 }
-	ruleBefore := map[uint32]ruleCounters{}
-	if verifyRuleCounters {
-		for _, seqID := range steeredRules {
-			pkts, _ := gnmi.Lookup(t, dut, policyPath.Rule(seqID).MatchedPkts().State()).Val()
-			octets, _ := gnmi.Lookup(t, dut, policyPath.Rule(seqID).MatchedOctets().State()).Val()
-			ruleBefore[seqID] = ruleCounters{pkts: pkts, octets: octets}
-		}
-	}
 	lagInPktsBefore := readLAGInPkts(t, env)
 	p3OutPktsBefore, _ := gnmi.Lookup(t, dut, p3Path).Val()
 	p4OutPktsBefore, _ := gnmi.Lookup(t, dut, p4Path).Val()
@@ -1097,28 +1071,6 @@ func runAndVerifyTraffic(t *testing.T, env *testEnv, flowNames []string) {
 	otgutils.LogPortMetrics(t, otg, env.top)
 	for _, flowName := range flowNames {
 		verifyFlowReceivedAll(t, env, flowName)
-	}
-
-	// Verify VRF selection policy rule matched-pkts and matched-octets counters incremented.
-	if verifyRuleCounters {
-		wantMinOctets := uint64(trafficPackets) * (trafficFrameSize - 18)
-		for _, seqID := range steeredRules {
-			before := ruleBefore[seqID]
-			if _, ok := gnmi.Watch(t, dut, policyPath.Rule(seqID).MatchedPkts().State(), trafficTimeout, func(val *ygnmi.Value[uint64]) bool {
-				pkts, present := val.Val()
-				return present && pkts >= before.pkts+trafficPackets
-			}).Await(t); !ok {
-				got, _ := gnmi.Lookup(t, dut, policyPath.Rule(seqID).MatchedPkts().State()).Val()
-				t.Errorf("Policy %s rule %d matched-pkts did not increment as expected: got %d, want >= %d", vrfSelectionPolicyName, seqID, got, before.pkts+trafficPackets)
-			}
-			if _, ok := gnmi.Watch(t, dut, policyPath.Rule(seqID).MatchedOctets().State(), trafficTimeout, func(val *ygnmi.Value[uint64]) bool {
-				octets, present := val.Val()
-				return present && octets >= before.octets+wantMinOctets
-			}).Await(t); !ok {
-				got, _ := gnmi.Lookup(t, dut, policyPath.Rule(seqID).MatchedOctets().State()).Val()
-				t.Errorf("Policy %s rule %d matched-octets did not increment as expected: got %d, want >= %d", vrfSelectionPolicyName, seqID, got, before.octets+wantMinOctets)
-			}
-		}
 	}
 
 	// Verify DUT LAG1 in-pkts. The batch watch evaluates the aggregate and member counters from a

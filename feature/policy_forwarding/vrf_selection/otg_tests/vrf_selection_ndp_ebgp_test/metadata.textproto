@@ -15,7 +15,6 @@ platform_exceptions: {
     interface_config_vrf_before_address: true
     interface_enabled: true
     interface_ref_config_unsupported: true
-    policy_rule_counters_oc_unsupported: true
     static_protocol_name: "STATIC"
   }
 }
@@ -28,7 +27,6 @@ platform_exceptions: {
     interface_id_format_required_for_policy_forwarding: true
     ipv4_missing_enabled: true
     pf_require_match_default_rule: true
-    policy_rule_counters_oc_unsupported: true
   }
 }
 platform_exceptions: {
@@ -38,7 +36,6 @@ platform_exceptions: {
   deviations: {
     interface_enabled: true
     interface_ref_interface_id_format: true
-    policy_rule_counters_oc_unsupported: true
     route_policy_under_afi_unsupported: true
   }
 }

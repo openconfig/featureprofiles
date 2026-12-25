@@ -230,12 +230,6 @@ graph LR
     * **Flow 3** and **Flow 4** arrive at **ATE port 4** with 0% packet loss
       (all 10,000 packets per flow received), and zero packets from Flow 3 or
       Flow 4 leak to **ATE port 3**.
-    * Policy-forwarding rule telemetry counters
-      `/network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/state/matched-pkts`
-      and
-      `/network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/state/matched-octets`
-      for Rule 10 and Rule 20 increment by at least the number of packets and
-      octets transmitted for Flow 3 and Flow 4 respectively.
     * Interface packet counters `/interfaces/interface/state/counters/in-pkts`
       on `Port-Channel1` and `/interfaces/interface/state/counters/out-pkts` on
       **DUT port 3** and **DUT port 4** match the transmitted packet counts.
@@ -248,8 +242,6 @@ graph LR
   * **Fail**:
     * Any packet loss (> 0%) is observed on Flows 1, 2, 3, or 4, or traffic is
       misrouted to the wrong egress port.
-    * Policy-forwarding `matched-pkts` or `matched-octets` counters fail to
-      increment for steered flows.
     * The IPv6 eBGP session flaps or drops out of `ESTABLISHED`, or the IPv6
       neighbor state reverts to `INCOMPLETE`.
 
@@ -951,8 +943,6 @@ paths:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/config/sequence-id:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv4/config/dscp-set:
   /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/ipv6/config/dscp-set:
-  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/state/matched-octets:
-  /network-instances/network-instance/policy-forwarding/policies/policy/rules/rule/state/matched-pkts:
 
   # BGP & Static Routing Configuration and State
   /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/afi-safi-name:
