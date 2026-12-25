@@ -4,9 +4,10 @@
 
 Validate how the P4Runtime (P4RT) server elects a primary controller and handles
 failover. Verify that the primary can read and write, while secondary clients
-can only read. After a successful election, verify that the primary can close
-its `StreamChannel` and reconnect without leaving AAA sessions or P4RT server
-client entries behind.
+can only read. Planned checks cover graceful close and reconnect, rejection of
+requests before arbitration, and the ability to establish a new primary after
+repeated connection turnover. A successful reconnect is a functional check,
+not a count of server-side resources.
 
 ## Testbed type
 
@@ -24,7 +25,7 @@ network. No traffic generator or data-plane cabling is required.
 | P4RT clients        |<---- StreamChannel ---->| P4Runtime server         |
 |                     |                         |                          |
 | gNMI client         |------ Set / Get ------->| gNMI server              |
-| gNMI observer       |<----- Subscribe ------->|                          |
+|                     |<----- Subscribe ------->|                          |
 |                     |                         |                          |
 +---------------------+                         | FAP (device ID 1)        |
                                                 |   +-- port1 (port ID 10) |
@@ -33,9 +34,11 @@ network. No traffic generator or data-plane cabling is required.
 ```
 
 The test identifies the FAP through `port1`. The IDs shown match the example
-in **Canonical OC**. For Test-10 and Test-11, only one P4RT connection is open
-at a time. The independent gNMI observer stays connected across both tests to
-track AAA sessions and P4RT server client entries.
+in **Canonical OC**. Tests 10 and 11 use one test-owned P4RT connection at a
+time. The gNMI client is independent of those connections.
+
+Steps marked **TODO** describe planned coverage, not checks performed by the
+current implementation.
 
 ## Procedure
 
@@ -43,38 +46,37 @@ track AAA sessions and P4RT server client entries.
 
 #### Setup 1 — Configure the P4RT device and port IDs
 
-1.  Identify the integrated circuit (FAP) for `port1`. Save the original
-    node and interface ID configuration and register cleanup before changing
-    each leaf. Leave unrelated configuration and the P4RT daemon intact.
-2.  Use `gNMI.Set` to configure the integrated circuit's `node-id` as the P4RT
-    `device_id` and assign an `id` to the interface. See **Canonical OC** for
-    an example using device ID `1` and port ID `10`. Wait up to `30 seconds`
-    per leaf for the operational IDs to match. On cleanup, allow the same
-    budget per leaf to restore its original value or absence.
-3.  Run the tests on one FAP. **TODO:** Enable P4RT on a second FAP and verify
-    that the same scenarios work independently on each FAP.
+1.  Identify the integrated circuit (FAP) for `port1`. Register node ID
+    cleanup before configuring the device. Preserve unrelated configuration.
+2.  Use `gNMI.Set` to configure the component name and `node-id`, and the
+    interface name, type and `id`. See **Canonical OC** for an example using
+    device ID `1` and port ID `10`.
+3.  **TODO:** Save the original interface configuration before modifying it.
+    Verify both operational IDs after setup and their original values or
+    absence after cleanup. Allow `30 seconds` per leaf for convergence.
+4.  Run on one FAP. **TODO:** Verify the scenarios independently on a second
+    FAP. Post-test cleanup is described under **Cleanup**.
 
 #### Setup 2 — Establish client roles and verify access
 
-1.  Use an isolated device and default role. For Tests 1–7, provision a
-    compatible WBB ingress ACL pipeline before testing table access. Do not
-    replace a live pipeline: `VERIFY_AND_COMMIT` clears forwarding state.
-    On a fresh device, the first reserved pair uses IDs `100` and `90`.
-    Reserve a higher `p4rt_election_epoch` (high 64 bits) for a subsequent run
-    if the server retains election history. Use disjoint ID ranges per case.
-2.  Send a `MasterArbitrationUpdate` on the higher-ID stream first and await
-    `OK`. Then connect the lower-ID client and require `ALREADY_EXISTS` on its
-    live stream. Verify the device, default role and winning ID on each
-    notification. Allow up to `10 seconds` per RPC or arbitration event.
-    For each explicit disconnect in Tests 4 and 6, half-close the stream and
-    require EOF with gRPC status `OK` and no `StreamError` within `5 seconds`.
-    This leaves the shared transport open and does not prove resource release.
-3.  For table access, check that both GDP keys (EtherType `0x6007`, priorities
+1.  Use an isolated DUT and the default role. Table access checks require a
+    compatible WBB ingress ACL pipeline. The current test can install the
+    pipeline using `VERIFY_AND_COMMIT`, which clears forwarding state. Use
+    only a test-owned environment where this is safe.
+    **TODO:** Reserve disjoint election ID ranges above any retained highest
+    ID for the device and role, and reuse a compatible installed pipeline.
+2.  For a two-client election, establish the primary first (`OK`), then
+    connect a secondary with a lower ID (`ALREADY_EXISTS`).
+    **TODO:** Check the device, default role and highest election ID on each
+    notification. Bound each RPC or event wait to `10 seconds`. For explicit
+    disconnects in Tests 4 and 6, require a clean half-close and EOF with
+    status `OK` within `5 seconds`. This does not prove transport cleanup.
+3.  **TODO:** Check that both GDP keys (EtherType `0x6007`, priorities
     `1` and `2`) are free. Use `Write` to insert a priority-`1` trap entry as
     primary. Read `acl_wbb_ingress_table` through EOF and verify the entry and
     action. `Read` has no election ID: it checks access for the default role,
     whereas `Write` carries the individual controller's election ID.
-4.  With the secondary connected, attempt a valid insert at
+4.  **TODO:** With the secondary connected, attempt a valid insert at
     priority `2` with the secondary's ID. Require `PERMISSION_DENIED`. A
     timeout, invalid request or any other error fails the check. After denial,
     read the table through EOF and fail if the priority-`2` key is present.
@@ -83,67 +85,40 @@ track AAA sessions and P4RT server client entries.
     before restoring a primary for cleanup. If an insert result is ambiguous,
     verify the key, action and test-specific metadata before deleting the
     entry. Test-8 uses pipeline RPCs instead.
-5.  When both clients are present, have the primary reassert its current ID
-    after the access checks. Require `OK` on the primary and `ALREADY_EXISTS`
-    on the original secondary, both reporting the same winning ID. A denied
-    write alone does not prove the secondary stream is still connected.
+5.  **TODO:** After checking access with both clients connected, have the
+    secondary send another `MasterArbitrationUpdate` on its existing stream.
+    Use another unused ID below the primary's (for example, `90` to `91`
+    while the primary uses `100`). Require an
+    `ALREADY_EXISTS` response on that stream with the primary's ID.
+    Do not wait for a notification on the unchanged primary's stream.
 
-#### Setup 3 — Record the cleanup baseline (Test-10 and Test-11)
+#### Setup 3 — Isolate the StreamChannel checks (Tests 10 and 11)
 
-Run these two tests in sequence on the same device and default role, without
-another controller competing for that role. Do not open a P4RT connection until
-the observer has recorded the baseline.
+**TODO:** Use an isolated test device and role without competing controllers.
+Reserve increasing election IDs above the highest ID previously used for that
+pair. Establish a successful primary arbitration as a control before testing
+rejection paths. Verify the device and election IDs and status `OK`.
 
-1.  **Reserve election IDs.** For a device and role with no election history,
-    use `1` and `2`. Otherwise, let `H` be the highest ID recorded by the
-    exclusive test controller across all runs. Reserve `H + 1` and `H + 2`.
-    If the history is unknown, select a fresh device and role rather than
-    assuming that disconnecting resets the highest ID.
-2.  **Start an independent observer.** Use `gNMI.Subscribe` to monitor the two
-    inventories below. Filter by P4RT service, controller source address and
-    identity to exclude the observer and unrelated clients.
-3.  **Capture the baseline.** Wait for initial synchronization. Record the set
-    of IDs and the count for each inventory, even if nonempty. Retain both
-    snapshots through Test-11.
+Use a fresh, independently closable gRPC connection for each case. Opening a
+new stream on a cached connection is not sufficient. Keep only one connection
+under test open at a time. Do not reset the P4RT service between observations.
 
-| Resource | Required state | Example native path (SR Linux) |
-| --- | --- | --- |
-| Active P4RT AAA sessions | Session ID, application (`srlinux-p4rt`), remote host and user | `/system/aaa/sessions/session` |
-| Registered P4RT clients | Client ID and peer information for the P4RT server | `/system/grpc-server/p4rt-server/client` |
+#### Setup 4 — Verify stream completion (Tests 10 and 11)
 
-These are native examples, not OpenConfig paths. Confirm both OpenConfig
-mappings before implementing the inventory checks. A transport connection count
-alone cannot establish that either resource was released.
+**TODO:** Half-close the request side (`END_STREAM`) and continue receiving.
+Bound completion to `5 seconds` from half-close. Record the response type,
+terminal gRPC status and elapsed time. Close the owned transport on every exit.
 
-Allow up to `30 seconds` per telemetry watch for initial synchronization,
-live entries or cleanup. This proposed budget allows for asynchronous updates.
-Stop waiting once the condition holds. Fail the check if the subscription fails
-or the expected state does not arrive. Missing telemetry is not an empty
-inventory.
-
-#### Setup 4 — Shared StreamChannel checks (Test-10 and Test-11)
-
-Apply the following checks once per test with its assigned election ID:
-
-1.  **Connect and arbitrate.** Dial a new gRPC connection owned exclusively by
-    the test and retain its close handle. A new client on a shared transport
-    is not a new connection. Open `/p4.v1.P4Runtime/StreamChannel` and send a
-    `MasterArbitrationUpdate`. Verify that the response contains the configured
-    device ID, the requested election ID and status `OK`.
-2.  **Identify live resources.** While the stream is open, verify that a new
-    AAA session and a new server client entry appear relative to the baseline
-    from `Setup 3`. Record their IDs separately.
-3.  **Half-close the stream.** Start a `5-second` timer and close only the
-    request side (`END_STREAM`). Keep the connection open and read until EOF.
-    Require final gRPC status `OK` and no `StreamError`. If the timer expires
-    before EOF, cancel the stream and fail the check. Record elapsed time and
-    terminal status. The timer bounds a stalled receive; it is not a P4Runtime
-    latency guarantee.
-4.  **Disconnect and verify cleanup.** Close the underlying connection even if
-    the stream check failed. Keep the observer running until both ID sets and
-    counts match their original baselines or the cleanup watch expires. Report
-    residual AAA session IDs and client IDs separately. A clean inventory
-    cannot override a failed stream check.
+*   For a valid primary, require clean EOF with final status `OK` and no
+    `StreamError`.
+*   For the rejection cases in Test-10, require a prompt in-band `StreamError`
+    followed by stream completion, or a terminal non-OK application status
+    attributable to the invalid request. A silent `OK` is not a rejection.
+    This is a test requirement, not a claim that every server must emit an
+    in-band error.
+*   Fail the check if the stream stops responding, the deadline expires, the
+    client cancels the RPC or the transport fails. Stop on the first failure
+    and preserve the evidence.
 
 ### Test Cases at a Glance
 
@@ -165,10 +140,10 @@ Apply the following checks once per test with its assigned election ID:
     access when neither client supplies an election ID.
 9.  **`P4RT-2.1.9` (Test-9) — Long evolution:** Rotate the primary role across
     five clients and verify access after each handover.
-10. **`P4RT-2.1.10` (Test-10) — Graceful close (SC-1):** Verify EOF, final
-    status and release of both resources after successful arbitration.
-11. **`P4RT-2.1.11` (Test-11) — Graceful reconnect (SC-2):** Repeat the close
-    checks on a fresh connection against the original baseline.
+10. **`P4RT-2.1.10` (Test-10) — Stream completion (TODO):** Compare graceful
+    closure after arbitration with four pre-arbitration rejection cases.
+11. **`P4RT-2.1.11` (Test-11) — Reconnect (TODO):** Check that a fresh primary
+    can still arbitrate after sequential connection turnover.
 
 ---
 
@@ -187,6 +162,8 @@ Apply the following checks once per test with its assigned election ID:
 
 ### P4RT-2.1.3 - Replace the primary (Test-3)
 
+**TODO:** Implement the following same-stream promotion sequence.
+
 1.  Connect two clients as described in `Setup 2`. Verify that the client with
     the lower election ID receives an arbitration response and has read-only
     access.
@@ -200,11 +177,14 @@ Apply the following checks once per test with its assigned election ID:
     | Former secondary | Primary | `google.rpc.OK` | Read and write |
     | Former primary | Secondary | `google.rpc.ALREADY_EXISTS` | Read only |
 
-Also verify direct takeover by a new higher-ID client. Separately, lower the
-primary's ID on its existing stream, verify `NOT_FOUND` with the former
-winning ID and read-only access, then reclaim that ID for cleanup.
+The existing cases cover direct takeover by a new higher-ID client and a
+primary lowering its own ID on its existing stream. In the latter case, verify
+`NOT_FOUND` and read-only access. **TODO:** Verify the retained winning ID and
+reclaim it before deleting any retained test entry.
 
 ### P4RT-2.1.4 - Replace the primary after failure (Test-4)
+
+**TODO:** Implement takeover on the surviving secondary stream.
 
 1.  Connect two clients as described in `Setup 2`. Verify primary read/write
     access and close the primary's stream.
@@ -224,20 +204,20 @@ winning ID and read-only access, then reclaim that ID for cleanup.
 
 ### P4RT-2.1.6 - Reconnect the primary (Test-6)
 
-1.  Connect two clients as described in `Setup 2`. Verify primary read/write
-    access and close the primary's stream.
-2.  Keep the secondary connected. After its `NOT_FOUND` notification, connect
-    a new client with a higher election ID than the former primary.
-3.  Verify that the new client becomes primary and can read and write. Verify
-    that the secondary receives the new winning ID and stays read-only.
+1.  **TODO:** Connect two clients as described in `Setup 2`. Verify primary
+    read/write access and close the primary's stream.
+2.  **TODO:** Keep the secondary connected. After its `NOT_FOUND` notification,
+    connect a client with a higher election ID than the former primary.
+3.  **TODO:** Verify the new primary can read and write and the secondary
+    receives the new winning ID and stays read-only.
 4.  In a separate run, disconnect the primary, connect a lower-ID client and
     verify `NOT_FOUND` and read-only access. Close that client and reconnect
     with the former primary's ID. Verify read/write access.
 
 ### P4RT-2.1.7 - Double primary (Test-7)
 
-1.  Connect two clients as described in `Setup 2`. Verify that the primary can
-    read and write.
+1.  Connect the primary. **TODO:** Establish a separate lower-ID secondary
+    and verify primary read/write access before the duplicate-ID checks.
 2.  **TODO:** Send a `MasterArbitrationUpdate` from the secondary using the
     active primary's election ID. Verify that the secondary's stream terminates
     with `google.rpc.INVALID_ARGUMENT`.
@@ -249,14 +229,15 @@ winning ID and read-only access, then reclaim that ID for cleanup.
 1.  With no other clients active for the device, connect two clients and omit
     `election_id` from both arbitration requests. An explicit ID of `0` is a
     set election ID, not an unset one.
-2.  For each client, require `NOT_FOUND` in the arbitration response and a
-    successful `GetForwardingPipelineConfig`. Send a valid WBB configuration
-    using `SetForwardingPipelineConfig` with action `VERIFY` and no election
-    ID. Require `PERMISSION_DENIED`, not a transport or validation failure.
-    `VERIFY` tests authorization without committing the pipeline.
-3.  With the existing `p4rt_unsetelectionid_primary_allowed` exception, expect
-    the first client to receive `OK` and pass both RPCs. The second stream
-    must terminate with `INVALID_ARGUMENT`.
+2.  Expect `NOT_FOUND` for each client and a successful
+    `GetForwardingPipelineConfig`. Attempt `SetForwardingPipelineConfig` with
+    valid WBB P4Info, `VERIFY_AND_COMMIT` and no election ID. Require rejection
+    for a non-primary. **TODO:** Check specifically for `PERMISSION_DENIED`;
+    a transport or validation error does not establish read-only access.
+3.  On platforms where the first client with an unset ID becomes primary,
+    expect `OK` and successful Get and Set calls for that client. Require the
+    second stream to terminate with `INVALID_ARGUMENT`. A successful commit
+    clears forwarding state, so the isolation requirement in `Setup 2` applies.
 
 ### P4RT-2.1.9 - Long evolution (Test-9)
 
@@ -280,39 +261,52 @@ this test denote positions in that range, not absolute election IDs.
     | `4` | `9` | `8` |
     | `5` | `10` | `9` |
 
-### P4RT-2.1.10 - Gracefully close a primary StreamChannel (Test-10)
+### P4RT-2.1.10 - Stream completion before and after arbitration (Test-10)
 
-**TODO (SC-1):** Verify that an elected primary can end its stream cleanly and
-release both server-side resources.
+**TODO:** Use the successful arbitration and graceful close from Setups 3 and
+4 as a control. Verify each rejection case independently on a fresh stream,
+before any `MasterArbitrationUpdate`. Each case ends with client `END_STREAM`
+and must meet the rejection and completion criteria in `Setup 4`.
 
-1.  Complete `Setup 3` and use the first reserved election ID.
-2.  Run `Setup 4` steps 1–4. Require EOF with status `OK` within `5 seconds`
-    and both inventories back at baseline within `30 seconds` of disconnect.
-3.  Keep the observer and original baseline for Test-11.
+| Case | `StreamMessageRequest.update` | Condition |
+| --- | --- | --- |
+| 10a | Unset | No `update` member selected |
+| 10b | `packet` | `PacketOut` before arbitration |
+| 10c | `digest_ack` | `DigestListAck` before arbitration |
+| 10d | `other` | `google.protobuf.Any` with an unrecognized `type_url` |
 
-### P4RT-2.1.11 - Reconnect the primary on a fresh transport (Test-11)
+Verify that a fresh, valid primary can still arbitrate with status `OK` after
+these cases. A successful control cannot override a failed rejection check.
 
-**TODO (SC-2):** Verify cleanup after a second successful election on the same
-device and role. Unlike Test-6, this test checks resource release, not table
-access.
+### P4RT-2.1.11 - Verify continued service after reconnects (Test-11)
 
-1.  After Test-10 passes, use the second, higher election ID from `Setup 3`.
-2.  Repeat `Setup 4` steps 1–4 on a fresh connection. Require the same stream
-    and cleanup results against the **original** baseline. Do not capture a
-    new baseline after Test-10.
+**TODO:** On an isolated testbed, check continued P4RT availability after
+Test-10. Use at least `150` sequential, independently owned connections, not
+concurrent sessions. For each, perform valid primary arbitration and graceful
+closure as in Setups 3 and 4. Close each connection before opening the next.
+Stop on failure. Do not retry an unresponsive stream or reset the server.
+
+On a separate fresh connection, require successful arbitration (`OK`) for
+the same device and role with the next reserved ID, then close cleanly.
+Record the completed count and final result. This checks continued service;
+it does not prove that every internal resource was released or establish
+cleanup on repeated rejection paths.
 
 ### Cleanup
 
 On completion or early failure, perform cleanup in this order:
 
-1.  **Release P4RT resources.** Delete test-owned entries before closing the
-    last authorized writer. Close remaining test streams and owned connections.
-    For Test-10 and Test-11, collect the cleanup results from `Setup 4` before
-    stopping the observer or changing DUT configuration.
-2.  **Stop telemetry.** Close the independent gNMI subscription after the last
-    inventory comparison.
-3.  **Restore the DUT.** Restore the original interface and integrated circuit
-    configuration saved in `Setup 1`. Remove only settings added by the test.
+1.  **Release P4RT resources.** Delete test-owned entries with an authorized
+    writer before final teardown. **TODO:** If the test intentionally retains
+    an entry without a primary, restore a primary first. Close remaining
+    streams and test-owned connections, including on early failure.
+2.  **Restore configuration.** Restore the original node ID or remove it if
+    absent before setup. **TODO:** Restore changed interface settings and
+    verify the original operational state. Preserve unrelated configuration.
+3.  **Complete shared-DUT cleanup.** Allow the framework's registered P4RT
+    cleanup, including a supported post-test daemon reset, only after all
+    checks and configuration restoration. A reset must not mask a failed
+    close or reconnect.
 
 ## Canonical OC
 
@@ -356,13 +350,11 @@ Replace `ASIC0` and `Ethernet1` with the component and interface names for
 
 Election cases use `p4.v1.P4Runtime.StreamChannel` for arbitration. Access
 checks use `Read`, `Write`, `GetForwardingPipelineConfig` and, in Test-8,
-`SetForwardingPipelineConfig`. Test-10 and Test-11 additionally require the
-independent observer in `Setup 3`. Native examples are not OpenConfig paths.
+`SetForwardingPipelineConfig`. The planned reconnect check uses P4Runtime
+arbitration rather than vendor-specific session or client inventories.
 
 ```yaml
 paths:
-  # TODO: Verify OpenConfig state paths for P4RT AAA sessions and registered
-  # P4RT clients. If new leaves are needed, link the public model proposal.
   /components/component/integrated-circuit/config/node-id:
     platform_type: ["INTEGRATED_CIRCUIT"]
   /components/component/integrated-circuit/state/node-id:
@@ -386,5 +378,5 @@ rpcs:
 
 *   A DUT that supports P4Runtime primary election and gNMI configuration of
     the integrated circuit and interface IDs on one FAP.
-*   Test-10 and Test-11 also require observable P4RT AAA sessions and registered
-    server clients. Both inventories must identify the test controller.
+*   Tests 10 and 11 require an isolated test environment and a client that can
+    independently half-close streams, receive errors and close the transport.
