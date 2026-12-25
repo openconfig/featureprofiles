@@ -770,7 +770,9 @@ inflation, ECN/DSCP, and negative tests.
     *   Where supported, also set `Capture.SetPacketSize(128)` (per-packet byte
         snaplen `>= 86` B — do **not** use `CaptureRequest` packet-count
         `CaptureSlice`) and an Ethernet `eth.src != ATE port-1 MAC` filter on
-        `port-1`.
+        `port-1`. Some ATE capture cards use a `1 MiB` default per-port buffer
+        that truncates unsliced `256`-byte bursts at `4,095` frames; slicing to
+        `128` bytes keeps `6,000` RX frames (`0.73 MiB`) untruncated.
 *   **Entropy:** Cycle UDP source ports across `49152`–`51651` (`1,500`
     distinct 5-tuples/flow) and **inner** source IPs across
     `198.51.100.1`–`198.51.100.100` (IPv4, avoiding `.111`/`.222`) or
@@ -820,12 +822,15 @@ inflation, ECN/DSCP, and negative tests.
     burst below.
 *   **Per-burst counter lifecycle:** Snapshot `C_before` before traffic. Wait
     for `Flow().Transmit().State() == false` (do not call `StopTraffic`
-    prematurely) before calling `StopCapture` and `GetCapture`. Verify DUT
-    physical `/interfaces/interface/state/counters/out-pkts` deltas via
+    prematurely), then issue `FlowTransmit` `STOP` (`StopTraffic`) to re-arm
+    `FixedPackets` flows before the next burst without calling `PushConfig`,
+    and finally call `StopCapture` and `GetCapture`. Verify DUT physical
+    `/interfaces/interface/state/counters/out-pkts` deltas via
     `gNMI.Subscribe` (`SAMPLE`, `10` s interval, `1`–`2` min timeout): after
     traffic stops, wait across at least one full `10` s interval until
-    `C_after - C_before` is in range and stays unchanged for two consecutive
-    ticks.
+    `C_after - C_before` is in range and stays unchanged (within the `5`
+    frames/s control-plane settle threshold on active control-plane ports such
+    as `port-1`) for two consecutive ticks.
 *   **Single-burst `out-pkts` formula** *(never sum across sequential per-port
     capture bursts)*: Let `tx` be actual transmitted packets (nominal `6,000`),
     `loss = 0.0299`, and `cp = max(100, 5 × elapsed_s)` per-port control-plane
