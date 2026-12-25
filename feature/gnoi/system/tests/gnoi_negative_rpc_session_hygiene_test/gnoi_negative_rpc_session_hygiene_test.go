@@ -121,8 +121,9 @@ const (
 )
 
 var (
-	// scratchCandidates is the <scratch_dir> candidate order from the README.
-	scratchCandidates = []string{"/tmp", "/var/tmp", "/mnt/flash", "/misc/disk1", "harddisk:", "harddisk:/"}
+	// scratchCandidates is the <scratch_dir> candidate order from the README,
+	// the same order as gNOI-5.4.
+	scratchCandidates = []string{"harddisk:", "harddisk:/", "/misc/disk1", "/tmp", "/var/tmp", "/mnt/flash"}
 	// configSubtrees is <config_subtrees>.
 	configSubtrees = []string{"/system/config", "/system/grpc-servers", "/system/aaa"}
 	// usernameLeaves are the leaf names accepted as the session username.
@@ -2082,8 +2083,8 @@ func unaryProbes(e *testEnv) []probe {
 		return newOutcome(ctx, err)
 	}
 	return []probe{
-		{id: "U1", rpc: "/gnoi.file.File/TransferToRemote", run: runTransferToRemoteEmpty, verdict: acceptCodes(codes.InvalidArgument, codes.NotFound, codes.Unimplemented)},
-		{id: "U2", rpc: "/gnoi.file.File/TransferToRemote", run: u2, verdict: acceptCodes(codes.InvalidArgument, codes.NotFound, codes.Unimplemented)},
+		{id: "U1", rpc: "/gnoi.file.File/TransferToRemote", run: runTransferToRemoteEmpty, verdict: acceptNonOK("File.TransferToRemote without local_path and remote_download", true)},
+		{id: "U2", rpc: "/gnoi.file.File/TransferToRemote", run: u2, verdict: acceptNonOK("File.TransferToRemote without remote_download", true)},
 		{id: "U3", rpc: "/gnoi.diag.Diag/GetBERTResult", run: runGetBERTResult, verdict: verdictUnknownBERTID},
 		{id: "U4a", rpc: "/gnoi.diag.Diag/StartBERT", run: runStartBERT(false), verdict: verdictStartBERT},
 		{id: "U4b", rpc: "/gnoi.diag.Diag/StartBERT", run: runStartBERT(true), verdict: verdictStartBERT},
@@ -2258,12 +2259,31 @@ func setVerifiedStream(kind string) func(context.Context, *probeConn) outcome {
 	}
 }
 
-// verdictZ1 implements Z1: OK and every status outside the accepted set fail.
-func verdictZ1(o outcome, _ *testEnv) (bool, string) {
-	if codeIn(o.code, codes.InvalidArgument, codes.FailedPrecondition, codes.Aborted) {
+// acceptNonOK implements the gNOI-5.4 parity rule of U1, U2, Z1, and N1a:
+// gNOI-5.4 owns their status semantics and accepts any status other than OK.
+// judge has already rejected the results that are never accepted (no end
+// within <rpc_timeout>, DEADLINE_EXCEEDED, UNAVAILABLE, RESOURCE_EXHAUSTED,
+// and authorization denials). A probe whose channel could not be opened sent
+// no RPC, so its dial error is never accepted as a rejection. As in
+// gNOI-5.4, UNIMPLEMENTED is accepted only when allowUnimplemented is set
+// (File.TransferToRemote); File.Put is implemented, because Setup Step 6
+// used it.
+func acceptNonOK(what string, allowUnimplemented bool) func(outcome, *testEnv) (bool, string) {
+	want := "any status other than OK"
+	if !allowUnimplemented {
+		want = "any status other than OK or UNIMPLEMENTED"
+	}
+	return func(o outcome, _ *testEnv) (bool, string) {
+		switch {
+		case o.notSent:
+			return false, fmt.Sprintf("%s was not sent: the channel could not be opened (%v)", what, o.err)
+		case o.code == codes.OK:
+			return false, fmt.Sprintf("explicit failure: %s returned OK, want %s (as gNOI-5.4)", what, want)
+		case !allowUnimplemented && o.code == codes.Unimplemented:
+			return false, fmt.Sprintf("%s returned UNIMPLEMENTED, but File.Put is implemented (Setup Step 6 used it); gNOI-5.4 also rejects it", what)
+		}
 		return true, ""
 	}
-	return false, fmt.Sprintf("explicit failure: got %v for File.Put with zero messages, want INVALID_ARGUMENT, FAILED_PRECONDITION, or ABORTED", o.code)
 }
 
 // verdictZ3 implements Z3 for OS.Install with zero messages.
@@ -2322,7 +2342,7 @@ var verdictBootVerified = acceptCodes(codes.InvalidArgument, codes.FailedPrecond
 
 func zeroMessageProbes() []probe {
 	return []probe{
-		{id: "Z1", rpc: "/gnoi.file.File/Put", run: putStream(), verdict: verdictZ1},
+		{id: "Z1", rpc: "/gnoi.file.File/Put", run: putStream(), verdict: acceptNonOK("File.Put with zero messages", false)},
 		{id: "Z2", rpc: "/gnoi.system.System/SetPackage", run: setPackageStream(), verdict: acceptCodes(codes.InvalidArgument, codes.FailedPrecondition, codes.Unimplemented)},
 		{id: "Z3", rpc: "/gnoi.os.OS/Install", run: installStream(), verdict: verdictZ3},
 		{id: "Z4", rpc: "/gnoi.containerz.Containerz/Deploy", run: deployStream(), verdict: verdictDeploy},
@@ -2333,7 +2353,7 @@ func zeroMessageProbes() []probe {
 func outOfOrderProbes() []probe {
 	return []probe{
 		{id: "N1a", rpc: "/gnoi.file.File/Put", run: putStream(&fpb.PutRequest{Request: &fpb.PutRequest_Contents{Contents: []byte(contentsBeforeOpen)}}),
-			verdict: acceptCodes(codes.InvalidArgument, codes.FailedPrecondition), nonMutation: checkN1aScratch, prepare: snapshotN1aScratch},
+			verdict: acceptNonOK("File.Put with contents before open", false), nonMutation: checkN1aScratch, prepare: snapshotN1aScratch},
 		{id: "N1b", rpc: "/gnoi.system.System/SetPackage", run: setPackageStream(&spb.SetPackageRequest{Request: &spb.SetPackageRequest_Contents{Contents: []byte(unexpectedPackageBytes)}}),
 			verdict: acceptCodes(codes.InvalidArgument, codes.FailedPrecondition, codes.Unimplemented), nonMutation: checkRunningVersion},
 		{id: "N1c", rpc: "/gnoi.os.OS/Install", run: installStream(&ospb.InstallRequest{Request: &ospb.InstallRequest_TransferContent{TransferContent: []byte(unexpectedOSContent)}}),
