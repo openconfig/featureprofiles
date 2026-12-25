@@ -3211,7 +3211,7 @@ func resolveScratchDir(ctx context.Context, t *testing.T, e *testEnv) error {
 		}
 	}
 	if e.scratchDir == "" {
-		return fmt.Errorf("no <scratch_dir> candidate in %v accepts File.Stat, File.Put, and File.Remove", scratchCandidates)
+		return fmt.Errorf("no <scratch_dir> candidate in %v accepts File.Put, lists the file in File.Stat, and accepts File.Remove", scratchCandidates)
 	}
 	cf := filePath(e.scratchDir, cancelFile)
 	var rm outcome
@@ -3262,6 +3262,10 @@ func scratchUsable(ctx context.Context, t *testing.T, e *testEnv, dir string) (b
 			return so
 		case isAuthDenial(o.code):
 			return o
+		case so.timedOut || codeIn(so.code, codes.Unavailable, codes.ResourceExhausted):
+			return so
+		case o.timedOut || codeIn(o.code, codes.Unavailable, codes.ResourceExhausted):
+			return o
 		case so.code != codes.OK:
 			return so
 		case !listed:
@@ -3273,6 +3277,11 @@ func scratchUsable(ctx context.Context, t *testing.T, e *testEnv, dir string) (b
 	})
 	if isAuthDenial(o.code) {
 		return false, fmt.Errorf("File RPC on <scratch_dir> candidate %q got %v; the test client is not authorized", dir, o.code)
+	}
+	if o.timedOut || codeIn(o.code, codes.Unavailable, codes.ResourceExhausted) {
+		// A server or session failure is never read as an unusable directory
+		// (README Setup Step 6).
+		return false, fmt.Errorf("File RPC on <scratch_dir> candidate %q got %v (no end within <rpc_timeout>: %v): server or session failure", dir, o.code, o.timedOut)
 	}
 	if !usable {
 		t.Logf("Setup Step 6: <scratch_dir> candidate %q rejected: %v", dir, o.err)

@@ -16,8 +16,9 @@
         out-of-order stream, except where an in-band error is explicitly
         allowed (`os.OS.Install`, `containerz.Containerz.Deploy`).
     *   After every probe, the DUT's authenticated management session set and
-        gRPC connection set return to the pre-probe baseline within `30`
-        seconds (zero leaked entries), including after a repeated and
+        gRPC connection set return to the pre-probe baseline within
+        `<settle_timeout>` (`30` seconds at a `5`-second sample interval)
+        (zero leaked entries), including after a repeated and
         concurrent burst of `142` error-path RPCs.
     *   The management plane stays usable: no RPC returns `RESOURCE_EXHAUSTED`
         or `UNAVAILABLE`, `/system/state/boot-time` and `/system/state/hostname`
@@ -124,7 +125,8 @@ extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
     probe is ever retried. The only repeated RPC in the test is the bounded
     gNOI poll described under `No static waits`.
 *   **Circuit breaker**: the test stops sending probes when any of these
-    occurs: `<unresponsive_limit>` gNOI RPCs in total have not ended within
+    occurs: `<unresponsive_limit>` gNOI RPCs or channel dials in total have
+    not ended within
     `<rpc_timeout>`; a liveness signal fails (a positive control
     `system.System.Time` does not return `OK`, the sentinel subscription is
     interrupted, or the oracle subscription ends or delivers no sample for
@@ -448,8 +450,11 @@ baseline.
         platforms accept `file.File.Stat` on a directory that they reject as
         a `file.File.Put` destination, and N2 writes into `<scratch_dir>`. If
         no candidate qualifies, the test stops with a setup failure. An
-        authorization denial on any candidate also stops the test with a setup
-        failure (see `Authorization denials are setup failures`).
+        authorization denial, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, or no end
+        within `<rpc_timeout>` on any candidate also stops the test with a
+        setup failure (see `Authorization denials are setup failures`),
+        because it shows a server or session failure rather than an unusable
+        directory.
     *   Invoke `file.File.Remove` on `<cancel_file>`, ignoring its status (a
         status other than `OK` or `NOT_FOUND` is logged), and verify with the
         file absence rule that `<cancel_file>` is absent.
@@ -604,7 +609,8 @@ RPC below defines a mandatory first request message. The subtest verifies three
 error paths on these RPCs: the client half-closes its request stream
 (`END_STREAM`) with zero messages, the client sends a wrong first message, and
 the client cancels the RPC after a valid first message. In every case the DUT
-must end the RPC with an error rather than report success, must not change DUT
+must end the RPC with an error, or with the in-band error that its table
+allows, rather than report success, must not change DUT
 state recorded in Setup Step 7, and must release the session allocated when the
 stream was opened.
 
@@ -626,7 +632,7 @@ oracle to these exit paths. N2 (client cancel) has no gNOI-5.4 counterpart.
     | --- | --- | --- | --- | --- |
     | Z1 | `file.File.Put` | client-streaming | Any status other than `OK` or `UNIMPLEMENTED`, as in gNOI-5.4 (for example `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ABORTED`, or `UNKNOWN`). Per `gnoi/file/file.proto`, a final message carrying the hash must be sent, and if no checksum is received the target must treat the operation as incomplete. | `OK` (`PutResponse{}`); `UNIMPLEMENTED` |
     | Z2 | `system.System.SetPackage` | client-streaming | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ABORTED`, `UNIMPLEMENTED`; no `package` message was sent. `gnoi/system/system.proto` uses the same wording as for `file.File.Put` (if no checksum is received, the target must treat the operation as incomplete), so `ABORTED` is accepted as for Z1. | `OK` |
-    | Z3 | `os.OS.Install` | bidirectional-streaming | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ABORTED`, `UNIMPLEMENTED`, or `OK` with exactly `1` `InstallResponse` whose `install_error.type` is `UNSPECIFIED`, `PARSE_FAIL`, or `INCOMPATIBLE`. Per `gnoi/os/os.proto`, the target answers a `TransferRequest` with `TransferReady` or `InstallError`, and no `TransferRequest` was sent. | `OK` with zero `InstallResponse` messages; any other status, including `INTERNAL` and `UNKNOWN` |
+    | Z3 | `os.OS.Install` | bidirectional-streaming | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ABORTED`, `UNIMPLEMENTED`, or `OK` with exactly `1` `InstallResponse` whose `install_error.type` is `UNSPECIFIED`, `PARSE_FAIL`, or `INCOMPATIBLE`. Per `gnoi/os/os.proto`, the target answers a `TransferRequest` with `TransferReady` or `InstallError`, and no `TransferRequest` was sent. | `OK` with zero `InstallResponse` messages; any other status, including `INTERNAL` and `UNKNOWN`; any other `install_error` type, including `INSTALL_IN_PROGRESS` |
     | Z4 | `containerz.Containerz.Deploy` | bidirectional-streaming | `INVALID_ARGUMENT`, or `OK` with a `DeployResponse` whose `image_transfer_error.code` is `3` (`INVALID_ARGUMENT`); `UNIMPLEMENTED` only if Containerz is not supported. Per `gnoi/containerz/containerz.proto`, `InvalidArgument` is returned if no image file is associated with the transfer. | `OK` without `image_transfer_error` |
     | Z5 | `bootconfig.BootConfig.SetBootConfigVerified` | bidirectional-streaming | `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `ABORTED`, `UNIMPLEMENTED`; no `set`, `rollback`, or `finalize` request was sent. | `OK` |
 
@@ -705,7 +711,8 @@ oracle to these exit paths. N2 (client cancel) has no gNOI-5.4 counterpart.
         released, and after every probe the connection and session deltas
         equal `<leak_budget>`, with the session check run (otherwise see
         `Skipped`).
-    *   **Fail**: any probe ends with its explicit failure result; any probe
+    *   **Fail**: any probe ends with its explicit failure result or another
+        result outside its accepted set (including `DEADLINE_EXCEEDED`); any probe
         does not end within `<rpc_timeout>` after the client half-closes;
         `UNAVAILABLE` or `RESOURCE_EXHAUSTED` is returned; a non-mutation check
         fails; the install lock is held; a partial `<cancel_file>` remains; or
