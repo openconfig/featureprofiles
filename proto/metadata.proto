@@ -1708,6 +1708,17 @@ message Metadata {
     // Juniper: https://issuetracker.google.com/issues/596908291
     bool aft_origin_protocol_stale_on_shared_nh_pref_change = 503;
 
+    // Native-schema gNMI path, as "<origin>:<path>", of the list that reports
+    // the active authenticated management sessions (one entry per session ID
+    // with a username leaf). OpenConfig does not model this session table yet,
+    // so tests that check management session hygiene read it from this path.
+    // Empty means the device exposes no session table over gNMI.
+    // The AAA session table is available only in the native schema; read it
+    // with the origin "native".
+    // Nokia: https://partnerissuetracker.corp.google.com/issues/579093831#comment9
+    // Nokia: https://issuetracker.google.com/issues/589716805
+    string grpc_aaa_session_state_native_path = 504;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }

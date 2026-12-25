@@ -1,0 +1,23 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "079bd09d-8a92-4f08-b94f-79b88aae0d1e"
+plan_id: "gNOI-5.5"
+description: "gNOI Negative RPC Error-Path and Management Session Hygiene"
+testbed: TESTBED_DUT
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    grpc_aaa_session_state_native_path: "native:/system/aaa/authentication/session"
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    system_mount_point_state_ft: "ciscoxr-mount-ft"
+  }
+}

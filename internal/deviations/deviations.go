@@ -2695,3 +2695,15 @@ func SubinterfaceCountersOutErrorsUnsupported(dut *ondatra.DUTDevice) bool {
 func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
 }
+
+// GrpcAaaSessionStateNativePath returns the native-schema gNMI path, as
+// "<origin>:<path>", of the list that reports the active authenticated
+// management sessions, because OpenConfig does not model this session table.
+// It returns an empty string when the device exposes no session table.
+// The AAA session table is available only in the native schema; read it
+// with the origin "native".
+// Nokia: https://partnerissuetracker.corp.google.com/issues/579093831#comment9
+// Nokia: https://issuetracker.google.com/issues/589716805
+func GrpcAaaSessionStateNativePath(dut *ondatra.DUTDevice) string {
+	return lookupDUTDeviations(dut).GetGrpcAaaSessionStateNativePath()
+}
