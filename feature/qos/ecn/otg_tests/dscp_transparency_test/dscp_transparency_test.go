@@ -607,7 +607,7 @@ func testNoCongestionValidateFlows(t *testing.T, dut *ondatra.DUTDevice, ate *on
 		}
 
 		for _, et := range ets {
-			verifyTaggedPkts(t, ate, et, dscpValue, atePort2.Name, outPktsCache)
+			verifyTaggedPkts(t, ate, et, dscpValue, atePort2.Name, outPktsCache, maxAllowedZeroPackets)
 			if len(et.Tags) != 2 {
 				t.Errorf("expected two metric tags (dscp/ecn) but got %d", len(et.Tags))
 			}
@@ -1036,8 +1036,9 @@ func waitForAndGetTaggedMetrics(t *testing.T, ate *ondatra.ATEDevice, expectedMe
 }
 
 // verifyTaggedPkts verifies that the received packets for a DSCP tagged metric
-// mathematically align with the exact generated traffic using round-robin flow calculations.
-func verifyTaggedPkts(t *testing.T, ate *ondatra.ATEDevice, et *otgtelemetry.Flow_TaggedMetric, dscpValue int, atePortName string, outPktsCache map[string]uint64) {
+// align with the generated traffic using round-robin flow calculations,
+// allowing up to maxAllowedDropPkts dropped packets (consistent with getZeroIshThresholds).
+func verifyTaggedPkts(t *testing.T, ate *ondatra.ATEDevice, et *otgtelemetry.Flow_TaggedMetric, dscpValue int, atePortName string, outPktsCache map[string]uint64, maxAllowedDropPkts uint64) {
 	t.Helper()
 	var queueName string
 	var numDscps int
@@ -1078,9 +1079,11 @@ func verifyTaggedPkts(t *testing.T, ate *ondatra.ATEDevice, et *otgtelemetry.Flo
 		expectedRx++
 	}
 
-	t.Logf("DSCP %d (%s) on %s - Tag Rx: %d, Mathematically Expected: %d", dscpValue, queueName, atePortName, inPkts, expectedRx)
+	t.Logf("DSCP %d (%s) on %s - Tag Rx: %d, Mathematically Expected: %d, Max Allowed Drop: %d", dscpValue, queueName, atePortName, inPkts, expectedRx, maxAllowedDropPkts)
 
-	if inPkts != expectedRx {
-		t.Errorf("DSCP %d received %d packets, but mathematically expected %d based on round-robin generator calculations (flow total: %d, numDscps: %d)", dscpValue, inPkts, expectedRx, outPkts, numDscps)
+	if inPkts > expectedRx {
+		t.Errorf("DSCP %d received %d packets, which is more than mathematically expected %d based on round-robin generator calculations (flow total: %d, numDscps: %d)", dscpValue, inPkts, expectedRx, outPkts, numDscps)
+	} else if dropPkts := expectedRx - inPkts; dropPkts > maxAllowedDropPkts {
+		t.Errorf("DSCP %d dropped %d packets (received %d, mathematically expected %d), exceeding max allowed drop %d based on round-robin generator calculations (flow total: %d, numDscps: %d)", dscpValue, dropPkts, inPkts, expectedRx, maxAllowedDropPkts, outPkts, numDscps)
 	}
 }

@@ -205,6 +205,9 @@ func setupEnvironment(t *testing.T) *testEnv {
 	}
 
 	// Test environment setup: configure P4RT node-id (device_id) on both ICs.
+	// Register P4RT daemon reset before configureDeviceIDs so LIFO runs it
+	// last, after streams, port configs, and node-ids are restored/deleted.
+	t.Cleanup(func() { p4rtutils.ResetP4RTState(t, dut) })
 	configureDeviceIDs(t, dut, node1, node2)
 
 	// Test environment setup: configure DUT port-1/port-2 with P4RT port ids and

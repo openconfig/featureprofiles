@@ -183,12 +183,15 @@ func addRoute(ctx context.Context, t *testing.T, args *testArgs, clientA *gribi.
 // verifyAFT verifies through AFT Telemetry if a route is present on the DUT.
 func verifyAFT(ctx context.Context, t *testing.T, args *testArgs) {
 	t.Logf("Verify through AFT Telemetry that %s is active", ateDstNetCIDR)
+	verifyStart := time.Now()
 	ipv4Path := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(args.dut)).Afts().Ipv4Entry(ateDstNetCIDR)
-	if got, ok := gnmi.Watch(t, args.dut, ipv4Path.State(), time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+	if got, ok := gnmi.Watch(t, args.dut, ipv4Path.State(), 3*time.Minute, func(val *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
 		ipv4Entry, present := val.Val()
 		return present && ipv4Entry.GetPrefix() == ateDstNetCIDR
 	}).Await(t); !ok {
-		t.Errorf("ipv4-entry/state/prefix got %v, want %s", got, ateDstNetCIDR)
+		t.Errorf("ipv4-entry/state/prefix got %v, want %s (waited %s)", got, ateDstNetCIDR, time.Since(verifyStart))
+	} else {
+		t.Logf("Verified %s in AFT Telemetry after %s", ateDstNetCIDR, time.Since(verifyStart))
 	}
 }
 

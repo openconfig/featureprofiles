@@ -44,32 +44,37 @@ const (
 	verifyWindow    = 10 * time.Second // traffic verification window, measured in packets sent at the flow rate
 	minLBShare      = 0.10             // min share of sent (or received) traffic on each load-sharing ATE port
 	maxIdleShare    = 0.01             // max share of sent (or received) traffic on an ATE port that must stay idle
-	numSrcAddrs     = 253              // source addresses of every flow: 198.51.108.2-198.51.108.254 and 2001:db8:108::2-2001:db8:108::fe (ATE Port 8 subnet)
+	numSrcAddrs     = 253              // source addresses of every flow: 198.51.108.2-198.51.108.254 and 2001:db8:108::2-2001:db8:108::fe (ATE Port 4 subnet)
 	numSrcPorts     = 1009             // UDP source ports of every flow (udpSrcPorts)
 	numDstPorts     = 1013             // UDP destination ports of every flow (udpDstPorts)
 )
 
+// 4-Link Phased Topology (TESTBED_DUT_ATE_4LINKS):
+//   - Persistent across all phases: port4 is the Traffic Source Port (198.51.108.0/24, 2001:db8:108::/64).
+//   - Phase 1 (RT-1.73.1): port1 & port2 are VLAN 10 access ports bridged to SVI Vlan10 (torn down cleanly after RT-1.73.1).
+//   - Phase 2 (RT-1.73.2-RT-1.73.4): port1 & port2 form 2-member LAG 1; port3 forms 1-member LAG 2 with VLAN 101 (torn down cleanly after RT-1.73.4).
+//   - Phase 3 (RT-1.73.5): port1 & port2 form 2-member LAG 2 with 10 VLAN subinterfaces (101-110); port3 is Standalone Port (198.51.102.0/24).
 var (
-	atePorts = []attrs.Attributes{
+	vlanAtePorts = []attrs.Attributes{
 		{Name: "port1", MAC: "02:00:01:00:00:01", IPv4: "198.51.100.2", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:100::2", IPv6Len: ipv6PrefixLen},
 		{Name: "port2", MAC: "02:00:01:00:00:02", IPv4: "198.51.100.3", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:100::3", IPv6Len: ipv6PrefixLen},
-		{Name: "port3", MAC: "02:00:01:00:00:03"}, // LAG 1 Member
-		{Name: "port4", MAC: "02:00:01:00:00:04"}, // LAG 1 Member
-		{Name: "port5", MAC: "02:00:01:00:00:05"}, // LAG 2 Member
-		{Name: "port6", MAC: "02:00:01:00:00:06"}, // LAG 2 Member
-		{Name: "port7", MAC: "02:00:01:00:00:07", IPv4: "198.51.102.2", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:102::2", IPv6Len: ipv6PrefixLen},
-		{Name: "port8", MAC: "02:00:01:00:00:08", IPv4: "198.51.108.2", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:108::2", IPv6Len: ipv6PrefixLen},
 	}
 
-	dutPorts = []attrs.Attributes{
+	vlanDutPorts = []attrs.Attributes{
 		{Name: "port1", IPv4: "198.51.100.1", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:100::1", IPv6Len: ipv6PrefixLen},
 		{Name: "port2", IPv4: "198.51.100.1", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:100::1", IPv6Len: ipv6PrefixLen},
-		{Name: "port3"},
-		{Name: "port4"},
-		{Name: "port5"},
-		{Name: "port6"},
-		{Name: "port7", IPv4: "198.51.102.1", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:102::1", IPv6Len: ipv6PrefixLen},
-		{Name: "port8", IPv4: "198.51.108.1", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:108::1", IPv6Len: ipv6PrefixLen},
+	}
+
+	standaloneDutAttrs = attrs.Attributes{Name: "port3", IPv4: "198.51.102.1", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:102::1", IPv6Len: ipv6PrefixLen}
+	standaloneAteAttrs = attrs.Attributes{Name: "port3", MAC: "02:00:01:00:00:03", IPv4: "198.51.102.2", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:102::2", IPv6Len: ipv6PrefixLen}
+
+	srcDutAttrs = attrs.Attributes{Name: "port4", IPv4: "198.51.108.1", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:108::1", IPv6Len: ipv6PrefixLen}
+	srcAteAttrs = attrs.Attributes{Name: "port4", MAC: "02:00:01:00:00:04", IPv4: "198.51.108.2", IPv4Len: ipv4PrefixLen, IPv6: "2001:db8:108::2", IPv6Len: ipv6PrefixLen}
+
+	lagMemberMACs = map[string]string{
+		"port1": "02:00:01:00:00:01",
+		"port2": "02:00:01:00:00:02",
+		"port3": "02:00:01:00:00:03",
 	}
 
 	sviParams = cfgplugins.SVIParams{
@@ -128,28 +133,71 @@ func unusedAggregateInterfaces(t *testing.T, dut *ondatra.DUTDevice, n int) []st
 	return names
 }
 
-// configureDUT configures all DUT interfaces required by the RT-1.73 Test Environment Setup:
-//   - VLAN Interface: VLAN 10 with DUT Ports 1 and 2 as access ports, and SVI Vlan10
-//     configured with IPv4 198.51.100.1/24 and IPv6 2001:db8:100::1/64.
-//   - LAG 1 (Resilience): Layer 3 Static LAG across DUT Ports 3 and 4 with IPv4 198.51.101.1/24
-//     and IPv6 2001:db8:101::1/64.
-//   - LAG 2 (Scale & FIB): Layer 3 Static LAG across DUT Ports 5 and 6 with 10 VLAN-tagged
-//     subinterfaces (VLANs 101-110) using IPv4 198.51.111.1/24..198.51.120.1/24 and
-//     IPv6 2001:db8:111::1/64..2001:db8:120::1/64.
-//   - Standalone Port: DUT Port 7 with IPv4 198.51.102.1/24 and IPv6 2001:db8:102::1/64.
-//   - Traffic Source Port: DUT Port 8 with IPv4 198.51.108.1/24 and IPv6 2001:db8:108::1/64.
-//
-// It returns the name of the DUT LAG 1 interface.
-func configureDUT(t *testing.T, dut *ondatra.DUTDevice) string {
+// configureStandaloneDUTPort configures a standalone routed L3 DUT interface and registers cleanup
+// for its IP addresses and default network-instance binding. When replace is true, BatchReplace is
+// used so any prior interface mode (such as LAG membership on port3) is cleared atomically.
+func configureStandaloneDUTPort(t *testing.T, dut *ondatra.DUTDevice, a attrs.Attributes, replace bool) {
+	t.Helper()
+	portName := dut.Port(t, a.Name).Name()
+	iObj := &oc.Interface{Name: ygot.String(portName), Type: oc.IETFInterfaces_InterfaceType_ethernetCsmacd}
+	if deviations.InterfaceEnabled(dut) {
+		iObj.Enabled = ygot.Bool(true)
+	}
+	cfgplugins.ApplyEthernetConfig(t, iObj, dut.Port(t, a.Name), dut)
+	s := iObj.GetOrCreateSubinterface(0)
+	cfgplugins.ConfigureSubinterfaceIPs(s, dut, a.IPv4, a.IPv4Len, a.IPv6, a.IPv6Len)
+	enableSubinterfaceIP(dut, s)
+
+	b := &gnmi.SetBatch{}
+	if replace {
+		gnmi.BatchReplace(b, gnmi.OC().Interface(portName).Config(), iObj)
+	} else {
+		gnmi.BatchUpdate(b, gnmi.OC().Interface(portName).Config(), iObj)
+	}
+	b.Set(t, dut)
+
+	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
+		fptest.AssignToNetworkInstance(t, dut, portName, deviations.DefaultNetworkInstance(dut), 0)
+	}
+
+	t.Cleanup(func() {
+		cb := &gnmi.SetBatch{}
+		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
+			ni := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut))
+			gnmi.BatchDelete(cb, ni.Interface(portName+".0").Config())
+		}
+		sub := gnmi.OC().Interface(portName).Subinterface(0)
+		gnmi.BatchDelete(cb, sub.Ipv4().Address(a.IPv4).Config())
+		gnmi.BatchDelete(cb, sub.Ipv6().Address(a.IPv6).Config())
+		cb.Set(t, dut)
+	})
+}
+
+// configureBaseDUT initializes the default network instance, persistent Traffic Source Port (port4),
+// and ECMP hash/UCMP settings across all test phases.
+func configureBaseDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
+	configureStandaloneDUTPort(t, dut, srcDutAttrs, false)
 
-	// Determine platform-appropriate aggregate interface names for LAG 1 and LAG 2, skipping
-	// aggregate interfaces that already exist on the DUT.
-	lagNames := unusedAggregateInterfaces(t, dut, 2)
-	lag1Name, lag2Name := lagNames[0], lagNames[1]
-	t.Logf("Using LAG names: %s, %s", lag1Name, lag2Name)
+	if deviations.LoadBalancePolicyOCUnsupported(dut) {
+		// When the DUT baseline configuration has "rib ucmp eligibility mode link-bandwidth all"
+		// (e.g. Arista EOS edge router profiles), static routes across mixed aggregate/subinterface
+		// egress interfaces are weighted 10:1 by interface link bandwidth rather than equal cost (ECMP).
+		// Disable link-bandwidth UCMP for the duration of this ECMP resilience test so next-hops are
+		// load-balanced equally as specified by RT-1.73.4, and restore baseline on cleanup.
+		t.Cleanup(func() {
+			helpers.GnmiCLIConfig(t, dut, "router general\n   rib ucmp eligibility mode link-bandwidth all\n")
+		})
+		helpers.GnmiCLIConfig(t, dut, "router general\n   no rib ucmp eligibility mode link-bandwidth all\n")
+	}
+}
 
+// configureVLANPhase configures Phase 1 (RT-1.73.1): VLAN 10 on DUT Ports 1 and 2 as L2 access
+// ports bridged to SVI Vlan10, and the matching ATE topology with Ports 1, 2, and 4 (Traffic Source).
+// All resources are registered on t.Cleanup so RT-1.73.1 tears down VLAN 10 cleanly before Phase 2.
+func configureVLANPhase(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice) gosnappi.Config {
+	t.Helper()
 	sviCfg := sviParams
 	if routedVlanName := deviations.RoutedVlanInterfaceName(dut); routedVlanName != "" {
 		sviCfg.IntfName = routedVlanName
@@ -162,8 +210,8 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) string {
 		}
 		vlanCleanedUp = true
 		b := &gnmi.SetBatch{}
-		for i := 0; i < 2; i++ {
-			portName := dut.Port(t, dutPorts[i].Name).Name()
+		for _, p := range vlanDutPorts {
+			portName := dut.Port(t, p.Name).Name()
 			gnmi.BatchDelete(b, gnmi.OC().Interface(portName).Ethernet().SwitchedVlan().Config())
 		}
 		gnmi.BatchDelete(b, gnmi.OC().Interface(sviCfg.IntfName).Config())
@@ -174,28 +222,21 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) string {
 		}
 	}
 
-	// Test Environment Setup - Step 1: Initialize DUT Ports 1 and 2 via BatchReplace with an
-	// unaddressed Subinterface(0) (IPv4/IPv6 disabled) when OpenConfig SwitchedVlan is supported.
-	// On platforms where the baseline config sets "switchport default mode routed" and "no switchport"
-	// on all ports (e.g. Arista EOS), replacing the interface with Subinterface(0) having
-	// ipv4.enabled=false clears "no switchport" and transitions the port from L3 routed mode into
-	// L2 bridged (switchport) mode so that subsequent SwitchedVlan access-vlan configuration takes effect.
+	// Initialize DUT Ports 1 and 2 via BatchReplace with an unaddressed Subinterface(0)
+	// (IPv4/IPv6 disabled) when OpenConfig SwitchedVlan is supported so platforms like EOS
+	// clear "no switchport" and enter L2 bridged mode.
 	if !deviations.SwitchedVlanUnsupported(dut) {
 		t.Cleanup(cleanupVlanAndSVI)
 		initBatch := &gnmi.SetBatch{}
-		for i := 0; i < 2; i++ {
-			portName := dut.Port(t, dutPorts[i].Name).Name()
-			initAttr := &attrs.Attributes{Name: dutPorts[i].Name}
+		for _, p := range vlanDutPorts {
+			portName := dut.Port(t, p.Name).Name()
+			initAttr := &attrs.Attributes{Name: p.Name}
 			initIntf := initAttr.NewOCInterface(portName, dut)
 			gnmi.BatchReplace(initBatch, gnmi.OC().Interface(portName).Config(), initIntf)
 		}
 		initBatch.Set(t, dut)
 	}
 
-	// Test Environment Setup - Step 2: Create VLAN 10 on the DUT in both OpenConfig
-	// (/network-instances/network-instance[name=default]/vlans/vlan[vlan-id=10]) and via
-	// cfgplugins.ConfigureVlan (which also disables spanning-tree on VLAN 10 so access ports
-	// immediately enter forwarding state without STP learning delay).
 	vlanSubData := cfgplugins.DUTSubInterfaceData{
 		VlanID:        int(vlanID),
 		IPv4Address:   net.ParseIP(sviParams.IPv4),
@@ -204,176 +245,272 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) string {
 		IPv6PrefixLen: int(sviParams.IPv6Len),
 	}
 	if !deviations.SwitchedVlanUnsupported(dut) {
-		t.Cleanup(cleanupVlanAndSVI)
 		vlanBatch := &gnmi.SetBatch{}
 		cfgplugins.CreateVlanFromOC(t, dut, vlanBatch, deviations.DefaultNetworkInstance(dut), vlanSubData)
 		vlanBatch.Set(t, dut)
-		cfgplugins.ConfigureVlan(t, dut, cfgplugins.VlanParams{
-			VlanID: vlanID,
-		})
+		cfgplugins.ConfigureVlan(t, dut, cfgplugins.VlanParams{VlanID: vlanID})
 	}
 
-	// Test Environment Setup - Step 3: Configure physical DUT Ports 1..8.
-	//   - Ports 1 & 2: Configured as L2 Access Ports in VLAN 10 (bridged to SVI Vlan10).
-	//   - Ports 3 & 4: Enabled physical member ports for Static LAG 1.
-	//   - Ports 5 & 6: Enabled physical member ports for Static LAG 2.
-	//   - Port 7: Standalone routed L3 port (198.51.102.1/24, 2001:db8:102::1/64).
-	//   - Port 8: Traffic source routed L3 port (198.51.108.1/24, 2001:db8:108::1/64).
 	portBatch := &gnmi.SetBatch{}
-	for i, a := range dutPorts {
-		iObj := &oc.Interface{Name: ygot.String(dut.Port(t, a.Name).Name())}
-		iObj.Type = oc.IETFInterfaces_InterfaceType_ethernetCsmacd
+	for _, a := range vlanDutPorts {
+		iObj := &oc.Interface{
+			Name: ygot.String(dut.Port(t, a.Name).Name()),
+			Type: oc.IETFInterfaces_InterfaceType_ethernetCsmacd,
+		}
 		if deviations.InterfaceEnabled(dut) {
 			iObj.Enabled = ygot.Bool(true)
 		}
-
-		if i < 2 { // DUT Ports 1 and 2: Assign as access ports to VLAN 10 when SwitchedVlan OC is supported.
-			if !deviations.SwitchedVlanUnsupported(dut) {
-				cfgplugins.ConfigureAccessVlan(cfgplugins.AccessVlanParams{
-					Intf:   iObj,
-					VlanID: vlanID,
-				})
-			}
-		} else if i == 6 || i == 7 { // DUT Port 7 (Standalone Port) and DUT Port 8 (Traffic Source Port).
-			s := iObj.GetOrCreateSubinterface(0)
-			cfgplugins.ConfigureSubinterfaceIPs(s, dut, a.IPv4, a.IPv4Len, a.IPv6, a.IPv6Len)
-			// Without this, platforms with deviation InterfaceEnabled (e.g. Nokia SR Linux) leave
-			// IPv4/IPv6 admin-disabled on the subinterface and never answer the ATE's ARP/ND, so the
-			// setup WaitForARP fails for ATE Port 7 / Port 8 before RT-1.73.1 starts.
-			enableSubinterfaceIP(dut, s)
+		if !deviations.SwitchedVlanUnsupported(dut) {
+			cfgplugins.ConfigureAccessVlan(cfgplugins.AccessVlanParams{
+				Intf:   iObj,
+				VlanID: vlanID,
+			})
 		}
-		// Member port assignment for LAG 1 (Ports 3, 4) and LAG 2 (Ports 5, 6) is handled by NewAggregateInterface.
 		gnmi.BatchUpdate(portBatch, gnmi.OC().Interface(dut.Port(t, a.Name).Name()).Config(), iObj)
 	}
-	t.Cleanup(func() {
-		b := &gnmi.SetBatch{}
-		ni := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut))
-		for _, idx := range []int{6, 7} {
-			a := dutPorts[idx]
-			portName := dut.Port(t, a.Name).Name()
-			if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-				gnmi.BatchDelete(b, ni.Interface(portName+".0").Config())
-			}
-			sub := gnmi.OC().Interface(portName).Subinterface(0)
-			gnmi.BatchDelete(b, sub.Ipv4().Address(a.IPv4).Config())
-			gnmi.BatchDelete(b, sub.Ipv6().Address(a.IPv6).Config())
-		}
-		b.Set(t, dut)
-	})
 	portBatch.Set(t, dut)
 
-	// Test Environment Setup - Step 4: Configure Routed VLAN Interface (SVI / IRB) for VLAN 10.
-	// Use deviation RoutedVlanInterfaceName if specified by the platform metadata, and if
-	// SwitchedVlanUnsupported or VlanSubinterfaceOCUnsupported is set, configure the VLAN SVI / IRB
-	// addressing via CLI helper.
-	// A platform-specific name (e.g. Junos "irb.10", where the ".10" suffix is the IRB unit) does
-	// not imply the VLAN the way "Vlan10" does, so the SVI is also bound to VLAN 10 explicitly via
-	// /interfaces/interface/routed-vlan/config/vlan (Junos: "set vlans vlan10 l3-interface irb.10").
 	if !deviations.SwitchedVlanUnsupported(dut) {
-		t.Cleanup(cleanupVlanAndSVI)
 		cfgplugins.ConfigureSVI(t, dut, sviCfg)
 	}
 	if deviations.SwitchedVlanUnsupported(dut) || deviations.VlanSubinterfaceOCUnsupported(dut) {
 		cfgplugins.ConfigureVlanInterfaceFromCLI(t, dut, vlanSubData)
 	}
-	if deviations.LoadBalancePolicyOCUnsupported(dut) {
-		// When the DUT baseline configuration has "rib ucmp eligibility mode link-bandwidth all"
-		// (e.g. Arista EOS edge router profiles), static routes across mixed aggregate/subinterface
-		// egress interfaces are weighted 10:1 by interface link bandwidth rather than equal cost (ECMP).
-		// Disable link-bandwidth UCMP for the duration of this ECMP resilience test so next-hops are
-		// load-balanced equally as specified by RT-1.73.4, and restore baseline on cleanup.
-		t.Cleanup(func() {
-			helpers.GnmiCLIConfig(t, dut, "router general\n   rib ucmp eligibility mode link-bandwidth all\n")
-		})
-		helpers.GnmiCLIConfig(t, dut, "router general\n   no rib ucmp eligibility mode link-bandwidth all\n")
-	}
 
-	lagBatch := &gnmi.SetBatch{}
-	// Test Environment Setup - LAG 1 (Resilience): DUT Ports 3 and 4 as Layer 3 Static LAG 1
-	// with IPv4 198.51.101.1/24 and IPv6 2001:db8:101::1/64.
-	lag1 := &cfgplugins.DUTAggData{
-		Attributes:      lag1DutAttrs,
-		OndatraPortsIdx: []int{2, 3}, // Port 3 and 4
-		LagName:         lag1Name,
-		AggType:         oc.IfAggregate_AggregationType_STATIC,
+	top := gosnappi.NewConfig()
+	for i := range vlanAtePorts {
+		p := ate.Port(t, vlanAtePorts[i].Name)
+		vlanAtePorts[i].AddToOTG(top, p, &vlanDutPorts[i])
 	}
-	cfgplugins.NewAggregateInterface(t, dut, lagBatch, lag1)
+	pSrc := ate.Port(t, srcAteAttrs.Name)
+	srcAteAttrs.AddToOTG(top, pSrc, &srcDutAttrs)
+	t.Cleanup(func() {
+		ate.OTG().StopProtocols(t)
+	})
+	return top
+}
 
-	// Test Environment Setup - LAG 2 (Scale & FIB): DUT Ports 5 and 6 as Layer 3 Static LAG 2
-	// with 10 subinterfaces (VLAN tags 101-110) and IPv4 198.51.111.0/24..198.51.120.0/24,
-	// IPv6 2001:db8:111::/64..2001:db8:120::/64.
-	var lag2Subs []*cfgplugins.DUTSubInterfaceData
-	for i := 1; i <= 10; i++ {
+// buildDUTLag2Subinterfaces prepares VLAN-tagged DUT subinterfaces 101..100+count for LAG 2.
+func buildDUTLag2Subinterfaces(startIdx, count int) []*cfgplugins.DUTSubInterfaceData {
+	var subs []*cfgplugins.DUTSubInterfaceData
+	for i := startIdx; i < startIdx+count; i++ {
 		tEnable := true
-		lag2Subs = append(lag2Subs, &cfgplugins.DUTSubInterfaceData{
+		subs = append(subs, &cfgplugins.DUTSubInterfaceData{
 			VlanID:        100 + i,
 			VlanEnable:    &tEnable,
 			IPv4Address:   net.ParseIP(fmt.Sprintf("198.51.%d.1", 110+i)),
 			IPv6Address:   net.ParseIP(fmt.Sprintf("2001:db8:%d::1", 110+i)),
-			IPv4PrefixLen: 24,
-			IPv6PrefixLen: 64,
+			IPv4PrefixLen: ipv4PrefixLen,
+			IPv6PrefixLen: ipv6PrefixLen,
 		})
 	}
-	lag2 := &cfgplugins.DUTAggData{
-		SubInterfaces:   lag2Subs,
-		OndatraPortsIdx: []int{4, 5}, // Port 5 and 6
-		LagName:         lag2Name,
-		AggType:         oc.IfAggregate_AggregationType_STATIC,
+	return subs
+}
+
+// addOTGLag creates a static OTG LAG on memberPorts and returns it so callers can attach interfaces.
+func addOTGLag(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config, name string, lagID uint32, memberPorts []string) {
+	t.Helper()
+	lag := top.Lags().Add().SetName(name)
+	lag.Protocol().Static().SetLagId(lagID)
+	for i, mp := range memberPorts {
+		p := ate.Port(t, mp)
+		top.Ports().Add().SetName(p.ID())
+		lag.Ports().Add().SetPortName(p.ID()).Ethernet().SetMac(lagMemberMACs[mp]).SetName(fmt.Sprintf("%s_Rx%d", name, i+1))
 	}
-	agg2 := cfgplugins.NewAggregateInterface(t, dut, lagBatch, lag2)
-	// cfgplugins.AddSubInterface (called by NewAggregateInterface for VLANs 101-110) has the same
-	// limitation as ConfigureSubinterfaceIPs, so enable IPv4/IPv6 on each LAG 2 VLAN subinterface for
-	// InterfaceEnabled platforms. lagBatch holds pointers to these subinterfaces and marshals them at
-	// lagBatch.Set, so the change is part of the same SetRequest.
-	for _, sd := range lag2Subs {
+}
+
+// addOTGLag2Subinterfaces attaches VLAN subinterfaces startIdx..startIdx+count-1 to ATE_LAG2.
+func addOTGLag2Subinterfaces(top gosnappi.Config, lagName string, startIdx, count int) {
+	for i := startIdx; i < startIdx+count; i++ {
+		vlanID := 100 + i
+		vlanName := fmt.Sprintf("LAG2_Vlan%d", vlanID)
+		dev := top.Devices().Add().SetName(fmt.Sprintf("LAG2_Dev%d", vlanID))
+		eth := dev.Ethernets().Add().SetName(fmt.Sprintf("LAG2_Eth%d", vlanID)).SetMac(fmt.Sprintf("02:00:20:%02x:01:01", i))
+		eth.Connection().SetLagName(lagName)
+		eth.Vlans().Add().SetName(vlanName).SetId(uint32(vlanID))
+
+		v4 := eth.Ipv4Addresses().Add().SetName(fmt.Sprintf("LAG2_IPv4_%d", vlanID))
+		v4.SetAddress(fmt.Sprintf("198.51.%d.2", 110+i)).SetGateway(fmt.Sprintf("198.51.%d.1", 110+i)).SetPrefix(ipv4PrefixLen)
+
+		v6 := eth.Ipv6Addresses().Add().SetName(fmt.Sprintf("LAG2_IPv6_%d", vlanID))
+		v6.SetAddress(fmt.Sprintf("2001:db8:%d::2", 110+i)).SetGateway(fmt.Sprintf("2001:db8:%d::1", 110+i)).SetPrefix(ipv6PrefixLen)
+	}
+}
+
+// attachLag2Subinterfaces enables IPs and removes untagged Subinterface(0) when required for lag2.
+func attachLag2Subinterfaces(t *testing.T, dut *ondatra.DUTDevice, lagBatch *gnmi.SetBatch, agg2 *oc.Interface, lag2Name string, subs []*cfgplugins.DUTSubInterfaceData) {
+	t.Helper()
+	for _, sd := range subs {
 		s := agg2.GetSubinterface(uint32(sd.VlanID))
 		if s == nil {
 			t.Fatalf("LAG 2 %s has no subinterface for VLAN %d", lag2Name, sd.VlanID)
 		}
 		enableSubinterfaceIP(dut, s)
 	}
-	// Remove untagged Subinterface(0) from LAG 2 so platforms that disallow mixing untagged
-	// Subinterface(0) with 802.1Q VLAN-tagged subinterfaces (101..110) accept the LAG 2 config.
-	// Platforms that need a routed Subinterface(0) for non-zero subinterfaces to be operational
-	// (RequireRoutedSubinterface0, e.g. Arista EOS, where removing it turns the LAG into an L2
-	// switchport and the VLAN subinterfaces never come up) keep the routed Subinterface(0)
-	// created by NewAggregateInterface.
 	if !deviations.RequireRoutedSubinterface0(dut) {
 		agg2.DeleteSubinterface(0)
 		gnmi.BatchDelete(lagBatch, gnmi.OC().Interface(lag2Name).Subinterface(0).Config())
 	}
+}
 
-	t.Cleanup(func() {
+// configureLAGPhase configures Phase 2 (RT-1.73.2-RT-1.73.4):
+//   - LAG 1 (2 members: Ports 1 and 2) with 198.51.101.1/24 & 2001:db8:101::1/64
+//   - LAG 2 (1 member: Port 3) with VLAN 101 subinterface (198.51.111.1/24 & 2001:db8:111::1/64)
+//   - Matching OTG topology with Port 4 as Traffic Source.
+//
+// Returns lag1Name, top, a markOTGPushed callback, and an idempotent cleanup function registered
+// on t.Cleanup and safe to invoke explicitly before Phase 3 begins.
+func configureLAGPhase(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice) (string, gosnappi.Config, func(), func()) {
+	t.Helper()
+	lagNames := unusedAggregateInterfaces(t, dut, 2)
+	lag1Name, lag2Name := lagNames[0], lagNames[1]
+	t.Logf("Phase 2 using LAG names: %s (Ports 1,2), %s (Port 3 VLAN 101)", lag1Name, lag2Name)
+
+	lagBatch := &gnmi.SetBatch{}
+	lag1 := &cfgplugins.DUTAggData{
+		Attributes:      lag1DutAttrs,
+		OndatraPortsIdx: []int{0, 1}, // Ports 1 and 2
+		LagName:         lag1Name,
+		AggType:         oc.IfAggregate_AggregationType_STATIC,
+	}
+	cfgplugins.NewAggregateInterface(t, dut, lagBatch, lag1)
+
+	lag2Subs := buildDUTLag2Subinterfaces(1, 1) // VLAN 101 only for RT-1.73.4
+	lag2 := &cfgplugins.DUTAggData{
+		SubInterfaces:   lag2Subs,
+		OndatraPortsIdx: []int{2}, // Port 3
+		LagName:         lag2Name,
+		AggType:         oc.IfAggregate_AggregationType_STATIC,
+	}
+	agg2 := cfgplugins.NewAggregateInterface(t, dut, lagBatch, lag2)
+	attachLag2Subinterfaces(t, dut, lagBatch, agg2, lag2Name, lag2Subs)
+
+	otgPushed := false
+	markOTGPushed := func() {
+		otgPushed = true
+	}
+	cleaned := false
+	cleanup := func() {
+		if cleaned {
+			return
+		}
+		cleaned = true
+		if otgPushed {
+			ate.OTG().StopProtocols(t)
+		}
 		b := &gnmi.SetBatch{}
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			ni := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut))
 			gnmi.BatchDelete(b, ni.Interface(lag1Name+".0").Config())
-			for i := 1; i <= 10; i++ {
-				gnmi.BatchDelete(b, ni.Interface(fmt.Sprintf("%s.%d", lag2Name, 100+i)).Config())
-			}
+			gnmi.BatchDelete(b, ni.Interface(fmt.Sprintf("%s.101", lag2Name)).Config())
 		}
-		for _, idx := range []int{2, 3, 4, 5} {
-			portName := dut.Port(t, dutPorts[idx].Name).Name()
+		for _, pn := range []string{"port1", "port2", "port3"} {
+			portName := dut.Port(t, pn).Name()
 			gnmi.BatchDelete(b, gnmi.OC().Interface(portName).Ethernet().AggregateId().Config())
 		}
 		gnmi.BatchDelete(b, gnmi.OC().Interface(lag1Name).Config())
 		gnmi.BatchDelete(b, gnmi.OC().Interface(lag2Name).Config())
 		b.Set(t, dut)
+
+		// Wait for member port aggregate-id state to clear before Phase 3 reconfigures ports 1-3.
+		for _, pn := range []string{"port1", "port2", "port3"} {
+			portName := dut.Port(t, pn).Name()
+			q := gnmi.OC().Interface(portName).Ethernet().AggregateId().State()
+			_, ok := gnmi.Watch(t, dut, q, 30*time.Second, func(v *ygnmi.Value[string]) bool {
+				val, present := v.Val()
+				return !present || val == ""
+			}).Await(t)
+			if !ok {
+				if val, present := gnmi.Lookup(t, dut, q).Val(); present && val != "" {
+					t.Logf("Interface %s aggregate-id %q still present in state after Phase 2 cleanup", portName, val)
+				}
+			}
+		}
+	}
+	t.Cleanup(cleanup)
+	lagBatch.Set(t, dut)
+
+	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
+		fptest.AssignToNetworkInstance(t, dut, lag1Name, deviations.DefaultNetworkInstance(dut), 0)
+		fptest.AssignToNetworkInstance(t, dut, lag2Name, deviations.DefaultNetworkInstance(dut), 101)
+	}
+
+	top := gosnappi.NewConfig()
+	pSrc := ate.Port(t, srcAteAttrs.Name)
+	srcAteAttrs.AddToOTG(top, pSrc, &srcDutAttrs)
+
+	addOTGLag(t, ate, top, "ATE_LAG1", 1, []string{"port1", "port2"})
+	lag1Dev := top.Devices().Add().SetName("LAG1_Dev")
+	lag1Eth := lag1Dev.Ethernets().Add().SetName("LAG1_Eth").SetMac(lag1AteAttrs.MAC)
+	lag1Eth.Connection().SetLagName("ATE_LAG1")
+	lag1Eth.Ipv4Addresses().Add().SetName("LAG1_IPv4").SetAddress(lag1AteAttrs.IPv4).SetGateway(lag1DutAttrs.IPv4).SetPrefix(uint32(lag1AteAttrs.IPv4Len))
+	lag1Eth.Ipv6Addresses().Add().SetName("LAG1_IPv6").SetAddress(lag1AteAttrs.IPv6).SetGateway(lag1DutAttrs.IPv6).SetPrefix(uint32(lag1AteAttrs.IPv6Len))
+
+	addOTGLag(t, ate, top, "ATE_LAG2", 2, []string{"port3"})
+	addOTGLag2Subinterfaces(top, "ATE_LAG2", 1, 1)
+
+	return lag1Name, top, markOTGPushed, cleanup
+}
+
+// configureScalePhase configures Phase 3 (RT-1.73.5):
+//   - LAG 2 (2 members: Ports 1 and 2) with 10 VLAN subinterfaces (VLANs 101-110)
+//   - Standalone Port (Port 3) with 198.51.102.1/24 & 2001:db8:102::1/64
+//   - Matching OTG topology with Port 4 as Traffic Source.
+func configureScalePhase(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice) gosnappi.Config {
+	t.Helper()
+	// Use BatchReplace on port3 to clear any Phase 2 LAG membership before adding standalone IPs.
+	configureStandaloneDUTPort(t, dut, standaloneDutAttrs, true)
+
+	lagNames := unusedAggregateInterfaces(t, dut, 1)
+	lag2Name := lagNames[0]
+	t.Logf("Phase 3 using LAG 2 name: %s (Ports 1,2 VLANs 101-110) and standalone Port 3", lag2Name)
+
+	lagBatch := &gnmi.SetBatch{}
+	lag2Subs := buildDUTLag2Subinterfaces(1, 10)
+	lag2 := &cfgplugins.DUTAggData{
+		SubInterfaces:   lag2Subs,
+		OndatraPortsIdx: []int{0, 1}, // Ports 1 and 2
+		LagName:         lag2Name,
+		AggType:         oc.IfAggregate_AggregationType_STATIC,
+	}
+	agg2 := cfgplugins.NewAggregateInterface(t, dut, lagBatch, lag2)
+	attachLag2Subinterfaces(t, dut, lagBatch, agg2, lag2Name, lag2Subs)
+
+	t.Cleanup(func() {
+		b := &gnmi.SetBatch{}
+		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
+			ni := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut))
+			for i := 1; i <= 10; i++ {
+				gnmi.BatchDelete(b, ni.Interface(fmt.Sprintf("%s.%d", lag2Name, 100+i)).Config())
+			}
+		}
+		for _, pn := range []string{"port1", "port2"} {
+			portName := dut.Port(t, pn).Name()
+			gnmi.BatchDelete(b, gnmi.OC().Interface(portName).Ethernet().AggregateId().Config())
+		}
+		gnmi.BatchDelete(b, gnmi.OC().Interface(lag2Name).Config())
+		b.Set(t, dut)
 	})
 	lagBatch.Set(t, dut)
 
-	// Explicitly bind routed L3 interfaces and VLAN subinterfaces to the default network-instance
-	// when required by the platform (ExplicitInterfaceInDefaultVRF).
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
-		fptest.AssignToNetworkInstance(t, dut, dut.Port(t, "port7").Name(), deviations.DefaultNetworkInstance(dut), 0)
-		fptest.AssignToNetworkInstance(t, dut, dut.Port(t, "port8").Name(), deviations.DefaultNetworkInstance(dut), 0)
-		fptest.AssignToNetworkInstance(t, dut, lag1Name, deviations.DefaultNetworkInstance(dut), 0)
 		for i := 1; i <= 10; i++ {
 			fptest.AssignToNetworkInstance(t, dut, lag2Name, deviations.DefaultNetworkInstance(dut), uint32(100+i))
 		}
 	}
 
-	return lag1Name
+	top := gosnappi.NewConfig()
+	pSrc := ate.Port(t, srcAteAttrs.Name)
+	srcAteAttrs.AddToOTG(top, pSrc, &srcDutAttrs)
+	pStandalone := ate.Port(t, standaloneAteAttrs.Name)
+	standaloneAteAttrs.AddToOTG(top, pStandalone, &standaloneDutAttrs)
+
+	addOTGLag(t, ate, top, "ATE_LAG2", 2, []string{"port1", "port2"})
+	addOTGLag2Subinterfaces(top, "ATE_LAG2", 1, 10)
+	t.Cleanup(func() {
+		ate.OTG().StopProtocols(t)
+	})
+	return top
 }
 
 // enableSubinterfaceIP sets /interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled
@@ -398,68 +535,7 @@ func enableSubinterfaceIP(dut *ondatra.DUTDevice, s *oc.Interface_Subinterface) 
 	}
 }
 
-// configureOTG configures the ATE (OTG) ports, LAGs, VLAN subinterfaces, and IPv4/IPv6 addresses
-// matching the RT-1.73 Test Environment Setup in the README:
-//   - ATE Ports 1 & 2: Connected to DUT VLAN 10 access ports (198.51.100.2, 198.51.100.3 / 2001:db8:100::2, ::3).
-//   - ATE Ports 3 & 4: Static LAG 1 with IPv4 198.51.101.2/24 and IPv6 2001:db8:101::2/64.
-//   - ATE Ports 5 & 6: Static LAG 2 with 10 VLAN subinterfaces (VLANs 101-110) and IPs 198.51.111.2..198.51.120.2.
-//   - ATE Port 7: Standalone routed interface (198.51.102.2/24, 2001:db8:102::2/64).
-//   - ATE Port 8: Traffic source interface (198.51.108.2/24, 2001:db8:108::2/64).
-func configureOTG(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config) {
-	t.Helper()
-
-	// Configure standalone ATE Ports 1, 2, 7, and 8.
-	for _, i := range []int{0, 1, 6, 7} {
-		a := atePorts[i]
-		p := ate.Port(t, a.Name)
-		a.AddToOTG(top, p, &dutPorts[i])
-	}
-
-	// Configure ATE LAG 1 on ATE Ports 3 and 4.
-	p3 := ate.Port(t, atePorts[2].Name)
-	p4 := ate.Port(t, atePorts[3].Name)
-	top.Ports().Add().SetName(p3.ID())
-	top.Ports().Add().SetName(p4.ID())
-
-	lag1 := top.Lags().Add().SetName("ATE_LAG1")
-	lag1.Protocol().Static().SetLagId(1)
-	lag1.Ports().Add().SetPortName(p3.ID()).Ethernet().SetMac(atePorts[2].MAC).SetName("LAG1_Rx1")
-	lag1.Ports().Add().SetPortName(p4.ID()).Ethernet().SetMac(atePorts[3].MAC).SetName("LAG1_Rx2")
-
-	lag1Dev := top.Devices().Add().SetName("LAG1_Dev")
-	lag1Eth := lag1Dev.Ethernets().Add().SetName("LAG1_Eth").SetMac(lag1AteAttrs.MAC)
-	lag1Eth.Connection().SetLagName("ATE_LAG1")
-	lag1Eth.Ipv4Addresses().Add().SetName("LAG1_IPv4").SetAddress(lag1AteAttrs.IPv4).SetGateway(lag1DutAttrs.IPv4).SetPrefix(uint32(lag1AteAttrs.IPv4Len))
-	lag1Eth.Ipv6Addresses().Add().SetName("LAG1_IPv6").SetAddress(lag1AteAttrs.IPv6).SetGateway(lag1DutAttrs.IPv6).SetPrefix(uint32(lag1AteAttrs.IPv6Len))
-
-	// Configure ATE LAG 2 on ATE Ports 5 and 6 with 10 VLAN subinterfaces (VLAN tags 101-110).
-	p5 := ate.Port(t, atePorts[4].Name)
-	p6 := ate.Port(t, atePorts[5].Name)
-	top.Ports().Add().SetName(p5.ID())
-	top.Ports().Add().SetName(p6.ID())
-
-	lag2 := top.Lags().Add().SetName("ATE_LAG2")
-	lag2.Protocol().Static().SetLagId(2)
-	lag2.Ports().Add().SetPortName(p5.ID()).Ethernet().SetMac(atePorts[4].MAC).SetName("LAG2_Rx1")
-	lag2.Ports().Add().SetPortName(p6.ID()).Ethernet().SetMac(atePorts[5].MAC).SetName("LAG2_Rx2")
-
-	for i := 1; i <= 10; i++ {
-		vlanId := 100 + i
-		vlanName := fmt.Sprintf("LAG2_Vlan%d", vlanId)
-		lag2Dev := top.Devices().Add().SetName(fmt.Sprintf("LAG2_Dev%d", vlanId))
-		lag2Eth := lag2Dev.Ethernets().Add().SetName(fmt.Sprintf("LAG2_Eth%d", vlanId)).SetMac(fmt.Sprintf("02:00:20:%02x:01:01", i))
-		lag2Eth.Connection().SetLagName("ATE_LAG2")
-		lag2Eth.Vlans().Add().SetName(vlanName).SetId(uint32(vlanId))
-
-		lag2Ipv4 := lag2Eth.Ipv4Addresses().Add().SetName(fmt.Sprintf("LAG2_IPv4_%d", vlanId))
-		lag2Ipv4.SetAddress(fmt.Sprintf("198.51.%d.2", 110+i)).SetGateway(fmt.Sprintf("198.51.%d.1", 110+i)).SetPrefix(24)
-
-		lag2Ipv6 := lag2Eth.Ipv6Addresses().Add().SetName(fmt.Sprintf("LAG2_IPv6_%d", vlanId))
-		lag2Ipv6.SetAddress(fmt.Sprintf("2001:db8:%d::2", 110+i)).SetGateway(fmt.Sprintf("2001:db8:%d::1", 110+i)).SetPrefix(64)
-	}
-}
-
-// createTraffic appends an IPv4 flow and an IPv6 flow originating from ATE Port 8 (Traffic Source Port)
+// createTraffic appends an IPv4 flow and an IPv6 flow originating from ATE Port 4 (Traffic Source Port)
 // destined to dstV4Net and dstV6Net, tracking reception on the specified rxV4Names and rxV6Names OTG device endpoints.
 // A destination with a prefix length (e.g. "203.0.115.1/24") is incremented over 254 addresses; a plain address is
 // the only destination.
@@ -472,16 +548,16 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config) {
 // udpSrcPorts and udpDstPorts lists. The value counts (253, 254, 1009, 1013) are pairwise coprime, so the fields
 // do not repeat in lockstep.
 func createTraffic(top gosnappi.Config, flowName, dstV4Net, dstV6Net string, rxV4Names, rxV6Names []string) {
-	srcV4Addr := atePorts[7].IPv4
-	srcV6Addr := atePorts[7].IPv6
+	srcV4Addr := srcAteAttrs.IPv4
+	srcV6Addr := srcAteAttrs.IPv6
 
 	v4F := top.Flows().Add().SetName(flowName + "_v4")
 	v4F.Metrics().SetEnable(true)
-	v4F.TxRx().Device().SetTxNames([]string{"port8.IPv4"}).SetRxNames(rxV4Names)
+	v4F.TxRx().Device().SetTxNames([]string{srcAteAttrs.Name + ".IPv4"}).SetRxNames(rxV4Names)
 	v4F.Size().SetFixed(frameSize)
 	v4F.Rate().SetPps(flowPPS)
 	eth := v4F.Packet().Add().Ethernet()
-	eth.Src().SetValue(atePorts[7].MAC)
+	eth.Src().SetValue(srcAteAttrs.MAC)
 	eth.Dst().Auto()
 	v4 := v4F.Packet().Add().Ipv4()
 	v4.Src().Increment().SetStart(srcV4Addr).SetStep("0.0.0.1").SetCount(numSrcAddrs)
@@ -498,11 +574,11 @@ func createTraffic(top gosnappi.Config, flowName, dstV4Net, dstV6Net string, rxV
 
 	v6F := top.Flows().Add().SetName(flowName + "_v6")
 	v6F.Metrics().SetEnable(true)
-	v6F.TxRx().Device().SetTxNames([]string{"port8.IPv6"}).SetRxNames(rxV6Names)
+	v6F.TxRx().Device().SetTxNames([]string{srcAteAttrs.Name + ".IPv6"}).SetRxNames(rxV6Names)
 	v6F.Size().SetFixed(frameSize)
 	v6F.Rate().SetPps(flowPPS)
 	eth = v6F.Packet().Add().Ethernet()
-	eth.Src().SetValue(atePorts[7].MAC)
+	eth.Src().SetValue(srcAteAttrs.MAC)
 	eth.Dst().Auto()
 	v6 := v6F.Packet().Add().Ipv6()
 	v6.Src().Increment().SetStart(srcV6Addr).SetStep("::1").SetCount(numSrcAddrs)
@@ -519,30 +595,30 @@ func createTraffic(top gosnappi.Config, flowName, dstV4Net, dstV6Net string, rxV
 }
 
 // createScaleTraffic creates 10 IPv4 and 10 IPv6 OTG flow groups (20 Flow Groups total, well within the 64 Flow Group
-// hardware limit on ATE Port 8) that exercise all 100 IPv4 static routes (100.64.0.0/24..100.64.99.0/24) and all 100 IPv6
-// static routes (2001:db8:1000::/64..2001:db8:1099::/64) across the 10 ATE LAG 2 VLAN subinterfaces (VLAN 101..110) and ATE Port 7
+// hardware limit on ATE Port 4) that exercise all 100 IPv4 static routes (100.64.0.0/24..100.64.99.0/24) and all 100 IPv6
+// static routes (2001:db8:1000::/64..2001:db8:1099::/64) across the 10 ATE LAG 2 VLAN subinterfaces (VLAN 101..110) and ATE Port 3
 // (RT-1.73.5 Step 2 onwards). As in createTraffic, every flow varies each 5-tuple field over many values
 // (17 sources, 10 destinations, 31 UDP source ports, 29 UDP destination ports; pairwise coprime counts)
 // so that the RT-1.73.5 Step 2 and Step 4 load-sharing checks exercise the DUT load-sharing without exceeding
 // the ATE hardware table memory limit for value lists across 20 concurrent flow groups.
 func createScaleTraffic(top gosnappi.Config) {
-	srcV4Addr := atePorts[7].IPv4
-	srcV6Addr := atePorts[7].IPv6
+	srcV4Addr := srcAteAttrs.IPv4
+	srcV6Addr := srcAteAttrs.IPv6
 
 	for k := 0; k < 10; k++ {
 		nhIndex := k + 1
 		vlanID := 100 + nhIndex
-		rxV4 := []string{fmt.Sprintf("LAG2_IPv4_%d", vlanID), "port7.IPv4"}
-		rxV6 := []string{fmt.Sprintf("LAG2_IPv6_%d", vlanID), "port7.IPv6"}
+		rxV4 := []string{fmt.Sprintf("LAG2_IPv4_%d", vlanID), standaloneAteAttrs.Name + ".IPv4"}
+		rxV6 := []string{fmt.Sprintf("LAG2_IPv6_%d", vlanID), standaloneAteAttrs.Name + ".IPv6"}
 
 		// IPv4 flow group for nhIndex covering the 10 routes: 100.64.(k).1, 100.64.(k+10).1, ..., 100.64.(k+90).1
 		v4F := top.Flows().Add().SetName(fmt.Sprintf("scale_nh%d_v4", nhIndex))
 		v4F.Metrics().SetEnable(true)
-		v4F.TxRx().Device().SetTxNames([]string{"port8.IPv4"}).SetRxNames(rxV4)
+		v4F.TxRx().Device().SetTxNames([]string{srcAteAttrs.Name + ".IPv4"}).SetRxNames(rxV4)
 		v4F.Size().SetFixed(frameSize)
 		v4F.Rate().SetPps(scaleFlowPPS)
 		eth := v4F.Packet().Add().Ethernet()
-		eth.Src().SetValue(atePorts[7].MAC)
+		eth.Src().SetValue(srcAteAttrs.MAC)
 		eth.Dst().Auto()
 		v4 := v4F.Packet().Add().Ipv4()
 		v4.Src().Increment().SetStart(srcV4Addr).SetStep("0.0.0.1").SetCount(17)
@@ -555,11 +631,11 @@ func createScaleTraffic(top gosnappi.Config) {
 		// Scale route k+10j is 2001:db8:10{j}{k}::/64 (see scalePrefixes), so a step of 0:0:10:: advances j by one.
 		v6F := top.Flows().Add().SetName(fmt.Sprintf("scale_nh%d_v6", nhIndex))
 		v6F.Metrics().SetEnable(true)
-		v6F.TxRx().Device().SetTxNames([]string{"port8.IPv6"}).SetRxNames(rxV6)
+		v6F.TxRx().Device().SetTxNames([]string{srcAteAttrs.Name + ".IPv6"}).SetRxNames(rxV6)
 		v6F.Size().SetFixed(frameSize)
 		v6F.Rate().SetPps(scaleFlowPPS)
 		eth = v6F.Packet().Add().Ethernet()
-		eth.Src().SetValue(atePorts[7].MAC)
+		eth.Src().SetValue(srcAteAttrs.MAC)
 		eth.Dst().Auto()
 		v6 := v6F.Packet().Add().Ipv6()
 		v6.Src().Increment().SetStart(srcV6Addr).SetStep("::1").SetCount(17)
@@ -617,7 +693,7 @@ type trafficCounters struct {
 // counter of every ATE port. The flow counters and the port counters are each read with a single
 // wildcard gNMI request (FlowAny, PortAny) so that all counters of a kind are sampled together.
 // Reading them one path at a time took about 1s per path (about 24s for the 20 RT-1.73.5 flows
-// and 8 ports), which shifted the port counter windows against the flow counter windows by
+// and multiple ports), which shifted the port counter windows against the flow counter windows by
 // several seconds and skewed the per-port shares of the sent traffic (up to 128% in total).
 // Every flow of top and every ATE port must be present: a missing counter would read as zero
 // and could let an idle-port check pass vacuously.
@@ -643,9 +719,9 @@ func readCounters(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config) tra
 			t.Fatalf("OTG flow %s is missing from the OTG flow state", f.Name())
 		}
 	}
-	for _, p := range atePorts {
-		if _, ok := c.portRx[p.Name]; !ok {
-			t.Fatalf("ATE port %s is missing from the OTG port counters", p.Name)
+	for _, p := range top.Ports().Items() {
+		if _, ok := c.portRx[p.Name()]; !ok {
+			t.Fatalf("ATE port %s is missing from the OTG port counters", p.Name())
 		}
 	}
 	return c
@@ -1086,25 +1162,15 @@ func startProtocolsAndWaitForARP(t *testing.T, ate *ondatra.ATEDevice, top gosna
 }
 
 // TestStaticRouteResiliency is the main test entry point that orchestrates the execution of
-// RT-1.73: Static Route Resilience Test (subtests RT-1.73.1 through RT-1.73.5).
+// RT-1.73: Static Route Resilience Test across three 4-link phases (subtests RT-1.73.1 through RT-1.73.5).
 func TestStaticRouteResiliency(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 	ate := ondatra.ATE(t, "ate")
-	top := gosnappi.NewConfig()
+	configureBaseDUT(t, dut)
 
-	// Test Environment Setup: Configure DUT and ATE (OTG) interfaces, VLAN 10 SVI, LAG 1, and LAG 2.
-	lag1Name := configureDUT(t, dut)
-	configureOTG(t, ate, top)
-
-	ate.OTG().PushConfig(t, top)
-	t.Cleanup(func() {
-		ate.OTG().StopProtocols(t)
-	})
-	startProtocolsAndWaitForARP(t, ate, top)
-
-	// RT-1.73.1 - Validate Static Route with VLAN Interface (SVI)
+	// Phase 1: RT-1.73.1 - Validate Static Route with VLAN Interface (SVI) on Ports 1 and 2.
 	t.Run("RT-1.73.1: Validate Static Route with VLAN Interface (SVI)", func(t *testing.T) {
-		top.Flows().Clear()
+		top := configureVLANPhase(t, dut, ate)
 		createTraffic(top, "traffic_svi", "203.0.113.1", "2001:db8:213::1", []string{"port1.IPv4"}, []string{"port1.IPv6"})
 		ate.OTG().PushConfig(t, top)
 		startProtocolsAndWaitForARP(t, ate, top)
@@ -1118,7 +1184,7 @@ func TestStaticRouteResiliency(t *testing.T) {
 		})
 		configureRoute(t, dut, "203.0.113.0/24", "2001:db8:213::/64", []string{"198.51.100.2"}, []string{"2001:db8:100::2"})
 
-		// RT-1.73.1 Step 3: Start IPv4 and IPv6 traffic from ATE Port 8 destined to 203.0.113.1 and 2001:db8:213::1.
+		// RT-1.73.1 Step 3: Start IPv4 and IPv6 traffic from ATE Port 4 destined to 203.0.113.1 and 2001:db8:213::1.
 		trafficRunning := true
 		t.Cleanup(func() {
 			if trafficRunning {
@@ -1129,24 +1195,27 @@ func TestStaticRouteResiliency(t *testing.T) {
 
 		// RT-1.73.1 Step 4: Verify the DUT routes the traffic out of DUT Port 1 towards ATE Port 1 (the next-hops
 		// 198.51.100.2 and 2001:db8:100::2 are ATE Port 1, and flow rx is only counted at the ATE Port 1 endpoints).
-		// ExpectedTrafficLoss waits until every flow is received with at most 1% loss; verifyTrafficWindow then
-		// verifies at most 1% loss and reception on ATE Port 1 over a verifyWindow of traffic.
 		for _, flow := range top.Flows().Items() {
 			otgutils.ExpectedTrafficLoss(t, ate.OTG(), flow.Name(), 0, 1)
 		}
-		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port1"}, nil)
+		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port1"}, []string{"port2"})
 
-		// RT-1.73.1 Step 5: Stop traffic.
+		// RT-1.73.1 Step 5: Stop traffic. Subtest t.Cleanup tears down VLAN 10 before Phase 2.
 		ate.OTG().StopTraffic(t)
 		trafficRunning = false
 	})
 
-	// RT-1.73.2 and RT-1.73.3 share static routes (203.0.114.0/24, 2001:db8:214::/64) and traffic
-	// across the subtest boundary. Register parent-level and subtest-level t.Cleanup() before
-	// pushing the routes and before starting traffic in RT-1.73.2 so cleanup is guaranteed even if
-	// RT-1.73.2 fails early or RT-1.73.3 is not executed.
-	lag1RoutesConfigured := false
-	lag1TrafficRunning := false
+	// Phase 2: RT-1.73.2, RT-1.73.3, RT-1.73.4 - LAG 1 (Ports 1,2) and LAG 2 (Port 3 VLAN 101).
+	// Initialized lazily so running only RT-1.73.1 or RT-1.73.5 via -test.run skips Phase 2 setup.
+	parentT := t
+	var (
+		lag1Name             string
+		topPhase2            gosnappi.Config
+		markPhase2OTGPushed  func()
+		cleanupPhase2        func()
+		lag1RoutesConfigured bool
+		lag1TrafficRunning   bool
+	)
 	cleanupLag1Routes := func(t *testing.T) {
 		if lag1RoutesConfigured {
 			lag1RoutesConfigured = false
@@ -1161,18 +1230,26 @@ func TestStaticRouteResiliency(t *testing.T) {
 			ate.OTG().StopTraffic(t)
 		}
 	}
-	t.Cleanup(func() {
-		cleanupLag1Traffic(t)
-		cleanupLag1Routes(t)
-	})
+	ensurePhase2 := func() {
+		if cleanupPhase2 != nil {
+			return
+		}
+		lag1Name, topPhase2, markPhase2OTGPushed, cleanupPhase2 = configureLAGPhase(parentT, dut, ate)
+		parentT.Cleanup(func() {
+			cleanupLag1Traffic(parentT)
+			cleanupLag1Routes(parentT)
+		})
+	}
 
 	// RT-1.73.2 - Validate Static Route over LAG Interface
 	t.Run("RT-1.73.2: Validate Static Route over LAG Interface", func(t *testing.T) {
+		ensurePhase2()
 		rt1732Completed := false
-		top.Flows().Clear()
-		createTraffic(top, "traffic_lag1", "203.0.114.1/24", "2001:db8:214::1/64", []string{"LAG1_IPv4"}, []string{"LAG1_IPv6"})
-		ate.OTG().PushConfig(t, top)
-		startProtocolsAndWaitForARP(t, ate, top)
+		topPhase2.Flows().Clear()
+		createTraffic(topPhase2, "traffic_lag1", "203.0.114.1/24", "2001:db8:214::1/64", []string{"LAG1_IPv4"}, []string{"LAG1_IPv6"})
+		ate.OTG().PushConfig(t, topPhase2)
+		markPhase2OTGPushed()
+		startProtocolsAndWaitForARP(t, ate, topPhase2)
 
 		// RT-1.73.2 Step 1 & Step 2: Configure static routes for 203.0.114.0/24 and 2001:db8:214::/64
 		// with next-hops 198.51.101.2 and 2001:db8:101::2 (ATE LAG 1) and push configuration to DUT.
@@ -1184,7 +1261,7 @@ func TestStaticRouteResiliency(t *testing.T) {
 		})
 		configureRoute(t, dut, "203.0.114.0/24", "2001:db8:214::/64", []string{"198.51.101.2"}, []string{"2001:db8:101::2"})
 
-		// RT-1.73.2 Step 3: Start IPv4 and IPv6 traffic from ATE Port 8 destined to 203.0.114.1/24 and 2001:db8:214::1/64.
+		// RT-1.73.2 Step 3: Start IPv4 and IPv6 traffic from ATE Port 4 destined to 203.0.114.1/24 and 2001:db8:214::1/64.
 		lag1TrafficRunning = true
 		t.Cleanup(func() {
 			if !rt1732Completed {
@@ -1193,17 +1270,18 @@ func TestStaticRouteResiliency(t *testing.T) {
 		})
 		ate.OTG().StartTraffic(t)
 
-		// RT-1.73.2 Step 4: Verify the DUT routes traffic out of DUT Ports 3 and 4, load-balancing across LAG 1 member links.
-		for _, flow := range top.Flows().Items() {
+		// RT-1.73.2 Step 4: Verify the DUT routes traffic out of DUT Ports 1 and 2, load-balancing across LAG 1 member links.
+		for _, flow := range topPhase2.Flows().Items() {
 			otgutils.ExpectedTrafficLoss(t, ate.OTG(), flow.Name(), 0, 1)
 		}
-		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port3", "port4"}, nil)
+		verifyTrafficWindow(t, ate, topPhase2, 0, 1, []string{"port1", "port2"}, nil)
 		// Do not stop traffic: RT-1.73.3 builds directly on this subtest with traffic still flowing.
 		rt1732Completed = true
 	})
 
 	// RT-1.73.3 - Control Plane Resilience on LAG Failure
 	t.Run("RT-1.73.3: Control Plane Resilience on LAG Failure", func(t *testing.T) {
+		ensurePhase2()
 		t.Cleanup(func() {
 			cleanupLag1Routes(t)
 		})
@@ -1211,55 +1289,59 @@ func TestStaticRouteResiliency(t *testing.T) {
 		t.Cleanup(func() {
 			cleanupLag1Traffic(t)
 		})
-		p3 := ate.Port(t, atePorts[2].Name)
-		p4 := ate.Port(t, atePorts[3].Name)
+		p1 := ate.Port(t, "port1")
+		p2 := ate.Port(t, "port2")
 
-		// RT-1.73.3 Step 1: Simulate a LAG failure by disabling ATE Port 3 and ATE Port 4.
+		// RT-1.73.3 Step 1: Simulate a LAG failure by disabling ATE Port 1 and ATE Port 2.
 		portsRestored := false
 		t.Cleanup(func() {
 			if !portsRestored {
 				restoreAction := gosnappi.NewControlState()
-				restoreAction.Port().Link().SetPortNames([]string{p3.ID(), p4.ID()}).SetState(gosnappi.StatePortLinkState.UP)
+				restoreAction.Port().Link().SetPortNames([]string{p1.ID(), p2.ID()}).SetState(gosnappi.StatePortLinkState.UP)
 				ate.OTG().SetControlState(t, restoreAction)
+				for _, pn := range []string{"port1", "port2"} {
+					gnmi.Watch(t, dut, gnmi.OC().Interface(dut.Port(t, pn).Name()).OperStatus().State(), 30*time.Second, func(v *ygnmi.Value[oc.E_Interface_OperStatus]) bool {
+						status, ok := v.Val()
+						return ok && status == oc.Interface_OperStatus_UP
+					}).Await(t)
+				}
 			}
 		})
 		portStateAction := gosnappi.NewControlState()
-		portStateAction.Port().Link().SetPortNames([]string{p3.ID(), p4.ID()}).SetState(gosnappi.StatePortLinkState.DOWN)
+		portStateAction.Port().Link().SetPortNames([]string{p1.ID(), p2.ID()}).SetState(gosnappi.StatePortLinkState.DOWN)
 		ate.OTG().SetControlState(t, portStateAction)
 
 		// RT-1.73.3 Step 2: Verify via gNMI state (/interfaces/interface/state/oper-status) that DUT LAG 1 transitions
-		// to DOWN / LOWER_LAYER_DOWN, and that the still-running traffic is dropped. awaitFlowsDropped watches the
-		// flow receive rate fall below 1 frame per second so that packets received before the failure, which OTG
-		// counters may report late, stay out of the drop verification window.
+		// to DOWN / LOWER_LAYER_DOWN, and that the still-running traffic is dropped.
 		awaitInterfaceDown(t, dut, lag1Name, trafficWaitTime)
-		awaitFlowsDropped(t, ate, top, trafficWaitTime)
-		verifyTrafficWindow(t, ate, top, 99.9, 100, nil, nil)
+		awaitFlowsDropped(t, ate, topPhase2, trafficWaitTime)
+		verifyTrafficWindow(t, ate, topPhase2, 99.9, 100, nil, nil)
 
-		// RT-1.73.3 Step 3: Perform an unrelated gNMI Set operation (updating description on DUT Port 7)
+		// RT-1.73.3 Step 3: Perform an unrelated gNMI Set operation (updating description on standalone DUT Port 4)
 		// and verify it succeeds without throwing an "unreachable next-hop" error and is applied in state.
-		dutP7 := dut.Port(t, "port7").Name()
+		dutP4 := dut.Port(t, "port4").Name()
 		t.Cleanup(func() {
-			gnmi.Delete(t, dut, gnmi.OC().Interface(dutP7).Description().Config())
+			gnmi.Delete(t, dut, gnmi.OC().Interface(dutP4).Description().Config())
 		})
-		gnmi.Update(t, dut, gnmi.OC().Interface(dutP7).Description().Config(), "test_description")
-		gnmi.Await(t, dut, gnmi.OC().Interface(dutP7).Description().State(), trafficWaitTime, "test_description")
+		gnmi.Update(t, dut, gnmi.OC().Interface(dutP4).Description().Config(), "test_description")
+		gnmi.Await(t, dut, gnmi.OC().Interface(dutP4).Description().State(), trafficWaitTime, "test_description")
 
-		// RT-1.73.3 Step 4: Re-enable ATE Ports 3 and 4 and verify DUT LAG 1 and both of its member ports transition back to UP.
-		portStateAction.Port().Link().SetPortNames([]string{p3.ID(), p4.ID()}).SetState(gosnappi.StatePortLinkState.UP)
+		// RT-1.73.3 Step 4: Re-enable ATE Ports 1 and 2 and verify DUT LAG 1 and both of its member ports transition back to UP.
+		portStateAction.Port().Link().SetPortNames([]string{p1.ID(), p2.ID()}).SetState(gosnappi.StatePortLinkState.UP)
 		ate.OTG().SetControlState(t, portStateAction)
 		portsRestored = true
 
 		gnmi.Await(t, dut, gnmi.OC().Interface(lag1Name).OperStatus().State(), trafficWaitTime, oc.Interface_OperStatus_UP)
-		for _, p := range []string{"port3", "port4"} {
+		for _, p := range []string{"port1", "port2"} {
 			gnmi.Await(t, dut, gnmi.OC().Interface(dut.Port(t, p).Name()).OperStatus().State(), trafficWaitTime, oc.Interface_OperStatus_UP)
 		}
-		otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
-		otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
+		otgutils.WaitForARP(t, ate.OTG(), topPhase2, "IPv4")
+		otgutils.WaitForARP(t, ate.OTG(), topPhase2, "IPv6")
 
 		// RT-1.73.3 Step 4: Verify traffic forwarding resumes automatically (traffic is not restarted) and is
-		// load-balanced across LAG 1 (DUT Ports 3 and 4).
-		awaitTrafficFlowing(t, ate, top, trafficWaitTime)
-		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port3", "port4"}, nil)
+		// load-balanced across LAG 1 (DUT Ports 1 and 2).
+		awaitTrafficFlowing(t, ate, topPhase2, trafficWaitTime)
+		verifyTrafficWindow(t, ate, topPhase2, 0, 1, []string{"port1", "port2"}, nil)
 
 		// RT-1.73.3 Step 5: Stop traffic.
 		ate.OTG().StopTraffic(t)
@@ -1268,13 +1350,15 @@ func TestStaticRouteResiliency(t *testing.T) {
 
 	// RT-1.73.4 - Validate ECMP and FIB Reprogramming Across Multiple LAGs
 	t.Run("RT-1.73.4: Validate ECMP and FIB Reprogramming Across Multiple LAGs", func(t *testing.T) {
-		top.Flows().Clear()
-		createTraffic(top, "traffic_ecmp", "203.0.115.1/24", "2001:db8:215::1/64", []string{"LAG1_IPv4", "LAG2_IPv4_101"}, []string{"LAG1_IPv6", "LAG2_IPv6_101"})
-		ate.OTG().PushConfig(t, top)
-		startProtocolsAndWaitForARP(t, ate, top)
+		ensurePhase2()
+		topPhase2.Flows().Clear()
+		createTraffic(topPhase2, "traffic_ecmp", "203.0.115.1/24", "2001:db8:215::1/64", []string{"LAG1_IPv4", "LAG2_IPv4_101"}, []string{"LAG1_IPv6", "LAG2_IPv6_101"})
+		ate.OTG().PushConfig(t, topPhase2)
+		markPhase2OTGPushed()
+		startProtocolsAndWaitForARP(t, ate, topPhase2)
 
 		// RT-1.73.4 Step 1 & Step 2: Configure static routes for 203.0.115.0/24 and 2001:db8:215::/64
-		// with two next-hops: ATE LAG 1 (198.51.101.2 / 2001:db8:101::2) and ATE LAG 2 first subinterface (198.51.111.2 / 2001:db8:111::2).
+		// with two next-hops: ATE LAG 1 (198.51.101.2 / 2001:db8:101::2) and ATE LAG 2 VLAN 101 subinterface (198.51.111.2 / 2001:db8:111::2).
 		sp := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut))
 		t.Cleanup(func() {
 			gnmi.Delete(t, dut, sp.Static("203.0.115.0/24").Config())
@@ -1282,7 +1366,7 @@ func TestStaticRouteResiliency(t *testing.T) {
 		})
 		configureRoute(t, dut, "203.0.115.0/24", "2001:db8:215::/64", []string{"198.51.101.2", "198.51.111.2"}, []string{"2001:db8:101::2", "2001:db8:111::2"})
 
-		// RT-1.73.4 Step 2 & Step 3: Start IPv4/IPv6 traffic from ATE Port 8 and verify load-balancing across all 4 LAG member ports (Ports 3, 4, 5, and 6).
+		// RT-1.73.4 Step 2 & Step 3: Start IPv4/IPv6 traffic from ATE Port 4 and verify load-balancing across all LAG member ports (Ports 1, 2, and 3).
 		trafficRunning := true
 		t.Cleanup(func() {
 			if trafficRunning {
@@ -1290,48 +1374,52 @@ func TestStaticRouteResiliency(t *testing.T) {
 			}
 		})
 		ate.OTG().StartTraffic(t)
-		awaitTrafficFlowing(t, ate, top, trafficWaitTime)
-		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port3", "port4", "port5", "port6"}, nil)
+		awaitTrafficFlowing(t, ate, topPhase2, trafficWaitTime)
+		verifyTrafficWindow(t, ate, topPhase2, 0, 1, []string{"port1", "port2", "port3"}, nil)
 
 		// RT-1.73.4 Step 4: While traffic is flowing, update the static route via gNMI Set Replace to remove LAG 2 next-hop,
-		// leaving only LAG 1 (198.51.101.2 and 2001:db8:101::2). configureRoute verifies the removal in next-hop state, and
-		// awaitPortsIdle watches ATE Ports 5 and 6 (LAG 2) go idle, i.e. the DUT FIB no longer forwards to LAG 2.
-		before := readCounters(t, ate, top)
+		// leaving only LAG 1 (198.51.101.2 and 2001:db8:101::2).
+		before := readCounters(t, ate, topPhase2)
 		configureRoute(t, dut, "203.0.115.0/24", "2001:db8:215::/64", []string{"198.51.101.2"}, []string{"2001:db8:101::2"})
-		awaitPortsIdle(t, ate, []string{"port5", "port6"}, []string{"port3", "port4", "port5", "port6"})
+		awaitPortsIdle(t, ate, []string{"port3"}, []string{"port1", "port2", "port3"})
 
 		// RT-1.73.4 Step 5: Verify the FIB is reprogrammed without traffic loss, and that traffic now flows exclusively
-		// out of DUT Ports 3 and 4 (LAG 1) with no traffic egressing DUT Ports 5 and 6 (LAG 2).
-		verifyTrafficSince(t, ate, top, before, 0, 1, nil, nil)
-		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port3", "port4"}, []string{"port5", "port6"})
+		// out of DUT Ports 1 and 2 (LAG 1) with no traffic egressing DUT Port 3 (LAG 2).
+		verifyTrafficSince(t, ate, topPhase2, before, 0, 1, nil, nil)
+		verifyTrafficWindow(t, ate, topPhase2, 0, 1, []string{"port1", "port2"}, []string{"port3"})
 
 		// RT-1.73.4 Step 6: Stop traffic and verify the loss over the whole run on the final counters.
 		ate.OTG().StopTraffic(t)
 		trafficRunning = false
-		for _, flow := range top.Flows().Items() {
+		for _, flow := range topPhase2.Flows().Items() {
 			otgutils.ExpectedTrafficLoss(t, ate.OTG(), flow.Name(), 0, 1)
 		}
 	})
 
-	// RT-1.73.5 - Scale, Dynamic FIB Re-programming, and Route Persistence
+	// Clean up Phase 2 LAG 1 / LAG 2 before Phase 3 reconfigures Ports 1, 2 (2-member LAG 2) and Port 3 (Standalone).
+	if cleanupPhase2 != nil {
+		cleanupPhase2()
+	}
+
+	// Phase 3: RT-1.73.5 - Scale, Dynamic FIB Re-programming, and Route Persistence
 	t.Run("RT-1.73.5: Scale, Dynamic FIB Re-programming, and Route Persistence", func(t *testing.T) {
+		top := configureScalePhase(t, dut, ate)
 		sp := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut))
 
 		// Next-hops of scale route i: the ATE LAG 2 subinterface IPs for VLAN 101+i%10
-		// (198.51.111.2..198.51.120.2 / 2001:db8:111::2..2001:db8:120::2) and/or ATE Port 7.
+		// (198.51.111.2..198.51.120.2 / 2001:db8:111::2..2001:db8:120::2) and/or ATE Port 3.
 		lag2NHs := func(i int) ([]string, []string) {
 			n := 111 + i%10
 			return []string{fmt.Sprintf("198.51.%d.2", n)}, []string{fmt.Sprintf("2001:db8:%d::2", n)}
 		}
-		lag2AndP7NHs := func(i int) ([]string, []string) {
+		lag2AndP3NHs := func(i int) ([]string, []string) {
 			v4, v6 := lag2NHs(i)
-			return append(v4, atePorts[6].IPv4), append(v6, atePorts[6].IPv6)
+			return append(v4, standaloneAteAttrs.IPv4), append(v6, standaloneAteAttrs.IPv6)
 		}
-		p7NHs := func(int) ([]string, []string) {
-			return []string{atePorts[6].IPv4}, []string{atePorts[6].IPv6}
+		p3NHs := func(int) ([]string, []string) {
+			return []string{standaloneAteAttrs.IPv4}, []string{standaloneAteAttrs.IPv6}
 		}
 
-		top.Flows().Clear()
 		createScaleTraffic(top)
 		ate.OTG().PushConfig(t, top)
 		startProtocolsAndWaitForARP(t, ate, top)
@@ -1352,10 +1440,8 @@ func TestStaticRouteResiliency(t *testing.T) {
 		})
 		replaceStaticRoutes(t, dut, scaleRoutes(lag2NHs))
 
-		// RT-1.73.5 Step 2 (Verify Scale): Start traffic from ATE Port 8 to all 200 route destinations
-		// (grouped into 20 Flow Groups to stay within ATE Port 8's 64 Flow Group hardware limit)
-		// and verify traffic load-balances out of DUT Ports 5 and 6 (LAG 2) and not DUT Port 7.
-		// Traffic keeps running until Step 9.
+		// RT-1.73.5 Step 2 (Verify Scale): Start traffic from ATE Port 4 to all 200 route destinations
+		// and verify traffic load-balances out of DUT Ports 1 and 2 (LAG 2) and not DUT Port 3.
 		trafficRunning := true
 		t.Cleanup(func() {
 			if trafficRunning {
@@ -1364,60 +1450,57 @@ func TestStaticRouteResiliency(t *testing.T) {
 		})
 		ate.OTG().StartTraffic(t)
 		awaitTrafficFlowing(t, ate, top, trafficWaitTime)
-		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port5", "port6"}, []string{"port7"})
+		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port1", "port2"}, []string{"port3"})
 
 		// RT-1.73.5 Step 3 (FIB Update - Add Next-Hop): While traffic is flowing, update all 200 static routes via a single gNMI Set Replace
-		// to add an additional next-hop pointing to ATE Port 7 (198.51.102.2 and 2001:db8:102::2). replaceStaticRoutes verifies the
-		// next-hops in state, and awaitPortsLoadSharing watches ATE Port 7 start receiving its share, i.e. the DUT FIB uses the new next-hop.
+		// to add an additional next-hop pointing to ATE Port 3 (198.51.102.2 and 2001:db8:102::2).
 		before := readCounters(t, ate, top)
-		replaceStaticRoutes(t, dut, scaleRoutes(lag2AndP7NHs))
-		awaitPortsLoadSharing(t, ate, []string{"port7"}, []string{"port5", "port6", "port7"})
+		replaceStaticRoutes(t, dut, scaleRoutes(lag2AndP3NHs))
+		awaitPortsLoadSharing(t, ate, []string{"port3"}, []string{"port1", "port2", "port3"})
 
-		// RT-1.73.5 Step 4 (Verify Add): Verify the DUT seamlessly load-balances traffic across DUT Ports 5, 6 (LAG 2) and DUT Port 7 without traffic loss.
+		// RT-1.73.5 Step 4 (Verify Add): Verify the DUT seamlessly load-balances traffic across DUT Ports 1, 2 (LAG 2) and DUT Port 3 without traffic loss.
 		verifyTrafficSince(t, ate, top, before, 0, 1, nil, nil)
-		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port5", "port6", "port7"}, nil)
+		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port1", "port2", "port3"}, nil)
 
 		// RT-1.73.5 Step 5 (FIB Update - Remove Next-Hop): Update all 200 static routes via gNMI Set Replace
-		// to remove the LAG 2 subinterface next-hops, leaving only ATE Port 7 (198.51.102.2 and 2001:db8:102::2).
-		// awaitPortsIdle watches ATE Ports 5 and 6 (LAG 2) go idle, i.e. the DUT FIB no longer forwards to LAG 2.
+		// to remove the LAG 2 subinterface next-hops, leaving only ATE Port 3 (198.51.102.2 and 2001:db8:102::2).
 		before = readCounters(t, ate, top)
-		replaceStaticRoutes(t, dut, scaleRoutes(p7NHs))
-		awaitPortsIdle(t, ate, []string{"port5", "port6"}, []string{"port5", "port6", "port7"})
+		replaceStaticRoutes(t, dut, scaleRoutes(p3NHs))
+		awaitPortsIdle(t, ate, []string{"port1", "port2"}, []string{"port1", "port2", "port3"})
 
 		// RT-1.73.5 Step 6 (Verify Remove): Verify a seamless transition and that traffic now flows strictly out of
-		// DUT Port 7 (at most maxIdleShare on each of DUT Ports 5 and 6, and at most 1% flow loss).
+		// DUT Port 3 (at most maxIdleShare on each of DUT Ports 1 and 2, and at most 1% flow loss).
 		verifyTrafficSince(t, ate, top, before, 0, 1, nil, nil)
-		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port7"}, []string{"port5", "port6"})
+		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port3"}, []string{"port1", "port2"})
 
-		// RT-1.73.5 Step 7 (Linecard OIR / Disable): With traffic still flowing, admin-disable DUT Port 7 via
+		// RT-1.73.5 Step 7 (Linecard OIR / Disable): With traffic still flowing, admin-disable DUT Port 3 via
 		// /interfaces/interface/config/enabled and verify its oper-status transitions to DOWN and traffic drops.
-		// Linecard OIR is not used: on the reference testbed DUT Port 7 shares a linecard with the traffic source
-		// port (DUT Port 8) and the LAG member ports, so OIR would take those down too. The README allows
-		// admin-disabling DUT Port 7 instead.
-		t.Log("RT-1.73.5 Step 7: admin-disabling DUT Port 7 (README fallback for linecard OIR)")
-		dutP7 := dut.Port(t, "port7").Name()
-		p7Restored := false
+		// Linecard OIR is not used: on fixed-form-factor or shared-linecard testbeds DUT Port 3 shares a
+		// linecard with the traffic source port (DUT Port 4) and the LAG member ports, so OIR would take
+		// those down too. The README allows admin-disabling DUT Port 3 instead.
+		t.Log("RT-1.73.5 Step 7: admin-disabling DUT Port 3 (README fallback for linecard OIR)")
+		dutP3 := dut.Port(t, "port3").Name()
+		p3Restored := false
 		t.Cleanup(func() {
-			if !p7Restored {
-				gnmi.Update(t, dut, gnmi.OC().Interface(dutP7).Enabled().Config(), true)
+			if !p3Restored {
+				gnmi.Update(t, dut, gnmi.OC().Interface(dutP3).Enabled().Config(), true)
 			}
 		})
-		gnmi.Update(t, dut, gnmi.OC().Interface(dutP7).Enabled().Config(), false)
-		awaitInterfaceDown(t, dut, dutP7, trafficWaitTime)
-		// Keep packets received before the disable, which OTG counters may report late, out of the drop window.
+		gnmi.Update(t, dut, gnmi.OC().Interface(dutP3).Enabled().Config(), false)
+		awaitInterfaceDown(t, dut, dutP3, trafficWaitTime)
 		awaitFlowsDropped(t, ate, top, trafficWaitTime)
 		verifyTrafficWindow(t, ate, top, 99.9, 100, nil, nil)
 
-		// RT-1.73.5 Step 8 (Verify Persistence): Re-enable DUT Port 7 and verify the static routes persist
-		// and traffic forwarding resumes automatically over DUT Port 7, without restarting traffic.
-		gnmi.Update(t, dut, gnmi.OC().Interface(dutP7).Enabled().Config(), true)
-		p7Restored = true
-		gnmi.Await(t, dut, gnmi.OC().Interface(dutP7).OperStatus().State(), trafficWaitTime, oc.Interface_OperStatus_UP)
-		awaitStaticNextHops(t, dut, scaleRoutes(p7NHs))
+		// RT-1.73.5 Step 8 (Verify Persistence): Re-enable DUT Port 3 and verify the static routes persist
+		// and traffic forwarding resumes automatically over DUT Port 3, without restarting traffic.
+		gnmi.Update(t, dut, gnmi.OC().Interface(dutP3).Enabled().Config(), true)
+		p3Restored = true
+		gnmi.Await(t, dut, gnmi.OC().Interface(dutP3).OperStatus().State(), trafficWaitTime, oc.Interface_OperStatus_UP)
+		awaitStaticNextHops(t, dut, scaleRoutes(p3NHs))
 		otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
 		otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
 		awaitTrafficFlowing(t, ate, top, trafficWaitTime)
-		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port7"}, []string{"port5", "port6"})
+		verifyTrafficWindow(t, ate, top, 0, 1, []string{"port3"}, []string{"port1", "port2"})
 
 		// RT-1.73.5 Step 9 (Stop & Delete): Stop traffic, delete all 200 static routes using a gNMI Delete
 		// operation, and verify they are removed from state.
@@ -1437,9 +1520,7 @@ func TestStaticRouteResiliency(t *testing.T) {
 
 		// RT-1.73.5 Step 10 (Verify Flush): Start traffic briefly, stop it, and verify on the final counters
 		// that all traffic was dropped by the DUT, confirming the FIB was fully flushed. "Briefly" is
-		// verifyWindow worth of packets. OTG resets the flow counters on StartTraffic, which the flow state
-		// may only show after the baseline is read; awaitFlowsTransmitted then measures from the reset, so
-		// counters left over from the traffic stopped in Step 9 cannot end the window early.
+		// verifyWindow worth of packets; awaitFlowsTransmitted handles OTG resetting flow counters on StartTraffic.
 		trafficRunning = true // Let the registered t.Cleanup StopTraffic clean up if the flush window fails.
 		ate.OTG().StartTraffic(t)
 		awaitFlowsTransmitted(t, ate, top, readCounters(t, ate, top), verifyWindow)
