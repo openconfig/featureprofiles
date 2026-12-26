@@ -21,9 +21,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/go-github/v50/github"
@@ -33,18 +35,20 @@ import (
 
 var badgePubsub = flag.Bool("badge_pubsub", true, "Process badge pubsub events")
 
+const (
+	maxEventWorkers   = 4
+	maxEventQueueSize = 16
+)
+
 func main() {
 	flag.Parse()
 	glog.Info("Starting server...")
-	http.HandleFunc("/", func(_ http.ResponseWriter, r *http.Request) {
-		event, err := parseEvent(r)
-		if err != nil {
-			glog.Errorf("parseEvent error: %s", err)
-			return
-		}
-
-		go processEvent(event)
-	})
+	eventQueue := make(chan any, maxEventQueueSize)
+	for i := 0; i < maxEventWorkers; i++ {
+		go runEventWorker(eventQueue, processEvent)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", newWebhookHandler(eventQueue))
 
 	// Determine port for HTTP service.
 	port := os.Getenv("PORT")
@@ -59,8 +63,50 @@ func main() {
 
 	// Start HTTP server.
 	glog.Infof("Listening on port %s", port)
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		glog.Fatal(err)
+	}
+}
+
+// newWebhookHandler queues actionable events without blocking on a full queue.
+func newWebhookHandler(eventQueue chan<- any) http.HandlerFunc {
+	return newWebhookHandlerWithSecret(eventQueue, fetchWebhookSecret)
+}
+
+func newWebhookHandlerWithSecret(eventQueue chan<- any, fetchSecret func() ([]byte, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		secret, err := fetchSecret()
+		// go-github skips signature validation when the secret is empty.
+		if err == nil && len(secret) == 0 {
+			err = errors.New("empty webhook secret")
+		}
+		if err != nil {
+			glog.Errorf("fetchWebhookSecret error: %s", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+
+		event, err := parseEvent(r, secret)
+		if err != nil {
+			glog.Errorf("parseEvent error: %s", err)
+			http.Error(w, "Invalid webhook payload or signature", http.StatusBadRequest)
+			return
+		}
+		if !shouldProcessEvent(event) {
+			return
+		}
+		select {
+		case eventQueue <- event:
+		default:
+			glog.Warningf("Event dropped: queue full (%d queued, %d workers)", maxEventQueueSize, maxEventWorkers)
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		}
 	}
 }
 
@@ -74,6 +120,15 @@ func processEvent(event any) {
 		glog.Errorf("Setup error: %s", err)
 		return
 	}
+
+	defer func() {
+		if t.pubsubClient != nil {
+			t.pubsubClient.Close()
+		}
+		if t.storClient != nil {
+			t.storClient.Close()
+		}
+	}()
 
 	switch event := event.(type) {
 	case *github.PullRequestEvent:
@@ -93,13 +148,8 @@ func processEvent(event any) {
 	}
 }
 
-// parseEvent returns the validated Github event from an HTTP request.
-func parseEvent(r *http.Request) (any, error) {
-	webhookSecret, err := fetchWebhookSecret()
-	if err != nil {
-		return nil, err
-	}
-
+// parseEvent returns the validated GitHub event from an HTTP request.
+func parseEvent(r *http.Request, webhookSecret []byte) (any, error) {
 	payload, err := github.ValidatePayload(r, webhookSecret)
 	if err != nil {
 		return nil, err
@@ -137,4 +187,40 @@ func fetchAPISecret() ([]byte, error) {
 		}
 	}
 	return apiSecret, nil
+}
+
+func shouldProcessEvent(event any) bool {
+	switch e := event.(type) {
+	case *github.PullRequestEvent:
+		return e.GetAction() == "opened" || e.GetAction() == "synchronize"
+	case *github.IssueCommentEvent:
+		if e.GetAction() != "created" || e.GetIssue().GetPullRequestLinks().GetURL() == "" {
+			return false
+		}
+		if strings.EqualFold(e.GetComment().GetUser().GetLogin(), githubBotName) {
+			return false
+		}
+		body := strings.ToLower(e.GetComment().GetBody())
+		for keyword := range triggerKeywords {
+			if strings.Contains(body, keyword) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func runEventWorker(queue <-chan any, processFn func(any)) {
+	for event := range queue {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					glog.Errorf("Recovered panic in processEvent: %v", r)
+				}
+			}()
+			processFn(event)
+		}()
+	}
 }
