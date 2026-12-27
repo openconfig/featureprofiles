@@ -2259,7 +2259,9 @@ type otgCounterWatch struct {
 // traffic started afterwards. The watch completes when the counter has
 // increased by want. A value lower than the previous one is a reset of the
 // counter, as done by ATEs that clear their counters when traffic starts: the
-// increase then continues from zero.
+// increase then continues from zero. Updates without a value are ignored, so
+// that they neither set the baseline nor count as a reset. The watch is
+// canceled when the test ends.
 func watchOTGCounter(t *testing.T, ate *ondatra.ATEDevice, q ygnmi.SingletonQuery[uint64], desc string, want uint64) *otgCounterWatch {
 	t.Helper()
 	w := &otgCounterWatch{}
@@ -2267,7 +2269,10 @@ func watchOTGCounter(t *testing.T, ate *ondatra.ATEDevice, q ygnmi.SingletonQuer
 	first := true
 	var last uint64
 	w.watcher = gnmi.Watch(t, ate.OTG(), q, flowTimeout+counterTimeout, func(v *ygnmi.Value[uint64]) bool {
-		n, _ := v.Val()
+		n, present := v.Val()
+		if !present {
+			return false
+		}
 		switch {
 		case first:
 			first = false
@@ -2281,10 +2286,14 @@ func watchOTGCounter(t *testing.T, ate *ondatra.ATEDevice, q ygnmi.SingletonQuer
 		last = n
 		return w.increase >= want
 	})
+	t.Cleanup(w.watcher.Cancel)
 	select {
 	case <-baseline:
 	case <-time.After(counterTimeout):
 		w.watcher.Cancel()
+		// Await fails the test with the gNMI error, if any, that ended the watch
+		// before the first value.
+		w.watcher.Await(t)
 		t.Fatalf("The %s was not streamed within %v", desc, counterTimeout)
 	}
 	return w

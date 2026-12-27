@@ -12,10 +12,13 @@ platform_exceptions: {
   deviations: {
     aft_next_hop_group_backup_nhg_unsupported: true
     aggregate_atomic_update: true
+    backup_nhg_requires_vrf_with_decap: true
     default_network_instance: "default"
     interface_enabled: true
+    interface_ref_config_unsupported: true
     isis_instance_enabled_required: true
     isis_mpls_unsupported: true
+    require_routed_subinterface_0: true
     static_protocol_name: "STATIC"
     unreferenced_aft_fib_ack_unsupported: true
   }
