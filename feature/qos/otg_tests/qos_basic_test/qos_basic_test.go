@@ -15,7 +15,6 @@
 package qos_basic_test
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -95,6 +94,10 @@ func TestMain(m *testing.M) {
 //  - Verify that there is no traffic loss:
 //    1) Non-oversubscription traffic with 80% of linerate.
 //    2) Non-oversubscription traffic with 98% of linerate.
+//  - DP-1.14.1:
+//    3) Oversubscription traffic (120% per queue, one queue at a time) so all
+//       7 egress queues record non-zero drops, followed by concurrent gNMI
+//       SAMPLE verification at 10s and 15s intervals.
 //
 // Topology:
 //       ATE port 1
@@ -125,10 +128,6 @@ func TestBasicConfigWithTraffic(t *testing.T) {
 		ConfigureJuniperQos(t, dut)
 	default:
 		ConfigureQoS(t, dut)
-	}
-
-	if deviations.NoZeroSuppression(dut) {
-		configureNoZeroSuppression(t, dut)
 	}
 
 	// Configure ATE interfaces.
@@ -536,27 +535,104 @@ func TestBasicConfigWithTraffic(t *testing.T) {
 
 				}
 			}
-			if !deviations.SkipSamplingQosCounters(dut) && !deviations.QosGetStatePathUnsupported(dut) {
-				// gnmi subscribe sample mode(10 and 15 seconds sample interval) for queue counters
-				subscribeTimeout := 30 * time.Second
-				for _, sampleInterval := range []time.Duration{10 * time.Second, 15 * time.Second} {
-					minWant := int(subscribeTimeout/sampleInterval) - 1
-					for _, data := range trafficFlows {
-						transmitPkts := gnmi.Collect(t, gnmiOpts(t, dut, sampleInterval), gnmi.OC().Qos().Interface(dp3.Name()).Output().Queue(data.queue).TransmitPkts().State(), subscribeTimeout).Await(t)
-						if len(transmitPkts) < minWant {
-							t.Errorf("TransmitPkts: got %d, want >= %d", len(transmitPkts), minWant)
-						}
-						transmitOctets := gnmi.Collect(t, gnmiOpts(t, dut, sampleInterval), gnmi.OC().Qos().Interface(dp3.Name()).Output().Queue(data.queue).TransmitOctets().State(), subscribeTimeout).Await(t)
-						if len(transmitOctets) < minWant {
-							t.Errorf("TransmitOctets: got %d, want >= %d", len(transmitOctets), minWant)
-						}
-						droppedPkts := gnmi.Collect(t, gnmiOpts(t, dut, sampleInterval), gnmi.OC().Qos().Interface(dp3.Name()).Output().Queue(data.queue).DroppedPkts().State(), subscribeTimeout).Await(t)
-						if len(droppedPkts) < minWant {
-							t.Errorf("DroppedPkts: got %d, want >= %d", len(droppedPkts), minWant)
-						}
-						droppedOctets := gnmi.Collect(t, gnmiOpts(t, dut, sampleInterval), gnmi.OC().Qos().Interface(dp3.Name()).Output().Queue(data.queue).DroppedOctets().State(), subscribeTimeout).Await(t)
-						if len(droppedOctets) < minWant {
-							t.Errorf("DroppedOctets: got %d, want >= %d", len(droppedOctets), minWant)
+		})
+	}
+
+	if !deviations.SkipSamplingQosCounters(dut) && !deviations.QosGetStatePathUnsupported(dut) {
+		t.Run("Oversubscription 120 percent of linerate traffic", func(t *testing.T) {
+			type oversubQueue struct {
+				name  string
+				queue string
+				dscp  uint8
+			}
+			oversubQueues := []oversubQueue{
+				{name: "nc1", queue: queues.NC1, dscp: 56},
+				{name: "af4", queue: queues.AF4, dscp: 32},
+				{name: "af3", queue: queues.AF3, dscp: 24},
+				{name: "af2", queue: queues.AF2, dscp: 16},
+				{name: "af1", queue: queues.AF1, dscp: 8},
+				{name: "be0", queue: queues.BE0, dscp: 4},
+				{name: "be1", queue: queues.BE1, dscp: 0},
+			}
+
+			// Send 120% aggregated line rate (60% per input port) one traffic
+			// class at a time so every egress queue—including strict-priority
+			// queues—accumulates non-zero drop counters.
+			for _, oq := range oversubQueues {
+				top.Flows().Clear()
+				for _, src := range []struct {
+					label string
+					intf  attrs.Attributes
+				}{
+					{label: "intf1", intf: intf1},
+					{label: "intf2", intf: intf2},
+				} {
+					flow := top.Flows().Add().SetName("oversub-" + src.label + "-" + oq.name)
+					flow.Metrics().SetEnable(true)
+					flow.TxRx().Device().SetTxNames([]string{src.intf.Name + ".IPv4"}).SetRxNames([]string{intf3.Name + ".IPv4"})
+					ethHeader := flow.Packet().Add().Ethernet()
+					ethHeader.Src().SetValue(src.intf.MAC)
+					ipHeader := flow.Packet().Add().Ipv4()
+					ipHeader.Src().SetValue(src.intf.IPv4)
+					ipHeader.Dst().SetValue(intf3.IPv4)
+					ipHeader.Priority().Dscp().Phb().SetValue(uint32(oq.dscp))
+					flow.Size().SetFixed(1000)
+					flow.Rate().SetPercentage(60)
+				}
+				ate.OTG().PushConfig(t, top)
+				ate.OTG().StartProtocols(t)
+				t.Logf("Running 120%% oversubscription burst for queue %q (%s)", oq.queue, oq.name)
+				ate.OTG().StartTraffic(t)
+				time.Sleep(5 * time.Second)
+				ate.OTG().StopTraffic(t)
+			}
+
+			opts := getOptsForFunctionalTranslator(t, dut, deviations.QosFt(dut))
+			isPositive := func(val *ygnmi.Value[uint64]) bool {
+				v, ok := val.Val()
+				return ok && v > 0
+			}
+			const dropTimeout = 30 * time.Second
+			for _, oq := range oversubQueues {
+				qPath := gnmi.OC().Qos().Interface(dp3.Name()).Output().Queue(oq.queue)
+				pkts, ok := gnmi.Watch(t, dut.GNMIOpts().WithYGNMIOpts(opts...), qPath.DroppedPkts().State(), dropTimeout, isPositive).Await(t)
+				if !ok {
+					t.Errorf("Queue %q (%s): DroppedPkts did not become > 0 within %v", oq.queue, oq.name, dropTimeout)
+				}
+				octets, ok := gnmi.Watch(t, dut.GNMIOpts().WithYGNMIOpts(opts...), qPath.DroppedOctets().State(), dropTimeout, isPositive).Await(t)
+				if !ok {
+					t.Errorf("Queue %q (%s): DroppedOctets did not become > 0 within %v", oq.queue, oq.name, dropTimeout)
+				}
+				pktVal, _ := pkts.Val()
+				octetVal, _ := octets.Val()
+				t.Logf("Queue %q (%s): DroppedPkts=%d DroppedOctets=%d", oq.queue, oq.name, pktVal, octetVal)
+			}
+
+			// Verify gNMI subscribe SAMPLE mode (10s and 15s intervals)
+			// concurrently across the 4 counters for one queue at a time to stay
+			// within device concurrent gNMI subscription limits.
+			const subscribeTimeout = 30 * time.Second
+			type counterCollector struct {
+				queue     string
+				name      string
+				collector *gnmi.Collector[uint64]
+			}
+			for _, sampleInterval := range []time.Duration{10 * time.Second, 15 * time.Second} {
+				minWant := int(subscribeTimeout/sampleInterval) - 1
+				sampleOpts := gnmiOpts(t, dut, sampleInterval)
+				for _, oq := range oversubQueues {
+					qPath := gnmi.OC().Qos().Interface(dp3.Name()).Output().Queue(oq.queue)
+					collectors := []counterCollector{
+						{queue: oq.queue, name: "TransmitPkts", collector: gnmi.Collect(t, sampleOpts, qPath.TransmitPkts().State(), subscribeTimeout)},
+						{queue: oq.queue, name: "TransmitOctets", collector: gnmi.Collect(t, sampleOpts, qPath.TransmitOctets().State(), subscribeTimeout)},
+						{queue: oq.queue, name: "DroppedPkts", collector: gnmi.Collect(t, sampleOpts, qPath.DroppedPkts().State(), subscribeTimeout)},
+						{queue: oq.queue, name: "DroppedOctets", collector: gnmi.Collect(t, sampleOpts, qPath.DroppedOctets().State(), subscribeTimeout)},
+					}
+					for _, c := range collectors {
+						vals := c.collector.Await(t)
+						t.Logf("Queue %q %s (interval %v): got %d samples (want >= %d)", c.queue, c.name, sampleInterval, len(vals), minWant)
+						if len(vals) < minWant {
+							t.Errorf("Queue %q %s (interval %v): got %d samples, want >= %d", c.queue, c.name, sampleInterval, len(vals), minWant)
 						}
 					}
 				}
@@ -1766,53 +1842,4 @@ func gnmiOpts(t *testing.T, dut *ondatra.DUTDevice, interval time.Duration) *gnm
 	opts = append(opts, ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE))
 	opts = append(opts, ygnmi.WithSampleInterval(interval))
 	return dut.GNMIOpts().WithYGNMIOpts(opts...)
-}
-func configureNoZeroSuppression(t *testing.T, dut *ondatra.DUTDevice) {
-	// Disable Zero suppression
-	t.Logf("Disable zero suppression:\n%s", dut.Vendor())
-	var config string
-	switch dut.Vendor() {
-	case ondatra.JUNIPER:
-		config = disableZeroSuppression()
-		t.Logf("Push the CLI config:\n%s", config)
-
-	default:
-		t.Errorf("Invalid configuration")
-	}
-	gnmiClient := dut.RawAPIs().GNMI(t)
-	gpbSetRequest := buildCliConfigRequest(config)
-
-	t.Log("gnmiClient Set CLI config")
-	if _, err := gnmiClient.Set(context.Background(), gpbSetRequest); err != nil {
-		t.Fatalf("gnmiClient.Set() with unexpected error: %v", err)
-	}
-}
-
-func buildCliConfigRequest(config string) *gpb.SetRequest {
-	// Build config with Origin set to cli and Ascii encoded config.
-	gpbSetRequest := &gpb.SetRequest{
-		Update: []*gpb.Update{{
-			Path: &gpb.Path{
-				Origin: "cli",
-				Elem:   []*gpb.PathElem{},
-			},
-			Val: &gpb.TypedValue{
-				Value: &gpb.TypedValue_AsciiVal{
-					AsciiVal: config,
-				},
-			},
-		}},
-	}
-	return gpbSetRequest
-}
-
-func disableZeroSuppression() string {
-	return (`
-	services {
-		analytics {
-			zero-suppression {
-				no-zero-suppression;
-			}
-		}
-	}`)
 }

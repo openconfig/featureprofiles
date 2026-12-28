@@ -48,7 +48,7 @@ const (
 	defaultMinRefTeardown        = 10 * time.Second
 	defaultPollGracePeriod       = 120 * time.Second
 	// Cisco WBB WAN ports enforce a 180s carrier-delay up timer and require the far-end
-	// reflector to wait before enabling PMD loopback (b/529815281, b/568225273).
+	// reflector to wait before enabling PMD loopback.
 	ciscoMinSetupDuration = 210 * time.Second
 	ciscoRefPreSync       = 30 * time.Second
 )
@@ -56,14 +56,29 @@ const (
 // Config configures packet link qualification test execution.
 type Config struct {
 	// TargetSpeed filters link discovery to ports of the given Ondatra speed.
-	// If zero, all linked DUT port pairs in the testbed are qualified.
+	// If zero, linked DUT port pairs of every speed are discovered.
 	TargetSpeed ondatra.Speed
+	// NumLinkPairs is the number of discovered link pairs qualified concurrently in the
+	// Singleton and Member-Link LAG subtests. Values <= 1 qualify only the first pair. Run fails
+	// if fewer pairs are discovered. When TargetSpeed is zero, the fastest qualified pair sets
+	// the expected minimum generator max_bps.
+	NumLinkPairs int
 	// TestDuration overrides the active traffic qualification duration when > 0.
 	TestDuration time.Duration
 	// RunMaxPPSSubtest controls whether single-link Max-PPS qualification runs.
 	RunMaxPPSSubtest bool
-	// RunLAGSubtest controls whether single-pair static Member-Link LAG qualification runs.
+	// RunLAGSubtest controls whether static Member-Link LAG qualification runs.
 	RunLAGSubtest bool
+	// PerPortCreate makes the Singleton and Member-Link LAG subtests create each interface's
+	// qualification with its own Create RPC, issued concurrently, instead of one Create RPC per
+	// DUT carrying all interfaces.
+	PerPortCreate bool
+	// StrictDelete makes the Singleton and Member-Link LAG subtests assert qualification deletion:
+	// the test fails if a Delete RPC returns an error or a non-OK per-ID status, or if List still
+	// returns a deleted ID (checked once, after waiting for the removal when
+	// link_qual_wait_after_delete_required is set). By default deletion is best effort. Cleanup and
+	// pre-clean deletions are always best effort.
+	StrictDelete bool
 }
 
 // LinkEndpoint identifies one side of a qualified physical link.
@@ -374,7 +389,9 @@ func calculateDurationsFromTiming(genMinSetup, genMinTeardown, genMinSample, set
 }
 
 // ValidateStatsPair verifies completion status, non-zero packet counters, error/drop absence,
-// loss tolerance, expected rate delivery, and optional reflector counter consistency.
+// loss tolerance, expected rate delivery, and optional reflector counter consistency. The
+// reflector result must always exist and report status OK and COMPLETED, even when its counters
+// are not validated (validateReflector false, for PMD loopback or plq_reflector_stats_unsupported).
 func ValidateStatsPair(genRes, refRes *plqpb.QualificationResult, expected TrafficParams, validateReflector bool) error {
 	if err := validateResultHealth("generator", genRes); err != nil {
 		return err
@@ -398,6 +415,9 @@ func ValidateStatsPair(genRes, refRes *plqpb.QualificationResult, expected Traff
 		return err
 	}
 
+	if err := validateResultStatus("reflector", refRes); err != nil {
+		return err
+	}
 	if !validateReflector {
 		return nil
 	}
@@ -570,7 +590,8 @@ func reflectorSetupTeardown(refCaps *plqpb.ReflectorCapabilities) (time.Duration
 	return 0, 0, fmt.Errorf("reflector capabilities contain neither PmdLoopback nor AsicLoopback timing")
 }
 
-func validateResultHealth(role string, res *plqpb.QualificationResult) error {
+// validateResultStatus checks that res exists, reports status code OK, and is COMPLETED.
+func validateResultStatus(role string, res *plqpb.QualificationResult) error {
 	if res == nil {
 		return fmt.Errorf("%s result is missing", role)
 	}
@@ -579,6 +600,14 @@ func validateResultHealth(role string, res *plqpb.QualificationResult) error {
 	}
 	if res.GetState() != plqpb.QualificationState_QUALIFICATION_STATE_COMPLETED {
 		return fmt.Errorf("%s state got %v, want COMPLETED", role, res.GetState())
+	}
+	return nil
+}
+
+// validateResultHealth checks validateResultStatus and that res reports no packet errors or drops.
+func validateResultHealth(role string, res *plqpb.QualificationResult) error {
+	if err := validateResultStatus(role, res); err != nil {
+		return err
 	}
 	if res.GetPacketsError() != 0 {
 		return fmt.Errorf("%s reported %d packet errors", role, res.GetPacketsError())
