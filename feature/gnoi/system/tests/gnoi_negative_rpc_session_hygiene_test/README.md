@@ -308,9 +308,10 @@ The same oracle is used after every probe.
     stream has delivered a sample at least its own interval after the
     probe's last channel closed, and the second snapshot of condition (b)
     holds only entries seen in a sample received after the first snapshot.
-    If no such sample arrives within `<sentinel_gap>` (plus the completion
-    margin, see `<settle_timeout>`), no leak verdict is given and the oracle
-    is treated as stalled. Here a sample is one complete `SAMPLE` cycle of
+    If no such sample arrives within `<sentinel_gap>` plus `1.5` x the
+    longest oracle stream interval (for the heartbeat rule below) and the
+    completion margin (see `<settle_timeout>`), no leak verdict is given and
+    the oracle is treated as stalled. Here a sample is one complete `SAMPLE` cycle of
     one kind of data on a stream (its list entries, or its heartbeat): a DUT
     may split one cycle into several notifications, so notifications of the
     same kind that arrive less than half of that stream's interval apart,

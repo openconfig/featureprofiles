@@ -1515,7 +1515,10 @@ func (o *oracle) evaluate(ctx context.Context, pre snapshot, closedAt time.Time)
 	// The second snapshot holds only entries seen in a sample received after
 	// t1, at least one stream interval later, so an entry in both snapshots
 	// was present in 2 samples after <settle_timeout>.
-	freshWait := sentinelGapFactor*o.interval + margin
+	// presence() covers the heartbeat fallback of an empty connection list,
+	// whose sample must start presence() after t1 + interval (as in
+	// recordSessionBaseline).
+	freshWait := sentinelGapFactor*o.interval + o.presence() + margin
 	fresh := o.waitUntil(ctx, t1.Add(freshWait), func() bool {
 		return time.Since(t1) >= o.interval && o.sampledSince(t1, 2)
 	})
