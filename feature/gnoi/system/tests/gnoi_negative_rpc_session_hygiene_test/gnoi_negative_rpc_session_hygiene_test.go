@@ -780,20 +780,76 @@ type snapshot struct {
 	sessions map[string]string // ID -> username
 }
 
+// sampleTrack follows the samples of one kind of data on an oracle stream:
+// the list entries (connections or sessions) or the heartbeat. Tracking them
+// separately keeps a heartbeat that the DUT samples out of phase with the
+// list from merging into, or closing, a list sample.
+type sampleTrack struct {
+	got        bool
+	last       time.Time   // last notification of this kind
+	cycleStart time.Time   // first notification of the latest sample
+	doneStart  time.Time   // first notification of the sample before it
+	starts     []time.Time // starts of the first warmupSamples samples
+}
+
+// add records a notification of this kind received at now. A notification
+// starts a new sample when the previous one of this kind is burstGap or more
+// older, or when the current sample started burstGap or more earlier, so a
+// stream that never goes silent still advances from sample to sample.
+func (k *sampleTrack) add(now time.Time, burstGap time.Duration) {
+	if !k.got || now.Sub(k.last) >= burstGap || now.Sub(k.cycleStart) >= burstGap {
+		k.doneStart, k.cycleStart = k.cycleStart, now
+		if len(k.starts) < warmupSamples {
+			k.starts = append(k.starts, now)
+		}
+	}
+	k.got, k.last = true, now
+}
+
+// completeStart returns when the latest complete sample of this kind started,
+// or the zero time when none is complete yet: a sample is complete once no
+// notification of its kind has arrived for burstGap, or the next one started.
+func (k *sampleTrack) completeStart(now time.Time, burstGap time.Duration) time.Time {
+	if k.got && now.Sub(k.last) >= burstGap {
+		return k.cycleStart
+	}
+	return k.doneStart
+}
+
 // oracleStream is one long-lived subscription of the oracle. The oracle
 // opens one stream per schema origin, so that each stream carries its origin
-// once in the request prefix.
+// once in the request prefix. Each stream has its own sample interval, and
+// its list samples and heartbeat samples are tracked separately from its
+// liveness (any notification).
 type oracleStream struct {
-	origin      string
-	paths       []*gpb.Path
-	gotFirst    bool          // a non-empty notification or sync_response arrived
-	gotData     bool          // a non-empty notification arrived
-	lastUpdate  time.Time     // last non-empty notification
-	maxGap      time.Duration // longest gap between notifications
-	cycleStart  time.Time     // first notification of the latest sample
-	doneStart   time.Time     // first notification of the sample before it
-	cycleStarts []time.Time   // starts of the first warmupSamples samples
-	err         error         // why the stream ended
+	origin     string
+	paths      []*gpb.Path
+	heartbeat  bool          // the stream also samples heartbeatPath
+	interval   time.Duration // this stream's sample interval (Setup Step 4)
+	gotFirst   bool          // a non-empty notification or sync_response arrived
+	gotData    bool          // a non-empty notification arrived
+	lastUpdate time.Time     // last non-empty notification (liveness)
+	maxGap     time.Duration // longest gap between notifications (liveness)
+	list       sampleTrack   // samples that carry connection or session entries
+	hb         sampleTrack   // samples that carry the heartbeat
+	err        error         // why the stream ended
+}
+
+// burstGap is half of the stream's sample interval (see sampleTrack.add).
+func (s *oracleStream) burstGap() time.Duration { return s.interval / 2 }
+
+// presence is 1.5 x the stream's sample interval (README `Presence rule`).
+func (s *oracleStream) presence() time.Duration { return s.interval * 3 / 2 }
+
+// measured returns the samples that measure the stream's interval in Setup
+// Step 4: the heartbeat, which is always present, on a stream that carries
+// it, and otherwise the list (the session table always holds the oracle's
+// own session).
+func (s *oracleStream) measured() *sampleTrack {
+	if s.heartbeat {
+		return &s.hb
+	}
+	return &s.list
 }
 
 type oracle struct {
@@ -804,7 +860,7 @@ type oracle struct {
 	conns        map[string]*seenEntry
 	sessions     map[string]*seenEntry
 	notify       chan struct{}
-	interval     time.Duration
+	interval     time.Duration // the longest stream interval (<effective_interval> or slower)
 	streams      []*oracleStream
 	pendingFirst int    // streams without a first sign of life yet
 	connChecks   bool   // connection list populated (Setup Step 4)
@@ -854,14 +910,21 @@ func oracleGroups(paths []*gpb.Path) []*oracleStream {
 	}
 	if s, ok := byOrigin[heartbeatPath.GetOrigin()]; ok {
 		s.paths = append(s.paths, heartbeatPath)
+		s.heartbeat = true
 	}
 	return out
 }
 
-// setStreams registers the streams before any of them starts.
+// setStreams registers the streams before any of them starts. Every stream
+// starts with the oracle's interval (<effective_interval>).
 func (o *oracle) setStreams(streams []*oracleStream) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	for _, s := range streams {
+		if s.interval == 0 {
+			s.interval = o.interval
+		}
+	}
 	o.streams = streams
 	o.pendingFirst = len(streams)
 }
@@ -967,92 +1030,164 @@ func startOracle(t *testing.T, dut *ondatra.DUTDevice, gnoiServer string, interv
 		}
 		go o.run(s, stream)
 	}
+	// The warm-up (first sample, then warmupSamples samples on every stream)
+	// is bounded by the larger of <settle_timeout> and <rpc_timeout>, so that
+	// a native stream that samples every 20 to 30 seconds is not cut off.
+	warm := o.settle()
+	if warm < rpcTimeout {
+		warm = rpcTimeout
+	}
+	deadline := time.Now().Add(warm)
 	select {
 	case <-o.firstSample:
 	case <-o.stopped:
-		err := o.streamErr()
+		err := o.endedErr()
 		o.close()
 		return nil, fmt.Errorf("Setup Step 4: the oracle subscription ended before its first sample: %v", err)
-	case <-time.After(settleFor(interval)):
+	case <-time.After(time.Until(deadline)):
 		o.close()
-		return nil, fmt.Errorf("Setup Step 4: the oracle subscription delivered no sample within %v", settleFor(interval))
+		return nil, fmt.Errorf("Setup Step 4: the oracle subscription delivered no sample within %v", warm)
 	}
 	// Wait, on samples, until every stream has started warmupSamples
 	// samples, and measure each stream's sample interval from them.
-	o.waitUntil(context.Background(), time.Now().Add(o.settle()), func() bool {
+	warmed := o.waitUntil(context.Background(), deadline, func() bool {
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		for _, s := range o.streams {
-			if len(s.cycleStarts) < warmupSamples {
+			if len(s.measured().starts) < warmupSamples {
 				return false
 			}
 		}
 		return true
 	})
-	o.adoptStreamInterval(t)
+	// Fail fast: a stream that ended, or that did not deliver warmupSamples
+	// samples (including a stream without any data), leaves no oracle.
+	if err := o.endedErr(); err != nil {
+		o.close()
+		return nil, fmt.Errorf("Setup Step 4: the oracle subscription ended during its warm-up: %v", err)
+	}
+	if !warmed {
+		status := o.warmupStatus()
+		o.close()
+		return nil, fmt.Errorf("Setup Step 4: the oracle warm-up did not complete within %v (%d samples needed per stream): %s", warm, warmupSamples, status)
+	}
+	o.adoptStreamIntervals(t)
 	return o, nil
 }
 
-// adoptStreamInterval implements the oracle part of `Sample interval honoured
-// by the DUT`: when an oracle stream samples more slowly than
-// <effective_interval> (for example, a native-schema session stream), the
-// oracle uses that stream's measured interval for all of its limits. The
-// interval is the largest gap between the warm-up samples after the first
-// one. It also resets the stream gaps of the warm-up, so that startup jitter
-// is not counted as a stall.
-func (o *oracle) adoptStreamInterval(t *testing.T) {
+// endedErr returns why an oracle stream ended, or nil. Unlike streamErr it
+// does not apply the stall gap, which is checked only after the warm-up.
+func (o *oracle) endedErr() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, s := range o.streams {
-		starts := s.cycleStarts
-		if len(starts) >= warmupSamples {
-			starts = starts[1:]
+		if s.err != nil {
+			return fmt.Errorf("oracle stream (origin %q) ended: %v", s.origin, s.err)
 		}
-		if len(starts) >= 2 {
-			if iv := steadyInterval(starts); iv > o.interval {
-				t.Logf("Setup Step 4: the oracle stream (origin %q) samples every %v, more slowly than <effective_interval> %v; the oracle uses %v",
-					s.origin, iv.Round(time.Millisecond), o.interval.Round(time.Millisecond), iv.Round(time.Millisecond))
-				o.interval = iv
+	}
+	return nil
+}
+
+// warmupStatus lists the warm-up samples received per stream.
+func (o *oracle) warmupStatus() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var parts []string
+	for _, s := range o.streams {
+		parts = append(parts, fmt.Sprintf("origin %q: %d samples (data received: %v)", s.origin, len(s.measured().starts), s.gotData))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// adoptStreamIntervals implements the oracle part of `Sample interval
+// honoured by the DUT`: each stream's interval is the gap between its last 2
+// warm-up samples, and never less than <effective_interval>. Every limit of
+// a stream (burstGap, presence, stall gap) uses that stream's own interval,
+// so a slower native stream or a warm-up spike on one stream never affects
+// another stream; the oracle-wide waits (settle, second snapshot) use the
+// longest stream interval. It also resets the stream gaps of the warm-up,
+// so that startup jitter is not counted as a stall.
+func (o *oracle) adoptStreamIntervals(t *testing.T) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	base := o.interval
+	for _, s := range o.streams {
+		if starts := s.measured().starts; len(starts) >= warmupSamples {
+			if iv := starts[warmupSamples-1].Sub(starts[warmupSamples-2]); iv > base {
+				t.Logf("Setup Step 4: the oracle stream (origin %q) samples every %v, more slowly than <effective_interval> %v; its limits use %v",
+					s.origin, iv.Round(time.Millisecond), base.Round(time.Millisecond), iv.Round(time.Millisecond))
+				s.interval = iv
 			}
+		}
+		if s.interval > o.interval {
+			o.interval = s.interval
 		}
 		s.maxGap = 0
 	}
 }
 
-// presence is how long an entry stays present after its last sighting,
-// measured on the stream that carries it: the entry counts as absent only
-// once that stream has delivered a complete sample that started at least
-// 1.5 x <effective_interval> after the entry was last seen. A stalled stream
-// therefore never ages an entry out; the stall is caught by streamErr
-// instead (README `Presence rule`).
+// presence is 1.5 x the longest stream interval; the presence rule itself is
+// applied per stream (see presentLocked).
 func (o *oracle) presence() time.Duration { return o.interval * 3 / 2 }
 
-// settle returns <settle_timeout>.
+// settle returns <settle_timeout> for the longest stream interval.
 func (o *oracle) settle() time.Duration { return settleFor(o.interval) }
 
-// burstGap separates the samples of one oracle stream (README `Presence
-// rule`): a DUT may split one SAMPLE cycle into several notifications (for
-// example, the heartbeat and each list entry), which arrive less than half
-// an <effective_interval> apart. A sample is complete once its stream has
-// been silent for burstGap or the next sample has started, so a partly
-// received sample never decides convergence, absence, or the second
-// snapshot.
-func (o *oracle) burstGap() time.Duration { return o.interval / 2 }
-
-// completeStartLocked returns when the latest complete sample of s started,
-// or the zero time when no sample of s is complete yet.
-func (o *oracle) completeStartLocked(s *oracleStream, now time.Time) time.Time {
-	if s.gotData && now.Sub(s.lastUpdate) >= o.burstGap() {
-		return s.cycleStart
+// recheck is how often waitUntil re-checks its condition: half of the
+// shortest burstGap of any stream, because a sample also completes when its
+// stream goes silent.
+func (o *oracle) recheck() time.Duration {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var r time.Duration
+	for _, s := range o.streams {
+		if bg := s.burstGap() / 2; bg > 0 && (r == 0 || bg < r) {
+			r = bg
+		}
 	}
-	return s.doneStart
+	if r == 0 {
+		r = time.Second
+	}
+	return r
+}
+
+// completionMargin is the headroom every oracle wait adds to its
+// <settle_timeout> or <sentinel_gap> bound: the longest burstGap of any
+// stream (the silence that completes the last sample) plus the re-check
+// period, so that the completion delay never causes a false timeout.
+func (o *oracle) completionMargin() time.Duration {
+	o.mu.Lock()
+	var m time.Duration
+	for _, s := range o.streams {
+		if bg := s.burstGap(); bg > m {
+			m = bg
+		}
+	}
+	o.mu.Unlock()
+	return m + o.recheck()
+}
+
+// sampledSinceLocked reports whether stream s has delivered a complete
+// sample after t: a complete list sample that started after t or, on a
+// stream with a heartbeat, a complete heartbeat sample that started at least
+// presence() after t. The heartbeat rule covers a list that is empty (which
+// the DUT does not stream) and gives a list sample that the DUT samples out
+// of phase with the heartbeat 1.5 x the interval to arrive.
+func (o *oracle) sampledSinceLocked(s *oracleStream, t, now time.Time) bool {
+	bg := s.burstGap()
+	if s.list.completeStart(now, bg).After(t) {
+		return true
+	}
+	return s.heartbeat && s.hb.completeStart(now, bg).After(t.Add(s.presence()))
 }
 
 // sampledSince reports whether every oracle stream has delivered a complete
-// sample that started after t (see burstGap). Every stream always carries
-// data (the OpenConfig stream its heartbeat, the session stream the
-// oracle's own session), so a stream without data never counts as sampled.
-func (o *oracle) sampledSince(t time.Time) bool {
+// sample (see sampledSinceLocked) after t plus halves x half of that
+// stream's own interval, so that slower streams wait proportionally longer.
+// Every stream always carries data (the OpenConfig stream its heartbeat, the
+// session stream the oracle's own session), so a stream without data never
+// counts as sampled.
+func (o *oracle) sampledSince(t time.Time, halves int) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if len(o.streams) == 0 {
@@ -1060,7 +1195,7 @@ func (o *oracle) sampledSince(t time.Time) bool {
 	}
 	now := time.Now()
 	for _, s := range o.streams {
-		if !o.completeStartLocked(s, now).After(t) {
+		if !o.sampledSinceLocked(s, t.Add(time.Duration(halves)*s.interval/2), now) {
 			return false
 		}
 	}
@@ -1107,31 +1242,38 @@ func (o *oracle) markFirstLocked(s *oracleStream) {
 }
 
 // ingest records every connection and session entry seen in a notification
-// of stream s and tracks the samples of s (see burstGap). Heartbeat updates
-// match no list and only prove liveness. A notification without updates
-// carries no entry and is ignored, so it never counts as a sample.
+// of stream s and tracks the samples of s: list samples (connection or
+// session entries) and heartbeat samples separately, and liveness from any
+// notification. A notification without updates carries no entry and is
+// ignored, so it never counts as a sample.
 func (o *oracle) ingest(s *oracleStream, n *gpb.Notification, now time.Time) {
 	if len(n.GetUpdate()) == 0 {
 		return
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	listSeen, hbSeen := false, false
 	for _, u := range n.GetUpdate() {
 		elems := append(append([]*gpb.PathElem{}, n.GetPrefix().GetElem()...), u.GetPath().GetElem()...)
 		if o.connPath != nil {
 			if key, addr, ok := matchList(elems, o.connPath, "address"); ok {
 				o.touch(o.conns, key, s, now).address = addr
+				listSeen = true
 				continue
 			}
 		}
-		if o.sessPath == nil {
-			continue
-		}
-		if key, _, ok := matchList(elems, o.sessPath, ""); ok {
-			e := o.touch(o.sessions, key, s, now)
-			if leaf := elemName(elems[len(elems)-1].GetName()); usernameLeaves[leaf] {
-				e.username = typedString(u.GetVal())
+		if o.sessPath != nil {
+			if key, _, ok := matchList(elems, o.sessPath, ""); ok {
+				e := o.touch(o.sessions, key, s, now)
+				if leaf := elemName(elems[len(elems)-1].GetName()); usernameLeaves[leaf] {
+					e.username = typedString(u.GetVal())
+				}
+				listSeen = true
+				continue
 			}
+		}
+		if s.heartbeat && isHeartbeat(elems) {
+			hbSeen = true
 		}
 	}
 	if s.gotData {
@@ -1139,15 +1281,28 @@ func (o *oracle) ingest(s *oracleStream, n *gpb.Notification, now time.Time) {
 			s.maxGap = gap
 		}
 	}
-	if !s.gotData || now.Sub(s.lastUpdate) >= o.burstGap() {
-		// A new sample starts, so the previous one is complete.
-		s.doneStart, s.cycleStart = s.cycleStart, now
-		if len(s.cycleStarts) < warmupSamples {
-			s.cycleStarts = append(s.cycleStarts, now)
+	s.gotData, s.lastUpdate = true, now
+	if listSeen {
+		s.list.add(now, s.burstGap())
+	}
+	if hbSeen {
+		s.hb.add(now, s.burstGap())
+	}
+	o.markFirstLocked(s)
+}
+
+// isHeartbeat reports whether elems is heartbeatPath.
+func isHeartbeat(elems []*gpb.PathElem) bool {
+	hb := heartbeatPath.GetElem()
+	if len(elems) != len(hb) {
+		return false
+	}
+	for i, e := range hb {
+		if elemName(elems[i].GetName()) != e.GetName() {
+			return false
 		}
 	}
-	s.gotData, s.lastUpdate = true, now
-	o.markFirstLocked(s)
+	return true
 }
 
 func (o *oracle) touch(m map[string]*seenEntry, key string, s *oracleStream, now time.Time) *seenEntry {
@@ -1234,26 +1389,33 @@ func (o *oracle) snapshotSince(since time.Time) snapshot {
 	return s
 }
 
-// presentLocked reports whether e is still present: the stream that carries
-// it has not delivered a complete sample that started presence() or more
-// after e was last seen.
+// presentLocked reports whether e is still present (README `Presence rule`):
+// e is absent once the stream that carries it has delivered a complete list
+// sample that started presence() or more after e was last seen or, on a
+// stream with a heartbeat (whose list can become empty and then is not
+// streamed), a complete heartbeat sample that started 2 x presence() or more
+// after it. Both use the stream's own interval. A stalled stream therefore
+// never ages an entry out; the stall is caught by streamErr instead.
 func (o *oracle) presentLocked(e *seenEntry, now time.Time) bool {
-	return e.src == nil || o.completeStartLocked(e.src, now).Sub(e.lastSeen) < o.presence()
+	s := e.src
+	if s == nil {
+		return true
+	}
+	bg := s.burstGap()
+	if s.list.completeStart(now, bg).Sub(e.lastSeen) >= s.presence() {
+		return false
+	}
+	return !(s.heartbeat && s.hb.completeStart(now, bg).Sub(e.lastSeen) >= 2*s.presence())
 }
 
 // waitUntil blocks until cond is true, the deadline passes, or the oracle
-// subscription stops, waking on every oracle notification and every quarter
-// <effective_interval>, because a sample also completes when its stream goes
-// silent (see burstGap). This re-checks a predicate; it is not a static
-// sleep.
+// subscription stops, waking on every oracle notification and every
+// recheck() period, because a sample also completes when its stream goes
+// silent. This re-checks a predicate; it is not a static sleep.
 func (o *oracle) waitUntil(ctx context.Context, deadline time.Time, cond func() bool) bool {
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	recheck := o.burstGap() / 2
-	if recheck <= 0 {
-		recheck = time.Second
-	}
-	tick := time.NewTicker(recheck)
+	tick := time.NewTicker(o.recheck())
 	defer tick.Stop()
 	for {
 		if cond() {
@@ -1328,11 +1490,15 @@ func (o *oracle) evaluate(ctx context.Context, pre snapshot, closedAt time.Time)
 		// appeared in it), so there is nothing to wait for.
 		return leakResult{}
 	}
-	converged := o.waitUntil(ctx, closedAt.Add(o.settle()), func() bool {
-		// "No new entry" counts only once every stream has delivered a sample
-		// cycle that started after the close, so that a session the probe
-		// opened but no sample has shown yet cannot be missed.
-		if !o.sampledSince(closedAt.Add(o.interval)) {
+	// Every oracle wait adds completionMargin to its bound, so that the
+	// silence that completes the last sample never causes a false timeout.
+	margin := o.completionMargin()
+	converged := o.waitUntil(ctx, closedAt.Add(o.settle()+margin), func() bool {
+		// "No new entry" counts only once every stream has delivered a
+		// complete sample at least its own interval after the close, so that
+		// a session the probe opened but no sample has shown yet cannot be
+		// missed.
+		if !o.sampledSince(closedAt, 2) {
 			return false
 		}
 		r := o.newEntries(pre, o.snapshot())
@@ -1347,16 +1513,17 @@ func (o *oracle) evaluate(ctx context.Context, pre snapshot, closedAt time.Time)
 	first := o.newEntries(pre, o.snapshot())
 	t1 := time.Now()
 	// The second snapshot holds only entries seen in a sample received after
-	// t1, at least <effective_interval> later, so an entry in both snapshots
+	// t1, at least one stream interval later, so an entry in both snapshots
 	// was present in 2 samples after <settle_timeout>.
-	fresh := o.waitUntil(ctx, t1.Add(sentinelGapFactor*o.interval), func() bool {
-		return time.Since(t1) >= o.interval && o.sampledSince(t1.Add(o.interval))
+	freshWait := sentinelGapFactor*o.interval + margin
+	fresh := o.waitUntil(ctx, t1.Add(freshWait), func() bool {
+		return time.Since(t1) >= o.interval && o.sampledSince(t1, 2)
 	})
 	if err := noVerdict(); err != nil {
 		return leakResult{err: err}
 	}
 	if !fresh {
-		return leakResult{err: fmt.Errorf("no fresh oracle sample within %v of the first leak snapshot", sentinelGapFactor*o.interval)}
+		return leakResult{err: fmt.Errorf("no fresh oracle sample within %v of the first leak snapshot", freshWait)}
 	}
 	second := o.newEntries(pre, o.snapshotSince(t1))
 	return leakResult{
@@ -1391,10 +1558,10 @@ func (o *oracle) close() {
 
 // streamErr returns why an oracle stream stopped, or nil while every stream
 // is streaming (or after the test closed the oracle on purpose). A stream
-// that delivered data and then stays silent for 3 x <effective_interval>
-// counts as stopped; the OpenConfig stream always carries the heartbeat and
-// the native session stream always holds the oracle's own session, so
-// silence is a stall, not an empty list.
+// that delivered data and then stays silent for 3 x its own interval counts
+// as stopped. Liveness counts any notification: the OpenConfig stream always
+// carries the heartbeat and the native session stream always holds the
+// oracle's own session, so silence is a stall, not an empty list.
 func (o *oracle) streamErr() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1406,11 +1573,11 @@ func (o *oracle) streamErr() error {
 			return fmt.Errorf("oracle stream (origin %q) ended: %v", s.origin, s.err)
 		}
 	}
-	limit := sentinelGapFactor * o.interval
 	for _, s := range o.streams {
 		if !s.gotData {
 			continue
 		}
+		limit := sentinelGapFactor * s.interval
 		// A past gap also invalidates the oracle: absence could not be
 		// confirmed by fresh samples during a stall.
 		if s.maxGap > limit {
@@ -1596,10 +1763,11 @@ func getConfigSubtree(ctx context.Context, get getFunc, p string) (map[string]st
 	if err != nil {
 		return nil, err
 	}
-	gp.Origin = "openconfig"
+	// The origin is carried in the request prefix, as for the oracle
+	// subscriptions (some DUTs ignore an origin set only on the path).
 	rctx, cancel := context.WithTimeout(ctx, gnmiConfigTimeout)
 	defer cancel()
-	resp, err := get(rctx, &gpb.GetRequest{Path: []*gpb.Path{gp}, Type: gpb.GetRequest_CONFIG, Encoding: gpb.Encoding_JSON_IETF})
+	resp, err := get(rctx, &gpb.GetRequest{Prefix: &gpb.Path{Origin: "openconfig"}, Path: []*gpb.Path{gp}, Type: gpb.GetRequest_CONFIG, Encoding: gpb.Encoding_JSON_IETF})
 	switch status.Code(err) {
 	case codes.NotFound:
 		return map[string]string{}, nil
@@ -1633,9 +1801,20 @@ func flattenUpdate(base string, prefix *gpb.Path, u *gpb.Update, out map[string]
 			key = base + s
 		}
 	}
-	var v any
-	if b := u.GetVal().GetJsonIetfVal(); len(b) > 0 && json.Unmarshal(b, &v) == nil {
-		flattenJSON(key, v, out)
+	// A JSON_IETF or JSON value is unpacked into leaves, so that the
+	// sensitive-leaf redaction applies to each of them. A JSON value that
+	// cannot be unpacked (for example, a raw /system/aaa blob) is compared by
+	// its SHA-256 digest and never stored or logged in clear.
+	for _, b := range [][]byte{u.GetVal().GetJsonIetfVal(), u.GetVal().GetJsonVal()} {
+		if len(b) == 0 {
+			continue
+		}
+		var v any
+		if json.Unmarshal(b, &v) == nil {
+			flattenJSON(key, v, out)
+		} else {
+			out[key] = fmt.Sprintf("<unparsed JSON value, sha256:%x>", sha256.Sum256(b))
+		}
 		return
 	}
 	out[key] = typedValueString(u.GetVal())
@@ -3072,8 +3251,12 @@ func recordSessionBaseline(ctx context.Context, t *testing.T, e *testEnv) error 
 	// once a later sample confirms it (event-driven on oracle samples).
 	settled := e.lastCloseTime()
 	if !settled.IsZero() {
-		after := settled.Add(e.orc.interval + e.orc.presence())
-		e.orc.waitUntil(ctx, settled.Add(e.orc.settle()), func() bool { return e.orc.sampledSince(after) })
+		// Every stream must deliver a complete sample at least 2.5 x its own
+		// interval after the close; the bound is <settle_timeout> plus
+		// presence() and the completion margin, so that this wait never
+		// ends before that sample can complete.
+		bound := e.orc.settle() + e.orc.presence() + e.orc.completionMargin()
+		e.orc.waitUntil(ctx, settled.Add(bound), func() bool { return e.orc.sampledSince(settled, 5) })
 	}
 	e.baseSet = e.orc.snapshot()
 	t.Logf("Setup Step 4: baseline has %d connections and %d sessions; <client_address> %q; client identity %q",
@@ -3535,8 +3718,8 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 	}
 	// Absence counts only from a sample received after the channel closed.
 	closed := e.lastCloseTime()
-	gone := e.orc.waitUntil(ctx, time.Now().Add(e.orc.settle()+e.orc.presence()), func() bool {
-		if !e.orc.sampledSince(closed) {
+	gone := e.orc.waitUntil(ctx, time.Now().Add(e.orc.settle()+e.orc.presence()+e.orc.completionMargin()), func() bool {
+		if !e.orc.sampledSince(closed, 0) {
 			return false
 		}
 		cur := e.orc.snapshot()
@@ -3639,8 +3822,8 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 	}
 	// Absence counts only from a sample received after the channel closed.
 	closed := e.lastCloseTime()
-	gone := e.orc.waitUntil(ctx, time.Now().Add(e.orc.settle()+e.orc.presence()), func() bool {
-		if !e.orc.sampledSince(closed) {
+	gone := e.orc.waitUntil(ctx, time.Now().Add(e.orc.settle()+e.orc.presence()+e.orc.completionMargin()), func() bool {
+		if !e.orc.sampledSince(closed, 0) {
 			return false
 		}
 		cur := e.orc.snapshot()
@@ -3886,8 +4069,20 @@ func cancelPutProbe(e *testEnv) probe {
 		if err != nil {
 			return newOutcome(ctx, err)
 		}
-		_ = stream.Send(&fpb.PutRequest{Request: &fpb.PutRequest_Open{Open: &fpb.PutRequest_Details{RemoteFile: cf, Permissions: cancelPerms}}})
-		_ = stream.Send(&fpb.PutRequest{Request: &fpb.PutRequest_Contents{Contents: []byte(cancelContents)}})
+		for _, req := range []*fpb.PutRequest{
+			{Request: &fpb.PutRequest_Open{Open: &fpb.PutRequest_Details{RemoteFile: cf, Permissions: cancelPerms}}},
+			{Request: &fpb.PutRequest_Contents{Contents: []byte(cancelContents)}},
+		} {
+			if err := stream.Send(req); err != nil {
+				// The DUT ended the RPC before the client cancel (for example,
+				// it rejected the open message): report its final status, so
+				// that an early rejection is never masked as CANCELLED.
+				_, rerr := stream.CloseAndRecv()
+				o := newOutcome(ctx, rerr)
+				o.detail = fmt.Sprintf("(the DUT ended the RPC before the client cancel: send failed with %v)", err)
+				return o
+			}
+		}
 		cancel() // RST_STREAM CANCEL without PutRequest{hash}.
 		_, err = stream.CloseAndRecv()
 		return newOutcome(ctx, err)
