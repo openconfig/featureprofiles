@@ -721,7 +721,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 				time.Sleep(waitDuration)
 				ate.OTG().StopTraffic(t)
 				t.Run("Verify No Packet Loss for "+mode, func(t *testing.T) {
-					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 0.0, 0.0, 10)
+					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 0.0, 0.0, 10*time.Second)
 				})
 				verifyBGPActive(t, mode, dst)
 
@@ -736,7 +736,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 
 				sendTraffic(t, ate)
 				t.Run("Confirm Packet Loss for "+mode, func(t *testing.T) {
-					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 99.0, 100.0, 10)
+					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 99.0, 100.0, 10*time.Second)
 				})
 			}
 		})
@@ -818,7 +818,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 				time.Sleep(waitDuration)
 			}
 			t.Run("Verify No Packet Loss for "+mode, func(t *testing.T) {
-				otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 0.0, 0.0, 10)
+				otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 0.0, 0.0, 10*time.Second)
 			})
 			verifyBGPActive(t, mode, dst)
 
@@ -833,7 +833,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 
 			sendTraffic(t, ate)
 			t.Run("Confirm Packet Loss for "+mode, func(t *testing.T) {
-				otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 99.0, 100.0, 10)
+				otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 99.0, 100.0, 10*time.Second)
 			})
 
 			t.Logf("Removing Acl on the dut interface %s to restore BGP", dutBGPIfName)
@@ -945,7 +945,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 				time.Sleep(waitDuration)
 				ate.OTG().StopTraffic(t)
 				t.Run("Verify No Packet Loss for "+mode, func(t *testing.T) {
-					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 0.0, 0.0, 10, 10)
+					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 0.0, 0.0, 10*time.Second)
 				})
 				t.Logf("Time passed since acl applied is %s", time.Since(startTime))
 				waitDuration = grStaleRouteTime*time.Second - time.Since(startTime) + 20*time.Second
@@ -954,7 +954,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 
 				sendTraffic(t, ate)
 				t.Run("Confirm Packet Loss for "+mode, func(t *testing.T) {
-					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 99.0, 100.0, 10, 10)
+					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 99.0, 100.0, 10*time.Second)
 				})
 				t.Logf("Removing Acl on the dut interface %s to restore BGP", dutBGPIfName)
 				unblockBGPTCP(t, iFace, dutBGPIfName)
