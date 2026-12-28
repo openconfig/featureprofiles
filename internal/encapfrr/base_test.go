@@ -1119,16 +1119,16 @@ func TestIsTransientGRIBITimeout(t *testing.T) {
 			want:       true,
 		},
 		{
-			desc:       "client deadline exceeded with no permanent errors",
+			desc:       "client deadline exceeded does not retry",
 			awaitErr:   fmt.Errorf("await failed: %w", context.DeadlineExceeded),
 			newResults: []*client.OpResult{okNH},
-			want:       true,
+			want:       false,
 		},
 		{
-			desc:       "client deadline exceeded with server FIB_FAILED timeout",
+			desc:       "client deadline exceeded with server FIB_FAILED timeout does not retry",
 			awaitErr:   context.DeadlineExceeded,
 			newResults: []*client.OpResult{fibTimeout},
-			want:       true,
+			want:       false,
 		},
 		{
 			desc:       "non-timeout FIB_FAILED negative ack fails immediately",

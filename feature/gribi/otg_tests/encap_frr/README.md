@@ -398,7 +398,8 @@ At the start of each of the following scenarios, ensure:
     tolerance. A failed or partial gRIBI install falls back to the DEFAULT VRF
     on `port-1`, so this still catches it while keeping the run time bounded.
 *   Traffic runs at 1000 pps for a 6-second burst (~6,000 packets; 1/64 share
-    ≈ 94 packets). Before reading post-burst snapshots, it waits until flow
+    ≈ 94 packets) using 128-byte frames so single-port captures stay well under
+    4 MiB. Before reading post-burst snapshots, it waits until flow
     TX/RX stop changing and each port `InFrames` counter grows by no more than
     5 frames per 1-second poll (background BGP, IS-IS, ARP, and LLDP frames),
     for two polls in a row. If the counters do not settle within 20 seconds,

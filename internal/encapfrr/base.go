@@ -370,15 +370,19 @@ func CheckNewGRIBIResults(results []*gribiclient.OpResult, startIdx int, wants [
 }
 
 // IsTransientGRIBITimeout reports whether a gRIBI Modify batch failed solely
-// because of a client context deadline or server-side FIB_FAILED timeout, with
-// zero non-timeout operation errors. Permanent errors (such as FAILED,
-// ClientError, or FIB_FAILED with a non-timeout reason) return false so the
-// caller fails immediately instead of retrying.
+// because of server-side FIB_FAILED timeouts with no client await error and
+// zero non-timeout errors. Client-side await errors (including deadlines) and
+// permanent errors (such as FAILED, ClientError, or non-timeout FIB_FAILED)
+// return false so the caller fails immediately instead of retrying.
 func IsTransientGRIBITimeout(awaitErr error, newResults []*gribiclient.OpResult) bool {
-	sawTimeout := errors.Is(awaitErr, context.DeadlineExceeded)
-	if awaitErr != nil && !sawTimeout {
+	// A client-side await error (including context.DeadlineExceeded) leaves
+	// unanswered operations in the gribigo client's pending queue, which Flush
+	// does not clear, so retrying on the same client would only wait out
+	// another timeout. Retry only server-reported FIB_FAILED timeouts.
+	if awaitErr != nil {
 		return false
 	}
+	sawTimeout := false
 	for _, r := range newResults {
 		if r == nil || r.ClientError != "" {
 			return false

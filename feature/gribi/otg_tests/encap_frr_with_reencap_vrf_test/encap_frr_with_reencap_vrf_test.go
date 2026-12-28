@@ -738,7 +738,7 @@ func addEncapFlow(config gosnappi.Config, name, trafficDestIP string) {
 			otgPortDevices[2].Name() + ".IPv4",
 			otgPortDevices[3].Name() + ".IPv4",
 		})
-	flow1.Size().SetFixed(512)
+	flow1.Size().SetFixed(128)
 	flow1.Rate().SetPps(1000)
 	flow1.Duration().Continuous()
 
@@ -776,9 +776,8 @@ func flowNameForDest(t *testing.T, trafficDestIP string) string {
 	}
 }
 
-func sendTraffic(t *testing.T, args *testArgs, flowName string, cs gosnappi.ControlState) (baseScenario.TrafficCounters, baseScenario.TrafficCounters, error) {
+func sendTraffic(t *testing.T, args *testArgs, flowName string) (baseScenario.TrafficCounters, baseScenario.TrafficCounters, error) {
 	t.Helper()
-	defer otgutils.StopCapture(t, args.otg, cs)
 	// Keep parity with otg.StartTraffic's pre-transmit settling delay.
 	time.Sleep(2 * time.Second)
 	allowMissingFlow := !args.flowStarted[flowName]
@@ -827,12 +826,16 @@ func captureAndVerifyTraffic(t *testing.T, args *testArgs, flowName string, exp 
 			otgutils.StopCapture(t, args.otg, cs)
 		})
 
-		before, mid, err := sendTraffic(t, args, flowName, cs)
+		before, mid, err := sendTraffic(t, args, flowName)
 		if err != nil {
+			otgutils.StopCapture(t, args.otg, cs)
 			t.Errorf("Traffic counter measurement failed for %s (%s capture): %v", flowName, capturePort, err)
 			continue
 		}
 		waitForTrafficMetricsReady(t, args.otg, flowName, atePortNamelist, metricsSettleTimeout)
+		// Stop the capture only after counters settle so drained packets are
+		// included in the PCAP.
+		otgutils.StopCapture(t, args.otg, cs)
 
 		check, ok := exp.PortChecks[capturePort]
 		if !ok {
