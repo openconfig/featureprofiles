@@ -1772,8 +1772,7 @@ type Metadata_Deviations struct {
 	// Empty means the device exposes no session table over gNMI.
 	// The AAA session table is available only in the native schema; read it
 	// with the origin "native".
-	// Nokia: https://partnerissuetracker.corp.google.com/issues/579093831#comment9
-	// Nokia: https://issuetracker.google.com/issues/589716805
+	// Nokia: https://issuetracker.google.com/issues/579093831#comment9
 	GrpcAaaSessionStateNativePath string `protobuf:"bytes,504,opt,name=grpc_aaa_session_state_native_path,json=grpcAaaSessionStateNativePath,proto3" json:"grpc_aaa_session_state_native_path,omitempty"`
 	unknownFields                 protoimpl.UnknownFields
 	sizeCache                     protoimpl.SizeCache

@@ -75,8 +75,10 @@ const (
 	pollDivisor          = 6                // <poll_interval> = <settle_timeout> / 6
 	sampleInterval       = 5 * time.Second  // <sample_interval>
 	steadySamples        = 3                // steady-state sentinel samples used to measure <effective_interval>
+	warmupSamples        = 3                // oracle samples per stream awaited in Setup Step 4 to measure its interval
 	repeatFactor         = 5                // <repeat_factor>
 	burstChannels        = 4                // <burst_channels>
+	burstTotal           = 142              // <burst_total>: repetition RPCs of gNOI-5.5.3 Steps 2 and 3
 	baselineSessionLimit = 16               // <baseline_session_limit>
 	sentinelGapFactor    = 3                // <sentinel_gap> = 3 x <effective_interval>
 	stagingTolerance     = 10               // <staging_tolerance>, in megabytes (the unit of mount-point/state/available)
@@ -658,6 +660,9 @@ func startSentinel(t *testing.T, d *introspect.Dialer) *sentinel {
 	}
 	s.mu.Lock()
 	s.interval = steadyInterval(s.steady[:steadySamples])
+	// Gaps before the steady state (the initial sample and startup jitter)
+	// are not a restart: <sentinel_gap> applies from here on.
+	s.maxGap = 0
 	s.mu.Unlock()
 	t.Logf("Setup Step 2: sentinel running; <effective_interval> = %v", s.interval)
 	return s
@@ -779,13 +784,16 @@ type snapshot struct {
 // opens one stream per schema origin, so that each stream carries its origin
 // once in the request prefix.
 type oracleStream struct {
-	origin     string
-	paths      []*gpb.Path
-	gotFirst   bool          // a notification or sync_response arrived
-	gotData    bool          // a notification arrived
-	lastUpdate time.Time     // last notification
-	maxGap     time.Duration // longest gap between notifications
-	err        error         // why the stream ended
+	origin      string
+	paths       []*gpb.Path
+	gotFirst    bool          // a non-empty notification or sync_response arrived
+	gotData     bool          // a non-empty notification arrived
+	lastUpdate  time.Time     // last non-empty notification
+	maxGap      time.Duration // longest gap between notifications
+	cycleStart  time.Time     // first notification of the latest sample
+	doneStart   time.Time     // first notification of the sample before it
+	cycleStarts []time.Time   // starts of the first warmupSamples samples
+	err         error         // why the stream ended
 }
 
 type oracle struct {
@@ -798,12 +806,10 @@ type oracle struct {
 	notify       chan struct{}
 	interval     time.Duration
 	streams      []*oracleStream
-	pendingFirst int       // streams without a first sign of life yet
-	firstUpdate  time.Time // first notification on any stream
-	lastUpdate   time.Time // latest notification on any stream
-	connChecks   bool      // connection list populated (Setup Step 4)
-	clientAddr   string    // <client_address>, "" if attribution unavailable
-	identity     string    // test client identity, "" if unknown
+	pendingFirst int    // streams without a first sign of life yet
+	connChecks   bool   // connection list populated (Setup Step 4)
+	clientAddr   string // <client_address>, "" if attribution unavailable
+	identity     string // test client identity, "" if unknown
 	closeOnce    sync.Once
 	closed       bool
 	firstSample  chan struct{} // closed once every stream showed a sign of life
@@ -971,19 +977,52 @@ func startOracle(t *testing.T, dut *ondatra.DUTDevice, gnoiServer string, interv
 		o.close()
 		return nil, fmt.Errorf("Setup Step 4: the oracle subscription delivered no sample within %v", settleFor(interval))
 	}
-	// Wait, on samples, until one full <effective_interval> of samples is in.
+	// Wait, on samples, until every stream has started warmupSamples
+	// samples, and measure each stream's sample interval from them.
 	o.waitUntil(context.Background(), time.Now().Add(o.settle()), func() bool {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		return !o.firstUpdate.IsZero() && o.lastUpdate.Sub(o.firstUpdate) >= o.interval
+		for _, s := range o.streams {
+			if len(s.cycleStarts) < warmupSamples {
+				return false
+			}
+		}
+		return true
 	})
+	o.adoptStreamInterval(t)
 	return o, nil
+}
+
+// adoptStreamInterval implements the oracle part of `Sample interval honoured
+// by the DUT`: when an oracle stream samples more slowly than
+// <effective_interval> (for example, a native-schema session stream), the
+// oracle uses that stream's measured interval for all of its limits. The
+// interval is the largest gap between the warm-up samples after the first
+// one. It also resets the stream gaps of the warm-up, so that startup jitter
+// is not counted as a stall.
+func (o *oracle) adoptStreamInterval(t *testing.T) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, s := range o.streams {
+		starts := s.cycleStarts
+		if len(starts) >= warmupSamples {
+			starts = starts[1:]
+		}
+		if len(starts) >= 2 {
+			if iv := steadyInterval(starts); iv > o.interval {
+				t.Logf("Setup Step 4: the oracle stream (origin %q) samples every %v, more slowly than <effective_interval> %v; the oracle uses %v",
+					s.origin, iv.Round(time.Millisecond), o.interval.Round(time.Millisecond), iv.Round(time.Millisecond))
+				o.interval = iv
+			}
+		}
+		s.maxGap = 0
+	}
 }
 
 // presence is how long an entry stays present after its last sighting,
 // measured on the stream that carries it: the entry counts as absent only
-// once that stream has delivered a sample at least 1.5 x
-// <effective_interval> after the entry was last seen. A stalled stream
+// once that stream has delivered a complete sample that started at least
+// 1.5 x <effective_interval> after the entry was last seen. A stalled stream
 // therefore never ages an entry out; the stall is caught by streamErr
 // instead (README `Presence rule`).
 func (o *oracle) presence() time.Duration { return o.interval * 3 / 2 }
@@ -991,18 +1030,37 @@ func (o *oracle) presence() time.Duration { return o.interval * 3 / 2 }
 // settle returns <settle_timeout>.
 func (o *oracle) settle() time.Duration { return settleFor(o.interval) }
 
-// sampledSince reports whether every oracle stream has delivered a
-// notification after t. Every stream always carries data (the OpenConfig
-// stream its heartbeat, the session stream the oracle's own session), so a
-// stream without data never counts as sampled.
+// burstGap separates the samples of one oracle stream (README `Presence
+// rule`): a DUT may split one SAMPLE cycle into several notifications (for
+// example, the heartbeat and each list entry), which arrive less than half
+// an <effective_interval> apart. A sample is complete once its stream has
+// been silent for burstGap or the next sample has started, so a partly
+// received sample never decides convergence, absence, or the second
+// snapshot.
+func (o *oracle) burstGap() time.Duration { return o.interval / 2 }
+
+// completeStartLocked returns when the latest complete sample of s started,
+// or the zero time when no sample of s is complete yet.
+func (o *oracle) completeStartLocked(s *oracleStream, now time.Time) time.Time {
+	if s.gotData && now.Sub(s.lastUpdate) >= o.burstGap() {
+		return s.cycleStart
+	}
+	return s.doneStart
+}
+
+// sampledSince reports whether every oracle stream has delivered a complete
+// sample that started after t (see burstGap). Every stream always carries
+// data (the OpenConfig stream its heartbeat, the session stream the
+// oracle's own session), so a stream without data never counts as sampled.
 func (o *oracle) sampledSince(t time.Time) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if len(o.streams) == 0 {
 		return false
 	}
+	now := time.Now()
 	for _, s := range o.streams {
-		if !s.gotData || !s.lastUpdate.After(t) {
+		if !o.completeStartLocked(s, now).After(t) {
 			return false
 		}
 	}
@@ -1049,8 +1107,13 @@ func (o *oracle) markFirstLocked(s *oracleStream) {
 }
 
 // ingest records every connection and session entry seen in a notification
-// of stream s. Heartbeat updates match no list and only prove liveness.
+// of stream s and tracks the samples of s (see burstGap). Heartbeat updates
+// match no list and only prove liveness. A notification without updates
+// carries no entry and is ignored, so it never counts as a sample.
 func (o *oracle) ingest(s *oracleStream, n *gpb.Notification, now time.Time) {
+	if len(n.GetUpdate()) == 0 {
+		return
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, u := range n.GetUpdate() {
@@ -1076,11 +1139,14 @@ func (o *oracle) ingest(s *oracleStream, n *gpb.Notification, now time.Time) {
 			s.maxGap = gap
 		}
 	}
-	s.gotData, s.lastUpdate = true, now
-	if o.firstUpdate.IsZero() {
-		o.firstUpdate = now
+	if !s.gotData || now.Sub(s.lastUpdate) >= o.burstGap() {
+		// A new sample starts, so the previous one is complete.
+		s.doneStart, s.cycleStart = s.cycleStart, now
+		if len(s.cycleStarts) < warmupSamples {
+			s.cycleStarts = append(s.cycleStarts, now)
+		}
 	}
-	o.lastUpdate = now
+	s.gotData, s.lastUpdate = true, now
 	o.markFirstLocked(s)
 }
 
@@ -1154,13 +1220,14 @@ func (o *oracle) snapshotSince(since time.Time) snapshot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	s := snapshot{conns: map[string]string{}, sessions: map[string]string{}}
+	now := time.Now()
 	for k, e := range o.conns {
-		if o.presentLocked(e) && e.lastSeen.After(since) {
+		if o.presentLocked(e, now) && e.lastSeen.After(since) {
 			s.conns[k] = e.address
 		}
 	}
 	for k, e := range o.sessions {
-		if o.presentLocked(e) && e.lastSeen.After(since) {
+		if o.presentLocked(e, now) && e.lastSeen.After(since) {
 			s.sessions[k] = e.username
 		}
 	}
@@ -1168,22 +1235,33 @@ func (o *oracle) snapshotSince(since time.Time) snapshot {
 }
 
 // presentLocked reports whether e is still present: the stream that carries
-// it has not delivered a sample presence() or more after e was last seen.
-func (o *oracle) presentLocked(e *seenEntry) bool {
-	return e.src == nil || e.src.lastUpdate.Sub(e.lastSeen) < o.presence()
+// it has not delivered a complete sample that started presence() or more
+// after e was last seen.
+func (o *oracle) presentLocked(e *seenEntry, now time.Time) bool {
+	return e.src == nil || o.completeStartLocked(e.src, now).Sub(e.lastSeen) < o.presence()
 }
 
 // waitUntil blocks until cond is true, the deadline passes, or the oracle
-// subscription stops, waking on every oracle sample (no static sleep).
+// subscription stops, waking on every oracle notification and every quarter
+// <effective_interval>, because a sample also completes when its stream goes
+// silent (see burstGap). This re-checks a predicate; it is not a static
+// sleep.
 func (o *oracle) waitUntil(ctx context.Context, deadline time.Time, cond func() bool) bool {
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
+	recheck := o.burstGap() / 2
+	if recheck <= 0 {
+		recheck = time.Second
+	}
+	tick := time.NewTicker(recheck)
+	defer tick.Stop()
 	for {
 		if cond() {
 			return true
 		}
 		select {
 		case <-o.notify:
+		case <-tick.C:
 		case <-o.stopped:
 			return cond()
 		case <-timer.C:
@@ -1388,7 +1466,8 @@ type testEnv struct {
 	step7LockOK   bool // the gNOI-5.5.3 Step 7 install lock check passed
 	lockFailed    bool // any install lock release check failed or did not run
 	repetitionRan bool
-	probesSkipped int // probes skipped by runProbe because probing stopped
+	repetitionRPC int // gNOI-5.5.3 Steps 2 and 3 error-path RPCs issued
+	probesSkipped int // probes skipped because probing stopped
 	lastClose     time.Time
 }
 
@@ -1420,6 +1499,29 @@ func (e *testEnv) skippedProbes() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.probesSkipped
+}
+
+// noteSkipped counts n probes skipped because probing stopped.
+func (e *testEnv) noteSkipped(n int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.probesSkipped += n
+}
+
+// noteRepetitionRPC counts one gNOI-5.5.3 Step 2 or Step 3 error-path RPC
+// that was issued.
+func (e *testEnv) noteRepetitionRPC() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.repetitionRPC++
+}
+
+// repetitionRPCs returns how many gNOI-5.5.3 Steps 2 and 3 error-path RPCs
+// were issued.
+func (e *testEnv) repetitionRPCs() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.repetitionRPC
 }
 
 // sessionUnverified returns why the session hygiene of the probes was not
@@ -1674,14 +1776,15 @@ func logValue(key, v string) string {
 
 // mountAvailable returns /system/mount-points/mount-point/state/available per
 // mount point, using the functional translator when the deviation names one.
-// It returns nil when the platform does not report the leaf.
-func mountAvailable(ctx context.Context, t *testing.T, e *testEnv) map[string]uint64 {
+// It returns nil and the reason when the read fails or no mount point
+// reports the leaf.
+func mountAvailable(ctx context.Context, t *testing.T, e *testEnv) (map[string]uint64, error) {
 	opts := fptest.GetOptsForFunctionalTranslator(t, deviations.SystemMountPointStateFt(e.dut))
 	rctx, cancel := context.WithTimeout(ctx, gnmiTimeout)
 	defer cancel()
 	vals, err := ygnmi.LookupAll(rctx, e.yc, gnmi.OC().System().MountPointAny().Available().State(), opts...)
-	if err != nil || len(vals) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
 	}
 	out := map[string]uint64{}
 	for _, v := range vals {
@@ -1695,17 +1798,26 @@ func mountAvailable(ctx context.Context, t *testing.T, e *testEnv) map[string]ui
 			}
 		}
 	}
-	return out
+	if len(out) == 0 {
+		return nil, errors.New("no mount point reports state/available")
+	}
+	return out, nil
 }
 
 // checkStaging reports mount points whose free space dropped by more than
-// <staging_tolerance> since <mount_snapshot>.
+// <staging_tolerance> since <mount_snapshot>. When <mount_snapshot> was
+// recorded but the mount points cannot be read now, the check fails
+// (`staging space not verified`) instead of passing unverified.
 func checkStaging(ctx context.Context, t *testing.T, e *testEnv, step string) bool {
 	if e.mounts == nil {
 		return true
 	}
 	ok := true
-	cur := mountAvailable(ctx, t, e)
+	cur, err := mountAvailable(ctx, t, e)
+	if cur == nil {
+		t.Errorf("%s: staging space not verified: <mount_snapshot> was recorded, but reading the mount points failed: %v", step, err)
+		return false
+	}
 	for name, before := range e.mounts {
 		if after, present := cur[name]; present && before > after && before-after > stagingTolerance {
 			ok = false
@@ -2547,9 +2659,7 @@ func runProbe(ctx context.Context, t *testing.T, e *testEnv, p probe, m runMode)
 	checkLiveness(e)
 	if reason := e.brk.tripped(); reason != "" && !m.force {
 		t.Logf("%s skipped: %s", p.id, reason)
-		e.mu.Lock()
-		e.probesSkipped++
-		e.mu.Unlock()
+		e.noteSkipped(1)
 		return false
 	}
 	m.oracle = m.oracle && e.oracleOn()
@@ -3067,7 +3177,7 @@ func learnIdentity(ctx context.Context, t *testing.T, e *testEnv, pre map[string
 // returns the usernames of the sessions that appear while it is open.
 func markerSessionUsers(ctx context.Context, t *testing.T, e *testEnv) map[string]bool {
 	pre := e.orc.snapshot()
-	mctx, cancel := context.WithTimeout(ctx, e.settle())
+	mctx, cancel := context.WithTimeout(ctx, e.orc.settle())
 	defer cancel()
 	conn, err := e.gnmiDialer.Dial(mctx)
 	if err != nil {
@@ -3091,7 +3201,7 @@ func markerSessionUsers(ctx context.Context, t *testing.T, e *testEnv) map[strin
 		return nil
 	}
 	users := map[string]bool{}
-	e.orc.waitUntil(mctx, time.Now().Add(e.settle()), func() bool {
+	e.orc.waitUntil(mctx, time.Now().Add(e.orc.settle()), func() bool {
 		for id, user := range e.orc.snapshot().sessions {
 			if _, ok := pre.sessions[id]; !ok && user != "" {
 				users[user] = true
@@ -3145,7 +3255,7 @@ func observeNewConnections(ctx context.Context, t *testing.T, e *testEnv) map[st
 		return nil
 	}
 	newConns := map[string]string{}
-	e.orc.waitUntil(ctx, time.Now().Add(e.settle()), func() bool {
+	e.orc.waitUntil(ctx, time.Now().Add(e.orc.settle()), func() bool {
 		for k, a := range e.orc.snapshot().conns {
 			if _, ok := pre.conns[k]; !ok {
 				newConns[k] = a
@@ -3365,7 +3475,11 @@ func recordPreconditions(ctx context.Context, t *testing.T, e *testEnv) error {
 	if e.runningVer == "" {
 		return errors.New("OS.Verify did not report <running_version>")
 	}
-	e.mounts = mountAvailable(ctx, t, e)
+	mounts, err := mountAvailable(ctx, t, e)
+	if err != nil {
+		t.Logf("Setup Step 7: optional staging space snapshot not recorded; the staging space checks are not run: %v", err)
+	}
+	e.mounts = mounts
 	// The admission counter baseline and the matching ledger call totals are
 	// taken together, after every setup gNOI RPC (Steps 3 to 7), so setup
 	// calls are excluded from the gNOI-5.5.1 and gNOI-5.5.2 call deltas.
@@ -3393,7 +3507,7 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 	// stalled DUT cannot hang the test, and success does not cancel the
 	// stream.
 	sctx, cancel := context.WithCancel(ctx)
-	conn, err := openVisibilityStream(sctx, t, e, opened.Add(e.settle()))
+	conn, err := openVisibilityStream(sctx, t, e, opened.Add(e.orc.settle()))
 	if err != nil {
 		cancel()
 		if conn != nil {
@@ -3404,7 +3518,7 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		return false
 	}
 	var own []string
-	appeared := e.orc.waitUntil(ctx, opened.Add(e.settle()), func() bool {
+	appeared := e.orc.waitUntil(ctx, opened.Add(e.orc.settle()), func() bool {
 		own = e.orc.newEntries(pre, e.orc.snapshot()).sessions
 		return len(own) > 0
 	})
@@ -3416,12 +3530,12 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		return false
 	}
 	if !appeared {
-		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v", e.settle())
+		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v", e.orc.settle())
 		return false
 	}
 	// Absence counts only from a sample received after the channel closed.
 	closed := e.lastCloseTime()
-	gone := e.orc.waitUntil(ctx, time.Now().Add(e.settle()+e.orc.presence()), func() bool {
+	gone := e.orc.waitUntil(ctx, time.Now().Add(e.orc.settle()+e.orc.presence()), func() bool {
 		if !e.orc.sampledSince(closed) {
 			return false
 		}
@@ -3440,7 +3554,7 @@ func oracleVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		return false
 	}
 	if !gone {
-		t.Errorf("gNOI-5.5.1 Step 1: session(s) %v still present %v after the channel closed", own, e.settle())
+		t.Errorf("gNOI-5.5.1 Step 1: session(s) %v still present %v after the channel closed", own, e.orc.settle())
 		return false
 	}
 	return gnoiSessionVisibility(ctx, t, e)
@@ -3482,7 +3596,7 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 	var own []string
 	var endErr error
 	streamEnded := false
-	e.orc.waitUntil(ctx, opened.Add(e.settle()), func() bool {
+	e.orc.waitUntil(ctx, opened.Add(e.orc.settle()), func() bool {
 		select {
 		case endErr = <-ended:
 			streamEnded = true
@@ -3520,12 +3634,12 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 			t.Logf("gNOI-5.5.1 Step 1: gNOI session visibility check NOT RUN: system.System.Ping ended with %v before a session was observed", o.code)
 			return true
 		}
-		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v while a gNOI stream was open", e.settle())
+		t.Errorf("gNOI-5.5.1 Step 1: no new session for the test client identity appeared within %v while a gNOI stream was open", e.orc.settle())
 		return false
 	}
 	// Absence counts only from a sample received after the channel closed.
 	closed := e.lastCloseTime()
-	gone := e.orc.waitUntil(ctx, time.Now().Add(e.settle()+e.orc.presence()), func() bool {
+	gone := e.orc.waitUntil(ctx, time.Now().Add(e.orc.settle()+e.orc.presence()), func() bool {
 		if !e.orc.sampledSince(closed) {
 			return false
 		}
@@ -3542,7 +3656,7 @@ func gnoiSessionVisibility(ctx context.Context, t *testing.T, e *testEnv) bool {
 		return false
 	}
 	if !gone {
-		t.Errorf("gNOI-5.5.1 Step 1: gNOI session(s) %v still present %v after the client canceled the stream", own, e.settle())
+		t.Errorf("gNOI-5.5.1 Step 1: gNOI session(s) %v still present %v after the client canceled the stream", own, e.orc.settle())
 		return false
 	}
 	t.Logf("gNOI-5.5.1 Step 1: gNOI session %v appeared and was released", own)
@@ -3579,7 +3693,7 @@ func openVisibilityStream(ctx context.Context, t *testing.T, e *testEnv, deadlin
 	select {
 	case err = <-first:
 	case <-timer.C:
-		err = fmt.Errorf("no response within %v of opening the channel", e.settle())
+		err = fmt.Errorf("no response within %v of opening the channel", e.orc.settle())
 	case <-ctx.Done():
 		err = ctx.Err()
 	}
@@ -3908,6 +4022,17 @@ func testRepetitionAndInvariants(ctx context.Context, t *testing.T, e *testEnv) 
 		if sequentialRepetition(ctx, t, e) {
 			concurrentBurst(ctx, t, e)
 		}
+		// Steps 2 to 4 count as run only when every <burst_total> RPC was
+		// issued: probing can stop mid-step (for example, at <probe_budget>),
+		// and a partial repetition is never reported as passed.
+		if sent := e.repetitionRPCs(); sent < burstTotal {
+			reason := e.brk.tripped()
+			if reason == "" {
+				reason = "repetition stopped after a failure"
+			}
+			skipped = fmt.Sprintf("incomplete: %d of the %d <burst_total> RPCs were issued (%s)", sent, burstTotal, reason)
+			t.Logf("Steps 2 to 4 %s", skipped)
+		}
 	}
 	ictx, cancel := context.WithTimeout(ctx, invariantBudget)
 	defer cancel()
@@ -4005,6 +4130,7 @@ func sequentialRepetition(ctx context.Context, t *testing.T, e *testEnv) bool {
 				complete = false
 				break
 			}
+			e.noteRepetitionRPC()
 		}
 		if complete {
 			control.id = fmt.Sprintf("pass %d control", pass)
@@ -4078,11 +4204,14 @@ func concurrentBurst(ctx context.Context, t *testing.T, e *testEnv) {
 	e.led.recordLeaks(r)
 }
 
-// burstChannel runs the burst probes in order on one dedicated channel.
+// burstChannel runs the burst probes in order on one dedicated channel. A
+// probe it does not issue because probing stopped counts as skipped.
 func burstChannel(ctx context.Context, t *testing.T, e *testEnv, ch int) {
+	probes := burstProbes(e)
 	checkLiveness(e)
 	if reason := e.brk.tripped(); reason != "" {
 		t.Logf("burst channel %d skipped: %s", ch, reason)
+		e.noteSkipped(len(probes))
 		return
 	}
 	dctx, dcancel := context.WithTimeout(ctx, rpcTimeout)
@@ -4104,14 +4233,16 @@ func burstChannel(ctx context.Context, t *testing.T, e *testEnv, ch int) {
 		pc.conn.Close()
 		e.noteClose(time.Now())
 	}()
-	for _, p := range burstProbes(e) {
+	for i, p := range probes {
 		checkLiveness(e)
 		if reason := e.brk.tripped(); reason != "" {
 			t.Logf("burst channel %d %s skipped: %s", ch, p.id, reason)
+			e.noteSkipped(len(probes) - i)
 			return
 		}
 		rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 		o := p.run(rctx, pc)
+		e.noteRepetitionRPC()
 		if rctx.Err() == context.DeadlineExceeded {
 			o.timedOut, o.code = true, codes.DeadlineExceeded
 		}
