@@ -21,6 +21,7 @@ platform_exceptions: {
   }
   deviations: {
     ipv4_missing_enabled: true
+    gnmi_set_mixed_origin_internal_error: true
   }
 }
 platform_exceptions: {
