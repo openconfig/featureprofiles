@@ -141,7 +141,11 @@ leaves only (never `state` leaves).
     paths. Never send `SetRequest.replace` or `SetRequest.delete` with an empty
     `path.elem` (including `origin: "cli"`).
 *   **CLI `gNMI.Get`:** Use `origin: "cli"`, `path.elem[0].name = "<command>"`,
-    `encoding: ASCII`, `type: ALL`.
+    `encoding: ASCII`, `type: ALL` for operational commands (including **Check
+    A**). For **Check C**, on platforms that store gNMI-pushed CLI filters in a
+    separate config namespace not shown by operational `show` commands,
+    `origin: "cli"`, `path.elem: []`, `encoding: ASCII`, `type: CONFIG` is also
+    permitted (never reuse `type: CONFIG` for **Check A**).
 *   **CLI ACL syntax:** Vendor-specific CLI strings for creating/deleting ACLs,
     adding a non-forwarding comment/remark line (with an incremental ACL header
     + new sequence line so `update` merges), and injecting a syntactically
@@ -206,11 +210,15 @@ leaves only (never `state` leaves).
         verify the matching `config/ip` and `config/prefix-length` leaves for
         both families.
 *   **Check C — Verify ACLs `<list>`:** Query each named ACL via `gNMI.Get`
-    (`origin: "cli"`) using the vendor operational ACL display command (use
-    `BindingDUT().DialCLI(ctx)` if needed, or fall back to ACL running-config
+    (`origin: "cli"`, `type: ALL`) using the vendor operational ACL display
+    command. Use `BindingDUT().DialCLI(ctx)` if needed; on platforms that keep
+    gNMI-pushed CLI filters in a separate config namespace, query `gNMI.Get`
+    (`origin: "cli"`, `path.elem: []`, `encoding: ASCII`, `type: CONFIG`) and
+    extract the named ACL/filter block; or fall back to ACL running-config
     output **only** if a platform omits comment/remark lines from operational
-    ACL output — including when confirming a forbidden remark is absent — and
-    never reuse a running-config fallback for **Check A**).
+    ACL output (including when confirming a forbidden remark is absent). Never
+    reuse a `type: CONFIG` or running-config fallback for **Check A** (which
+    must stay on `type: ALL` / `BindingDUT().DialCLI(ctx)`).
     *   Use substring/line matching (since comment lines accumulate in
         `1.12.3`), and match the platform's canonical display format (for
         example, `host <ip>` vs `/32`/`/128`, CIDR vs wildcard mask, and
@@ -294,7 +302,8 @@ leaves only (never `state` leaves).
     `Loopback2` to the platform default network instance (defaults to `DEFAULT`;
     overridden via `default_network_instance` where a platform uses another
     name; format interface entry `id` as `<intf>.<subintf>` when
-    `interface_ref_interface_id_format` is enabled) so duplicate-IPv4 validation
+    `interface_ref_interface_id_format` or `explicit_interface_in_default_vrf`
+    is enabled) so duplicate-IPv4 validation
     triggers in the same routing instance, and detach both `Loopback1` and
     `Loopback2` (if present) before deleting them in [Cleanup](#cleanup). *(On
     single-loopback-per-RI platforms, `Loopback1` binds to `GNMI-TEST-VRF`
@@ -503,8 +512,9 @@ IPv6 ACLs) and that re-pushing the same request is idempotent. **Keeps
             **same** `SetRequest`.
         *   Otherwise, when `explicit_interface_in_default_vrf` is enabled,
             assign `Loopback1` to the platform default network instance (using
-            `<intf>.<subintf>` ID format when
-            `interface_ref_interface_id_format` is enabled).
+            `<intf>.<subintf>` ID format, which applies for both
+            `explicit_interface_in_default_vrf` and
+            `interface_ref_interface_id_format`).
     *   **CLI `update` #1:** Create `GNMI-TEST-LOOPBACK-V4` (base seq `10`,
         `20`).
     *   **CLI `update` #2:** Create `GNMI-TEST-LOOPBACK-V6` (base seq `10`,
@@ -827,6 +837,7 @@ paths:
   # /interfaces/interface/subinterfaces/subinterface/ipv6/config/enabled
   # /network-instances/network-instance/config/name
   # /network-instances/network-instance/config/type
+  # /network-instances/network-instance/state/name
   # /network-instances/network-instance/interfaces/interface/config/id
   # /network-instances/network-instance/interfaces/interface/config/interface
   # /network-instances/network-instance/interfaces/interface/config/subinterface
