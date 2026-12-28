@@ -20,7 +20,8 @@ flow may lose at most `1 s` of traffic (`5,000` frames at `5,000 fps`), and the
 BGP-only flows must lose no traffic.
 
 TE-1.23 complements TE-1.21 (gRIBI tunnel fallback to native routing, where
-existing gRIBI entries are switched to a decapsulate-and-fallback next hop) and
+existing gRIBI entries in a non-default network instance are switched to a next
+hop that only sets `network_instance: DEFAULT`, without decapsulation) and
 TE-1.22 (strict FIB precedence when a gRIBI next hop fails, using more-specific
 gRIBI prefixes). It covers what neither does: exact-prefix gRIBI-over-eBGP
 precedence with an explicit route-preference precondition, encapsulated ECMP
