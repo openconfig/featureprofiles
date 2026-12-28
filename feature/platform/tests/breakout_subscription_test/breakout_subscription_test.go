@@ -173,8 +173,18 @@ func createSubscriptionList(t *testing.T, telemetryData []ygnmi.PathStruct) *gpb
 	return &gpb.SubscriptionList{
 		Subscription: subscriptions,
 		Mode:         gpb.SubscriptionList_STREAM,
-		Encoding:     gpb.Encoding_ASCII,
 	}
+}
+
+// elemName returns a path element name without its YANG module prefix. With the
+// default JSON encoding some targets return module-qualified path elements
+// (e.g. "openconfig-interfaces:interfaces").
+func elemName(e *gpb.PathElem) string {
+	name := e.GetName()
+	if i := strings.LastIndex(name, ":"); i >= 0 {
+		return name[i+1:]
+	}
+	return name
 }
 
 // incrementMAC uses a mac string and increments it by the given i
@@ -500,6 +510,23 @@ func LinecardReboot(t *testing.T, dut *ondatra.DUTDevice) {
 	helpers.ValidateOperStatusUPIntfs(t, dut, intfsOperStatusUPBeforeReboot, 10*time.Minute)
 }
 
+// hardwareComponentStatusMatrix returns the sorted "name:oper-status" of every
+// component with an oper-status, leaving out software components, whose state
+// or slot association can change across a cold chassis reboot.
+func hardwareComponentStatusMatrix(comps []*oc.Component) []string {
+	var matrix []string
+	for _, comp := range comps {
+		if _, isSW := comp.GetType().(oc.E_PlatformTypes_OPENCONFIG_SOFTWARE_COMPONENT); isSW {
+			continue
+		}
+		if comp.GetOperStatus() != oc.PlatformTypes_COMPONENT_OPER_STATUS_UNSET {
+			matrix = append(matrix, comp.GetName()+":"+comp.GetOperStatus().String())
+		}
+	}
+	slices.Sort(matrix)
+	return matrix
+}
+
 // chassisReboot performs a chassis reboot.
 func chassisReboot(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
@@ -508,12 +535,7 @@ func chassisReboot(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Logf("DUT components status pre reboot: %v", preRebootCompStatus)
 
 	preRebootCompDebug := gnmi.GetAll(t, dut, gnmi.OC().ComponentAny().State())
-	var preCompMatrix []string
-	for _, preComp := range preRebootCompDebug {
-		if preComp.GetOperStatus() != oc.PlatformTypes_COMPONENT_OPER_STATUS_UNSET {
-			preCompMatrix = append(preCompMatrix, preComp.GetName()+":"+preComp.GetOperStatus().String())
-		}
-	}
+	preCompMatrix := hardwareComponentStatusMatrix(preRebootCompDebug)
 	gnoiClient := dut.RawAPIs().GNOI(t)
 	rebootRequest := &spb.RebootRequest{
 		Method: spb.RebootMethod_COLD,
@@ -555,19 +577,12 @@ func chassisReboot(t *testing.T, dut *ondatra.DUTDevice) {
 	for {
 		postRebootCompStatus := gnmi.GetAll(t, dut, gnmi.OC().ComponentAny().OperStatus().State())
 		postRebootCompDebug := gnmi.GetAll(t, dut, gnmi.OC().ComponentAny().State())
-		var postCompMatrix []string
-		for _, postComp := range postRebootCompDebug {
-			if postComp.GetOperStatus() != oc.PlatformTypes_COMPONENT_OPER_STATUS_UNSET {
-				postCompMatrix = append(postCompMatrix, postComp.GetName()+":"+postComp.GetOperStatus().String())
-			}
-		}
+		postCompMatrix := hardwareComponentStatusMatrix(postRebootCompDebug)
 
 		if len(preRebootCompStatus) == len(postRebootCompStatus) {
 			t.Logf("Waiting for all components on the DUT to match pre-reboot state")
 		}
 
-		slices.Sort(preCompMatrix)
-		slices.Sort(postCompMatrix)
 		rebootDiff := cmp.Diff(preCompMatrix, postCompMatrix)
 		if rebootDiff == "" {
 			t.Logf("All components on the DUT are in responsive state")
@@ -696,7 +711,7 @@ func verifyNotificationPaths(t *testing.T, notifications []*gpb.Notification, ex
 		prefixPath := ""
 		if notification.GetPrefix() != nil {
 			for _, elem := range notification.GetPrefix().GetElem() {
-				prefixPath += "/" + elem.GetName()
+				prefixPath += "/" + elemName(elem)
 			}
 		}
 
@@ -704,7 +719,7 @@ func verifyNotificationPaths(t *testing.T, notifications []*gpb.Notification, ex
 			fullPath := prefixPath
 			if update.GetPath() != nil {
 				for _, elem := range update.GetPath().GetElem() {
-					fullPath += "/" + elem.GetName()
+					fullPath += "/" + elemName(elem)
 				}
 			}
 			paths = append(paths, fullPath)
@@ -774,10 +789,12 @@ func verifyUpdateValue(t testing.TB, notifications []*gpb.Notification, dut *ond
 				allElems = append(allElems, update.GetPath().GetElem()...)
 			}
 
-			leafName := ""
-			if len(allElems) > 0 {
-				leafName = allElems[len(allElems)-1].GetName()
+			// Only interface status is checked; components such as ports also report
+			// an oper-status (ACTIVE/DISABLED) that is not an interface state.
+			if len(allElems) == 0 || elemName(allElems[0]) != "interfaces" {
+				continue
 			}
+			leafName := elemName(allElems[len(allElems)-1])
 
 			jsonBytes := update.GetVal().GetJsonVal()
 			if jsonBytes == nil {
