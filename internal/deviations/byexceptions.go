@@ -34,6 +34,7 @@ var (
 	backupNHGRequiresVrfWithDecap            = flag.Bool("deviation_backup_nhg_requires_vrf_with_decap", false, "Set to true for devices that require IPOverIP Decapsulation for Backup NHG without interfaces.")
 	atePortLinkStateOperationsUnsupported    = flag.Bool("deviation_ate_port_link_state_operations_unsupported", false, "Set to true for ATEs that do not support setting link state on their own ports.")
 	ateIPv6FlowLabelUnsupported              = flag.Bool("deviation_ate_ipv6_flow_label_unsupported", false, "Set to true for ATEs that do not support IPv6 flow labels")
+	bgpMissingOCMaxPrefixesConfiguration     = flag.Bool("deviation_bgp_missing_oc_max_prefixes_configuration", false, "Set to true for devices that do not configure BGP maximum routes correctly when max-prefixes OC leaf is configured.")
 )
 
 func isFlagSet(name string) bool {
@@ -123,4 +124,13 @@ func ATEIPv6FlowLabelUnsupported(ate *ondatra.ATEDevice) bool {
 		return *ateIPv6FlowLabelUnsupported
 	}
 	return lookupATEDeviations(ate).GetAteIpv6FlowLabelUnsupported()
+}
+
+// BGPMissingOCMaxPrefixesConfiguration returns true for devices that do not configure BGP
+// maximum routes correctly when max-prefixes OC leaf is configured.
+func BGPMissingOCMaxPrefixesConfiguration(dut *ondatra.DUTDevice) bool {
+	if isFlagSet("deviation_bgp_missing_oc_max_prefixes_configuration") {
+		return *bgpMissingOCMaxPrefixesConfiguration
+	}
+	return lookupDUTDeviations(dut).GetBgpMissingOcMaxPrefixesConfiguration()
 }

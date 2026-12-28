@@ -10,7 +10,6 @@ platform_exceptions: {
     vendor: ARISTA
   }
   deviations: {
-    bgp_missing_oc_max_prefixes_configuration: true
     default_network_instance: "default"
     interface_enabled: true
     isis_instance_enabled_required: true
