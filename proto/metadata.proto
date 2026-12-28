@@ -248,9 +248,7 @@ message Metadata {
     // Device requires interface enabled leaf booleans to be explicitly set to
     // true.
     bool interface_enabled = 75;
-    // QoS octet accounting differs from full frames. Legacy callers skip
-    // the byte comparison; DP-1.4 validates untagged frames excluding the
-    // Ethernet header on J2C+ only. J3 counts the full frame.
+    // Skip checking QOS octet stats for interface.
     // Arista: partnerissuetracker.corp.google.com/283541442
     bool qos_octets = 76;
     // Device CPU components do not map to a FRU parent component in the OC
@@ -335,7 +333,7 @@ message Metadata {
     // Devices don't support ISIS-Lsp metadata paths: checksum, sequence-number,
     // remaining-lifetime.
     bool isis_lsp_metadata_leafs_unsupported = 111;
-    // QOS queue requires configuration with queue-id.
+    // QOS queue requires configuration with queue-id
     bool qos_queue_requires_id = 112;
     // QOS requires buffer-allocation-profile configuration
     bool qos_buffer_allocation_config_required = 114;
@@ -355,14 +353,14 @@ message Metadata {
     // Cisco: Device does not support same minimun and maximum threshold value
     // in QOS ECN config.
     bool ecn_same_min_max_threshold_unsupported = 119;
-    // Cisco: QoS requires scheduler configuration. When attaching input
-    // classifiers to a physical interface, omit interface-ref/config/subinterface.
+    // Cisco: QOS requires scheduler configuration.
     bool qos_scheduler_config_required = 120;
     // Cisco: Device does not support set weight config under QOS ECN
     // configuration.
     bool qos_set_weight_config_unsupported = 121;
-    // The device does not expose some QoS operational state leaves, such as
-    // classifier, forwarding-group, and scheduler-policy names, via gNMI.
+    // Device does not expose some QoS operational state leaves via gNMI.
+    // Arista: https://partnerissuetracker.corp.google.com/issues/598446214
+    // Cisco: https://partnerissuetracker.corp.google.com/issues/598589694
     bool qos_get_state_path_unsupported = 122;
     // Devices requires enabled leaf under isis level
     // Juniper: partnerissuetracker.corp.google.com/302661486
@@ -1731,6 +1729,11 @@ message Metadata {
     // in member-as.
     // Juniper: https://issuetracker.google.com/599290713
     bool bgp_confederation_oc_unsupported = 505;
+
+    // Device retains the last-change Notification.timestamp when QoS output
+    // queue drop counters remain 0 and unchanged across SAMPLE intervals.
+    // Arista: https://partnerissuetracker.corp.google.com/issues/599657753
+    bool qos_drop_counter_unchanged_timestamp_allowed = 506;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;

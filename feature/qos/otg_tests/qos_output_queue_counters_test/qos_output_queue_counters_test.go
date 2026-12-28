@@ -17,10 +17,12 @@ package qos_output_queue_counters_test
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,6 +40,7 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ondatra/netutil"
+	"github.com/openconfig/testt"
 	"github.com/openconfig/ygnmi/ygnmi"
 )
 
@@ -46,6 +49,11 @@ const (
 	classifier4        = "dscp_based_classifier_ipv4"
 	classifier6        = "dscp_based_classifier_ipv6"
 	convergenceTimeout = time.Minute
+	// Opening every watch at once can exhaust subscription IDs on some DUTs.
+	maxQoSWatches = 6
+	// OpenConfig chassis description of the Nokia J2C+ platform, whose queue
+	// octet counters omit the Ethernet header.
+	j2cPlusChassis = "7250 IXR-10e-gen2cp"
 )
 
 var (
@@ -87,8 +95,14 @@ func trafficClasses(t *testing.T, dut *ondatra.DUTDevice) []trafficClass {
 
 func TestMain(m *testing.M) { fptest.RunTests(m) }
 
+// octetsExcludeHeader selects the octet accounting. A reservation model can
+// cover several hardware generations, so the deviation alone is not enough.
+// Any other or unidentified chassis keeps the full-frame requirement.
+func octetsExcludeHeader(deviation bool, chassis string) bool {
+	return deviation && chassis == j2cPlusChassis
+}
+
 // chassisModel returns no model when the chassis cannot be identified uniquely.
-// In that case the octet check retains the full-frame requirement.
 func chassisModel(t *testing.T, dut *ondatra.DUTDevice) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), convergenceTimeout)
@@ -116,13 +130,10 @@ func TestQoSCounters(t *testing.T) {
 	classes := trafficClasses(t, dut)
 	// Decide accounting before traffic, independently of the observed counters.
 	var model string
-	excludesHeader, err := deviations.QOSOctetsForChassis(dut.Vendor(), dut.Version(), func() string {
+	if deviations.QOSOctets(dut) {
 		model = chassisModel(t, dut)
-		return model
-	})
-	if err != nil {
-		t.Fatalf("deviations.QOSOctetsForChassis(%v, %q, chassis=%q): %v", dut.Vendor(), dut.Version(), model, err)
 	}
+	excludesHeader := octetsExcludeHeader(deviations.QOSOctets(dut), model)
 	t.Logf("DP-1.4: reservation model=%q, chassis description=%q, excludes header=%t", dut.Model(), model, excludesHeader)
 	// The scheduler binding may be configured on a subinterface, while
 	// output queue telemetry belongs to the physical egress port.
@@ -185,21 +196,41 @@ func TestQoSCounters(t *testing.T) {
 	})
 }
 
-// configSnapshot refuses partial data: rollback must never depend on an
-// incomplete decode of the device's configuration.
-func configSnapshot[T any](t *testing.T, dut *ondatra.DUTDevice, query ygnmi.ConfigQuery[T]) T {
+// applyConfig registers rollback before a gNMI Set, but only arms it after
+// the atomic operation succeeds. An interrupted later step still runs undo.
+func applyConfig(t *testing.T, set, undo func()) {
 	t.Helper()
-	dev := dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithUseGet())
-	got := gnmi.LookupConfig(t, dev, query)
+	applied := false
+	t.Cleanup(func() {
+		if applied {
+			undo()
+		}
+	})
+	set()
+	applied = true
+}
+
+// configSnapshot reads one leaf or object that the test is about to change.
+// Query only that scope, so that unrelated siblings the schema cannot decode
+// do not fail the test. Partial data within the scope is still fatal, because
+// rollback must never depend on an incomplete decode.
+func configSnapshot[T any](t *testing.T, dut *ondatra.DUTDevice, query ygnmi.ConfigQuery[T]) (T, bool) {
+	t.Helper()
+	var got *ygnmi.Value[T]
+	if msg := testt.CaptureFatal(t, func(t testing.TB) {
+		got = gnmi.LookupConfig(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithUseGet()), query)
+	}); msg != nil {
+		// Some DUTs answer a Get for an unset path with an update that has no
+		// value. Only that response means absent.
+		if !strings.Contains(*msg, "invalid nil Val in update") {
+			t.Fatalf("cannot snapshot %v: %s", query, *msg)
+		}
+		got = &ygnmi.Value[T]{}
+	}
 	if got.ComplianceErrors != nil {
 		t.Fatalf("cannot safely snapshot %v: %v", query, got.ComplianceErrors)
 	}
-	v, present := got.Val()
-	if !present {
-		var zero T
-		return zero
-	}
-	return v
+	return got.Val()
 }
 
 // replaceField records the inverse operation before adding a scoped Replace.
@@ -213,6 +244,12 @@ func replaceField[T any](set, undo *gnmi.SetBatch, path ygnmi.ConfigQuery[T], va
 	}
 }
 
+// networkInstanceInterfaceID returns the ID that fptest.AssignToNetworkInstance
+// writes. It is not the QoS interface ID, which depends on the platform.
+func networkInstanceInterfaceID(name string, subinterface uint32) string {
+	return fmt.Sprintf("%s.%d", name, subinterface)
+}
+
 func configureInterfaces(t *testing.T, dut *ondatra.DUTDevice, in, out *ondatra.Port) {
 	t.Helper()
 	batch := &gnmi.SetBatch{}
@@ -223,29 +260,31 @@ func configureInterfaces(t *testing.T, dut *ondatra.DUTDevice, in, out *ondatra.
 	}{{in, &ingress}, {out, &egress}} {
 		name, a := link.p.Name(), link.a
 		path := gnmi.OC().Interface(name)
-		prior := configSnapshot(t, dut, path.Config())
-		if prior == nil {
-			prior = &oc.Interface{}
-		}
 		undo := &gnmi.SetBatch{}
 		intf := a.NewOCInterface(name, dut)
 		// Name is the physical port key, never an object to delete on rollback.
 		gnmi.BatchReplace(batch, path.Name().Config(), name)
-		replaceField(batch, undo, path.Description().Config(), a.Desc, prior.GetDescription(), prior.Description != nil)
+		desc, hasDesc := configSnapshot(t, dut, path.Description().Config())
+		replaceField(batch, undo, path.Description().Config(), a.Desc, desc, hasDesc)
 		// Type is mandatory for an existing physical interface. An absent
 		// config readback does not make it safe to delete this leaf.
-		if prior.Type != 0 && prior.Type != intf.Type {
-			t.Fatalf("%s: incompatible existing interface type %v, want %v", name, prior.Type, intf.Type)
+		if kind, ok := configSnapshot(t, dut, path.Type().Config()); ok && kind != intf.Type {
+			t.Fatalf("%s: incompatible existing interface type %v, want %v", name, kind, intf.Type)
 		}
 		gnmi.BatchReplace(batch, path.Type().Config(), intf.Type)
-		replaceField(batch, undo, path.Enabled().Config(), true, prior.GetEnabled(), prior.Enabled != nil)
+		enabled, hasEnabled := configSnapshot(t, dut, path.Enabled().Config())
+		replaceField(batch, undo, path.Enabled().Config(), true, enabled, hasEnabled)
 		if deviations.ExplicitPortSpeed(dut) {
-			speed := prior.GetEthernet().GetPortSpeed()
-			replaceField(batch, undo, path.Ethernet().PortSpeed().Config(), fptest.GetIfSpeed(t, link.p), speed, speed != 0)
+			speed := fptest.GetIfSpeed(t, link.p)
+			if speed == 0 {
+				t.Fatalf("%s: explicit port speed is required, but the speed of port %s is unknown", name, link.p.ID())
+			}
+			priorSpeed, hasSpeed := configSnapshot(t, dut, path.Ethernet().PortSpeed().Config())
+			replaceField(batch, undo, path.Ethernet().PortSpeed().Config(), speed, priorSpeed, hasSpeed)
 		}
 		sub := path.Subinterface(0)
 		want := intf.GetSubinterface(0)
-		if old := prior.GetSubinterface(0); old == nil {
+		if old, ok := configSnapshot(t, dut, sub.Config()); !ok {
 			gnmi.BatchReplace(batch, sub.Config(), want)
 			gnmi.BatchDelete(undo, sub.Config())
 		} else {
@@ -275,9 +314,9 @@ func configureInterfaces(t *testing.T, dut *ondatra.DUTDevice, in, out *ondatra.
 		if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 			ni := deviations.DefaultNetworkInstance(dut)
 			const subinterface = 0
-			id := fptest.NetworkInstanceInterfaceID(name, subinterface)
+			id := networkInstanceInterfaceID(name, subinterface)
 			assignment := gnmi.OC().NetworkInstance(ni).Interface(id).Config()
-			if configSnapshot(t, dut, assignment) == nil {
+			if _, ok := configSnapshot(t, dut, assignment); !ok {
 				applyConfig(t, func() {
 					fptest.AssignToNetworkInstance(t, dut, name, ni, subinterface)
 				}, func() { gnmi.Delete(t, dut, assignment) })
@@ -287,27 +326,157 @@ func configureInterfaces(t *testing.T, dut *ondatra.DUTDevice, in, out *ondatra.
 	}
 }
 
-// addQoSObject returns true only for entries owned by this test. Reuse
-// equivalent objects without replacing or deleting them. Reject conflicts
-// before applying the batch; a failed Set must leave the snapshot intact.
-func addQoSObject[T any](t *testing.T, batch *gnmi.SetBatch, path ygnmi.ConfigQuery[*T], value, prior *T) bool {
+// ownedObject is a QoS object that this test creates and must remove.
+type ownedObject struct {
+	desc   string
+	remove func(testing.TB)
+}
+
+// qosChanges collects the QoS Set and the objects it creates.
+type qosChanges struct {
+	dut   *ondatra.DUTDevice
+	set   *gnmi.SetBatch
+	owned []ownedObject // In creation order, referenced objects first.
+}
+
+func createQoSObject[T any](changes *qosChanges, path ygnmi.ConfigQuery[T], value T) {
+	gnmi.BatchReplace(changes.set, path, value)
+	changes.owned = append(changes.owned, ownedObject{fmt.Sprint(path), func(t testing.TB) {
+		gnmi.Delete(t, changes.dut, path)
+	}})
+}
+
+// addQoSObject creates an absent object. Reuse an equivalent one without
+// replacing or deleting it. Reject conflicts before applying the batch; a
+// failed Set must leave the snapshot intact.
+func addQoSObject[T any](t *testing.T, changes *qosChanges, path ygnmi.ConfigQuery[*T], value *T) {
 	t.Helper()
-	if prior != nil {
-		if !reflect.DeepEqual(value, prior) {
-			t.Fatalf("conflicting existing QoS configuration at %v", path)
-		}
-		return false
+	if prior, ok := configSnapshot(t, changes.dut, path); !ok {
+		createQoSObject(changes, path, value)
+	} else if !reflect.DeepEqual(value, prior) {
+		t.Fatalf("conflicting existing QoS configuration at %v", path)
 	}
-	gnmi.BatchReplace(batch, path, value)
-	return true
+}
+
+// removeOwned deletes in reverse creation order, so that no object is removed
+// while still referenced. A failure does not prevent the remaining deletes.
+func removeOwned(t testing.TB, objects []ownedObject) {
+	t.Helper()
+	for _, object := range slices.Backward(objects) {
+		if msg := testt.CaptureFatal(t, object.remove); msg != nil {
+			t.Errorf("Cleanup: delete %s failed; check the DUT QoS configuration: %s", object.desc, *msg)
+		}
+	}
+}
+
+// queueCompatible checks the configured fields this test requires. Other
+// fields of a pre-provisioned queue remain owned by the original configuration.
+func queueCompatible(name, existing string, id, existingID *uint8) bool {
+	return name == existing && (id == nil || (existingID != nil && *id == *existingID))
+}
+
+// bindingChanges tracks only children added under a pre-existing QoS interface.
+// Never replace or delete the parent: other services can own its siblings.
+type bindingChanges struct {
+	set   *gnmi.SetBatch
+	undo  gnmi.SetBatch
+	added int
+}
+
+func addBinding[T any](changes *bindingChanges, path ygnmi.ConfigQuery[T], value T) {
+	gnmi.BatchReplace(changes.set, path, value)
+	gnmi.BatchDelete(&changes.undo, path)
+	changes.added++
+}
+
+// ensureBinding leaves matching settings untouched and rejects conflicts
+// before any part of the Set is sent.
+func ensureBinding[T comparable](changes *bindingChanges, path ygnmi.ConfigQuery[T], want, prior *T) error {
+	if want == nil {
+		return nil
+	}
+	if prior == nil {
+		addBinding(changes, path, *want)
+		return nil
+	}
+	if *want != *prior {
+		return fmt.Errorf("QoS binding %v: configured %v, want %v", path, *prior, *want)
+	}
+	return nil
+}
+
+func (changes *bindingChanges) plan(key string, want, prior *oc.Qos_Interface) error {
+	path := gnmi.OC().Qos().Interface(key)
+	if ref := want.GetInterfaceRef(); ref != nil {
+		old := prior.GetInterfaceRef()
+		if old == nil {
+			addBinding(changes, path.InterfaceRef().Config(), ref)
+		} else {
+			if err := ensureBinding(changes, path.InterfaceRef().Interface().Config(), ref.Interface, old.Interface); err != nil {
+				return err
+			}
+			if ref.Subinterface == nil && old.GetSubinterface() != 0 {
+				return fmt.Errorf("QoS interface %s: existing subinterface %d conflicts with physical binding", key, old.GetSubinterface())
+			}
+			if err := ensureBinding(changes, path.InterfaceRef().Subinterface().Config(), ref.Subinterface, old.Subinterface); err != nil {
+				return err
+			}
+		}
+	}
+	if input := want.GetInput(); input != nil {
+		for kind, classifier := range input.Classifier {
+			binding := path.Input().Classifier(kind)
+			old := prior.GetInput().GetClassifier(kind)
+			if old == nil {
+				addBinding(changes, binding.Config(), classifier)
+				continue
+			}
+			if err := ensureBinding(changes, binding.Name().Config(), classifier.Name, old.Name); err != nil {
+				return err
+			}
+		}
+	}
+	if output := want.GetOutput(); output != nil {
+		for name, queue := range output.Queue {
+			if prior.GetOutput().GetQueue(name) == nil {
+				addBinding(changes, path.Output().Queue(name).Config(), queue)
+			}
+		}
+		if policy := output.GetSchedulerPolicy(); policy != nil {
+			var oldName *string
+			if old := prior.GetOutput().GetSchedulerPolicy(); old != nil {
+				oldName = old.Name
+			}
+			if err := ensureBinding(changes, path.Output().SchedulerPolicy().Name().Config(), policy.Name, oldName); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// buildScheduler adds the scheduler policy to q without pushing it.
+// cfgplugins.NewQoSSchedulerPolicy does not set input weights.
+func buildScheduler(t *testing.T, dut *ondatra.DUTDevice, q *oc.Qos, classes []trafficClass) {
+	t.Helper()
+	var policies []cfgplugins.SchedulerPolicy
+	for _, c := range classes {
+		policies = append(policies, cfgplugins.SchedulerPolicy{
+			Sequence: c.sequence, SetPriority: c.sequence == 0, Priority: oc.Scheduler_Priority_STRICT,
+			InputID: c.name, InputType: oc.Input_InputType_QUEUE, QueueName: c.queue,
+		})
+	}
+	cfgplugins.NewQoSSchedulerPolicy(t, dut, q, policies)
+	for _, c := range classes {
+		q.GetSchedulerPolicy(scheduler).GetScheduler(c.sequence).GetInput(c.name).SetWeight(c.weight)
+	}
 }
 
 func configureQoS(t *testing.T, dut *ondatra.DUTDevice, in, out *ondatra.Port, classes []trafficClass) {
 	t.Helper()
 	q := &oc.Qos{}
-	var queues, groups []string
+	var queues []string
 	var terms []cfgplugins.QosClassifier
-	var policies []cfgplugins.SchedulerPolicy
 	id := qoscfg.QosInterfaceID(dut, out.Name())
 	intf := q.GetOrCreateInterface(id)
 	if !deviations.InterfaceRefConfigUnsupported(dut) {
@@ -324,7 +493,6 @@ func configureQoS(t *testing.T, dut *ondatra.DUTDevice, in, out *ondatra.Port, c
 			t.Fatalf("%s: empty or duplicate queue %q", c.name, c.queue)
 		}
 		queues = append(queues, c.queue)
-		groups = append(groups, c.group())
 		queue := q.GetOrCreateQueue(c.queue)
 		if deviations.QOSQueueRequiresID(dut) {
 			queue.SetQueueId(uint8(i + 1))
@@ -336,71 +504,99 @@ func configureQoS(t *testing.T, dut *ondatra.DUTDevice, in, out *ondatra.Port, c
 		terms = append(terms, term)
 		term.Name, term.ClassType = classifier6, oc.Qos_Classifier_Type_IPV6
 		terms = append(terms, term)
-		policies = append(policies, cfgplugins.SchedulerPolicy{
-			Sequence: c.sequence, SetPriority: c.sequence == 0, Priority: oc.Scheduler_Priority_STRICT,
-			InputID: c.name, InputType: oc.Input_InputType_QUEUE, QueueName: c.queue,
-			SetWeight: true, Weight: c.weight,
-		})
 	}
 	cfgplugins.NewQoSClassifierConfiguration(t, dut, q, terms)
 	qoscfg.BuildInputClassifierAttachment(dut, q, in.Name(), oc.Input_Classifier_Type_IPV4, classifier4)
 	qoscfg.BuildInputClassifierAttachment(dut, q, in.Name(), oc.Input_Classifier_Type_IPV6, classifier6)
-	cfgplugins.NewQoSSchedulerPolicy(t, dut, q, policies)
+	buildScheduler(t, dut, q, classes)
 	// Only write the named list entries. Do not overwrite an existing object
 	// that the teardown would then mistake for one created by this test.
 	root := gnmi.OC().Qos()
-	prior := configSnapshot(t, dut, root.Config())
-	if prior == nil {
-		prior = &oc.Qos{}
-	}
-	var newBindings, newPolicies, newClassifiers, newGroups, newQueues []string
-	batch := &gnmi.SetBatch{}
+	changes := &qosChanges{dut: dut, set: &gnmi.SetBatch{}}
 	for _, name := range queues {
-		want, old := q.GetQueue(name), prior.GetQueue(name)
-		if old != nil {
-			if !queueCompatible(name, old.GetName(), want.QueueId, old.QueueId) {
-				t.Fatalf("queue %s conflicts with pre-existing queue name or ID", name)
-			}
-			t.Logf("DP-1.4: reuse existing queue %s without modifying it", name)
+		path, want := root.Queue(name).Config(), q.GetQueue(name)
+		old, ok := configSnapshot(t, dut, path)
+		if !ok {
+			createQoSObject(changes, path, want)
 			continue
 		}
-		gnmi.BatchReplace(batch, root.Queue(name).Config(), want)
-		newQueues = append(newQueues, name)
-	}
-	for _, name := range groups {
-		if addQoSObject(t, batch, root.ForwardingGroup(name).Config(), q.GetForwardingGroup(name), prior.GetForwardingGroup(name)) {
-			newGroups = append(newGroups, name)
+		if !queueCompatible(name, old.GetName(), want.QueueId, old.QueueId) {
+			t.Fatalf("queue %s conflicts with pre-existing queue name or ID", name)
 		}
+		t.Logf("DP-1.4: reuse existing queue %s without modifying it", name)
+	}
+	for _, c := range classes {
+		addQoSObject(t, changes, root.ForwardingGroup(c.group()).Config(), q.GetForwardingGroup(c.group()))
 	}
 	for _, name := range []string{classifier4, classifier6} {
-		if addQoSObject(t, batch, root.Classifier(name).Config(), q.GetClassifier(name), prior.GetClassifier(name)) {
-			newClassifiers = append(newClassifiers, name)
-		}
+		addQoSObject(t, changes, root.Classifier(name).Config(), q.GetClassifier(name))
 	}
-	if addQoSObject(t, batch, root.SchedulerPolicy(scheduler).Config(), q.GetSchedulerPolicy(scheduler), prior.GetSchedulerPolicy(scheduler)) {
-		newPolicies = append(newPolicies, scheduler)
-	}
-	children := &bindingChanges{set: batch}
+	addQoSObject(t, changes, root.SchedulerPolicy(scheduler).Config(), q.GetSchedulerPolicy(scheduler))
+	children := &bindingChanges{set: changes.set}
 	for _, key := range []string{qoscfg.QosClassifierInterfaceID(dut, in.Name()), id} {
-		want, old := q.GetInterface(key), prior.GetInterface(key)
-		if old == nil {
-			gnmi.BatchReplace(batch, root.Interface(key).Config(), want)
-			newBindings = append(newBindings, key)
+		path, want := root.Interface(key).Config(), q.GetInterface(key)
+		old, ok := configSnapshot(t, dut, path)
+		if !ok {
+			createQoSObject(changes, path, want)
 		} else if err := children.plan(key, want, old); err != nil {
 			t.Fatalf("cannot reuse QoS interface %s: %v", key, err)
 		}
 	}
-	if children.added+len(newBindings)+len(newPolicies)+len(newClassifiers)+len(newGroups)+len(newQueues) == 0 {
+	if children.added+len(changes.owned) == 0 {
 		return
 	}
-	applyConfig(t, func() { batch.Set(t, dut) }, func() {
+	applyConfig(t, func() { changes.set.Set(t, dut) }, func() {
 		t.Log("DP-1.4: detach test-owned bindings before removing test-owned QoS objects")
 		// Continue independent cleanup even if the child detach Set fails.
-		defer qoscfg.CleanupQosSetupWithSchedulerPolicies(t, dut, newBindings, newPolicies, newClassifiers, newGroups, newQueues)
+		defer removeOwned(t, changes.owned)
 		if children.added != 0 {
 			children.undo.Set(t, dut)
 		}
 	})
+}
+
+// runChecks preserves each failure in submission order. Even after deadline,
+// each remaining job reports its own path rather than silently disappearing.
+func runChecks(ctx context.Context, jobs []func(context.Context) error) []error {
+	deadline, bounded := ctx.Deadline()
+	if !bounded {
+		return []error{fmt.Errorf("QoS checks require a deadline")}
+	}
+	results := make([]error, len(jobs))
+	work := make(chan int)
+	var wg sync.WaitGroup
+	for range min(maxQoSWatches, len(jobs)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range work {
+				// Reserve an equal share for each remaining wave of workers.
+				// The first wave takes two shares, because it also waits for
+				// the DUT to converge after the Set. Fast successes release
+				// their unused time to later jobs.
+				waves := (len(jobs) - index + maxQoSWatches - 1) / maxQoSWatches
+				budget := time.Until(deadline) / time.Duration(waves)
+				if index < maxQoSWatches {
+					budget = 2 * time.Until(deadline) / time.Duration(waves+1)
+				}
+				jobCtx, cancel := context.WithTimeout(ctx, budget)
+				results[index] = jobs[index](jobCtx)
+				cancel()
+			}
+		}()
+	}
+	for i := range jobs {
+		work <- i
+	}
+	close(work)
+	wg.Wait()
+	var errs []error
+	for _, err := range results {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }
 
 type qosChecks struct {
@@ -429,11 +625,12 @@ func (checks *qosChecks) run(ctx context.Context, t *testing.T) bool {
 	return len(errs) == 0
 }
 
-// checkSetupValue selects the approved setup RPC before issuing any request.
-// A failed state watch never falls back to a configuration read.
-func checkSetupValue[T any](checks *qosChecks, state ygnmi.SingletonQuery[T], config ygnmi.ConfigQuery[T], want T, equal func(T, T) bool) {
+// checkStateOrConfig is only for leaves with a documented state gap on a
+// platform with qos_get_state_path_unsupported. It selects the RPC before
+// issuing any request. A failed state watch never falls back to configuration.
+func checkStateOrConfig[T any](checks *qosChecks, state ygnmi.SingletonQuery[T], config ygnmi.ConfigQuery[T], want T, equal func(T, T) bool) {
 	if !checks.configReadback {
-		watchLeaf(checks, state, want, func(v T) bool { return equal(v, want) })
+		watchLeaf(checks, state, want, func(v T, present bool) bool { return present && equal(v, want) })
 		return
 	}
 	checks.jobs = append(checks.jobs, func(ctx context.Context) error {
@@ -451,7 +648,7 @@ func checkSetupValue[T any](checks *qosChecks, state ygnmi.SingletonQuery[T], co
 	})
 }
 
-func watchLeaf[T any](checks *qosChecks, query ygnmi.SingletonQuery[T], want any, matches func(T) bool) {
+func watchLeaf[T any](checks *qosChecks, query ygnmi.SingletonQuery[T], want any, done func(v T, present bool) bool, opts ...ygnmi.Option) {
 	checks.jobs = append(checks.jobs, func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("%v: watch not started before deadline, want %v: %w", query, want, err)
@@ -459,12 +656,11 @@ func watchLeaf[T any](checks *qosChecks, query ygnmi.SingletonQuery[T], want any
 		watchCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		watcher := ygnmi.Watch(watchCtx, checks.client, query, func(v *ygnmi.Value[T]) error {
-			got, ok := v.Val()
-			if ok && matches(got) {
+			if done(v.Val()) {
 				return nil
 			}
 			return ygnmi.Continue
-		})
+		}, opts...)
 		if last, err := watcher.Await(); err != nil {
 			return fmt.Errorf("ygnmi.Watch(%v): last value %v, want %v: %w", query, last, want, err)
 		}
@@ -472,23 +668,32 @@ func watchLeaf[T any](checks *qosChecks, query ygnmi.SingletonQuery[T], want any
 	})
 }
 
-func checkQoSLeaf[T comparable](checks *qosChecks, state ygnmi.SingletonQuery[T], config ygnmi.ConfigQuery[T], want T) {
-	checkSetupValue(checks, state, config, want, func(a, b T) bool { return a == b })
+func equal[T comparable](a, b T) bool { return a == b }
+
+// checkState verifies operational state on every platform.
+func checkState[T comparable](checks *qosChecks, state ygnmi.SingletonQuery[T], want T) {
+	watchLeaf(checks, state, want, func(v T, present bool) bool { return present && v == want })
+}
+
+// sameDSCPSet compares DSCP leaf-lists without modifying the inputs.
+func sameDSCPSet(a, b []uint8) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 // Each component has a shared deadline rather than one full timeout per leaf.
+// Only the leaves passed to checkStateOrConfig may be read from configuration.
 func verifyQoS(t *testing.T, dut *ondatra.DUTDevice, in, outStateID string, classes []trafficClass) {
 	q := gnmi.OC().Qos()
-	configReadback := deviations.QosGetStatePathUnsupported(dut) || deviations.StatePathsUnsupported(dut)
+	configReadback := deviations.QosGetStatePathUnsupported(dut)
 	outputState := q.Interface(outStateID).Output()
 	outputConfig := q.Interface(qoscfg.QosInterfaceID(dut, outStateID)).Output()
 	t.Run("classifiers", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), convergenceTimeout)
 		defer cancel()
 		checks := newQoSChecks(t, dut, configReadback)
-		checkDSCP := func(state ygnmi.SingletonQuery[[]uint8], config ygnmi.ConfigQuery[[]uint8], want []uint8) {
-			checkSetupValue(checks, state, config, want, qoscfg.SameDSCPSet)
-		}
 		for _, family := range []struct {
 			name    string
 			kind    oc.E_Qos_Classifier_Type
@@ -498,23 +703,23 @@ func verifyQoS(t *testing.T, dut *ondatra.DUTDevice, in, outStateID string, clas
 			{classifier6, oc.Qos_Classifier_Type_IPV6, oc.Input_Classifier_Type_IPV6},
 		} {
 			cl := q.Classifier(family.name)
-			checkQoSLeaf(checks, cl.Name().State(), cl.Name().Config(), family.name)
-			checkQoSLeaf(checks, cl.Type().State(), cl.Type().Config(), family.kind)
+			checkStateOrConfig(checks, cl.Name().State(), cl.Name().Config(), family.name, equal)
+			checkState(checks, cl.Type().State(), family.kind)
 			binding := q.Interface(qoscfg.QosClassifierInterfaceID(dut, in)).Input().Classifier(family.binding)
-			checkQoSLeaf(checks, binding.Name().State(), binding.Name().Config(), family.name)
-			checkQoSLeaf(checks, binding.Type().State(), binding.Type().Config(), family.binding)
+			checkStateOrConfig(checks, binding.Name().State(), binding.Name().Config(), family.name, equal)
+			checkState(checks, binding.Type().State(), family.binding)
 			for i, c := range classes {
 				id := strconv.Itoa(i)
 				term := cl.Term(id)
-				checkQoSLeaf(checks, term.Id().State(), term.Id().Config(), id)
-				target := term.Actions().TargetGroup()
-				checkQoSLeaf(checks, target.State(), target.Config(), c.group())
+				checkState(checks, term.Id().State(), id)
+				checkState(checks, term.Actions().TargetGroup().State(), c.group())
 				if family.kind == oc.Qos_Classifier_Type_IPV6 {
-					dscp := term.Conditions().Ipv6().DscpSet()
-					checkDSCP(dscp.State(), dscp.Config(), c.matches)
+					watchLeaf(checks, term.Conditions().Ipv6().DscpSet().State(), c.matches, func(v []uint8, present bool) bool {
+						return present && sameDSCPSet(v, c.matches)
+					})
 				} else {
 					dscp := term.Conditions().Ipv4().DscpSet()
-					checkDSCP(dscp.State(), dscp.Config(), c.matches)
+					checkStateOrConfig(checks, dscp.State(), dscp.Config(), c.matches, sameDSCPSet)
 				}
 			}
 		}
@@ -526,13 +731,11 @@ func verifyQoS(t *testing.T, dut *ondatra.DUTDevice, in, outStateID string, clas
 		checks := newQoSChecks(t, dut, configReadback)
 		for _, c := range classes {
 			fg := q.ForwardingGroup(c.group())
-			checkQoSLeaf(checks, fg.Name().State(), fg.Name().Config(), c.group())
-			checkQoSLeaf(checks, fg.OutputQueue().State(), fg.OutputQueue().Config(), c.queue)
+			checkStateOrConfig(checks, fg.Name().State(), fg.Name().Config(), c.group(), equal)
+			checkStateOrConfig(checks, fg.OutputQueue().State(), fg.OutputQueue().Config(), c.queue, equal)
 			name := q.Queue(c.queue).Name()
-			checkQoSLeaf(checks, name.State(), name.Config(), c.queue)
-			state := outputState.Queue(c.queue).Name().State()
-			config := outputConfig.Queue(c.queue).Name().Config()
-			checkQoSLeaf(checks, state, config, c.queue)
+			checkStateOrConfig(checks, name.State(), name.Config(), c.queue, equal)
+			checkState(checks, outputState.Queue(c.queue).Name().State(), c.queue)
 		}
 		checks.run(ctx, t)
 	})
@@ -541,23 +744,23 @@ func verifyQoS(t *testing.T, dut *ondatra.DUTDevice, in, outStateID string, clas
 		defer cancel()
 		checks := newQoSChecks(t, dut, configReadback)
 		policy := q.SchedulerPolicy(scheduler)
-		checkQoSLeaf(checks, policy.Name().State(), policy.Name().Config(), scheduler)
+		checkStateOrConfig(checks, policy.Name().State(), policy.Name().Config(), scheduler, equal)
 		state := outputState.SchedulerPolicy().Name().State()
 		config := outputConfig.SchedulerPolicy().Name().Config()
-		checkQoSLeaf(checks, state, config, scheduler)
+		checkStateOrConfig(checks, state, config, scheduler, equal)
 		for _, seq := range []uint32{0, 1} {
 			s := policy.Scheduler(seq)
-			checkQoSLeaf(checks, s.Sequence().State(), s.Sequence().Config(), seq)
+			checkState(checks, s.Sequence().State(), seq)
 			if seq == 0 {
-				checkQoSLeaf(checks, s.Priority().State(), s.Priority().Config(), oc.Scheduler_Priority_STRICT)
+				checkState(checks, s.Priority().State(), oc.Scheduler_Priority_STRICT)
 			}
 		}
 		for _, c := range classes {
 			input := policy.Scheduler(c.sequence).Input(c.name)
-			checkQoSLeaf(checks, input.Id().State(), input.Id().Config(), c.name)
-			checkQoSLeaf(checks, input.InputType().State(), input.InputType().Config(), oc.Input_InputType_QUEUE)
-			checkQoSLeaf(checks, input.Queue().State(), input.Queue().Config(), c.queue)
-			checkQoSLeaf(checks, input.Weight().State(), input.Weight().Config(), c.weight)
+			checkState(checks, input.Id().State(), c.name)
+			checkState(checks, input.InputType().State(), oc.Input_InputType_QUEUE)
+			checkState(checks, input.Queue().State(), c.queue)
+			checkState(checks, input.Weight().State(), c.weight)
 		}
 		checks.run(ctx, t)
 	})
@@ -607,6 +810,8 @@ func configureTraffic(t *testing.T, ate *ondatra.ATEDevice, classes []trafficCla
 	return top
 }
 
+type queueCounters[T any] struct{ txPkts, txOctets, dropPkts, dropOctets T }
+
 type queries = queueCounters[ygnmi.SingletonQuery[uint64]]
 type snapshot = map[string]queueCounters[uint64]
 
@@ -629,12 +834,36 @@ func awaitCounterPresence(t *testing.T, dut *ondatra.DUTDevice, counters map[str
 	checks := newQoSChecks(t, dut, false)
 	for _, q := range counters {
 		for _, leaf := range []ygnmi.SingletonQuery[uint64]{q.txPkts, q.txOctets, q.dropPkts, q.dropOctets} {
-			watchLeaf(checks, leaf, "a present counter", func(uint64) bool { return true })
+			watchLeaf(checks, leaf, "a present counter", func(_ uint64, present bool) bool { return present })
 		}
 	}
 	if !checks.run(ctx, t) {
 		t.Fatal("DP-1.4: incomplete counter presence; cannot establish the pre-traffic baseline")
 	}
+}
+
+// queueSnapshot reads the response rather than scalar getters: a getter would
+// turn a missing counter into zero, which would silently pass the drop checks.
+func queueSnapshot(queue *oc.Qos_Interface_Output_Queue) (queueCounters[uint64], error) {
+	if queue == nil {
+		return queueCounters[uint64]{}, fmt.Errorf("missing queue")
+	}
+	var missing []string
+	for _, leaf := range []struct {
+		name  string
+		value *uint64
+	}{
+		{"transmit-pkts", queue.TransmitPkts}, {"transmit-octets", queue.TransmitOctets},
+		{"dropped-pkts", queue.DroppedPkts}, {"dropped-octets", queue.DroppedOctets},
+	} {
+		if leaf.value == nil {
+			missing = append(missing, leaf.name)
+		}
+	}
+	if len(missing) > 0 {
+		return queueCounters[uint64]{}, fmt.Errorf("missing counters: %v", missing)
+	}
+	return queueCounters[uint64]{*queue.TransmitPkts, *queue.TransmitOctets, *queue.DroppedPkts, *queue.DroppedOctets}, nil
 }
 
 // readCounters requests every required leaf in a single Get STATE. A missing
@@ -691,10 +920,15 @@ func checkStream(t *testing.T, dut *ondatra.DUTDevice, counters map[string]queri
 	if err != nil {
 		t.Errorf("collect %v SAMPLE: %v", interval, err)
 	}
+	allowUnchangedDropTS := deviations.QosDropCounterUnchangedTimestampAllowed(dut)
 	for key, updates := range samples {
 		t.Logf("%s: %d post-sync updates at %v", key, len(updates), interval)
 		if cadence {
-			for _, err := range samplestream.VerifyCadence(key, updates, opts) {
+			leafOpts := opts
+			if strings.HasSuffix(key, "/dropped-pkts") || strings.HasSuffix(key, "/dropped-octets") {
+				leafOpts.AllowUnchangedZeroTimestamp = allowUnchangedDropTS
+			}
+			for _, err := range samplestream.VerifyCadence(key, updates, leafOpts) {
 				t.Error(err)
 			}
 		} else if len(updates) < opts.MinUpdates {
@@ -708,21 +942,39 @@ func checkStream(t *testing.T, dut *ondatra.DUTDevice, counters map[string]queri
 	}
 }
 
+// stablePackets requires two consecutive reads that include the traffic seen
+// at the receiver. Two equal cached readings below the minimum are not stable.
+func stablePackets(baseline, received uint64) func(uint64, bool) bool {
+	var last uint64
+	var haveLast bool
+	return func(value uint64, present bool) bool {
+		stable := present && haveLast && value == last && value >= baseline && value-baseline >= received
+		last, haveLast = value, present
+		return stable
+	}
+}
+
+// waitStable shares one deadline and the watch limit across all queues.
 func waitStable(t *testing.T, dut *ondatra.DUTDevice, counters map[string]queries, before snapshot, received map[string]uint64) {
 	t.Helper()
-	dev := dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(5*time.Second))
-	watches := make(map[string]*gnmi.Watcher[uint64])
+	ctx, cancel := context.WithTimeout(t.Context(), convergenceTimeout)
+	defer cancel()
+	checks := newQoSChecks(t, dut, false)
 	for name, q := range counters {
-		stable := stablePackets(before[name].txPkts, received[name])
-		w := gnmi.Watch(t, dev, q.txPkts, convergenceTimeout, func(v *ygnmi.Value[uint64]) bool { return stable(v.Val()) })
-		defer w.Cancel()
-		watches[name] = w
+		want := fmt.Sprintf("two consecutive equal values covering %d packets after %d", received[name], before[name].txPkts)
+		watchLeaf(checks, q.txPkts, want, stablePackets(before[name].txPkts, received[name]),
+			ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(5*time.Second))
 	}
-	for name, w := range watches {
-		if v, ok := w.Await(t); !ok {
-			t.Errorf("queue %s transmit-pkts did not settle in 60s; last: %v", name, v)
-		}
+	checks.run(ctx, t)
+}
+
+// Absence is not equivalent to false in OTG telemetry.
+func flowStopped(v *ygnmi.Value[bool]) bool {
+	if v == nil {
+		return false
 	}
+	transmitting, present := v.Val()
+	return present && !transmitting
 }
 
 // awaitFlowStops checks the same per-flow transmit leaf as GetFlowStats.
@@ -775,6 +1027,42 @@ func receivedPackets(t *testing.T, ate *ondatra.ATEDevice, classes []trafficClas
 		totals[c.queue] = received
 	}
 	return totals
+}
+
+// counterErrors permits extra transmitted control traffic but no additional
+// drops. A reset must never wrap into an apparently large transmit delta.
+func counterErrors(start, end queueCounters[uint64], received, frameSize uint64, excludesHeader bool) []error {
+	var errs []error
+	check := func(leaf string, first, last, want uint64, exact bool) {
+		if last < first {
+			errs = append(errs, fmt.Errorf("%s decreased from %d to %d", leaf, first, last))
+			return
+		}
+		delta := last - first
+		if exact && delta != want {
+			errs = append(errs, fmt.Errorf("%s delta %d, want %d", leaf, delta, want))
+		} else if delta < want {
+			errs = append(errs, fmt.Errorf("%s delta %d, want at least %d", leaf, delta, want))
+		}
+	}
+	check("transmit-pkts", start.txPkts, end.txPkts, received, false)
+	check("dropped-pkts", start.dropPkts, end.dropPkts, 0, true)
+	check("dropped-octets", start.dropOctets, end.dropOctets, 0, true)
+	// These flows are untagged Ethernet: two MAC addresses and EtherType.
+	// Never infer the accounting convention from a measured shortfall.
+	if excludesHeader {
+		const ethernetHeader = 2*6 + 2
+		if frameSize <= ethernetHeader {
+			return append(errs, fmt.Errorf("invalid untagged frame size %d", frameSize))
+		}
+		frameSize -= ethernetHeader
+	}
+	if hi, octets := bits.Mul64(received, frameSize); hi != 0 {
+		errs = append(errs, fmt.Errorf("transmit-octets minimum overflows: %d packets of %d bytes", received, frameSize))
+	} else {
+		check("transmit-octets", start.txOctets, end.txOctets, octets, false)
+	}
+	return errs
 }
 
 func verifyTraffic(t *testing.T, classes []trafficClass, before, after snapshot, totals map[string]uint64, excludesHeader bool) {

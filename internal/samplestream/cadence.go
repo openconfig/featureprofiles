@@ -36,20 +36,34 @@ type Update struct {
 
 // CadenceOptions controls collection and verification of SAMPLE updates.
 type CadenceOptions struct {
-	Interval     time.Duration
-	Timeout      time.Duration // Post-sync collection window; also bounds initial sync separately.
-	MinUpdates   int           // Required for each requested path.
-	TolerancePct float64       // Percentage of Interval, e.g. 50 for ±50%.
+	Interval                    time.Duration
+	Timeout                     time.Duration // Post-sync collection window; also bounds initial sync separately.
+	MinUpdates                  int           // Required for each requested path.
+	TolerancePct                float64       // Percentage of Interval from 0 to 100, e.g. 50 for ±50%.
+	AllowUnchangedZeroTimestamp bool          // Skip Notification.timestamp gap and lag drift when a counter stays 0.
+}
+
+// validate rejects options that would make the cadence limits meaningless.
+func (opts CadenceOptions) validate() error {
+	// The negated range also rejects NaN.
+	if opts.Interval <= 0 || opts.MinUpdates <= 0 || !(opts.TolerancePct >= 0 && opts.TolerancePct <= 100) {
+		return fmt.Errorf("need a positive interval and minimum count and a tolerance of 0-100%%, got %+v", opts)
+	}
+	return nil
 }
 
 // CollectPostSync subscribes to explicit uint64 leaf paths and returns every
 // post-sync update until all paths have MinUpdates. Keys are ygot.PathToString
-// paths without module prefixes. On a stream error it returns partial results,
+// paths without module prefixes. A post-sync delete of a requested path or one
+// of its ancestors is an error. On a stream error it returns partial results,
 // including empty slices for requested paths that never reported a sample.
 func CollectPostSync(t testing.TB, dut *ondatra.DUTDevice, paths []*gpb.Path, opts CadenceOptions) (map[string][]Update, error) {
 	t.Helper()
-	if len(paths) == 0 || opts.Interval <= 0 || opts.Timeout <= 0 || opts.MinUpdates <= 0 {
-		return nil, fmt.Errorf("need explicit paths and positive interval, timeout and minimum count, got %d paths, %+v", len(paths), opts)
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 || opts.Timeout <= 0 {
+		return nil, fmt.Errorf("need explicit paths and a positive timeout, got %d paths, timeout %v", len(paths), opts.Timeout)
 	}
 	list := &gpb.SubscriptionList{
 		Prefix:      &gpb.Path{Target: dut.Name()},
@@ -95,10 +109,11 @@ func CollectPostSync(t testing.TB, dut *ondatra.DUTDevice, paths []*gpb.Path, op
 	if err := stream.Send(req); err != nil {
 		return nil, fmt.Errorf("send SAMPLE subscriptions: %w", err)
 	}
-	return samples, receivePostSync(stream.Recv, timer, samples, opts)
+	return samples, receivePostSync(ctx, stream.Recv, timer, samples, opts)
 }
 
-func receivePostSync(recv func() (*gpb.SubscribeResponse, error), timer *time.Timer, samples map[string][]Update, opts CadenceOptions) error {
+// receivePostSync expects timer to cancel ctx when it fires.
+func receivePostSync(ctx context.Context, recv func() (*gpb.SubscribeResponse, error), timer *time.Timer, samples map[string][]Update, opts CadenceOptions) error {
 	remaining := len(samples)
 	var deadline time.Time
 	for remaining > 0 {
@@ -112,12 +127,29 @@ func receivePostSync(recv func() (*gpb.SubscribeResponse, error), timer *time.Ti
 		}
 		if deadline.IsZero() {
 			if resp.GetSyncResponse() {
+				// The sync can race with the timer or a cancellation. Resetting
+				// a fired timer would not revive the canceled stream.
+				if !timer.Stop() {
+					return fmt.Errorf("no sync_response within %v", opts.Timeout)
+				}
+				if err := ctx.Err(); err != nil {
+					return fmt.Errorf("canceled before the initial sync completed: %w", err)
+				}
 				deadline = now.Add(opts.Timeout)
 				timer.Reset(opts.Timeout)
 			}
 			continue
 		}
 		n := resp.GetUpdate()
+		for _, d := range n.GetDelete() {
+			key, err := deletedSample(n.GetPrefix(), d, samples)
+			if err != nil {
+				return err
+			}
+			if key != "" {
+				return fmt.Errorf("%s: deleted during sampling", key)
+			}
+		}
 		for _, u := range n.GetUpdate() {
 			key, err := pathKey(n.GetPrefix(), u.GetPath())
 			if err != nil {
@@ -144,8 +176,46 @@ func receivePostSync(recv func() (*gpb.SubscribeResponse, error), timer *time.Ti
 	return nil
 }
 
-// pathKey strips YANG module prefixes from names, not from key values.
+// deletedSample returns a sampled path that is removed by deleting path, or ""
+// if there is none. A delete covers the path itself and its descendants.
+func deletedSample(prefix, path *gpb.Path, samples map[string][]Update) (string, error) {
+	deleted := localPath(prefix, path).GetElem()
+	covers := func(sampled []*gpb.PathElem) bool {
+		if len(deleted) > len(sampled) {
+			return false
+		}
+		for i, d := range deleted {
+			if d.GetName() != "*" && d.GetName() != sampled[i].GetName() {
+				return false
+			}
+			// An omitted or wildcard key selects every list entry.
+			for k, v := range d.GetKey() {
+				if v != "*" && v != sampled[i].GetKey()[k] {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for key := range samples {
+		sampled, err := ygot.StringToStructuredPath(key)
+		if err != nil {
+			return "", err
+		}
+		if covers(sampled.GetElem()) {
+			return key, nil
+		}
+	}
+	return "", nil
+}
+
 func pathKey(prefix, path *gpb.Path) (string, error) {
+	return ygot.PathToString(localPath(prefix, path))
+}
+
+// localPath joins prefix and path. It strips YANG module prefixes from names,
+// not from key values.
+func localPath(prefix, path *gpb.Path) *gpb.Path {
 	localName := func(s string) string {
 		if _, name, ok := strings.Cut(s, ":"); ok {
 			return name
@@ -165,12 +235,15 @@ func pathKey(prefix, path *gpb.Path) (string, error) {
 			full.Elem = append(full.Elem, e)
 		}
 	}
-	return ygot.PathToString(full)
+	return full
 }
 
 // VerifyCadence checks the minimum count, timestamp order, device and client
 // intervals, delivery lag drift and nondecreasing values for a single path.
 func VerifyCadence(key string, updates []Update, opts CadenceOptions) []error {
+	if err := opts.validate(); err != nil {
+		return []error{fmt.Errorf("%s: %w", key, err)}
+	}
 	var errs []error
 	if len(updates) < opts.MinUpdates {
 		errs = append(errs, fmt.Errorf("%s: got %d updates, want at least %d", key, len(updates), opts.MinUpdates))
@@ -180,22 +253,39 @@ func VerifyCadence(key string, updates []Update, opts CadenceOptions) []error {
 	}
 	tolerance := time.Duration(float64(opts.Interval) * opts.TolerancePct / 100)
 	low, high := opts.Interval-tolerance, opts.Interval+tolerance
+	unchangedZero := func(i int) bool {
+		return opts.AllowUnchangedZeroTimestamp && i > 0 && updates[i].Value == 0 && updates[i-1].Value == 0
+	}
 	// The minimum may occur after the worst delay. Subtracting it removes
 	// the constant clock offset between the device and the client.
-	minLag := updates[0].Recv.Sub(updates[0].Notification)
-	for _, u := range updates[1:] {
-		minLag = min(minLag, u.Recv.Sub(u.Notification))
+	// Exclude samples whose stale zero-counter timestamp is explicitly allowed.
+	var minLag time.Duration
+	haveMinLag := false
+	for i, u := range updates {
+		if unchangedZero(i) {
+			continue
+		}
+		lag := u.Recv.Sub(u.Notification)
+		if !haveMinLag || lag < minLag {
+			minLag = lag
+			haveMinLag = true
+		}
 	}
 	for i, u := range updates {
-		if drift := u.Recv.Sub(u.Notification) - minLag; drift > tolerance {
-			errs = append(errs, fmt.Errorf("%s sample %d: lag drift %v exceeds %v", key, i+1, drift, tolerance))
+		skipTimestamp := unchangedZero(i)
+		if !skipTimestamp {
+			if drift := u.Recv.Sub(u.Notification) - minLag; drift > tolerance {
+				errs = append(errs, fmt.Errorf("%s sample %d: lag drift %v exceeds %v", key, i+1, drift, tolerance))
+			}
 		}
 		if i == 0 {
 			continue
 		}
 		prev := updates[i-1]
-		if gap := u.Notification.Sub(prev.Notification); gap <= 0 || gap < low || gap > high {
-			errs = append(errs, fmt.Errorf("%s sample %d: notification gap %v, want positive and within [%v, %v]", key, i+1, gap, low, high))
+		if !skipTimestamp {
+			if gap := u.Notification.Sub(prev.Notification); gap <= 0 || gap < low || gap > high {
+				errs = append(errs, fmt.Errorf("%s sample %d: notification gap %v, want positive and within [%v, %v]", key, i+1, gap, low, high))
+			}
 		}
 		if gap := u.Recv.Sub(prev.Recv); gap < low || gap > high {
 			errs = append(errs, fmt.Errorf("%s sample %d: receive gap %v, want [%v, %v]", key, i+1, gap, low, high))

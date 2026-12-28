@@ -15,10 +15,13 @@
 package samplestream
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
@@ -37,6 +40,14 @@ func TestReceivePostSync(t *testing.T) {
 		}}}
 	}
 	sync := &gpb.SubscribeResponse{Response: &gpb.SubscribeResponse_SyncResponse{SyncResponse: true}}
+	// remove adds a delete to an otherwise valid update of an unrelated leaf.
+	remove := func(prefix *gpb.Path, elems ...*gpb.PathElem) *gpb.SubscribeResponse {
+		r := sample("other", 1)
+		r.GetUpdate().Prefix = prefix
+		r.GetUpdate().Delete = []*gpb.Path{{Elem: elems}}
+		return r
+	}
+	port := &gpb.Path{Elem: []*gpb.PathElem{{Name: "oc:interface", Key: map[string]string{"oc:name": "port:1"}}}}
 	invalid := sample("a", 1)
 	invalid.GetUpdate().Update[0].Val = &gpb.TypedValue{Value: &gpb.TypedValue_StringVal{StringVal: "1"}}
 	for _, tc := range []struct {
@@ -48,6 +59,17 @@ func TestReceivePostSync(t *testing.T) {
 		{"missing path", []*gpb.SubscribeResponse{sync, sample("a", 0), sample("other", 1)}, true},
 		{"no sync", []*gpb.SubscribeResponse{sample("a", 1), sample("b", 2)}, true},
 		{"wrong value type", []*gpb.SubscribeResponse{sync, invalid, sample("b", 2)}, true},
+		{"deleted leaf", []*gpb.SubscribeResponse{sync, remove(port, &gpb.PathElem{Name: "a"}), sample("a", 1), sample("b", 2)}, true},
+		{"deleted list entry", []*gpb.SubscribeResponse{sync, remove(port), sample("a", 1), sample("b", 2)}, true},
+		{"deleted list", []*gpb.SubscribeResponse{sync, remove(nil, &gpb.PathElem{Name: "interface"}), sample("a", 1), sample("b", 2)}, true},
+		{"unrelated deletes", []*gpb.SubscribeResponse{
+			sync,
+			remove(port, &gpb.PathElem{Name: "c"}),
+			remove(nil, &gpb.PathElem{Name: "interface", Key: map[string]string{"name": "port:2"}}),
+			remove(port, &gpb.PathElem{Name: "a"}, &gpb.PathElem{Name: "child"}),
+			sample("a", 0), sample("a", 1), sample("b", 2),
+		}, false},
+		{"delete before sync", []*gpb.SubscribeResponse{remove(port), sync, sample("a", 0), sample("a", 1), sample("b", 2)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recv := func() (*gpb.SubscribeResponse, error) {
@@ -62,7 +84,7 @@ func TestReceivePostSync(t *testing.T) {
 			opts := CadenceOptions{Timeout: time.Minute, MinUpdates: 1}
 			timer := time.NewTimer(opts.Timeout)
 			defer timer.Stop()
-			if err := receivePostSync(recv, timer, samples, opts); (err != nil) != tc.wantErr {
+			if err := receivePostSync(t.Context(), recv, timer, samples, opts); (err != nil) != tc.wantErr {
 				t.Fatalf("receivePostSync() error = %v, wantErr %t", err, tc.wantErr)
 			}
 			if tc.wantErr {
@@ -76,6 +98,99 @@ func TestReceivePostSync(t *testing.T) {
 				t.Errorf("got slow path samples %v, want one timestamped update with value 2", b)
 			}
 		})
+	}
+}
+
+// A sync that arrives after the timer fired or the stream was canceled must
+// not start the collection window.
+func TestReceivePostSyncRace(t *testing.T) {
+	opts := CadenceOptions{Timeout: time.Minute, MinUpdates: 1}
+	for _, tc := range []struct {
+		name    string
+		before  func(timer *time.Timer, cancel context.CancelFunc)
+		wantErr string
+	}{
+		{"timer_fired", func(timer *time.Timer, _ context.CancelFunc) { timer.Stop() }, "no sync_response"},
+		{"canceled", func(_ *time.Timer, cancel context.CancelFunc) { cancel() }, "canceled before"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			timer := time.AfterFunc(opts.Timeout, cancel)
+			calls := 0
+			recv := func() (*gpb.SubscribeResponse, error) {
+				calls++
+				tc.before(timer, cancel)
+				return &gpb.SubscribeResponse{Response: &gpb.SubscribeResponse_SyncResponse{SyncResponse: true}}, nil
+			}
+			err := receivePostSync(ctx, recv, timer, map[string][]Update{"/a": nil}, opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || calls != 1 {
+				t.Errorf("receivePostSync() = %v after %d calls, want error containing %q after 1 call", err, calls, tc.wantErr)
+			}
+			if timer.Stop() {
+				t.Error("receivePostSync() restarted the timer after a failed sync")
+			}
+		})
+	}
+}
+
+// A slow DUT must fail with the number of incomplete paths and keep the
+// samples received so far.
+func TestReceivePostSyncWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts := CadenceOptions{Timeout: time.Minute, MinUpdates: 1}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		timer := time.AfterFunc(opts.Timeout, cancel)
+		defer timer.Stop()
+		responses := []*gpb.SubscribeResponse{
+			{Response: &gpb.SubscribeResponse_SyncResponse{SyncResponse: true}},
+			{Response: &gpb.SubscribeResponse_Update{Update: &gpb.Notification{Update: []*gpb.Update{{
+				Path: &gpb.Path{Elem: []*gpb.PathElem{{Name: "a"}}},
+				Val:  &gpb.TypedValue{Value: &gpb.TypedValue_UintVal{UintVal: 1}},
+			}}}}},
+		}
+		recv := func() (*gpb.SubscribeResponse, error) {
+			if len(responses) == 0 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			r := responses[0]
+			responses = responses[1:]
+			return r, nil
+		}
+		samples := map[string][]Update{"/a": nil, "/b": nil}
+		err := receivePostSync(ctx, recv, timer, samples, opts)
+		if want := "1 paths have fewer than 1 post-sync samples"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("receivePostSync() = %v, want error containing %q", err, want)
+		}
+		if len(samples["/a"]) != 1 {
+			t.Errorf("receivePostSync() kept samples %v, want one for /a", samples)
+		}
+	})
+}
+
+func TestVerifyCadenceOptions(t *testing.T) {
+	good := []Update{
+		{Notification: time.Unix(0, 0), Recv: time.Unix(0, 0), Value: 1},
+		{Notification: time.Unix(10, 0), Recv: time.Unix(10, 0), Value: 2},
+	}
+	for _, tc := range []struct {
+		opts    CadenceOptions
+		wantErr bool
+	}{
+		{CadenceOptions{Interval: 10 * time.Second, MinUpdates: 2, TolerancePct: 0}, false},
+		{CadenceOptions{Interval: 10 * time.Second, MinUpdates: 2, TolerancePct: 100}, false},
+		{CadenceOptions{Interval: 0, MinUpdates: 2, TolerancePct: 50}, true},
+		{CadenceOptions{Interval: 10 * time.Second, MinUpdates: 0, TolerancePct: 50}, true},
+		{CadenceOptions{Interval: 10 * time.Second, MinUpdates: 2, TolerancePct: -1}, true},
+		{CadenceOptions{Interval: 10 * time.Second, MinUpdates: 2, TolerancePct: 101}, true},
+		{CadenceOptions{Interval: 10 * time.Second, MinUpdates: 2, TolerancePct: math.NaN()}, true},
+		{CadenceOptions{Interval: 10 * time.Second, MinUpdates: 2, TolerancePct: math.Inf(1)}, true},
+	} {
+		if errs := VerifyCadence("counter", good, tc.opts); (len(errs) > 0) != tc.wantErr {
+			t.Errorf("VerifyCadence(%+v) = %v, want error %t", tc.opts, errs, tc.wantErr)
+		}
 	}
 }
 
@@ -96,12 +211,31 @@ func TestVerifyCadence(t *testing.T) {
 		{"burst", []Update{sample(0, 0, 1), sample(10, 20, 2), sample(20, 20, 3)}, "receive gap"},
 		{"drift with late minimum", []Update{sample(0, 0, 1), sample(10, 7, 2), sample(20, 14, 3)}, "lag drift"},
 		{"repeated timestamp", []Update{sample(0, 0, 1), sample(0, 10, 2), sample(20, 20, 3)}, "notification gap"},
+		{"repeated timestamp unchanged zero fails by default", []Update{sample(0, 0, 0), sample(0, 10, 0), sample(0, 20, 0)}, "notification gap"},
 		{"decreasing value", []Update{sample(0, 0, 1), sample(10, 10, 2), sample(20, 20, 1)}, "decreased"},
 		{"too few", []Update{sample(0, 0, 1), sample(10, 10, 2)}, "at least 3"},
 		{"missing", nil, "at least 3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			errs := VerifyCadence("counter", tc.updates, opts)
+			if (len(errs) == 0) != (tc.wantErr == "") || !strings.Contains(fmt.Sprint(errs), tc.wantErr) {
+				t.Errorf("VerifyCadence() = %v, want error containing %q", errs, tc.wantErr)
+			}
+		})
+	}
+	allowZeroOpts := opts
+	allowZeroOpts.AllowUnchangedZeroTimestamp = true
+	for _, tc := range []struct {
+		name    string
+		updates []Update
+		wantErr string
+	}{
+		{"unchanged zero repeated timestamp allowed", []Update{sample(0, 0, 0), sample(0, 10, 0), sample(0, 20, 0)}, ""},
+		{"unchanged zero still checks receive gap", []Update{sample(0, 0, 0), sample(0, 20, 0), sample(0, 20, 0)}, "receive gap"},
+		{"unchanged nonzero still checks notification gap", []Update{sample(0, 0, 5), sample(0, 10, 5), sample(0, 20, 5)}, "notification gap"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := VerifyCadence("counter", tc.updates, allowZeroOpts)
 			if (len(errs) == 0) != (tc.wantErr == "") || !strings.Contains(fmt.Sprint(errs), tc.wantErr) {
 				t.Errorf("VerifyCadence() = %v, want error containing %q", errs, tc.wantErr)
 			}
