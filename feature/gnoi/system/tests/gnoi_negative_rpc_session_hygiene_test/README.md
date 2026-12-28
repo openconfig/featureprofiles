@@ -172,7 +172,13 @@ extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
     `<settle_timeout>`, the presence rule, and the second-snapshot spacing of
     the leaked session rule) therefore uses
     `<effective_interval>`, never the requested value, so a slower streaming
-    cadence is not mistaken for a management server restart.
+    cadence is not mistaken for a management server restart. An oracle
+    stream can sample more slowly than the sentinel (for example, a
+    native-schema session stream): Setup Step 4 measures each oracle stream's
+    interval from its warm-up samples, and when a stream is slower than
+    `<effective_interval>`, the oracle's own limits (`<settle_timeout>` of its
+    convergence checks, the presence rule, the second-snapshot spacing, and
+    the oracle stall gap) use that slower interval instead.
 *   **No static waits**: all convergence checks on gNMI state are
     `gNMI.Subscribe` watches with a predicate and an explicit timeout. A
     convergence check that only a gNOI RPC can answer (the `<cancel_file>`
@@ -293,7 +299,14 @@ The same oracle is used after every probe.
     closed, and the second snapshot of condition (b) holds only entries seen
     in a sample received after the first snapshot. If no such sample arrives
     within `<sentinel_gap>`, no leak verdict is given and the oracle is
-    treated as stalled.
+    treated as stalled. Here a sample is one complete `SAMPLE` cycle of a
+    stream: a DUT may split one cycle into several notifications (for
+    example, the heartbeat and each list entry), so notifications that arrive
+    less than half an `<effective_interval>` apart belong to the same sample,
+    and a sample is complete once its stream has been silent for half an
+    `<effective_interval>` or the next sample has started. A notification
+    without updates is ignored. A partly received sample therefore never
+    decides convergence, absence, or the second snapshot.
 *   **Ledger**: the test keeps a cumulative ledger of every probe, including
     the gNOI RPCs issued during setup, its result, and any leaked connection
     or session ID. Each subtest appends to the ledger, and gNOI-5.5.3 asserts
@@ -348,7 +361,9 @@ baseline.
         (when the DUT sends no `sync_response`, the samples after the first
         one). Set `<effective_interval>` to the larger of the `2` gaps
         between them (never less than `<sample_interval>`), so that the
-        initial sample and startup jitter do not inflate it. When the DUT
+        initial sample and startup jitter do not inflate it. Gaps before
+        those steady-state samples are not counted against
+        `<sentinel_gap>`. When the DUT
         sends no `sync_response`, the test waits the full `<rpc_timeout>`
         before it uses the samples after the first one.
     *   **Runtime guard**: when the harness reports a test deadline, cap
@@ -393,8 +408,11 @@ baseline.
 *   **Step 4 - Learn the client address, record the session and connection
     baseline, initialize the ledger, and apply the headroom guard**:
     *   Open the oracle subscription described under `State reader` and wait
-        for its first sample (a `sync_response` also counts) and then for one
-        `<effective_interval>` of samples, bounded by `<settle_timeout>`. All
+        for its first sample (a `sync_response` also counts) and then until
+        every oracle stream has started `3` samples, bounded by
+        `<settle_timeout>`. The largest gap between the last `2` of them is
+        that stream's interval (see `Sample interval honoured by the DUT`);
+        gaps during this warm-up are not counted as an oracle stall. All
         connection and session sets below are taken
         from its samples. A one-off `gNMI.Get` of the session table taken
         just before the subscription opens identifies the subscription's own
@@ -477,7 +495,10 @@ baseline.
         `/system/mount-points/mount-point/state/available` for every mount
         point as `<mount_snapshot>`. On platforms that report mount-point state
         only through a functional translator, the deviation
-        `system_mount_point_state_ft` names it.
+        `system_mount_point_state_ft` names it. When the read fails or no
+        mount point reports the leaf, the reason is logged, no
+        `<mount_snapshot>` is recorded, and the staging space checks are not
+        run.
     *   **Validation**: every precondition RPC returns a status other than
         `PERMISSION_DENIED`, `UNAUTHENTICATED`, `UNAVAILABLE`, and
         `RESOURCE_EXHAUSTED`, and ends within `<rpc_timeout>`; otherwise the
@@ -682,7 +703,10 @@ oracle to these exit paths. N2 (client cancel) has no gNOI-5.4 counterpart.
             recorded, `/system/mount-points/mount-point/state/available` on
             every mount point has not decreased by more than
             `<staging_tolerance>` compared with `<mount_snapshot>`; a larger
-            decrease is reported as `staging space not released`.
+            decrease is reported as `staging space not released`. If the
+            mount points cannot be read at this point although
+            `<mount_snapshot>` was recorded, the check fails with
+            `staging space not verified`.
 *   **Step 4 - Install lock release check (after Z3, N1c, and N3)**:
     *   Open `os.OS.Install` and send
         `InstallRequest{transfer_request: {version: <running_version>}}`.
@@ -815,7 +839,9 @@ the invariant steps always run, even when the repetition steps are skipped.
         entry beyond those recorded in Setup Step 7.
     *   Optional: `/system/mount-points/mount-point/state/available` has not
         decreased by more than `<staging_tolerance>` on any mount point
-        compared with `<mount_snapshot>`.
+        compared with `<mount_snapshot>`; if the mount points cannot be read
+        although `<mount_snapshot>` was recorded, the check fails with
+        `staging space not verified`.
 *   **Step 8 - Verify the cumulative ledger and final state**:
     *   The cumulative ledger records `0` leaked connections and `0` leaked
         sessions across Setup, gNOI-5.5.1, gNOI-5.5.2, and Steps 2 to 4 of
@@ -841,7 +867,9 @@ the invariant steps always run, even when the repetition steps are skipped.
         any non-mutation snapshot differs; or the ledger records any leaked
         entry (reason `session leak`).
     *   **Skipped**: when Steps 2 to 4 were skipped (early stop or escalation
-        stop), when the session check did not run (no session source), or
+        stop) or did not complete (probing stopped, for example at
+        `<probe_budget>`, before all `<burst_total>` RPCs were issued), when
+        the session check did not run (no session source), or
         when a `<config_subtrees>` path could not be compared, Steps 5 to 8
         still run and any failure among them fails the subtest. If they all
         hold, the subtest is reported as skipped, with the reason and the list
