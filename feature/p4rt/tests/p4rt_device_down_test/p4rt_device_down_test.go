@@ -19,6 +19,7 @@
 package p4rt_device_down_test
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -571,8 +572,12 @@ func operStatusComponents(dut *ondatra.DUTDevice, node p4rtNode) []string {
 // is powered off also satisfies the check, since it is no longer operational.
 func disableLinecard(t *testing.T, env *testEnv, node p4rtNode) {
 	t.Helper()
-	if mgmtLCs := components.InBandManagementLinecards(t, env.dut); mgmtLCs.IsSoleActiveLinecard(node.lcName) {
-		t.Fatalf("Refusing to disable linecard %s: it carries the sole operational in-band management uplink(s) %v; powering it off would sever DUT management", node.lcName, mgmtLCs.Active[node.lcName])
+	mgmtLCs, err := components.InBandManagementLinecards(t, env.dut)
+	if err != nil {
+		t.Fatalf("Refusing to disable linecard %s: failed to verify in-band management linecards: %v", node.lcName, err)
+	}
+	if _, safe := mgmtLCs.DisableSafetyRank(node.lcName); !safe {
+		t.Fatalf("Refusing to disable linecard %s: no other linecard hosts an operational in-band management uplink (active=%v, configured=%v); powering it off could sever DUT management", node.lcName, mgmtLCs.Active, mgmtLCs.Configured)
 	}
 	const lcType = oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_LINECARD
 	components.SetPowerAdminState(t, env.dut, node.lcName, lcType, oc.Platform_ComponentPowerType_POWER_DISABLED)
@@ -793,10 +798,13 @@ func selectPortsOnDistinctLinecards(t *testing.T, dut *ondatra.DUTDevice) (p4rtN
 		nodes = append(nodes, p4rtNode{portID: port, icName: ic, lcName: lcByIC[ic]})
 	}
 
-	mgmtLCs := components.InBandManagementLinecards(t, dut)
+	mgmtLCs, err := components.InBandManagementLinecards(t, dut)
+	if err != nil {
+		t.Fatalf("Failed to discover in-band management linecards: %v", err)
+	}
 	node1, node2, rank, ok := selectSafeNodePair(nodes, mgmtLCs)
 	if !ok {
-		t.Fatalf("Test requires two DUT ports on integrated circuits with different parent linecards where Linecard 2 can be safely powered off; P4RT nodes by port: %v, candidates: %+v, active mgmt linecards: %v", portToIC, nodes, mgmtLCs.Active)
+		t.Fatalf("Test requires two DUT ports on integrated circuits with different parent linecards where Linecard 2 can be safely powered off; P4RT nodes by port: %v, candidates: %+v, active mgmt linecards: %v, configured mgmt linecards: %v", portToIC, nodes, mgmtLCs.Active, mgmtLCs.Configured)
 	}
 	t.Logf("Selected node1 (stays up): %+v; node2 (power-cycled, management safety rank %d): %+v", node1, rank, node2)
 	return node1, node2
@@ -1042,15 +1050,15 @@ func (e *testEnv) recordStream(client *p4rt_client.P4RTClient, name string, devi
 	}
 }
 
-// isTransientP4RTError reports whether err is a transient transport or dial
-// failure (e.g., while in-band management routing reconverges onto a surviving
-// uplink after powering off a linecard). Non-transient P4RT server rejections
-// such as NOT_FOUND or PERMISSION_DENIED return false.
+// isTransientP4RTError reports whether err is a transient transport, dial, or
+// timeout failure (e.g., while in-band management routing reconverges onto a
+// surviving uplink after powering off a linecard). Non-transient P4RT server
+// rejections such as NOT_FOUND or PERMISSION_DENIED return false.
 func isTransientP4RTError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, io.EOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	if s, ok := status.FromError(err); ok {
@@ -1070,18 +1078,22 @@ func (e *testEnv) arbitrate(client *p4rt_client.P4RTClient, name string, deviceI
 
 // arbitrateAvailable runs MasterArbitrationUpdate for a device_id that is
 // expected to be available, retrying across p4rtReconnectTimeout on transient
-// transport/dial errors (e.g., gRPC Unavailable during in-band management
-// failover after powering off another linecard).
+// transport, dial, or timeout errors (e.g., gRPC Unavailable or arbitration
+// timeout during in-band management failover after powering off another
+// linecard). Each attempt uses a fresh stream name because go-p4's
+// StreamChannelDestroy removes streams asynchronously and reusing a name can
+// race with the exiting receive goroutine.
 func (e *testEnv) arbitrateAvailable(t *testing.T, client *p4rt_client.P4RTClient, name string, deviceID uint64) error {
 	t.Helper()
 	deadline := time.Now().Add(p4rtReconnectTimeout)
 	for attempt := 1; ; attempt++ {
-		if client.StreamChannelGet(&name) != nil {
-			client.StreamChannelDestroy(&name)
-		}
-		err := e.arbitrate(client, name, deviceID)
+		attemptName := fmt.Sprintf("%s_attempt%d", name, attempt)
+		err := e.arbitrate(client, attemptName, deviceID)
 		if err == nil {
 			return nil
+		}
+		if client.StreamChannelGet(&attemptName) != nil {
+			client.StreamChannelDestroy(&attemptName)
 		}
 		if !isTransientP4RTError(err) {
 			return err
@@ -1089,7 +1101,7 @@ func (e *testEnv) arbitrateAvailable(t *testing.T, client *p4rt_client.P4RTClien
 		if time.Now().Add(p4rtReconnectInterval).After(deadline) {
 			return fmt.Errorf("arbitration for device_id %d failed after %v (%d attempts): %w", deviceID, p4rtReconnectTimeout, attempt, err)
 		}
-		t.Logf("Transient P4RT error during arbitration for device_id %d (attempt %d), retrying in %v: %v", deviceID, attempt, p4rtReconnectInterval, err)
+		t.Logf("Transient P4RT error during arbitration for device_id %d (attempt %d, stream %q), retrying in %v: %v", deviceID, attempt, attemptName, p4rtReconnectInterval, err)
 		time.Sleep(p4rtReconnectInterval)
 	}
 }

@@ -21,6 +21,7 @@
 package p4rtutils
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"testing"
@@ -356,7 +357,8 @@ func StreamTermErrForStream(ste chan *p4rt_client.P4RTStreamTermErr, streamName 
 //   - nil if an arbitration response with an OK status is received;
 //   - the gRPC status error with which the server terminated the stream, or a
 //     gRPC status error built from a non-OK arbitration response status;
-//   - a non-status error for client-side failures or timeouts.
+//   - a non-status error for client-side failures or timeouts (wrapping
+//     context.DeadlineExceeded on timeout).
 //
 // On timeout the stream is destroyed so no goroutine is left blocked.
 func StreamArbitrate(client *p4rt_client.P4RTClient, params *p4rt_client.P4RTStreamParameters, timeout time.Duration) error {
@@ -413,7 +415,7 @@ func StreamArbitrate(client *p4rt_client.P4RTClient, params *p4rt_client.P4RTStr
 		return nil
 	case <-time.After(timeout):
 		client.StreamChannelDestroy(&name)
-		return fmt.Errorf("timed out after %v waiting for arbitration response on stream %q", timeout, name)
+		return fmt.Errorf("timed out after %v waiting for arbitration response on stream %q: %w", timeout, name, context.DeadlineExceeded)
 	}
 }
 

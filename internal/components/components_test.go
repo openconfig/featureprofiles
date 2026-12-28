@@ -15,8 +15,10 @@
 package components
 
 import (
+	"errors"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,6 +124,7 @@ func TestPortParentHelpers(t *testing.T) {
 }
 
 func TestNormalizeGRPCNetworkInstances(t *testing.T) {
+	lowerDefault := strings.ToLower("DEFAULT")
 	tests := []struct {
 		desc            string
 		niByServer      map[string]string
@@ -145,10 +148,10 @@ func TestNormalizeGRPCNetworkInstances(t *testing.T) {
 		},
 		{
 			desc:            "arista lowercase default expands to default and DEFAULT",
-			niByServer:      map[string]string{"default_9339": "default", "mgmt_9339": "MGMT"},
+			niByServer:      map[string]string{"default_9339": lowerDefault, "mgmt_9339": "MGMT"},
 			enabledByServer: map[string]bool{"default_9339": true, "mgmt_9339": true},
-			defaultNI:       "default",
-			want:            []string{"DEFAULT", "MGMT", "default"},
+			defaultNI:       lowerDefault,
+			want:            []string{"DEFAULT", "MGMT", lowerDefault},
 		},
 		{
 			desc:            "disabled server ignored",
@@ -299,6 +302,213 @@ func TestClassifyManagementLinecards(t *testing.T) {
 		got := classifyManagementLinecards(uplinks, operStatus, hwPortByIntf, compTypes, compParents)
 		if rank, safe := got.DisableSafetyRank("FPC0"); !safe || rank != 0 {
 			t.Errorf("DisableSafetyRank(FPC0) = (%d, %v), want (0, true)", rank, safe)
+		}
+	})
+
+	t.Run("configured uplinks with no active linecard fail closed", func(t *testing.T) {
+		uplinks := []inBandUplink{
+			{physPort: "et-0/0/35", parentAgg: "ae1"},
+			{physPort: "et-1/0/35", parentAgg: "ae2"},
+		}
+		operStatus := map[string]oc.E_Interface_OperStatus{
+			"ae1":       oc.Interface_OperStatus_DOWN,
+			"et-0/0/35": oc.Interface_OperStatus_DOWN,
+			"ae2":       oc.Interface_OperStatus_UNSET,
+			"et-1/0/35": oc.Interface_OperStatus_UNSET,
+		}
+		got := classifyManagementLinecards(uplinks, operStatus, hwPortByIntf, compTypes, compParents)
+		for _, lc := range []string{"FPC0", "FPC1"} {
+			if _, safe := got.DisableSafetyRank(lc); safe {
+				t.Errorf("DisableSafetyRank(%s) safe = true, want false when no other linecard is active: %+v", lc, got)
+			}
+		}
+		if rank, safe := got.DisableSafetyRank("FPC3"); !safe || rank != 0 {
+			t.Errorf("DisableSafetyRank(FPC3) = (%d, %v), want (0, true)", rank, safe)
+		}
+	})
+
+	t.Run("single configured uplink with empty oper-status fails closed", func(t *testing.T) {
+		uplinks := []inBandUplink{{physPort: "et-0/0/35", parentAgg: "ae1"}}
+		got := classifyManagementLinecards(uplinks, nil, hwPortByIntf, compTypes, compParents)
+		if _, safe := got.DisableSafetyRank("FPC0"); safe {
+			t.Errorf("DisableSafetyRank(FPC0) safe = true, want false: %+v", got)
+		}
+	})
+
+	t.Run("empty active slice does not count as another active linecard", func(t *testing.T) {
+		state := &ManagementLinecardState{
+			Active:     map[string][]string{"FPC0": {"et-0/0/35"}, "FPC1": {}},
+			Configured: map[string][]string{"FPC0": {"et-0/0/35"}, "FPC1": {"et-1/0/35"}},
+		}
+		if !state.IsSoleActiveLinecard("FPC0") {
+			t.Error("IsSoleActiveLinecard(FPC0) = false, want true")
+		}
+		if _, safe := state.DisableSafetyRank("FPC0"); safe {
+			t.Error("DisableSafetyRank(FPC0) safe = true, want false")
+		}
+		if rank, safe := state.DisableSafetyRank("FPC1"); !safe || rank != 1 {
+			t.Errorf("DisableSafetyRank(FPC1) = (%d, %v), want (1, true)", rank, safe)
+		}
+	})
+
+	t.Run("nil state fails closed", func(t *testing.T) {
+		var state *ManagementLinecardState
+		if state.IsSoleActiveLinecard("FPC0") {
+			t.Error("(*ManagementLinecardState)(nil).IsSoleActiveLinecard(FPC0) = true, want false")
+		}
+		if _, safe := state.DisableSafetyRank("FPC0"); safe {
+			t.Error("(*ManagementLinecardState)(nil).DisableSafetyRank(FPC0) safe = true, want false")
+		}
+	})
+}
+
+func TestFetchUplinkStateWith(t *testing.T) {
+	t.Run("empty uplinks performs no lookups", func(t *testing.T) {
+		called := false
+		oper, hw, err := fetchUplinkStateWith(t, []inBandUplink{{}}, uplinkStateFetcher{
+			lookupBatch: func(_, _ []string) (*oc.Root, error) {
+				called = true
+				return nil, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("fetchUplinkStateWith() unexpected error: %v", err)
+		}
+		if called {
+			t.Error("lookupBatch called for empty uplinks")
+		}
+		if len(oper) != 0 || len(hw) != 0 {
+			t.Errorf("got oper=%v hw=%v, want empty maps", oper, hw)
+		}
+	})
+
+	t.Run("batch success skips per-interface fallback", func(t *testing.T) {
+		root := &oc.Root{}
+		et0 := root.GetOrCreateInterface("et-0/0/35")
+		et0.SetOperStatus(oc.Interface_OperStatus_UP)
+		et0.SetHardwarePort("FPC0:PIC0:PORT35")
+		root.GetOrCreateInterface("ae1").SetOperStatus(oc.Interface_OperStatus_UP)
+		root.GetOrCreateInterface("lo0").SetOperStatus(oc.Interface_OperStatus_UP)
+
+		fallbackCalled := false
+		uplinks := []inBandUplink{
+			{physPort: "et-0/0/35", parentAgg: "ae1"},
+			{physPort: "lo0"},
+		}
+		oper, hw, err := fetchUplinkStateWith(t, uplinks, uplinkStateFetcher{
+			lookupBatch: func(physNames, aggOnlyNames []string) (*oc.Root, error) {
+				if diff := cmp.Diff([]string{"et-0/0/35", "lo0"}, physNames); diff != "" {
+					t.Errorf("physNames diff (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff([]string{"ae1"}, aggOnlyNames); diff != "" {
+					t.Errorf("aggOnlyNames diff (-want +got):\n%s", diff)
+				}
+				return root, nil
+			},
+			lookupOperStatus: func(string) (oc.E_Interface_OperStatus, bool, error) {
+				fallbackCalled = true
+				return oc.Interface_OperStatus_UNSET, false, nil
+			},
+			lookupHWPort: func(string) (string, bool, error) {
+				fallbackCalled = true
+				return "", false, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("fetchUplinkStateWith() unexpected error: %v", err)
+		}
+		if fallbackCalled {
+			t.Error("per-interface fallback called when batch succeeded")
+		}
+		wantOper := map[string]oc.E_Interface_OperStatus{
+			"et-0/0/35": oc.Interface_OperStatus_UP,
+			"ae1":       oc.Interface_OperStatus_UP,
+			"lo0":       oc.Interface_OperStatus_UP,
+		}
+		wantHW := map[string]string{"et-0/0/35": "FPC0:PIC0:PORT35"}
+		if diff := cmp.Diff(wantOper, oper); diff != "" {
+			t.Errorf("operStatus diff (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(wantHW, hw); diff != "" {
+			t.Errorf("hwPortByIntf diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("batch failure falls back to per-interface lookups and succeeds", func(t *testing.T) {
+		operCalls := make(map[string]int)
+		uplinks := []inBandUplink{
+			{physPort: "et-0/0/35", parentAgg: "ae1"},
+			{physPort: "ae1"},
+			{physPort: "lo0"},
+		}
+		oper, hw, err := fetchUplinkStateWith(t, uplinks, uplinkStateFetcher{
+			lookupBatch: func(_, _ []string) (*oc.Root, error) {
+				return nil, errors.New("batch unsupported")
+			},
+			lookupOperStatus: func(name string) (oc.E_Interface_OperStatus, bool, error) {
+				operCalls[name]++
+				return oc.Interface_OperStatus_UP, true, nil
+			},
+			lookupHWPort: func(name string) (string, bool, error) {
+				if name == "et-0/0/35" {
+					return "FPC0:PIC0:PORT35", true, nil
+				}
+				return "", false, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("fetchUplinkStateWith() unexpected error: %v", err)
+		}
+		if operCalls["ae1"] != 1 {
+			t.Errorf("ae1 oper-status queried %d times, want 1", operCalls["ae1"])
+		}
+		wantOper := map[string]oc.E_Interface_OperStatus{
+			"et-0/0/35": oc.Interface_OperStatus_UP,
+			"ae1":       oc.Interface_OperStatus_UP,
+			"lo0":       oc.Interface_OperStatus_UP,
+		}
+		wantHW := map[string]string{"et-0/0/35": "FPC0:PIC0:PORT35"}
+		if diff := cmp.Diff(wantOper, oper); diff != "" {
+			t.Errorf("operStatus diff (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(wantHW, hw); diff != "" {
+			t.Errorf("hwPortByIntf diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("batch failure surfaces per-interface lookup errors", func(t *testing.T) {
+		errOper := errors.New("oper unavailable")
+		errHW := errors.New("hw unavailable")
+		errAgg := errors.New("agg unavailable")
+		uplinks := []inBandUplink{
+			{physPort: "et-0/0/35", parentAgg: "ae1"},
+			{physPort: "et-1/0/35", parentAgg: "ae2"},
+		}
+		_, _, err := fetchUplinkStateWith(t, uplinks, uplinkStateFetcher{
+			lookupBatch: func(_, _ []string) (*oc.Root, error) {
+				return nil, errors.New("batch failed")
+			},
+			lookupOperStatus: func(name string) (oc.E_Interface_OperStatus, bool, error) {
+				switch name {
+				case "et-0/0/35":
+					return oc.Interface_OperStatus_UNSET, false, errOper
+				case "ae2":
+					return oc.Interface_OperStatus_UNSET, false, errAgg
+				default:
+					return oc.Interface_OperStatus_UP, true, nil
+				}
+			},
+			lookupHWPort: func(name string) (string, bool, error) {
+				if name == "et-1/0/35" {
+					return "", false, errHW
+				}
+				return "FPC0:PIC0:PORT35", true, nil
+			},
+		})
+		for _, wantErr := range []error{errOper, errHW, errAgg} {
+			if !errors.Is(err, wantErr) {
+				t.Errorf("fetchUplinkStateWith() error = %v, want wrapped %v", err, wantErr)
+			}
 		}
 	})
 }

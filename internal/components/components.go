@@ -924,27 +924,48 @@ type ManagementLinecardState struct {
 	Configured map[string][]string
 }
 
+// hasOtherActiveLinecard reports whether at least one linecard other than lc
+// currently hosts an operationally UP in-band management uplink.
+func (s *ManagementLinecardState) hasOtherActiveLinecard(lc string) bool {
+	if s == nil {
+		return false
+	}
+	for other, intfs := range s.Active {
+		if other != lc && len(intfs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // IsSoleActiveLinecard reports whether lc is the only linecard currently
 // hosting an operationally UP in-band management uplink. Powering off such a
-// linecard would sever in-band management connectivity to the DUT.
+// linecard would sever in-band management connectivity to the DUT. Callers
+// guarding a power-off should use DisableSafetyRank, which also fails closed
+// when s is nil or when lc has configured uplinks and no other linecard is
+// active.
 func (s *ManagementLinecardState) IsSoleActiveLinecard(lc string) bool {
-	return s != nil && len(s.Active) == 1 && len(s.Active[lc]) > 0
+	return s != nil && len(s.Active[lc]) > 0 && !s.hasOtherActiveLinecard(lc)
 }
 
 // DisableSafetyRank ranks how safely linecard lc can be powered off without
 // interrupting DUT management. Lower ranks are preferred:
 //   - rank 0, safe=true:  lc hosts no configured or active in-band management uplinks
-//   - rank 1, safe=true:  lc hosts only operationally DOWN management uplinks
-//   - rank 2, safe=true:  lc hosts an active management uplink, but at least one
+//   - rank 1, safe=true:  lc hosts only operationally DOWN management uplinks, and
+//     at least one other linecard hosts an operationally UP management uplink
+//   - rank 2, safe=true:  lc hosts an active management uplink, and at least one
 //     other linecard also hosts an operationally UP management uplink
-//   - safe=false:         lc carries the sole operationally UP in-band management
-//     uplink and must not be powered off
+//   - safe=false:         s is nil, or lc hosts a configured or active in-band
+//     management uplink with no other linecard hosting an operationally UP uplink
 func (s *ManagementLinecardState) DisableSafetyRank(lc string) (rank int, safe bool) {
-	if s.IsSoleActiveLinecard(lc) {
+	if s == nil {
 		return 0, false
 	}
-	if s == nil || (len(s.Active[lc]) == 0 && len(s.Configured[lc]) == 0) {
+	if len(s.Active[lc]) == 0 && len(s.Configured[lc]) == 0 {
 		return 0, true
+	}
+	if !s.hasOtherActiveLinecard(lc) {
+		return 0, false
 	}
 	if len(s.Active[lc]) == 0 {
 		return 1, true
@@ -975,7 +996,7 @@ func findLinecardAncestor(start string, types map[string]oc.Component_Type_Union
 
 // normalizeGRPCNetworkInstances returns the sorted, deduplicated set of
 // OpenConfig network-instance names serving enabled gRPC servers. Vendor
-// aliases for the default VRF (such as "default" or "global-vrf") are expanded
+// aliases for the default VRF (such as `default` or "global-vrf") are expanded
 // to include defaultNI and "DEFAULT".
 func normalizeGRPCNetworkInstances(niByServer map[string]string, enabledByServer map[string]bool, defaultNI string) []string {
 	niSet := make(map[string]bool)
@@ -987,7 +1008,7 @@ func normalizeGRPCNetworkInstances(niByServer map[string]string, enabledByServer
 			continue
 		}
 		niSet[ni] = true
-		if strings.EqualFold(ni, "default") || strings.EqualFold(ni, "global-vrf") || (defaultNI != "" && ni == defaultNI) {
+		if strings.EqualFold(ni, "DEFAULT") || strings.EqualFold(ni, "global-vrf") || (defaultNI != "" && ni == defaultNI) {
 			if defaultNI != "" {
 				niSet[defaultNI] = true
 			}
@@ -1064,13 +1085,61 @@ func classifyManagementLinecards(
 	}
 }
 
-func fetchUplinkState(t testing.TB, dut *ondatra.DUTDevice, uplinks []inBandUplink) (map[string]oc.E_Interface_OperStatus, map[string]string) {
+type uplinkStateFetcher struct {
+	lookupBatch      func(physNames, aggOnlyNames []string) (*oc.Root, error)
+	lookupOperStatus func(name string) (oc.E_Interface_OperStatus, bool, error)
+	lookupHWPort     func(name string) (string, bool, error)
+}
+
+func fetchUplinkState(t testing.TB, dut *ondatra.DUTDevice, uplinks []inBandUplink) (map[string]oc.E_Interface_OperStatus, map[string]string, error) {
+	t.Helper()
+	return fetchUplinkStateWith(t, uplinks, uplinkStateFetcher{
+		lookupBatch: func(physNames, aggOnlyNames []string) (*oc.Root, error) {
+			batch := gnmi.OCBatch()
+			for _, name := range physNames {
+				batch.AddPaths(
+					gnmi.OC().Interface(name).OperStatus(),
+					gnmi.OC().Interface(name).HardwarePort(),
+				)
+			}
+			for _, name := range aggOnlyNames {
+				batch.AddPaths(gnmi.OC().Interface(name).OperStatus())
+			}
+			var root *oc.Root
+			if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
+				root, _ = gnmi.Lookup(t, dut, batch.State()).Val()
+			}); errMsg != nil {
+				return nil, errors.New(*errMsg)
+			}
+			return root, nil
+		},
+		lookupOperStatus: func(name string) (oc.E_Interface_OperStatus, bool, error) {
+			var st oc.E_Interface_OperStatus
+			var ok bool
+			if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
+				st, ok = gnmi.Lookup(t, dut, gnmi.OC().Interface(name).OperStatus().State()).Val()
+			}); errMsg != nil {
+				return oc.Interface_OperStatus_UNSET, false, errors.New(*errMsg)
+			}
+			return st, ok, nil
+		},
+		lookupHWPort: func(name string) (string, bool, error) {
+			var hw string
+			var ok bool
+			if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
+				hw, ok = gnmi.Lookup(t, dut, gnmi.OC().Interface(name).HardwarePort().State()).Val()
+			}); errMsg != nil {
+				return "", false, errors.New(*errMsg)
+			}
+			return hw, ok, nil
+		},
+	})
+}
+
+func fetchUplinkStateWith(t testing.TB, uplinks []inBandUplink, f uplinkStateFetcher) (map[string]oc.E_Interface_OperStatus, map[string]string, error) {
 	t.Helper()
 	operStatus := make(map[string]oc.E_Interface_OperStatus)
 	hwPortByIntf := make(map[string]string)
-	if len(uplinks) == 0 {
-		return operStatus, hwPortByIntf
-	}
 	physSet := make(map[string]bool)
 	aggSet := make(map[string]bool)
 	for _, u := range uplinks {
@@ -1081,42 +1150,65 @@ func fetchUplinkState(t testing.TB, dut *ondatra.DUTDevice, uplinks []inBandUpli
 			aggSet[u.parentAgg] = true
 		}
 	}
-	batch := gnmi.OCBatch()
+	physNames := make([]string, 0, len(physSet))
 	for name := range physSet {
-		batch.AddPaths(
-			gnmi.OC().Interface(name).OperStatus(),
-			gnmi.OC().Interface(name).HardwarePort(),
-		)
+		physNames = append(physNames, name)
 	}
+	slices.Sort(physNames)
+	var aggOnlyNames []string
 	for name := range aggSet {
 		if !physSet[name] {
-			batch.AddPaths(gnmi.OC().Interface(name).OperStatus())
+			aggOnlyNames = append(aggOnlyNames, name)
 		}
 	}
-	var root *oc.Root
-	if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
-		root, _ = gnmi.Lookup(t, dut, batch.State()).Val()
-	}); errMsg != nil {
-		t.Logf("InBandManagementLinecards: batched interface state lookup failed: %s", *errMsg)
-		return operStatus, hwPortByIntf
+	slices.Sort(aggOnlyNames)
+	if len(physNames) == 0 && len(aggOnlyNames) == 0 {
+		return operStatus, hwPortByIntf, nil
 	}
-	if root == nil {
-		return operStatus, hwPortByIntf
-	}
-	for name := range physSet {
-		if intf := root.GetInterface(name); intf != nil {
-			operStatus[name] = intf.GetOperStatus()
-			if hw := intf.GetHardwarePort(); hw != "" {
-				hwPortByIntf[name] = hw
+
+	root, batchErr := f.lookupBatch(physNames, aggOnlyNames)
+	if batchErr == nil {
+		if root == nil {
+			return operStatus, hwPortByIntf, nil
+		}
+		for _, name := range physNames {
+			if intf := root.GetInterface(name); intf != nil {
+				operStatus[name] = intf.GetOperStatus()
+				if hw := intf.GetHardwarePort(); hw != "" {
+					hwPortByIntf[name] = hw
+				}
 			}
 		}
+		for _, name := range aggOnlyNames {
+			if intf := root.GetInterface(name); intf != nil {
+				operStatus[name] = intf.GetOperStatus()
+			}
+		}
+		return operStatus, hwPortByIntf, nil
 	}
-	for name := range aggSet {
-		if intf := root.GetInterface(name); intf != nil {
-			operStatus[name] = intf.GetOperStatus()
+
+	t.Logf("InBandManagementLinecards: batched interface state lookup failed, falling back to per-interface lookups: %v", batchErr)
+	var errs []error
+	for _, name := range physNames {
+		if st, ok, err := f.lookupOperStatus(name); err != nil {
+			errs = append(errs, fmt.Errorf("interface %q oper-status lookup failed: %w", name, err))
+		} else if ok {
+			operStatus[name] = st
+		}
+		if hw, ok, err := f.lookupHWPort(name); err != nil {
+			errs = append(errs, fmt.Errorf("interface %q hardware-port lookup failed: %w", name, err))
+		} else if ok && hw != "" {
+			hwPortByIntf[name] = hw
 		}
 	}
-	return operStatus, hwPortByIntf
+	for _, name := range aggOnlyNames {
+		if st, ok, err := f.lookupOperStatus(name); err != nil {
+			errs = append(errs, fmt.Errorf("aggregate interface %q oper-status lookup failed: %w", name, err))
+		} else if ok {
+			operStatus[name] = st
+		}
+	}
+	return operStatus, hwPortByIntf, errors.Join(errs...)
 }
 
 // cachedComponentTopology builds component type and parent maps from the
@@ -1172,16 +1264,25 @@ func LinecardParent(t testing.TB, dut *ondatra.DUTDevice, startComponentName str
 //
 // On devices managed purely out-of-band (no linecard-hosted management uplinks),
 // both Active and Configured are empty, indicating that no linecard carries
-// management traffic.
-func InBandManagementLinecards(t testing.TB, dut *ondatra.DUTDevice) *ManagementLinecardState {
+// management traffic. Any gNMI lookup failure (after falling back from batched
+// to per-interface uplink state lookups) is returned as an error so callers can
+// fail closed instead of powering off a linecard with incomplete state.
+func InBandManagementLinecards(t testing.TB, dut *ondatra.DUTDevice) (*ManagementLinecardState, error) {
 	t.Helper()
 	testPorts := make(map[string]bool, len(dut.Ports()))
 	for _, p := range dut.Ports() {
 		testPorts[p.Name()] = true
 	}
 
-	compTypes, compParents := cachedComponentTopology(t, dut)
+	var compTypes map[string]oc.Component_Type_Union
+	var compParents map[string]string
+	if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
+		compTypes, compParents = cachedComponentTopology(t, dut)
+	}); errMsg != nil {
+		return nil, fmt.Errorf("component topology lookup failed: %s", *errMsg)
+	}
 
+	var lookupErrs []error
 	niByServer := make(map[string]string)
 	if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
 		for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().System().GrpcServerAny().NetworkInstance().State()) {
@@ -1190,7 +1291,7 @@ func InBandManagementLinecards(t testing.TB, dut *ondatra.DUTDevice) *Management
 			}
 		}
 	}); errMsg != nil {
-		t.Logf("InBandManagementLinecards: grpc-server network-instance lookup unavailable: %s", *errMsg)
+		lookupErrs = append(lookupErrs, fmt.Errorf("grpc-server network-instance lookup failed: %s", *errMsg))
 	}
 	enabledByServer := make(map[string]bool)
 	if len(niByServer) > 0 {
@@ -1201,7 +1302,7 @@ func InBandManagementLinecards(t testing.TB, dut *ondatra.DUTDevice) *Management
 				}
 			}
 		}); errMsg != nil {
-			t.Logf("InBandManagementLinecards: grpc-server enable lookup unavailable: %s", *errMsg)
+			lookupErrs = append(lookupErrs, fmt.Errorf("grpc-server enable lookup failed: %s", *errMsg))
 		}
 	}
 
@@ -1223,7 +1324,7 @@ func InBandManagementLinecards(t testing.TB, dut *ondatra.DUTDevice) *Management
 				}
 			}
 		}); errMsg != nil {
-			t.Logf("InBandManagementLinecards: network-instance %q interface lookup skipped: %s", ni, *errMsg)
+			lookupErrs = append(lookupErrs, fmt.Errorf("network-instance %q interface lookup failed: %s", ni, *errMsg))
 		}
 	}
 
@@ -1240,7 +1341,10 @@ func InBandManagementLinecards(t testing.TB, dut *ondatra.DUTDevice) *Management
 			}
 		}
 	}); errMsg != nil {
-		t.Logf("InBandManagementLinecards: aggregate-id lookup unavailable: %s", *errMsg)
+		lookupErrs = append(lookupErrs, fmt.Errorf("aggregate-id lookup failed: %s", *errMsg))
+	}
+	if err := errors.Join(lookupErrs...); err != nil {
+		return nil, err
 	}
 
 	var tier1Uplinks []inBandUplink
@@ -1255,7 +1359,10 @@ func InBandManagementLinecards(t testing.TB, dut *ondatra.DUTDevice) *Management
 		}
 		tier1Uplinks = append(tier1Uplinks, inBandUplink{physPort: intf})
 	}
-	operStatus, hwPortByIntf := fetchUplinkState(t, dut, tier1Uplinks)
+	operStatus, hwPortByIntf, err := fetchUplinkState(t, dut, tier1Uplinks)
+	if err != nil {
+		return nil, fmt.Errorf("management uplink state lookup failed: %w", err)
+	}
 	state := classifyManagementLinecards(tier1Uplinks, operStatus, hwPortByIntf, compTypes, compParents)
 
 	// Fallback when /network-instances/.../interfaces yields no linecard-backed
@@ -1268,10 +1375,13 @@ func InBandManagementLinecards(t testing.TB, dut *ondatra.DUTDevice) *Management
 				tier2Uplinks = append(tier2Uplinks, inBandUplink{physPort: member, parentAgg: agg})
 			}
 		}
-		operStatus, hwPortByIntf = fetchUplinkState(t, dut, tier2Uplinks)
+		operStatus, hwPortByIntf, err = fetchUplinkState(t, dut, tier2Uplinks)
+		if err != nil {
+			return nil, fmt.Errorf("fallback aggregate uplink state lookup failed: %w", err)
+		}
 		state = classifyManagementLinecards(tier2Uplinks, operStatus, hwPortByIntf, compTypes, compParents)
 	}
 
 	t.Logf("In-band management linecards: active=%v, configured=%v", state.Active, state.Configured)
-	return state
+	return state, nil
 }
