@@ -293,6 +293,78 @@ For each combination:
         ["test-vol-<combination_name>"]` and verify that the stream produces no
         matching volume.
 
+## CNTR-1.11: Comprehensive Container Capabilities Matrix
+
+Validate that `gnoi.Containerz.StartContainer` accepts the 38 standard Linux
+capabilities defined by OpenConfig `containerz.proto` and Linux
+`capabilities(7)`, and supports dropping each of the 14 default capabilities
+listed in `containerz.proto`.
+
+### Procedure
+
+1.  **Deploy Test Image**: Using `gnoi.Containerz.Deploy`, deploy the test
+    container image (`cntrsrv_image:latest`) to the DUT.
+
+The test then iterates through the 38 standard Linux capabilities across
+administrative, networking, and filesystem/process groups:
+
+*   **Administrative Capabilities (16)**: `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`,
+    `CAP_SYS_RAWIO`, `CAP_SYS_PTRACE`, `CAP_SYS_PACCT`, `CAP_SYS_BOOT`,
+    `CAP_SYS_NICE`, `CAP_SYS_RESOURCE`, `CAP_SYS_TIME`, `CAP_SYS_TTY_CONFIG`,
+    `CAP_SYSLOG`, `CAP_WAKE_ALARM`, `CAP_BLOCK_SUSPEND`, `CAP_AUDIT_CONTROL`,
+    `CAP_AUDIT_READ`, `CAP_AUDIT_WRITE`
+*   **Networking Capabilities (4)**: `CAP_NET_ADMIN`, `CAP_NET_RAW`,
+    `CAP_NET_BIND_SERVICE`, `CAP_NET_BROADCAST`
+*   **Filesystem & Process Capabilities (18)**: `CAP_CHOWN`, `CAP_DAC_OVERRIDE`,
+    `CAP_DAC_READ_SEARCH`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_KILL`,
+    `CAP_SETGID`, `CAP_SETUID`, `CAP_SETPCAP`, `CAP_LINUX_IMMUTABLE`,
+    `CAP_IPC_LOCK`, `CAP_IPC_OWNER`, `CAP_SYS_CHROOT`, `CAP_MKNOD`, `CAP_LEASE`,
+    `CAP_SETFCAP`, `CAP_MAC_ADMIN`, `CAP_MAC_OVERRIDE`
+
+#### Subtest 1: Elevated Capability Granting (`CapAdd`)
+
+For each capability `CAP_NAME` in the 38-capability catalog:
+
+1.  **Start Container with Capability**:
+    *   Call `gnoi.Containerz.StartContainer` with `instance_name:
+        "test-cap-add-<cap_name_lower>"` and `cap: { add: ["<CAP_NAME>"] }`.
+    *   Verify that `StartContainer` succeeds and returns `StartOK` containing
+        the expected `instance_name`.
+2.  **Verify Running State**:
+    *   Verify via `gnoi.Containerz.ListContainer` that the container
+        transitions to `status: RUNNING`.
+3.  **Stop and Remove Container**:
+    *   Stop and remove the container instance using
+        `gnoi.Containerz.StopContainer` (`force: true`) and
+        `gnoi.Containerz.RemoveContainer` (`force: true`).
+
+#### Subtest 2: Default Capability Dropping (`CapDrop`)
+
+For each of the 14 default capabilities defined in `containerz.proto`
+(`CAP_NET_RAW`, `CAP_SYS_CHROOT`, `CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`,
+`CAP_FSETID`, `CAP_KILL`, `CAP_MKNOD`, `CAP_NET_BIND_SERVICE`, `CAP_SETFCAP`,
+`CAP_SETGID`, `CAP_SETPCAP`, `CAP_SETUID`, `CAP_AUDIT_WRITE`):
+
+1.  **Start Container with Dropped Capability**:
+    *   Call `gnoi.Containerz.StartContainer` with `instance_name:
+        "test-cap-drop-<cap_name_lower>"` and `cap: { remove: ["<CAP_NAME>"] }`.
+    *   Verify that `StartContainer` succeeds and returns `StartOK` containing
+        the expected `instance_name`.
+2.  **Verify Running State**:
+    *   Verify via `gnoi.Containerz.ListContainer` that the container
+        transitions to `status: RUNNING`.
+3.  **Stop and Remove Container**:
+    *   Stop and remove the container instance using
+        `gnoi.Containerz.StopContainer` (`force: true`) and
+        `gnoi.Containerz.RemoveContainer` (`force: true`).
+
+### Cleanup
+
+Ensure every created container instance is stopped and removed (including via
+deferred cleanup if any subtest fails early), and remove the deployed
+`cntrsrv_image:latest` image using `gnoi.Containerz.RemoveImage` to restore the
+DUT to its baseline state.
+
 ## Canonical OC
 
 <!-- This test does not require any specific OpenConfig configuration, so this section is empty to satisfy the validator. -->
@@ -308,8 +380,10 @@ The below yaml defines the RPCs intended to be covered by this test.
 rpcs:
   gnoi:
     containerz.Containerz.Deploy:
+    containerz.Containerz.RemoveImage:
     containerz.Containerz.StartContainer:
     containerz.Containerz.StopContainer:
+    containerz.Containerz.RemoveContainer:
     containerz.Containerz.Log:
     containerz.Containerz.ListContainer:
     containerz.Containerz.CreateVolume:
