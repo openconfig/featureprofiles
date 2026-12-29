@@ -342,6 +342,14 @@ func vendorTimingFloors(genVendor, refVendor ondatra.Vendor) (setupFloor, refPre
 	return 0, 0
 }
 
+// VendorTimingFloors returns the minimum SetupDuration and the reflector PreSyncDuration for a
+// qualification between a generator on genVendor and a reflector on refVendor. Cisco WBB WAN
+// ports enforce a 180s carrier-delay up timer, so a qualification with a Cisco port on either
+// side needs a longer setup and a delayed reflector. Both floors are zero for other vendors.
+func VendorTimingFloors(genVendor, refVendor ondatra.Vendor) (setupFloor, refPreSyncFloor time.Duration) {
+	return vendorTimingFloors(genVendor, refVendor)
+}
+
 func calculateDurationsFromTiming(genMinSetup, genMinTeardown, genMinSample, setupFloor, refPreSyncFloor time.Duration, refCaps *plqpb.ReflectorCapabilities, requestedDuration time.Duration) (Durations, error) {
 	if refCaps == nil {
 		return Durations{}, fmt.Errorf("reflector capabilities must not be nil")
