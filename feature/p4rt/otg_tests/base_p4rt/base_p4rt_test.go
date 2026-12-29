@@ -124,6 +124,7 @@ func configureDeviceIDs(t *testing.T, dut *ondatra.DUTDevice, nodes map[string]s
 		c := oc.Component{}
 		c.Name = ygot.String(node)
 		c.IntegratedCircuit = &oc.Component_IntegratedCircuit{}
+		p4rtutils.RegisterNodeIDCleanup(t, dut, node)
 		c.IntegratedCircuit.NodeId = ygot.Uint64(deviceIDs[i])
 		gnmi.Replace(t, dut, gnmi.OC().Component(node).Config(), &c)
 		i++
@@ -326,6 +327,8 @@ func TestP4rtConnect(t *testing.T) {
 		top:     top,
 	}
 
+	p4rtutils.RegisterClientCleanup(t, client1, streamName1)
+	p4rtutils.RegisterClientCleanup(t, client2, streamName2)
 	if err := setupP4RTClient(ctx, args); err != nil {
 		t.Fatalf("Could not setup p4rt client: %v", err)
 	}

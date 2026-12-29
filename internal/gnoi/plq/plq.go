@@ -64,12 +64,19 @@ func Run(t *testing.T, cfg Config) {
 	pairs := DiscoverLinkPairs(t, cfg.TargetSpeed)
 	t.Logf("Discovered %d link pair(s) for targetSpeed=%v", len(pairs), cfg.TargetSpeed)
 
+	numPairs := max(cfg.NumLinkPairs, 1)
+	if numPairs > len(pairs) {
+		t.Fatalf("Config.NumLinkPairs=%d, but only %d link pair(s) were discovered", cfg.NumLinkPairs, len(pairs))
+	}
+	targetPairs := pairs[:numPairs]
+
 	targetSpeedBPS := SpeedToBPS(cfg.TargetSpeed)
 	if targetSpeedBPS == 0 {
-		targetSpeedBPS = pairs[0].SpeedBPS
+		// Capabilities describe the whole DUT, so the fastest link under test sets the bar.
+		for _, pair := range targetPairs {
+			targetSpeedBPS = max(targetSpeedBPS, pair.SpeedBPS)
+		}
 	}
-
-	targetPairs := pairs[:1]
 
 	t.Run("Capabilities", func(t *testing.T) {
 		TestCapabilitiesResponse(t, duts, targetSpeedBPS)
@@ -78,28 +85,28 @@ func Run(t *testing.T, cfg Config) {
 		TestNonexistingID(t, duts)
 	})
 	t.Run("ListDelete", func(t *testing.T) {
-		ConfigureSingletonLinks(t, targetPairs)
+		ConfigureSingletonLinks(t, targetPairs[:1])
 		TestListDelete(t, targetPairs[0])
 	})
 
 	if cfg.RunMaxPPSSubtest {
 		t.Run("MaxPPS", func(t *testing.T) {
-			ConfigureSingletonLinks(t, targetPairs)
+			ConfigureSingletonLinks(t, targetPairs[:1])
 			TestMaxPPS(t, targetPairs[0], cfg.TestDuration)
 		})
 	}
 
 	t.Run("Singleton", func(t *testing.T) {
 		ConfigureSingletonLinks(t, targetPairs)
-		TestLinkPairs(t, "singleton", targetPairs, cfg.TestDuration)
+		testLinkPairs(t, "singleton", targetPairs, cfg.TestDuration, specOptionsFromConfig(cfg))
 	})
 
 	if cfg.RunLAGSubtest {
 		t.Run("MemberLinkLAG", func(t *testing.T) {
-			if !ConfigureLAGLinks(t, targetPairs) {
+			if !ConfigureLAGLinksPerPair(t, targetPairs) {
 				t.Skip("Skipping Member-Link LAG subtest on incompatible topology")
 			}
-			TestLinkPairs(t, "lag", targetPairs, cfg.TestDuration)
+			testLinkPairs(t, "lag", targetPairs, cfg.TestDuration, specOptionsFromConfig(cfg))
 		})
 	}
 }
@@ -253,7 +260,7 @@ func TestListDelete(t *testing.T, pair LinkPair) {
 	}
 
 	markCleaned := registerSessionCleanup(t, []qualificationSpec{spec})
-	issueCreateBatch(t, []qualificationSpec{spec})
+	issueCreateBatch(t, []qualificationSpec{spec}, false)
 
 	if pair.A.DUT == pair.B.DUT {
 		ids := []string{spec.genID, spec.refID}
@@ -318,12 +325,32 @@ func runSingleMaxPPS(t *testing.T, label string, pair LinkPair, requestedDuratio
 			durations:     dur,
 			usePmdReflect: preferPmdReflector(capsRef.GetReflector()),
 		}
-		executeAndValidateSpecs(t, []qualificationSpec{spec})
+		executeAndValidateSpecs(t, []qualificationSpec{spec}, specOptions{})
 	})
 }
 
 // TestLinkPairs runs packet link qualification across the provided link pairs.
 func TestLinkPairs(t *testing.T, label string, pairs []LinkPair, requestedDuration time.Duration) {
+	t.Helper()
+	testLinkPairs(t, label, pairs, requestedDuration, specOptions{})
+}
+
+// specOptions holds the opt-in Create and Delete behaviors of the Singleton and Member-Link LAG
+// subtests. The zero value keeps the default behavior.
+type specOptions struct {
+	perPortCreate bool
+	strictDelete  bool
+}
+
+func specOptionsFromConfig(cfg Config) specOptions {
+	return specOptions{
+		perPortCreate: cfg.PerPortCreate,
+		strictDelete:  cfg.StrictDelete,
+	}
+}
+
+// testLinkPairs runs packet link qualification across pairs with the opt-in behaviors in opts.
+func testLinkPairs(t *testing.T, label string, pairs []LinkPair, requestedDuration time.Duration, opts specOptions) {
 	t.Helper()
 	capsByDUT := make(map[*ondatra.DUTDevice]*plqpb.CapabilitiesResponse)
 	genCountByDUT := make(map[*ondatra.DUTDevice]int)
@@ -393,7 +420,7 @@ func TestLinkPairs(t *testing.T, label string, pairs []LinkPair, requestedDurati
 		})
 	}
 
-	executeAndValidateSpecs(t, specs)
+	executeAndValidateSpecs(t, specs, opts)
 }
 
 func shouldUseInjector(ep LinkEndpoint, capsResp *plqpb.CapabilitiesResponse) bool {
@@ -413,14 +440,20 @@ func isChannelizedJuniperInjector(vendor ondatra.Vendor, portName string, capsRe
 		capsResp.GetGenerator().GetPacketInjector() != nil
 }
 
-func executeAndValidateSpecs(t *testing.T, specs []qualificationSpec) {
+func executeAndValidateSpecs(t *testing.T, specs []qualificationSpec, opts specOptions) {
 	t.Helper()
 	markCleaned := registerSessionCleanup(t, specs)
-	issueCreateBatch(t, specs)
+	issueCreateBatch(t, specs, opts.perPortCreate)
 	pollUntilCompleted(t, specs)
 	verifyResults(t, specs)
-	deleteSpecs(t, specs)
-	markCleaned()
+	if !opts.strictDelete {
+		deleteSpecs(t, specs)
+		markCleaned()
+		return
+	}
+	if deleteSpecsAndVerify(t, specs) {
+		markCleaned()
+	}
 }
 
 func registerSessionCleanup(t *testing.T, specs []qualificationSpec) func() {
@@ -436,55 +469,133 @@ func registerSessionCleanup(t *testing.T, specs []qualificationSpec) func() {
 	}
 }
 
-func issueCreateBatch(t *testing.T, specs []qualificationSpec) {
-	t.Helper()
-	reqsByDUT := make(map[*ondatra.DUTDevice][]*plqpb.QualificationConfiguration)
-	idsByDUT := make(map[*ondatra.DUTDevice][]string)
+// createCall is one LinkQualification Create RPC: the configurations and IDs sent to one DUT.
+type createCall struct {
+	dut     *ondatra.DUTDevice
+	dutName string
+	cfgs    []*plqpb.QualificationConfiguration
+	ids     []string
+}
 
-	for _, s := range specs {
-		genCfg := buildGeneratorConfig(s)
-		refCfg := buildReflectorConfig(s)
+// createEntry is one interface qualification to create on a DUT.
+type createEntry struct {
+	dut *ondatra.DUTDevice
+	cfg *plqpb.QualificationConfiguration
+	id  string
+}
 
-		reqsByDUT[s.pair.A.DUT] = append(reqsByDUT[s.pair.A.DUT], genCfg)
-		reqsByDUT[s.pair.B.DUT] = append(reqsByDUT[s.pair.B.DUT], refCfg)
-		idsByDUT[s.pair.A.DUT] = append(idsByDUT[s.pair.A.DUT], s.genID)
-		idsByDUT[s.pair.B.DUT] = append(idsByDUT[s.pair.B.DUT], s.refID)
+// planCreateCalls groups entries by DUT in first-seen order. By default each DUT gets one Create
+// RPC carrying all of its interfaces; with perPortCreate each interface gets its own Create RPC.
+func planCreateCalls(entries []createEntry, perPortCreate bool) []createCall {
+	var duts []*ondatra.DUTDevice
+	byDUT := make(map[*ondatra.DUTDevice]*createCall)
+	for _, e := range entries {
+		c, ok := byDUT[e.dut]
+		if !ok {
+			c = &createCall{dut: e.dut}
+			byDUT[e.dut] = c
+			duts = append(duts, e.dut)
+		}
+		c.cfgs = append(c.cfgs, e.cfg)
+		c.ids = append(c.ids, e.id)
 	}
+	var calls []createCall
+	for _, dut := range duts {
+		c := byDUT[dut]
+		if !perPortCreate {
+			calls = append(calls, *c)
+			continue
+		}
+		for i := range c.cfgs {
+			calls = append(calls, createCall{dut: dut, cfgs: c.cfgs[i : i+1], ids: c.ids[i : i+1]})
+		}
+	}
+	return calls
+}
 
+func issueCreateBatch(t *testing.T, specs []qualificationSpec, perPortCreate bool) {
+	t.Helper()
+	entries := make([]createEntry, 0, 2*len(specs))
+	for _, s := range specs {
+		entries = append(entries,
+			createEntry{dut: s.pair.A.DUT, cfg: buildGeneratorConfig(s), id: s.genID},
+			createEntry{dut: s.pair.B.DUT, cfg: buildReflectorConfig(s), id: s.refID})
+	}
+	calls := planCreateCalls(entries, perPortCreate)
+
+	// Resolve DUT names and gNOI clients on the test goroutine; t must not be used inside the RPC
+	// goroutines.
+	clients := make(map[*ondatra.DUTDevice]plqpb.LinkQualificationClient)
+	for i := range calls {
+		calls[i].dutName = calls[i].dut.Name()
+		if _, ok := clients[calls[i].dut]; !ok {
+			clients[calls[i].dut] = calls[i].dut.RawAPIs().GNOI(t).LinkQualification()
+		}
+	}
+	t.Logf("Issuing %d concurrent LinkQualification Create RPC(s) (perPortCreate=%v)", len(calls), perPortCreate)
+	outcomes := runCreateCalls(calls, clients, rpcTimeout)
+
+	// Log each Create latency: RPCSyncedTiming phases start when each Create is received, so skew
+	// between Create RPCs must stay well within the generator/reflector sync buffer.
+	var errs []error
+	for i, c := range calls {
+		t.Logf("DUT %s Create(%v) completed in %v", c.dutName, c.ids, outcomes[i].latency.Round(time.Millisecond))
+		if outcomes[i].err != nil {
+			errs = append(errs, outcomes[i].err)
+		}
+	}
+	if len(errs) > 0 {
+		for _, err := range errs[:len(errs)-1] {
+			t.Error(err)
+		}
+		t.Fatal(errs[len(errs)-1])
+	}
+}
+
+// createOutcome is the result of one Create RPC issued by runCreateCalls.
+type createOutcome struct {
+	latency time.Duration
+	err     error
+}
+
+// runCreateCalls issues every call concurrently, each with its own timeout, using the client of
+// the call's DUT. outcomes[i] holds the latency and error (RPC error or non-OK per-ID status) of
+// calls[i]. It does not use testing.T, so it is safe to run from any goroutine.
+func runCreateCalls(calls []createCall, clients map[*ondatra.DUTDevice]plqpb.LinkQualificationClient, timeout time.Duration) []createOutcome {
+	outcomes := make([]createOutcome, len(calls))
 	var wg sync.WaitGroup
-	errCh := make(chan error, len(reqsByDUT))
-	for dut, cfgs := range reqsByDUT {
+	for i, c := range calls {
 		wg.Add(1)
-		go func(d *ondatra.DUTDevice, qCfgs []*plqpb.QualificationConfiguration, wantIDs []string) {
+		go func(i int, c createCall, client plqpb.LinkQualificationClient) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
-			resp, err := d.RawAPIs().GNOI(t).LinkQualification().Create(ctx, &plqpb.CreateRequest{
-				Interfaces: qCfgs,
-			})
+			start := time.Now()
+			resp, err := client.Create(ctx, &plqpb.CreateRequest{Interfaces: c.cfgs})
+			outcomes[i].latency = time.Since(start)
 			if err != nil {
-				errCh <- fmt.Errorf("DUT %s Create failed: %w", d.Name(), err)
+				outcomes[i].err = fmt.Errorf("DUT %s Create(%v) failed within %v: %w", c.dutName, c.ids, timeout, err)
 				return
 			}
-			for _, id := range wantIDs {
-				st, ok := resp.GetStatus()[id]
-				if !ok {
-					errCh <- fmt.Errorf("DUT %s CreateResponse missing status for id %q", d.Name(), id)
-					return
-				}
-				if st.GetCode() != int32(codes.OK) {
-					errCh <- fmt.Errorf("DUT %s Create(%s) error code=%d msg=%q", d.Name(), id, st.GetCode(), st.GetMessage())
-					return
-				}
-			}
-		}(dut, cfgs, idsByDUT[dut])
+			outcomes[i].err = validateCreateResponse(c.dutName, c.ids, resp)
+		}(i, c, clients[c.dut])
 	}
 	wg.Wait()
-	close(errCh)
+	return outcomes
+}
 
-	for err := range errCh {
-		t.Fatal(err)
+// validateCreateResponse checks that resp reports an OK status for every requested ID.
+func validateCreateResponse(dutName string, wantIDs []string, resp *plqpb.CreateResponse) error {
+	for _, id := range wantIDs {
+		st, ok := resp.GetStatus()[id]
+		if !ok {
+			return fmt.Errorf("DUT %s CreateResponse missing status for id %q", dutName, id)
+		}
+		if st.GetCode() != int32(codes.OK) {
+			return fmt.Errorf("DUT %s Create(%s) error code=%d msg=%q", dutName, id, st.GetCode(), st.GetMessage())
+		}
 	}
+	return nil
 }
 
 func pollUntilCompleted(t *testing.T, specs []qualificationSpec) {
@@ -716,19 +827,104 @@ func verifyResults(t *testing.T, specs []qualificationSpec) {
 	}
 }
 
+// deleteSpecs removes the qualifications of specs on a best-effort basis. It is the default
+// normal-path deletion and the failure-path cleanup; Config.StrictDelete uses deleteSpecsAndVerify.
 func deleteSpecs(t *testing.T, specs []qualificationSpec) {
 	t.Helper()
-	idsByDUT := make(map[*ondatra.DUTDevice][]string)
-	for _, s := range specs {
-		idsByDUT[s.pair.A.DUT] = append(idsByDUT[s.pair.A.DUT], s.genID)
-		idsByDUT[s.pair.B.DUT] = append(idsByDUT[s.pair.B.DUT], s.refID)
-	}
-	for dut, ids := range idsByDUT {
+	for dut, ids := range qualificationIDsByDUT(specs) {
 		deleteQualificationIDsBestEffort(t, dut, ids)
 		if deviations.LinkQualWaitAfterDeleteRequired(dut) {
 			waitForIDsRemoved(t, dut, ids)
 		}
 	}
+}
+
+// deleteSpecsAndVerify deletes the qualifications of specs with one Delete RPC per DUT and
+// asserts the deletion. deleteQualificationIDs fails the test immediately if a Delete RPC errors
+// (for example with DEADLINE_EXCEEDED) and fails it if an ID does not report OK; the qualifications
+// have completed, so CANCELLED is not accepted. assertIDsInList then fails the test if List still
+// returns a deleted ID, after waiting for the removal when link_qual_wait_after_delete_required is
+// set. It reports whether all deletions were confirmed.
+func deleteSpecsAndVerify(t *testing.T, specs []qualificationSpec) bool {
+	t.Helper()
+	ok := true
+	for dut, ids := range qualificationIDsByDUT(specs) {
+		// On a Delete RPC error deleteQualificationIDs ends the test; the registered session cleanup
+		// still retries a best-effort Delete on every DUT.
+		if !deleteQualificationIDs(t, dut, ids, false) {
+			ok = false
+		}
+		if deviations.LinkQualWaitAfterDeleteRequired(dut) {
+			waitForIDsRemoved(t, dut, ids)
+		}
+		if !assertIDsInList(t, dut, ids, false) {
+			ok = false
+		}
+	}
+	return ok
+}
+
+// deleteIDs issues one Delete RPC for ids bounded by timeout. rpcErr is set if the RPC fails;
+// otherwise statusErrs holds the per-ID failures (codes.Canceled is accepted when allowCanceled is
+// set and reported in canceled).
+func deleteIDs(client plqpb.LinkQualificationClient, dutName string, ids []string, allowCanceled bool, timeout time.Duration) (canceled []string, statusErrs []error, rpcErr error) {
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	delResp, err := client.Delete(ctx, &plqpb.DeleteRequest{Ids: ids})
+	if err != nil {
+		return nil, nil, fmt.Errorf("DUT %s Delete(%v) failed within %v: %w", dutName, ids, timeout, err)
+	}
+	canceled, statusErrs = validateDeleteResults(dutName, ids, delResp, allowCanceled)
+	return canceled, statusErrs, nil
+}
+
+// pollListState polls List every interval, each call bounded by rpcTimeout, until every ID in ids
+// is present (wantPresent) or absent (!wantPresent), or timeout expires. On timeout it returns the
+// IDs still in the wrong state according to the last successful List (all IDs if none succeeded)
+// and the last List error.
+func pollListState(client plqpb.LinkQualificationClient, ids []string, wantPresent bool, interval, timeout, rpcTimeout time.Duration) (ok bool, wrong []string, lastErr error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	target := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		target[id] = true
+	}
+	var lastResp *plqpb.ListResponse
+	for {
+		rpcCtx, rpcCancel := context.WithTimeout(ctx, rpcTimeout)
+		listResp, err := client.List(rpcCtx, &plqpb.ListRequest{})
+		rpcCancel()
+		if err == nil {
+			lastResp = listResp
+			if idsMatchListState(listResp, target, wantPresent) {
+				return true, nil, nil
+			}
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			if lastResp == nil {
+				return false, append([]string(nil), ids...), lastErr
+			}
+			return false, idsNotInListState(lastResp, ids, wantPresent), lastErr
+		case <-ticker.C:
+		}
+	}
+}
+
+func qualificationIDsByDUT(specs []qualificationSpec) map[*ondatra.DUTDevice][]string {
+	idsByDUT := make(map[*ondatra.DUTDevice][]string)
+	for _, s := range specs {
+		idsByDUT[s.pair.A.DUT] = append(idsByDUT[s.pair.A.DUT], s.genID)
+		idsByDUT[s.pair.B.DUT] = append(idsByDUT[s.pair.B.DUT], s.refID)
+	}
+	return idsByDUT
 }
 
 // DeleteAllQualifications removes any pre-existing qualification sessions on a DUT.
@@ -765,24 +961,25 @@ func queryCapabilities(t *testing.T, dut *ondatra.DUTDevice) *plqpb.Capabilities
 	return resp
 }
 
-func deleteQualificationIDs(t *testing.T, dut *ondatra.DUTDevice, ids []string, allowCanceled bool) {
+// deleteQualificationIDs deletes ids on dut and fails the test if the Delete RPC errors or returns
+// a non-OK per-ID status (codes.Canceled is accepted when allowCanceled is set). It reports whether
+// every ID was deleted.
+func deleteQualificationIDs(t *testing.T, dut *ondatra.DUTDevice, ids []string, allowCanceled bool) bool {
 	t.Helper()
 	if len(ids) == 0 {
-		return
+		return true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
-	defer cancel()
-	delResp, err := dut.RawAPIs().GNOI(t).LinkQualification().Delete(ctx, &plqpb.DeleteRequest{Ids: ids})
-	if err != nil {
-		t.Fatalf("DUT %s Delete(%v) failed: %v", dut.Name(), ids, err)
+	canceled, errs, rpcErr := deleteIDs(dut.RawAPIs().GNOI(t).LinkQualification(), dut.Name(), ids, allowCanceled, rpcTimeout)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
 	}
-	canceled, errs := validateDeleteResults(dut.Name(), ids, delResp, allowCanceled)
 	for _, id := range canceled {
 		t.Logf("DUT %s Delete(%s) canceled active qualification (code=%s)", dut.Name(), id, codes.Canceled)
 	}
 	for _, verr := range errs {
 		t.Error(verr)
 	}
+	return len(errs) == 0
 }
 
 func validateDeleteResults(dutName string, ids []string, delResp *plqpb.DeleteResponse, allowCanceled bool) ([]string, []error) {
@@ -820,23 +1017,30 @@ func deleteQualificationIDsBestEffort(t *testing.T, dut *ondatra.DUTDevice, ids 
 	}
 }
 
-func assertIDsInList(t *testing.T, dut *ondatra.DUTDevice, ids []string, wantPresent bool) {
+// assertIDsInList fails the test unless a single List on dut reports every ID in ids as present
+// (wantPresent) or absent (!wantPresent). It reports whether the check passed.
+func assertIDsInList(t *testing.T, dut *ondatra.DUTDevice, ids []string, wantPresent bool) bool {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
-	defer cancel()
-	listResp, err := dut.RawAPIs().GNOI(t).LinkQualification().List(ctx, &plqpb.ListRequest{})
+	wrong, err := listIDsInWrongState(dut.RawAPIs().GNOI(t).LinkQualification(), ids, wantPresent, rpcTimeout)
 	if err != nil {
 		t.Fatalf("DUT %s List() failed: %v", dut.Name(), err)
 	}
-	listed := make(map[string]bool, len(listResp.GetResults()))
-	for _, r := range listResp.GetResults() {
-		listed[r.GetId()] = true
+	for _, id := range wrong {
+		t.Errorf("DUT %s List() presence for id %q: got %v, want %v", dut.Name(), id, !wantPresent, wantPresent)
 	}
-	for _, id := range ids {
-		if got := listed[id]; got != wantPresent {
-			t.Errorf("DUT %s List() presence for id %q: got %v, want %v", dut.Name(), id, got, wantPresent)
-		}
+	return len(wrong) == 0
+}
+
+// listIDsInWrongState issues one List RPC bounded by timeout and returns the IDs in ids whose
+// presence differs from wantPresent, or the List error. It does not use testing.T.
+func listIDsInWrongState(client plqpb.LinkQualificationClient, ids []string, wantPresent bool, timeout time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	listResp, err := client.List(ctx, &plqpb.ListRequest{})
+	if err != nil {
+		return nil, err
 	}
+	return idsNotInListState(listResp, ids, wantPresent), nil
 }
 
 func waitForIDsRemoved(t *testing.T, dut *ondatra.DUTDevice, ids []string) {
@@ -844,36 +1048,32 @@ func waitForIDsRemoved(t *testing.T, dut *ondatra.DUTDevice, ids []string) {
 	waitForIDsInList(t, dut, ids, false, 5*time.Second, deletePollTimeout)
 }
 
-func waitForIDsInList(t *testing.T, dut *ondatra.DUTDevice, ids []string, wantPresent bool, interval, timeout time.Duration) {
+// waitForIDsInList polls List on dut every interval until every ID in ids is present (wantPresent)
+// or absent (!wantPresent), or timeout expires. It reports whether the wanted state was reached and
+// logs the IDs still in the wrong state on timeout.
+func waitForIDsInList(t *testing.T, dut *ondatra.DUTDevice, ids []string, wantPresent bool, interval, timeout time.Duration) bool {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	ok, wrong, lastErr := pollListState(dut.RawAPIs().GNOI(t).LinkQualification(), ids, wantPresent, interval, timeout, rpcTimeout)
+	if !ok {
+		t.Logf("DUT %s List() wait (wantPresent=%v) timed out after %v; IDs not yet in wanted state: %v; last error: %v",
+			dut.Name(), wantPresent, timeout, wrong, lastErr)
+	}
+	return ok
+}
 
-	target := make(map[string]bool, len(ids))
+// idsNotInListState returns the IDs whose presence in listResp differs from wantPresent.
+func idsNotInListState(listResp *plqpb.ListResponse, ids []string, wantPresent bool) []string {
+	listed := make(map[string]bool, len(listResp.GetResults()))
+	for _, r := range listResp.GetResults() {
+		listed[r.GetId()] = true
+	}
+	var wrong []string
 	for _, id := range ids {
-		target[id] = true
-	}
-
-	var lastErr error
-	for {
-		rpcCtx, rpcCancel := context.WithTimeout(ctx, rpcTimeout)
-		listResp, err := dut.RawAPIs().GNOI(t).LinkQualification().List(rpcCtx, &plqpb.ListRequest{})
-		rpcCancel()
-		if err == nil && idsMatchListState(listResp, target, wantPresent) {
-			return
-		}
-		lastErr = err
-		select {
-		case <-ctx.Done():
-			if lastErr != nil {
-				t.Logf("DUT %s List() wait (wantPresent=%v) timed out; last error: %v", dut.Name(), wantPresent, lastErr)
-			}
-			return
-		case <-ticker.C:
+		if listed[id] != wantPresent {
+			wrong = append(wrong, id)
 		}
 	}
+	return wrong
 }
 
 func idsMatchListState(listResp *plqpb.ListResponse, target map[string]bool, wantPresent bool) bool {

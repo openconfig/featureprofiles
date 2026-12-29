@@ -1,8 +1,7 @@
 # proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
 # proto-message: Metadata
 
-uuid: "8764301d-6146-4a31-ac8f-5d1568e3f5fe"
-plan_id: "RT-1.22"
-description: "BGP TCP MSS"
+uuid: "b96e5f94-9ba2-4f81-b466-d34c537ae3b5"
+plan_id: "gNMI-1.31"
+description: "Telemetry: Host/ASIC KP4 FEC Uncorrectable Blocks"
 testbed: TESTBED_DUT_ATE_2LINKS
-tags: TAGS_AGGREGATION

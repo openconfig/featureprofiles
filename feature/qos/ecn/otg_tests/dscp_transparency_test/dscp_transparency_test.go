@@ -607,7 +607,7 @@ func testNoCongestionValidateFlows(t *testing.T, dut *ondatra.DUTDevice, ate *on
 		}
 
 		for _, et := range ets {
-			verifyTaggedPkts(t, ate, et, dscpValue, atePort2.Name, outPktsCache)
+			verifyTaggedPkts(t, ate, et, dscpValue, atePort2.Name, outPktsCache, maxAllowedZeroPackets)
 			if len(et.Tags) != 2 {
 				t.Errorf("expected two metric tags (dscp/ecn) but got %d", len(et.Tags))
 			}
@@ -941,11 +941,40 @@ func TestDSCPTransparency(t *testing.T) {
 func waitForAndGetTaggedMetrics(t *testing.T, ate *ondatra.ATEDevice, expectedMetricIDs []string) map[string][]*otgtelemetry.Flow_TaggedMetric {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Minute)
-	taggedMetricsQuery := gnmi.OTG().FlowAny().TaggedMetricAny().State()
 
 	expectedSet := make(map[string]bool)
+	flowNames := make(map[string]bool)
 	for _, id := range expectedMetricIDs {
 		expectedSet[id] = true
+		parts := strings.SplitN(id, "-", 3)
+		if len(parts) < 3 {
+			t.Fatalf("invalid metric ID format: %s", id)
+		}
+		dscpValue, err := strconv.Atoi(parts[1])
+		if err != nil {
+			t.Fatalf("invalid DSCP value in metric ID %s: %v", id, err)
+		}
+		if dscpValue < 0 || dscpValue > 63 {
+			t.Fatalf("DSCP value %d in metric ID %s is out of range [0, 63]", dscpValue, id)
+		}
+		var queueName string
+		switch {
+		case dscpValue <= 3:
+			queueName = "BE1"
+		case dscpValue <= 7:
+			queueName = "BE0"
+		case dscpValue <= 15:
+			queueName = "AF1"
+		case dscpValue <= 23:
+			queueName = "AF2"
+		case dscpValue <= 31:
+			queueName = "AF3"
+		case dscpValue <= 47:
+			queueName = "AF4"
+		default:
+			queueName = "NC1"
+		}
+		flowNames[fmt.Sprintf("dscp-%s-%s", queueName, parts[2])] = true
 	}
 
 	var metricsByTag map[string][]*otgtelemetry.Flow_TaggedMetric
@@ -954,24 +983,29 @@ func waitForAndGetTaggedMetrics(t *testing.T, ate *ondatra.ATEDevice, expectedMe
 
 	for time.Now().Before(deadline) {
 		metricsByTag = make(map[string][]*otgtelemetry.Flow_TaggedMetric)
-		for _, val := range gnmi.LookupAll(t, ate.OTG(), taggedMetricsQuery) {
-			if et, ok := val.Val(); ok {
-				var dscp string
-				var port string
-				for _, tag := range et.Tags {
-					tagName := tag.GetTagName()
-					if strings.Contains(tagName, "dst-dscp-") {
-						dscp = tag.GetTagValue().GetValueAsHex()
-						parts := strings.Split(tagName, "-")
-						port = parts[len(parts)-1]
+		for flowName := range flowNames {
+			etPath := gnmi.OTG().Flow(flowName).TaggedMetricAny().State()
+			for _, val := range gnmi.LookupAll(t, ate.OTG(), etPath) {
+				if et, ok := val.Val(); ok {
+					var dscp string
+					var port string
+					for _, tag := range et.Tags {
+						tagName := tag.GetTagName()
+						if strings.Contains(tagName, "dst-dscp-") {
+							dscp = tag.GetTagValue().GetValueAsHex()
+							parts := strings.SplitN(tagName, "-", 4)
+							if len(parts) == 4 {
+								port = parts[3]
+							}
+						}
 					}
-				}
-				if dscp != "" && port != "" {
-					dscpInt, err := strconv.ParseInt(strings.TrimPrefix(dscp, "0x"), 16, 64)
-					if err == nil {
-						metricID := fmt.Sprintf("dscp-%d-%s", dscpInt, port)
-						if expectedSet[metricID] {
-							metricsByTag[metricID] = append(metricsByTag[metricID], et)
+					if dscp != "" && port != "" {
+						dscpInt, err := strconv.ParseInt(strings.TrimPrefix(dscp, "0x"), 16, 64)
+						if err == nil {
+							metricID := fmt.Sprintf("dscp-%d-%s", dscpInt, port)
+							if expectedSet[metricID] {
+								metricsByTag[metricID] = append(metricsByTag[metricID], et)
+							}
 						}
 					}
 				}
@@ -1002,8 +1036,9 @@ func waitForAndGetTaggedMetrics(t *testing.T, ate *ondatra.ATEDevice, expectedMe
 }
 
 // verifyTaggedPkts verifies that the received packets for a DSCP tagged metric
-// mathematically align with the exact generated traffic using round-robin flow calculations.
-func verifyTaggedPkts(t *testing.T, ate *ondatra.ATEDevice, et *otgtelemetry.Flow_TaggedMetric, dscpValue int, atePortName string, outPktsCache map[string]uint64) {
+// align with the generated traffic using round-robin flow calculations,
+// allowing up to maxAllowedDropPkts dropped packets (consistent with getZeroIshThresholds).
+func verifyTaggedPkts(t *testing.T, ate *ondatra.ATEDevice, et *otgtelemetry.Flow_TaggedMetric, dscpValue int, atePortName string, outPktsCache map[string]uint64, maxAllowedDropPkts uint64) {
 	t.Helper()
 	var queueName string
 	var numDscps int
@@ -1044,9 +1079,11 @@ func verifyTaggedPkts(t *testing.T, ate *ondatra.ATEDevice, et *otgtelemetry.Flo
 		expectedRx++
 	}
 
-	t.Logf("DSCP %d (%s) on %s - Tag Rx: %d, Mathematically Expected: %d", dscpValue, queueName, atePortName, inPkts, expectedRx)
+	t.Logf("DSCP %d (%s) on %s - Tag Rx: %d, Mathematically Expected: %d, Max Allowed Drop: %d", dscpValue, queueName, atePortName, inPkts, expectedRx, maxAllowedDropPkts)
 
-	if inPkts != expectedRx {
-		t.Errorf("DSCP %d received %d packets, but mathematically expected %d based on round-robin generator calculations (flow total: %d, numDscps: %d)", dscpValue, inPkts, expectedRx, outPkts, numDscps)
+	if inPkts > expectedRx {
+		t.Errorf("DSCP %d received %d packets, which is more than mathematically expected %d based on round-robin generator calculations (flow total: %d, numDscps: %d)", dscpValue, inPkts, expectedRx, outPkts, numDscps)
+	} else if dropPkts := expectedRx - inPkts; dropPkts > maxAllowedDropPkts {
+		t.Errorf("DSCP %d dropped %d packets (received %d, mathematically expected %d), exceeding max allowed drop %d based on round-robin generator calculations (flow total: %d, numDscps: %d)", dscpValue, dropPkts, inPkts, expectedRx, maxAllowedDropPkts, outPkts, numDscps)
 	}
 }

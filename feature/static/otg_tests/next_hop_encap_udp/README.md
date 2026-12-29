@@ -20,7 +20,7 @@ The following behavioral properties are called out for awareness:
 
 ## Testbed Type
 
-*  [`featureprofiles/topologies/atedut_5.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_5.testbed)
+*  [`featureprofiles/topologies/atedut_4.testbed`](https://github.com/openconfig/featureprofiles/blob/main/topologies/atedut_4.testbed)
 
 ## Procedure
 
@@ -30,17 +30,17 @@ The following behavioral properties are called out for awareness:
                               -------
                              |       | ==== LAG1 ==== [ ATE:Port2, ATE:Port3 ]
           [ ATE:Port1 ] ---- |  DUT  |
-                             |       | ==== LAG2 ==== [ ATE:Port4, ATE:Port5 ]
+                             |       | ==== LAG2 ==== [ ATE:Port4 ]
                               -------
     ```
 
 *   Routes are advertised from ATE:Port1
 *   Traffic is generated from ATE:Port1
-*   ATE:Port2, ATE:Port3, ATE:Port4 and ATE:Port5 are used as the destination port for GUE encapsulated traffic
+*   ATE:Port2, ATE:Port3, and ATE:Port4 are used as the destination ports for GUE encapsulated traffic
 *   PNH-IPv6 is fc00:10::1
 *   IPv6-DST-GUE is 2001:DB8:C0FE:AFFE::1
 *   IPv4-DST-NET is 10.1.1.1
-*   IPv4-DST-NET is 2001:DB8::10:1:1::1
+*   IPv6-DST-NET is 2001:DB8::10:1:1:1
 
 
 #### Configuration
@@ -50,14 +50,13 @@ The following behavioral properties are called out for awareness:
     -   DUT:Port1:IPv6 is 2001:DB8::192:168:10:0/127
     -   ATE:Port1:IPv6 is 2001:DB8::192:168:10:1/127
 
-2.  DUT:Port2 and DUT:Port3 are configured as LAG1 interface towards
+2.  DUT:Port2 and DUT:Port3 are configured as 2-member LAG1 interface towards
     ATE:Port2 and ATE:Port3 respectively.
 
     -   DUT:LAG1:IPv6 is 2001:DB8:20::/127
     -   ATE:LAG1:IPv6 is 2001:DB8:20::1/127
 
-3.  DUT:Port4 and DUT:Port5 are configured as LAG2 interface towards
-    ATE:Port4 and ATE:Port5 respectively.
+3.  DUT:Port4 is configured as 1-member LAG2 interface towards ATE:Port4.
     -   DUT:LAG2:IPv6 is 2001:DB8:30::/127
     -   ATE:LAG2:IPv6 is 2001:DB8:30::1/127
 
@@ -95,14 +94,13 @@ Verify:
 
 *   The packet count of traffic sent from ATE:Port1 should be equal to the sum
     of all packets:
-    *   Egressing DUT:Port2, DUT:Port3, DUT:Port4 and DUT:Port5
+    *   Egressing DUT:Port2, DUT:Port3, and DUT:Port4
         by checking `out-unicast-pkts` counter.
-    *   Received on ATE:Port2, ATE:Port3, ATE:Port4 and ATE:Port5.
-*   All packets received on ATE:Port2, ATE:Port3, ATE:Port4 and ATE:Port5 are
+    *   Received on ATE:Port2, ATE:Port3, and ATE:Port4.
+*   All packets received on ATE:Port2, ATE:Port3, and ATE:Port4 are
     GUE encapsulated.
-*   ECMP hashing works over the two LAG interfaces with a tolerance of <6%.
-*   LAG hashing works over the two singleton ports within LAG1 and LAG2 with a
-    tolerance of <6%.
+*   ECMP hashing works over the two LAG interfaces (LAG1 and LAG2) with a tolerance of <6%.
+*   LAG hashing works over the two singleton ports within LAG1 (Port2 and Port3) with a tolerance of <6%.
 *   ToS for all GUE encapsulated packets received at ATE ports:
     *   GUE header ToS is **0x80**.
     *   Inner header ToS is **0x80**.
@@ -183,11 +181,11 @@ DUT and ATE actions:
 
 Verify:
 
-Verify:
-
 *   Repeat same verifications in `RT-3.53.1` but with the following differences
-    *   All traffic is hashed to a only one LAG and only one singleton port in the
-        LAG.
+    *   All traffic is hashed to only one LAG and only one singleton port in the
+        LAG (if the initial 5-tuple hashes to 1-member LAG2, probe additional
+        single 5-tuples until one hashes onto 2-member LAG1 to verify
+        single-member pinning within a multi-member LAG).
 
 ### RT-3.53.10: IPv4 traffic GUE encapsulation to a single tunnel
 
@@ -210,6 +208,13 @@ Verify:
 
 *   Modify the flows in `RT-3.53.11` to use IPv6 destination IPv6-DST-NET 
     and repeat the traffic generation and validation.
+
+### Cleanup
+
+*   Stop traffic, packet captures, and OTG protocols, remove the static routes,
+    GUE next-hop groups, traffic policies, and QoS policies configured during
+    the test, restore any temporary load-balancing / UCMP settings modified
+    during the test, and leave the DUT in its baseline operational state.
 
 ### Canonical OC
 ```json
