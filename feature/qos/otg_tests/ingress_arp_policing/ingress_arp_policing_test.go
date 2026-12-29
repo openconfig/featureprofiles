@@ -45,6 +45,7 @@ const (
 	newTermName     = "ARP"
 	ethType         = 2054
 	groupName       = "arp-policer"
+	queueName       = "QUEUE_1"
 	SchedulerName   = "ARP-policer"
 	flowName        = "arp-test"
 	tolerancePct    = 0.01
@@ -188,6 +189,10 @@ func configureDUTTrafficPolicy(t *testing.T, dut *ondatra.DUTDevice, portName st
 		dp := dut.Port(t, "port1").Name()
 		config := &oc.Root{}
 		qos := config.GetOrCreateQos()
+		cfgplugins.CreateQueues(t, dut, qos, []string{queueName})
+		fg := qos.GetOrCreateForwardingGroup(groupName)
+		fg.SetName(groupName)
+		fg.SetOutputQueue(queueName)
 		// Classifier for ARP
 		classifier := qos.GetOrCreateClassifier(classifierName)
 		classifier.SetName(classifierName)
@@ -211,6 +216,8 @@ func configureDUTTrafficPolicy(t *testing.T, dut *ondatra.DUTDevice, portName st
 
 		input := scheduler.GetOrCreateInput(groupName)
 		input.SetId(groupName)
+		input.SetInputType(oc.Input_InputType_QUEUE)
+		input.SetQueue(queueName)
 
 		or2c := scheduler.GetOrCreateOneRateTwoColor()
 		or2c.SetCir(cir * 1000)
