@@ -304,6 +304,7 @@ func configureDeviceID(ctx context.Context, t *testing.T, dut *ondatra.DUTDevice
 		t.Fatal("Couldn't find P4RT Node for port: port1")
 	}
 	t.Logf("Configuring P4RT Node: %s", p4rtNode)
+	p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
 
 	c := oc.Component{}
 	c.Name = ygot.String(p4rtNode)
@@ -419,6 +420,8 @@ func TestPacketIn(t *testing.T) {
 		top:      top,
 	}
 
+	p4rtutils.RegisterClientCleanup(t, args.leader, streamName)
+	p4rtutils.RegisterClientCleanup(t, args.follower, streamName)
 	if err := setupP4RTClient(ctx, args); err != nil {
 		t.Fatalf("Could not setup p4rt client: %v", err)
 	}
