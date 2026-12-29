@@ -6,8 +6,8 @@ Validate how the P4Runtime (P4RT) server elects a primary controller and handles
 failover. Verify that the primary can read and write, while secondary clients
 can only read. Planned checks cover graceful close and reconnect, rejection of
 requests before arbitration, and the ability to establish a new primary after
-repeated connection turnover. A successful reconnect is a functional check,
-not a count of server-side resources.
+repeated rejected and valid connections. A successful reconnect is a
+functional check, not a count of server-side resources.
 
 ## Testbed type
 
@@ -47,13 +47,14 @@ current implementation.
 #### Setup 1 — Configure the P4RT device and port IDs
 
 1.  Identify the integrated circuit (FAP) for `port1`. Register node ID
-    cleanup before configuring the device. Preserve unrelated configuration.
+    cleanup before configuring the device.
 2.  Use `gNMI.Set` to configure the component name and `node-id`, and the
     interface name, type and `id`. See **Canonical OC** for an example using
     device ID `1` and port ID `10`.
-3.  **TODO:** Save the original interface configuration before modifying it.
-    Verify both operational IDs after setup and their original values or
-    absence after cleanup. Allow `30 seconds` per leaf for convergence.
+3.  **TODO:** Preserve unrelated configuration. Save whether the interface
+    `id` was configured and its original value before changing it. Verify
+    both operational IDs after setup and restoration as described in Cleanup.
+    Allow `30 seconds` per leaf for convergence.
 4.  Run on one FAP. **TODO:** Verify the scenarios independently on a second
     FAP. Post-test cleanup is described under **Cleanup**.
 
@@ -81,10 +82,11 @@ current implementation.
     timeout, invalid request or any other error fails the check. After denial,
     read the table through EOF and fail if the priority-`2` key is present.
     Delete the fixture and any test-owned probe using an authorized writer.
-    When no primary is present, verify the retained fixture is still readable
-    before restoring a primary for cleanup. If an insert result is ambiguous,
-    verify the key, action and test-specific metadata before deleting the
-    entry. Test-8 uses pipeline RPCs instead.
+    When no primary is present, require `Read` to complete through EOF without
+    an RPC error. An empty result is valid; do not require the old primary's
+    entries to persist. If an insert result is ambiguous, verify the key,
+    action and test-specific metadata before deleting the entry. Test-8 uses
+    pipeline RPCs instead.
 5.  **TODO:** After checking access with both clients connected, have the
     secondary send another `MasterArbitrationUpdate` on its existing stream.
     Use another unused ID below the primary's (for example, `90` to `91`
@@ -101,21 +103,27 @@ rejection paths. Verify the device and election IDs and status `OK`.
 
 Use a fresh, independently closable gRPC connection for each case. Opening a
 new stream on a cached connection is not sufficient. Keep only one connection
-under test open at a time. Do not reset the P4RT service between observations.
+under test open at a time. Run Tests 10 and 11 as ordered subtests of one
+parent Go test. Register device cleanup on the parent only. Close individual
+streams and connections promptly; do not restore the node ID, run framework
+P4RT cleanup or restart the service between the two subtests.
 
 #### Setup 4 — Verify stream completion (Tests 10 and 11)
 
-**TODO:** Half-close the request side (`END_STREAM`) and continue receiving.
-Bound completion to `5 seconds` from half-close. Record the response type,
-terminal gRPC status and elapsed time. Close the owned transport on every exit.
+**TODO:** Attempt to half-close the request side (`END_STREAM`) and continue
+receiving. Bound completion to `5 seconds` from the half-close attempt.
+Record the response type, terminal gRPC status and elapsed time. Close the
+owned transport on every exit.
 
 *   For a valid primary, require clean EOF with final status `OK` and no
     `StreamError`.
-*   For the rejection cases in Test-10, require a prompt in-band `StreamError`
-    followed by stream completion, or a terminal non-OK application status
-    attributable to the invalid request. A silent `OK` is not a rejection.
-    This is a test requirement, not a claim that every server must emit an
-    in-band error.
+*   For the rejection cases in Tests 10 and 11, require a prompt,
+    request-specific `StreamError` with `canonical_code != OK` followed by
+    stream completion, or a request-specific non-OK terminal application
+    status. Accept the latter even if the server closes before `CloseSend()`
+    finishes. Verify the final receive status; neither a local send error
+    nor a silent `OK` proves rejection. This is a test requirement, not a
+    claim that every server must emit an in-band error.
 *   Fail the check if the stream stops responding, the deadline expires, the
     client cancels the RPC or the transport fails. Stop on the first failure
     and preserve the evidence.
@@ -128,22 +136,23 @@ terminal gRPC status and elapsed time. Close the owned transport on every exit.
     the client with the lower election ID.
 3.  **`P4RT-2.1.3` (Test-3) — Replace the primary:** Raise the secondary's
     election ID and verify that the two clients exchange roles.
-4.  **`P4RT-2.1.4` (Test-4) — Replace the primary after failure:** Have the
-    secondary claim the disconnected primary's election ID.
-5.  **`P4RT-2.1.5` (Test-5) — No primary after disconnect:** Verify that the
-    secondary remains read-only without a new arbitration request.
+4.  **`P4RT-2.1.4` (Test-4) — Replace the primary after failure (TODO):**
+    Have the secondary claim the disconnected primary's election ID.
+5.  **`P4RT-2.1.5` (Test-5) — No primary after disconnect (TODO):** Verify
+    that the secondary remains read-only without a new arbitration request.
 6.  **`P4RT-2.1.6` (Test-6) — Reconnect a primary:** Verify read/write access
     for a new primary with a higher election ID.
 7.  **`P4RT-2.1.7` (Test-7) — Duplicate election ID:** Verify termination of
     the stream that attempts to reuse an active primary's election ID.
 8.  **`P4RT-2.1.8` (Test-8) — Unset election ID:** Verify read-only pipeline
     access when neither client supplies an election ID.
-9.  **`P4RT-2.1.9` (Test-9) — Long evolution:** Rotate the primary role across
-    five clients and verify access after each handover.
+9.  **`P4RT-2.1.9` (Test-9) — Long evolution (TODO):** Rotate the primary
+    role across five clients and verify access after each handover.
 10. **`P4RT-2.1.10` (Test-10) — Stream completion (TODO):** Compare graceful
     closure after arbitration with four pre-arbitration rejection cases.
-11. **`P4RT-2.1.11` (Test-11) — Reconnect (TODO):** Check that a fresh primary
-    can still arbitrate after sequential connection turnover.
+11. **`P4RT-2.1.11` (Test-11) — Repeated connections (TODO):** Check that a
+    fresh primary can still arbitrate after repeated rejected and valid
+    connections.
 
 ---
 
@@ -265,8 +274,10 @@ this test denote positions in that range, not absolute election IDs.
 
 **TODO:** Use the successful arbitration and graceful close from Setups 3 and
 4 as a control. Verify each rejection case independently on a fresh stream,
-before any `MasterArbitrationUpdate`. Each case ends with client `END_STREAM`
-and must meet the rejection and completion criteria in `Setup 4`.
+before any `MasterArbitrationUpdate`. Apply the half-close and completion
+criteria in `Setup 4`, including early server termination. Only 10a leaves
+the update unset. Cases 10b–10d must contain non-empty, representative data
+for the selected message type, not a default or empty message.
 
 | Case | `StreamMessageRequest.update` | Condition |
 | --- | --- | --- |
@@ -278,35 +289,46 @@ and must meet the rejection and completion criteria in `Setup 4`.
 Verify that a fresh, valid primary can still arbitrate with status `OK` after
 these cases. A successful control cannot override a failed rejection check.
 
-### P4RT-2.1.11 - Verify continued service after reconnects (Test-11)
+### P4RT-2.1.11 - Verify continued service after repeated connections (Test-11)
 
-**TODO:** On an isolated testbed, check continued P4RT availability after
-Test-10. Use at least `150` sequential, independently owned connections, not
-concurrent sessions. For each, perform valid primary arbitration and graceful
-closure as in Setups 3 and 4. Close each connection before opening the next.
-Stop on failure. Do not retry an unresponsive stream or reset the server.
+**TODO:** Run immediately after Test-10 succeeds under the same parent test.
+Use sequential, independently owned connections, not concurrent sessions.
+Close each connection before opening the next. Stop on the first failure. Do
+not retry an unresponsive stream or reset the server.
 
-On a separate fresh connection, require successful arbitration (`OK`) for
-the same device and role with the next reserved ID, then close cleanly.
-Record the completed count and final result. This checks continued service;
-it does not prove that every internal resource was released or establish
-cleanup on repeated rejection paths.
+1.  For each rejection case in Test-10 (`10a`–`10d`), use at least `150`
+    fresh connections. On each, send that case's request with the same
+    payload as Test-10 before any `MasterArbitrationUpdate`. Apply the
+    rejection and completion criteria in `Setup 4`.
+2.  Use at least `150` fresh connections for valid reconnects. On each,
+    perform valid primary arbitration and graceful closure as in Setups 3
+    and 4.
+3.  On a separate fresh connection, require successful arbitration (`OK`)
+    for the same device and role with the next reserved ID, then close
+    cleanly.
+
+Record the completed count for each case and the final result.
 
 ### Cleanup
 
 On completion or early failure, perform cleanup in this order:
 
 1.  **Release P4RT resources.** Delete test-owned entries with an authorized
-    writer before final teardown. **TODO:** If the test intentionally retains
-    an entry without a primary, restore a primary first. Close remaining
+    writer before final teardown. **TODO:** If test-owned entries still exist
+    with no primary, restore a primary before deleting them. Close remaining
     streams and test-owned connections, including on early failure.
-2.  **Restore configuration.** Restore the original node ID or remove it if
-    absent before setup. **TODO:** Restore changed interface settings and
-    verify the original operational state. Preserve unrelated configuration.
+2.  **Restore configuration.** Restore a previously configured node ID to
+    its saved value. If originally absent, delete the test node ID and accept
+    an absent or zero operational node ID. **TODO:** For the interface,
+    restore only the `id` leaf to its saved value, or delete that leaf if it
+    was originally absent and accept an absent or zero operational `id`.
+    Verify the original operational state. Do not delete the interface or
+    replace unrelated configuration during cleanup.
 3.  **Complete shared-DUT cleanup.** Allow the framework's registered P4RT
     cleanup, including a supported post-test daemon reset, only after all
     checks and configuration restoration. A reset must not mask a failed
-    close or reconnect.
+    close or reconnect. For Tests 10 and 11, run this cleanup once when the
+    parent exits, including on early failure.
 
 ## Canonical OC
 
@@ -349,9 +371,10 @@ Replace `ASIC0` and `Ethernet1` with the component and interface names for
 ## OpenConfig Path and RPC Coverage
 
 Election cases use `p4.v1.P4Runtime.StreamChannel` for arbitration. Access
-checks use `Read`, `Write`, `GetForwardingPipelineConfig` and, in Test-8,
-`SetForwardingPipelineConfig`. The planned reconnect check uses P4Runtime
-arbitration rather than vendor-specific session or client inventories.
+checks use `Read` and `Write`. Both the shared access checks and Test-8 use
+`GetForwardingPipelineConfig` and `SetForwardingPipelineConfig`. The planned
+reconnect check uses P4Runtime arbitration rather than vendor-specific session
+or client inventories.
 
 ```yaml
 paths:
