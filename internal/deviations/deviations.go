@@ -2728,3 +2728,12 @@ func BGPConfederationOCUnsupported(dut *ondatra.DUTDevice) bool {
 func BgpRouteReflectorClientViaClusterID(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpRouteReflectorClientViaClusterId()
 }
+
+// PruneReservedNetworkInstances returns true if the device exposes reserved
+// internal network-instance names (such as "vrf-any" and "**iid") that cannot
+// be pushed back via gNMI Set and must be pruned before replaying baseline
+// configuration.
+// Cisco: https://github.com/openconfig/featureprofiles/pull/6057
+func PruneReservedNetworkInstances(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetPruneReservedNetworkInstances()
+}
