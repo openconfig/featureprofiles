@@ -156,10 +156,19 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	if deviations.QosTwoRateThreeColorPolicerOCUnsupported(dut) {
 		t.Cleanup(func() {
 			if deviations.QosSchedulerIngressPolicer(dut) {
-				cliConfig := fmt.Sprintf("interface %s\nno service-policy type qos input %s\n!\nno policy-map type quality-of-service %s\n!\n", inputInterfaceName, schedulerName, schedulerName)
+				if dut.Vendor() == ondatra.ARISTA {
+					cliConfig := fmt.Sprintf("interface %s\nno service-policy type qos input %s\n!\nno policy-map type quality-of-service %s\n!\n", inputInterfaceName, schedulerName, schedulerName)
+					helpers.GnmiCLIConfig(t, dut, cliConfig)
+				}
+				gnmi.Delete(t, dut, gnmi.OC().Qos().Config())
+				return
+			}
+			// Detach OC interface policy binding before deleting the CLI policy-map.
+			gnmi.Delete(t, dut, gnmi.OC().Qos().Config())
+			if dut.Vendor() == ondatra.ARISTA {
+				cliConfig := fmt.Sprintf("no policy-map type quality-of-service %s\n!\n", schedulerName)
 				helpers.GnmiCLIConfig(t, dut, cliConfig)
 			}
-			gnmi.Delete(t, dut, gnmi.OC().Qos().Config())
 		})
 		qosBatch.Set(t, dut)
 		cfgplugins.NewTwoRateThreeColorScheduler(t, dut, qosBatch, schedulerParams)
@@ -323,13 +332,28 @@ func validateSchedulerCounters(t *testing.T, dut *ondatra.DUTDevice, intf string
 		deltaConformingPkts, deltaConformingOctets uint64
 		deltaExceedingPkts, deltaExceedingOctets   uint64
 		deltaViolatingPkts, deltaViolatingOctets   uint64
+		sawValidSample                             bool
 	)
 
 	_, ok := gnmi.Watch(t, dut, schedPath.State(), 45*time.Second, func(val *ygnmi.Value[*oc.Qos_Interface_Input_SchedulerPolicy_Scheduler]) bool {
 		sched, present := val.Val()
-		if !present {
+		if !present || sched == nil {
 			return false
 		}
+		if sched.ConformingPkts == nil || *sched.ConformingPkts < prevConformingPkts ||
+			sched.ConformingOctets == nil || *sched.ConformingOctets < prevConformingOctets ||
+			sched.ExceedingPkts == nil || *sched.ExceedingPkts < prevExceedingPkts ||
+			sched.ExceedingOctets == nil || *sched.ExceedingOctets < prevExceedingOctets {
+			return false
+		}
+		if (droppedPackets > 0 || prevViolatingPkts > 0) && (sched.ViolatingPkts == nil || *sched.ViolatingPkts < prevViolatingPkts) {
+			return false
+		}
+		if (droppedPackets > 0 || prevViolatingOctets > 0) && (sched.ViolatingOctets == nil || *sched.ViolatingOctets < prevViolatingOctets) {
+			return false
+		}
+
+		sawValidSample = true
 		deltaConformingPkts = sched.GetConformingPkts() - prevConformingPkts
 		deltaConformingOctets = sched.GetConformingOctets() - prevConformingOctets
 		deltaExceedingPkts = sched.GetExceedingPkts() - prevExceedingPkts
@@ -343,22 +367,26 @@ func validateSchedulerCounters(t *testing.T, dut *ondatra.DUTDevice, intf string
 			(droppedPackets == 0 || deltaViolatingOctets > 0)
 	}).Await(t)
 
+	if !ok && !sawValidSample {
+		t.Fatalf("Scheduler counters for %s did not return valid monotonic leaves within 45s", intf)
+	}
+
 	t.Logf("Scheduler counter deltas for %s at %.1fGbps: conforming=%d pkts/%d octets, exceeding=%d pkts/%d octets, violating=%d pkts/%d octets (expected dropped=%d)",
 		intf, float64(tc.flowRate)/1000.0, deltaConformingPkts, deltaConformingOctets, deltaExceedingPkts, deltaExceedingOctets, deltaViolatingPkts, deltaViolatingOctets, droppedPackets)
 
 	if !ok {
 		t.Errorf("Scheduler counters did not match expected values within 45s")
-	}
-	if deltaConformingPkts == 0 || deltaConformingOctets == 0 {
-		t.Errorf("Expected non-zero conforming packets and octets, got pkts=%d octets=%d", deltaConformingPkts, deltaConformingOctets)
-	}
-	if deltaExceedingPkts == 0 || deltaExceedingOctets == 0 {
-		t.Errorf("Expected non-zero exceeding packets and octets, got pkts=%d octets=%d", deltaExceedingPkts, deltaExceedingOctets)
-	}
-	if deltaViolatingPkts != droppedPackets {
-		t.Errorf("Expected %d violating packets, got %d", droppedPackets, deltaViolatingPkts)
-	}
-	if droppedPackets > 0 && deltaViolatingOctets == 0 {
-		t.Errorf("Expected non-zero violating octets for %d dropped packets, got 0", droppedPackets)
+		if deltaConformingPkts == 0 || deltaConformingOctets == 0 {
+			t.Errorf("Expected non-zero conforming packets and octets, got pkts=%d octets=%d", deltaConformingPkts, deltaConformingOctets)
+		}
+		if deltaExceedingPkts == 0 || deltaExceedingOctets == 0 {
+			t.Errorf("Expected non-zero exceeding packets and octets, got pkts=%d octets=%d", deltaExceedingPkts, deltaExceedingOctets)
+		}
+		if deltaViolatingPkts != droppedPackets {
+			t.Errorf("Expected %d violating packets, got %d", droppedPackets, deltaViolatingPkts)
+		}
+		if droppedPackets > 0 && deltaViolatingOctets == 0 {
+			t.Errorf("Expected non-zero violating octets for %d dropped packets, got 0", droppedPackets)
+		}
 	}
 }
