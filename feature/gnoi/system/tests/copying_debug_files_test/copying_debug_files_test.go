@@ -15,6 +15,7 @@ package copying_debug_files_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,8 +126,14 @@ func TestCopyingDebugFiles(t *testing.T) {
 		Path: healthPath,
 	}
 	t.Logf("Triggering Healthz Check for %v", componentName)
-	if _, checkErr := gnoiClient.Healthz().Check(context.Background(), checkReq); checkErr != nil {
+	chkRes, checkErr := gnoiClient.Healthz().Check(context.Background(), checkReq)
+	if checkErr != nil {
 		t.Logf("Warning: Healthz Check failed (may not be supported for this component): %v", checkErr)
+	}
+	if chkRes != nil && chkRes.GetStatus() != nil {
+		t.Cleanup(func() {
+			acknowledgeHealthzEvent(t, dut, healthPath, chkRes)
+		})
 	}
 
 	// Poll for the results using Get()
@@ -183,6 +190,9 @@ func TestChassisComponentArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Unexpected error on executing Healthz Check RPC: %v", err)
 	}
+	t.Cleanup(func() {
+		acknowledgeHealthzEvent(t, dut, chkReq.GetPath(), chkRes)
+	})
 	// Fetch artifact related metadata that was returned in the Check Response.
 	artifacts := chkRes.GetStatus().GetArtifacts()
 	if len(artifacts) == 0 {
@@ -206,5 +216,27 @@ func TestChassisComponentArtifacts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Unexpected error when fetching the header of artifact %v: %v", artID, err)
 		}
+	}
+}
+
+func acknowledgeHealthzEvent(t *testing.T, dut *ondatra.DUTDevice, healthPath *tpb.Path, chkRes *hpb.CheckResponse) {
+	t.Helper()
+	if chkRes == nil || chkRes.GetStatus() == nil {
+		return
+	}
+	eventID := strings.TrimSpace(chkRes.GetStatus().GetId())
+	if eventID == "" {
+		t.Logf("Healthz Check response has empty event ID; skipping Acknowledge RPC")
+		return
+	}
+	t.Logf("Acknowledging Healthz event %v to release generated artifacts", eventID)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	ackReq := &hpb.AcknowledgeRequest{
+		Path: healthPath,
+		Id:   eventID,
+	}
+	if _, err := dut.RawAPIs().GNOI(t).Healthz().Acknowledge(ctx, ackReq); err != nil {
+		t.Logf("Warning: Failed to acknowledge Healthz event %v: %v", eventID, err)
 	}
 }

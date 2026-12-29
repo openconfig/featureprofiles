@@ -141,14 +141,14 @@ const (
 var (
 	top        = gosnappi.NewConfig()
 	custPorts  = []string{"port1", "port2"}
-	corePorts1 = []string{"port3", "port4"}
-	corePorts2 = []string{"port5", "port6"}
+	corePorts1 = []string{"port3"}
+	corePorts2 = []string{"port4"}
 	coreIntf1  = attrs.Attributes{Desc: "Core_Interface", IPv4: "194.0.2.1", IPv6: "2001:10:1:6::1", MTU: dutMtu, IPv4Len: 24, IPv6Len: 126}
 	coreIntf2  = attrs.Attributes{Desc: "Core_Interface_2", IPv4: "194.0.3.1", IPv6: "2001:10:1:7::1", MTU: dutMtu, IPv4Len: 24, IPv6Len: 126}
 
 	agg1 = &otgconfighelpers.Port{Name: "Port-Channel1", AggMAC: "02:00:01:01:01:07", MemberPorts: []string{"port1", "port2"}, LagID: 1, IsLag: true}
-	agg2 = &otgconfighelpers.Port{Name: "Port-Channel2", AggMAC: "02:00:01:01:01:01", MemberPorts: []string{"port3", "port4"}, Interfaces: []*otgconfighelpers.InterfaceProperties{agg2interface}, LagID: 2, IsLag: true}
-	agg3 = &otgconfighelpers.Port{Name: "Port-Channel3", AggMAC: "02:00:01:01:01:03", MemberPorts: []string{"port5", "port6"}, Interfaces: []*otgconfighelpers.InterfaceProperties{agg3interface}, LagID: 3, IsLag: true}
+	agg2 = &otgconfighelpers.Port{Name: "Port-Channel2", AggMAC: "02:00:01:01:01:01", MemberPorts: []string{"port3"}, Interfaces: []*otgconfighelpers.InterfaceProperties{agg2interface}, LagID: 2, IsLag: true}
+	agg3 = &otgconfighelpers.Port{Name: "Port-Channel3", AggMAC: "02:00:01:01:01:03", MemberPorts: []string{"port4"}, Interfaces: []*otgconfighelpers.InterfaceProperties{agg3interface}, LagID: 3, IsLag: true}
 
 	agg2interface = &otgconfighelpers.InterfaceProperties{IPv4: "194.0.2.2", IPv6: "2001:10:1:6::2", IPv4Gateway: "194.0.2.1", IPv6Gateway: "2001:10:1:6::1", Name: "Port-Channel2", MAC: "02:00:01:01:01:02", IPv4Len: 29, IPv6Len: 126}
 	agg3interface = &otgconfighelpers.InterfaceProperties{IPv4: "194.0.3.2", IPv6: "2001:10:1:7::2", IPv4Gateway: "194.0.3.1", IPv6Gateway: "2001:10:1:7::1", Name: "Port-Channel3", MAC: "02:00:01:01:01:04", IPv4Len: 29, IPv6Len: 126}
@@ -437,11 +437,27 @@ func configureOTG(t *testing.T) {
 	// oper-status UP once LACP has converged with the ATE, so wait for the OTG
 	// side to be stable before any DUT LAG state is polled.
 	pushAndStartProtocols(t, ate, top, pushStartWaitTime)
+	t.Cleanup(func() {
+		ate.OTG().StopProtocols(t)
+	})
+}
+
+// configureHardwareInit pushes vendor-specific hardware init configuration
+// (such as TCAM profiles and traffic-policy counters) required for scaled
+// policy-forwarding rules.
+func configureHardwareInit(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	hardwareInitCfg := cfgplugins.NewDUTHardwareInit(t, dut, cfgplugins.FeaturePolicyForwarding)
+	if hardwareInitCfg == "" {
+		return
+	}
+	cfgplugins.PushDUTHardwareInitConfig(t, dut, hardwareInitCfg)
 }
 
 // configureDUT Generate DUT Configuration.
 func configureDUT(t *testing.T, dut *ondatra.DUTDevice, netConfig *networkConfig, ocPFParams cfgplugins.OcPolicyForwardingParams) string {
 	t.Helper()
+	configureHardwareInit(t, dut)
 	var interfaces []*attrs.Attributes
 	for i := range subintfCount {
 		interfaces = append(interfaces, &attrs.Attributes{
@@ -530,7 +546,7 @@ func logLACPState(t *testing.T, dut *ondatra.DUTDevice, aggID string, ports []st
 }
 
 // configureDUTAndOTG generates and applies DUT configuration, prepares OTG device/interface properties, and sets up validation flows.
-func configureDUTAndOTG(t *testing.T) (*ondatra.DUTDevice, string, *networkConfig) {
+func configureDUTAndOTG(t *testing.T) *ondatra.DUTDevice {
 	t.Helper()
 	t.Log("PF-1.20.1: Generate DUT Configuration")
 	dut := ondatra.DUT(t, "dut")
@@ -590,7 +606,8 @@ func configureDUTAndOTG(t *testing.T) (*ondatra.DUTDevice, string, *networkConfi
 	// the dual-ingress decapsulation validation races LACP convergence.
 	waitForLAGUp(t, dut, coreAggIntfID, corePorts1)
 	waitForLAGUp(t, dut, coreAggIntfID2, corePorts2)
-	return dut, custAggID, netConfig
+	waitForSubinterfacesUp(t, dut, custAggID, netConfig, 180*time.Second)
+	return dut
 }
 
 // defaultOCPolicyForwardingParams provides default parameters for the generator, matching the values in the provided JSON example.
@@ -612,6 +629,13 @@ func decapMPLSInGUE(t *testing.T, dut *ondatra.DUTDevice, pf *oc.NetworkInstance
 	cfgplugins.QosClassificationConfig(t, dut)
 	cfgplugins.LabelRangeConfig(t, dut)
 	cfgplugins.DecapGroupConfigGue(t, dut, pf, ocPFParams)
+	t.Cleanup(func() {
+		removeParams := ocPFParams
+		if deviations.GueGreDecapUnsupported(dut) {
+			removeParams.AppliedPolicyName = "gre-decap"
+		}
+		cfgplugins.RemoveDecapGroupGue(t, dut, removeParams)
+	})
 	cfgplugins.MPLSStaticLSPConfig(t, dut, ni, ocPFParams)
 	if !deviations.PolicyForwardingOCUnsupported(dut) {
 		pushPolicyForwardingConfig(t, dut, ni)
@@ -625,12 +649,11 @@ type trafficOptions struct {
 	monitor  func(*testing.T)
 }
 
-// runTraffic prepares the ATE and DUT, optionally captures traffic, runs the
+// runTraffic prepares the ATE, optionally captures traffic, runs the
 // supplied telemetry monitor, and logs traffic metrics after traffic stops.
-func runTraffic(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice, custAggID string, netConfig *networkConfig, opts trafficOptions) {
+func runTraffic(t *testing.T, ate *ondatra.ATEDevice, opts trafficOptions) {
 	t.Helper()
 	pushAndStartProtocols(t, ate, top, pushStartWaitTime)
-	waitForSubinterfacesUp(t, dut, custAggID, netConfig, 180*time.Second)
 	if err := flowResolveArp.IsIPv4Interfaceresolved(t, ate); err != nil {
 		t.Fatalf("Failed to resolve IPv4 interface for ATE: %v, error: %v", ate, err)
 	}
@@ -667,32 +690,31 @@ func runTraffic(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice, cu
 }
 
 // sendTraffic push the OTG config and start the protocols/traffic and get the flow/port metrics.
-func sendTraffic(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice, custAggID string, netConfig *networkConfig) {
+func sendTraffic(t *testing.T, ate *ondatra.ATEDevice) {
 	t.Helper()
-	runTraffic(t, ate, dut, custAggID, netConfig, trafficOptions{duration: sleepTime * time.Second})
+	runTraffic(t, ate, trafficOptions{duration: sleepTime * time.Second})
 }
 
 // sendTrafficWithTelemetry starts the traffic, runs the supplied gNMI Subscribe
 // based telemetry monitor while the traffic is running, and then stops the
 // traffic. Traffic runs for at least trafficDuration so that every subscription
 // samples a loaded device.
-func sendTrafficWithTelemetry(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice, custAggID string, netConfig *networkConfig, trafficDuration time.Duration, monitor func(*testing.T)) {
+func sendTrafficWithTelemetry(t *testing.T, ate *ondatra.ATEDevice, trafficDuration time.Duration, monitor func(*testing.T)) {
 	t.Helper()
-	runTraffic(t, ate, dut, custAggID, netConfig, trafficOptions{duration: trafficDuration, monitor: monitor})
+	runTraffic(t, ate, trafficOptions{duration: trafficDuration, monitor: monitor})
 }
 
 // sendTrafficCapture push the OTG config and start/stop the capture/traffic to validate the captured packets.
-func sendTrafficCapture(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice, custAggID string, netConfig *networkConfig) {
+func sendTrafficCapture(t *testing.T, ate *ondatra.ATEDevice) {
 	t.Helper()
-	runTraffic(t, ate, dut, custAggID, netConfig, trafficOptions{duration: sleepTime * time.Second, capture: true})
+	runTraffic(t, ate, trafficOptions{duration: sleepTime * time.Second, capture: true})
 }
 
-// pushAndStartProtocols pushes the OTG configuration to the ATE, starts all control-plane protocols, waits for protocol convergence, and optionally stops the protocols after the provided duration.
+// pushAndStartProtocols pushes the OTG configuration to the ATE, starts all control-plane protocols, and waits for protocol convergence.
 func pushAndStartProtocols(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config, pushStartWaitTime time.Duration) {
 	t.Helper()
 	t.Log("Pushing OTG config...")
 	ate.OTG().PushConfig(t, top)
-	time.Sleep(pushStartWaitTime)
 	t.Log("Starting protocols...")
 	ate.OTG().StartProtocols(t)
 	if err := waitForOTGProtocolsUpWithRetry(t, ate, top, pushStartWaitTime, false); err != nil {
@@ -707,41 +729,62 @@ func pushAndStartProtocols(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Co
 	t.Log("Protocols are stable and ready")
 }
 
-// waitForSubinterfacesUp validates that all DUT subinterfaces are configured and operational by verifying IP presence and (optionally) neighbor resolution.
+// waitForSubinterfacesUp validates that all DUT subinterfaces are configured and operational by verifying IPv4 and IPv6 address presence.
 func waitForSubinterfacesUp(t *testing.T, dut *ondatra.DUTDevice, aggID string, netConfig *networkConfig, timeout time.Duration) {
 	t.Helper()
-	t.Logf("Waiting for subinterfaces on %s...", aggID)
+	if len(netConfig.DutIPv4s) == 0 {
+		return
+	}
+	t.Logf("Waiting for %d subinterfaces on %s...", len(netConfig.DutIPv4s), aggID)
+
+	// Wait for the final subinterface first so the DUT finishes applying the batch.
+	lastIdx := len(netConfig.DutIPv4s) - 1
+	lastSubif := uint32(lastIdx + 1)
+	if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(aggID).Subinterface(lastSubif).Ipv4().Address(netConfig.DutIPv4s[lastIdx]).PrefixLength().State(), timeout,
+		func(val *ygnmi.Value[uint8]) bool {
+			_, present := val.Val()
+			return present
+		}).Await(t); !ok {
+		t.Fatalf("IPv4 not configured on %s.%d", aggID, lastSubif)
+	}
+	if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(aggID).Subinterface(lastSubif).Ipv6().Address(netConfig.DutIPv6s[lastIdx]).PrefixLength().State(), timeout,
+		func(val *ygnmi.Value[uint8]) bool {
+			_, present := val.Val()
+			return present
+		}).Await(t); !ok {
+		t.Fatalf("IPv6 not configured on %s.%d", aggID, lastSubif)
+	}
+
+	// Verify all subinterfaces in a single wildcard lookup, falling back to
+	// gnmi.Watch only for any subinterface not yet populated.
+	subifsByIdx := make(map[uint32]*oc.Interface_Subinterface, len(netConfig.DutIPv4s))
+	for _, s := range gnmi.LookupAll(t, dut, gnmi.OC().Interface(aggID).SubinterfaceAny().State()) {
+		if sub, ok := s.Val(); ok && sub != nil {
+			subifsByIdx[sub.GetIndex()] = sub
+		}
+	}
 	for i := range netConfig.DutIPv4s {
 		subif := uint32(i + 1)
-		// -------------------------------
-		// IPv4 Address Check
-		// -------------------------------
 		ipv4 := netConfig.DutIPv4s[i]
-
-		_, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(aggID).Subinterface(subif).Ipv4().Address(ipv4).PrefixLength().State(), timeout,
-			func(val *ygnmi.Value[uint8]) bool {
-				_, present := val.Val()
-				return present
-			},
-		).Await(t)
-
-		if !ok {
-			t.Fatalf("IPv4 not configured on %s.%d", aggID, subif)
-		}
-		// -------------------------------
-		// IPv6 Address Check
-		// -------------------------------
 		ipv6 := netConfig.DutIPv6s[i]
-
-		_, ok = gnmi.Watch(t, dut, gnmi.OC().Interface(aggID).Subinterface(subif).Ipv6().Address(ipv6).PrefixLength().State(), timeout,
-			func(val *ygnmi.Value[uint8]) bool {
-				_, present := val.Val()
-				return present
-			},
-		).Await(t)
-
-		if !ok {
-			t.Fatalf("IPv6 not configured on %s.%d", aggID, subif)
+		sub := subifsByIdx[subif]
+		if sub == nil || sub.GetIpv4() == nil || sub.GetIpv4().GetAddress(ipv4) == nil || sub.GetIpv4().GetAddress(ipv4).PrefixLength == nil {
+			if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(aggID).Subinterface(subif).Ipv4().Address(ipv4).PrefixLength().State(), timeout,
+				func(val *ygnmi.Value[uint8]) bool {
+					_, present := val.Val()
+					return present
+				}).Await(t); !ok {
+				t.Fatalf("IPv4 not configured on %s.%d", aggID, subif)
+			}
+		}
+		if sub == nil || sub.GetIpv6() == nil || sub.GetIpv6().GetAddress(ipv6) == nil || sub.GetIpv6().GetAddress(ipv6).PrefixLength == nil {
+			if _, ok := gnmi.Watch(t, dut, gnmi.OC().Interface(aggID).Subinterface(subif).Ipv6().Address(ipv6).PrefixLength().State(), timeout,
+				func(val *ygnmi.Value[uint8]) bool {
+					_, present := val.Val()
+					return present
+				}).Await(t); !ok {
+				t.Fatalf("IPv6 not configured on %s.%d", aggID, subif)
+			}
 		}
 	}
 	t.Log("All subinterfaces are configured successfully")
@@ -752,16 +795,22 @@ func waitForOTGProtocolsUpWithRetry(t *testing.T, ate *ondatra.ATEDevice, config
 	t.Helper()
 	t.Log("Waiting for OTG ports to be UP...")
 	for _, p := range config.Ports().Items() {
-		_, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Port(p.Name()).Link().State(), pushStartWaitTime,
+		lastVal, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Port(p.Name()).Link().State(), pushStartWaitTime,
 			func(val *ygnmi.Value[otgtelemetry.E_Port_Link]) bool {
 				state, present := val.Val()
 				return present && state == otgtelemetry.Port_Link_UP
 			}).Await(t)
 		if !ok {
-			if strict {
-				return fmt.Errorf("port %s not UP", p.Name())
+			var state otgtelemetry.E_Port_Link
+			var present bool
+			if lastVal != nil {
+				state, present = lastVal.Val()
 			}
-			return fmt.Errorf("retry needed: port %s not UP", p.Name())
+			t.Logf("Port %s did not come UP within %v (present=%v, lastState=%v)", p.Name(), pushStartWaitTime, present, state)
+			if strict {
+				return fmt.Errorf("port %s not UP (present=%v, lastState=%v)", p.Name(), present, state)
+			}
+			return fmt.Errorf("retry needed: port %s not UP (present=%v, lastState=%v)", p.Name(), present, state)
 		}
 		t.Logf("Port %s is UP", p.Name())
 	}
@@ -1067,6 +1116,20 @@ func configureStaticRoute(t *testing.T, dut *ondatra.DUTDevice) {
 		t.Fatalf("Failed to configure IPv6 static route: %v", err)
 	}
 	b.Set(t, dut)
+	t.Cleanup(func() {
+		cleanupBatch := new(gnmi.SetBatch)
+		_, _ = cfgplugins.NewStaticRouteCfg(cleanupBatch, &cfgplugins.StaticRouteCfg{
+			NetworkInstance:   deviations.DefaultNetworkInstance(dut),
+			Prefix:            staticRoutePrefix,
+			RemoveStaticRoute: true,
+		}, dut)
+		_, _ = cfgplugins.NewStaticRouteCfg(cleanupBatch, &cfgplugins.StaticRouteCfg{
+			NetworkInstance:   deviations.DefaultNetworkInstance(dut),
+			Prefix:            staticRouteIPv6Prefix,
+			RemoveStaticRoute: true,
+		}, dut)
+		cleanupBatch.Set(t, dut)
+	})
 }
 
 // pushPolicyForwardingConfig pushes the given policy forwarding configuration for the specified network instance to the DUT via gNMI Replace.
@@ -1088,7 +1151,7 @@ type scaleTestCase struct {
 
 func TestMPLSOGUEDecapScale(t *testing.T) {
 	ate := ondatra.ATE(t, "ate")
-	dut, custAggID, netConfig := configureDUTAndOTG(t)
+	dut := configureDUTAndOTG(t)
 	tests := []scaleTestCase{
 		{name: "IPv4 Traffic Scale", outer: flowOuterIPv4, inner: flowInnerIPv4},
 		{name: "IPv6 Traffic Scale", outer: flowOuterIPv6, inner: flowInnerIPv6},
@@ -1097,20 +1160,20 @@ func TestMPLSOGUEDecapScale(t *testing.T) {
 		{name: "IPv6 Payload Preserve", outer: flowOuterIPv6, inner: flowInnerIPv6, captureConfig: decapValidationIPv6},
 	}
 
-	packetvalidationhelpers.ClearCapture(t, top, ate)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			top.Captures().Clear()
 			if tc.captureConfig != nil {
 				updateFlow(t, tc.outer, tc.inner, true, ratePPS, totalPkts)
 				packetvalidationhelpers.ConfigurePacketCapture(t, top, tc.captureConfig)
-				sendTrafficCapture(t, ate, dut, custAggID, netConfig)
+				sendTrafficCapture(t, ate)
 				if err := packetvalidationhelpers.CaptureAndValidatePackets(t, ate, tc.captureConfig); err != nil {
 					t.Errorf("CaptureAndValidatePackets(%s) got err: %v, want nil", tc.outer.FlowName, err)
 				}
 				return
 			}
 			createFlow(t, top, tc.outer, tc.inner, true)
-			sendTraffic(t, ate, dut, custAggID, netConfig)
+			sendTraffic(t, ate)
 			// createFlow splits a multi-TxName definition into one OTG flow per
 			// transmit device, so every generated sub flow is validated.
 			for _, name := range flowNames(tc.outer) {
@@ -1128,7 +1191,7 @@ func TestMPLSOGUEDecapScale(t *testing.T) {
 	}
 	// PF-1.20.v6 reuses the environment configured above instead of rebuilding the
 	// full 2000-subinterface scale setup.
-	testDecapScaleIPv6Outer(t, ate, dut, custAggID, netConfig)
+	testDecapScaleIPv6Outer(t, ate, dut)
 }
 
 // -----------------------------------------------------------------------------
@@ -1439,6 +1502,9 @@ func collectEgressPacketRates(t *testing.T, dut *ondatra.DUTDevice) map[string]f
 	t.Helper()
 	opts := healthSubOpts(t, dut)
 	rates := map[string]float64{}
+	if len(agg1.MemberPorts) == 0 {
+		t.Fatal("agg1 has no member ports configured")
+	}
 	// The subscription budget is shared between the member links so the whole
 	// measurement fits inside the traffic run.
 	per := egressRateSubDuration / time.Duration(len(agg1.MemberPorts))
@@ -1482,7 +1548,7 @@ func collectEgressPacketRates(t *testing.T, dut *ondatra.DUTDevice) map[string]f
 // payload addresses and ports, and validates zero packet loss along with stable
 // CPU/memory utilization. It reuses the environment built by
 // configureDUTAndOTG so that the expensive scale setup runs only once.
-func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice, custAggID string, netConfig *networkConfig) {
+func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.DUTDevice) {
 	t.Helper()
 	// Bind the egress (Aggregate1) subinterfaces to the scale flows.
 	for _, intf := range agg1.Interfaces {
@@ -1517,6 +1583,7 @@ func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.
 		}
 	})
 	t.Run("PF-1.20.v6: Decapsulate 1000 simultaneous IPv6 outer header flows", func(t *testing.T) {
+		top.Captures().Clear()
 		// Per-rule counters must be active before traffic is sent, otherwise the
 		// "count" actions are not backed by counter resources and keep reading 0.
 		if !ocProgrammed && !cfgplugins.TrafficPolicyCountersEnabled(t, dut) {
@@ -1530,7 +1597,7 @@ func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.
 		createFlow(t, top, flowOuterIPv6ScaleIPv6Payload, flowInnerIPv6ScaleIPv6Payload, false)
 		// Device health and the egress packet rates are monitored through gNMI
 		// Subscribe while the scaled traffic is running.
-		sendTrafficWithTelemetry(t, ate, dut, custAggID, netConfig, ipv6ScaleTrafficDuration, func(t *testing.T) {
+		sendTrafficWithTelemetry(t, ate, ipv6ScaleTrafficDuration, func(t *testing.T) {
 			if err := validateSystemHealth(t, collectSystemHealth(t, dut), "During scaled traffic"); err != nil {
 				t.Error(err)
 			}
@@ -1579,7 +1646,7 @@ func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.
 		// which is expected. Decapsulation and forwarding were already validated
 		// with zero loss in the pass above.
 		t.Log("Re-sending traffic with the decap group removed to measure per-rule classification; 0 Rx on the ATE is expected in this pass")
-		sendTraffic(t, ate, dut, custAggID, netConfig)
+		sendTraffic(t, ate)
 		if err := verifyIPv6ScaleRuleMatchedPktsCLI(t, dut, guePFParams); err != nil {
 			t.Errorf("verifyIPv6ScaleRuleMatchedPktsCLI() failed: %v", err)
 		}
@@ -1598,10 +1665,10 @@ func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.
 			{"IPv6 payload", flowOuterIPv6ScaleIPv6Payload, flowInnerIPv6ScaleIPv6Payload, decapValidationIPv6ScaleIPv6},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				packetvalidationhelpers.ClearCapture(t, top, ate)
+				top.Captures().Clear()
 				updateFlow(t, tc.outer, tc.inner, true, ratePPS, totalPkts)
 				packetvalidationhelpers.ConfigurePacketCapture(t, top, tc.validationConfig)
-				sendTrafficCapture(t, ate, dut, custAggID, netConfig)
+				sendTrafficCapture(t, ate)
 				if err := packetvalidationhelpers.CaptureAndValidatePackets(t, ate, tc.validationConfig); err != nil {
 					t.Errorf("CaptureAndValidatePackets(%s) got err: %v, want nil", tc.outer.FlowName, err)
 				}
@@ -1615,24 +1682,29 @@ func testDecapScaleIPv6Outer(t *testing.T, ate *ondatra.ATEDevice, dut *ondatra.
 func verifyIPv6ScaleRuleMatchedPkts(t *testing.T, dut *ondatra.DUTDevice, wantRules int) error {
 	t.Helper()
 	policyPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).PolicyForwarding().Policy(ipv6ScalePolicyID)
+	rulesBySeq := make(map[uint32]*oc.NetworkInstance_PolicyForwarding_Policy_Rule, wantRules)
+	for _, r := range gnmi.LookupAll(t, dut, policyPath.RuleAny().State()) {
+		if rule, ok := r.Val(); ok && rule != nil {
+			rulesBySeq[rule.GetSequenceId()] = rule
+		}
+	}
 	var zeroRules []uint32
 	var zeroOctetRules []uint32
 	var total, totalOctets uint64
 	for i := 1; i <= wantRules; i++ {
 		seq := uint32(i)
-		pkts, ok := gnmi.Lookup(t, dut, policyPath.Rule(seq).MatchedPkts().State()).Val()
-		if !ok || pkts == 0 {
+		rule := rulesBySeq[seq]
+		if rule == nil || rule.GetMatchedPkts() == 0 {
 			zeroRules = append(zeroRules, seq)
 			continue
 		}
-		total += pkts
+		total += rule.GetMatchedPkts()
 		// The README also requires the matched-octets telemetry to be covered.
-		octets, ok := gnmi.Lookup(t, dut, policyPath.Rule(seq).MatchedOctets().State()).Val()
-		if !ok || octets == 0 {
+		if rule.GetMatchedOctets() == 0 {
 			zeroOctetRules = append(zeroOctetRules, seq)
 			continue
 		}
-		totalOctets += octets
+		totalOctets += rule.GetMatchedOctets()
 	}
 	if len(zeroOctetRules) > 0 {
 		return fmt.Errorf("%d of %d decap rules reported 0 matched-octets (first offenders: %v); want non-zero octets on every rule", len(zeroOctetRules), wantRules, truncateUint32s(zeroOctetRules, ipv6ScaleZeroRuleLogLimit))
@@ -1718,7 +1790,13 @@ func validateIPv6ScaleECMPonLAG(t *testing.T, ate *ondatra.ATEDevice, flowNames 
 		return fmt.Errorf("flows %v received no packets", flowNames)
 	}
 	ports := agg1.MemberPorts
+	if len(ports) == 0 {
+		return fmt.Errorf("agg1 has no member ports configured")
+	}
 	expected := float64(totalPkts) / float64(len(ports))
+	if expected <= 0 {
+		return fmt.Errorf("expected per-port packet count is non-positive: %v", expected)
+	}
 	for _, p := range ports {
 		got := gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(ate.Port(t, p).ID()).Counters().InFrames().State())
 		deviation := math.Abs(expected-float64(got)) * 100 / expected

@@ -125,6 +125,19 @@ func getTracerouteParameter(t *testing.T) PacketIO {
 
 // testPacket setup p4RT client, table entry and send traffic and returns the
 // percentage of packets sent out of each egress port
+// registerP4RTCleanup registers top-level P4RT stream/client, node-id, and
+// election ID state cleanup for TestTraceRoute where leader and follower are
+// shared across subtests.
+func registerP4RTCleanup(t *testing.T, dut *ondatra.DUTDevice, leader, follower *p4rt_client.P4RTClient) {
+	t.Helper()
+	nodes := p4rtutils.P4RTNodesByPort(t, dut)
+	if p4rtNode, ok := nodes["port1"]; ok {
+		p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
+	}
+	p4rtutils.RegisterClientCleanup(t, leader, streamName)
+	p4rtutils.RegisterClientCleanup(t, follower, streamName)
+}
+
 func testPacket(t *testing.T, args *testArgs, flowValues []*flowArgs, EgressPortMap map[string]bool) []float64 {
 	dut := ondatra.DUT(t, "dut")
 	ctx := context.Background()
