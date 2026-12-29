@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +35,8 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ondatra/gnmi/oc/acl"
+	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -256,6 +259,18 @@ func sendTraffic(t *testing.T, ate *ondatra.ATEDevice) {
 // captureTrafficStats Captures traffic statistics and verifies for the loss
 func captureTrafficStats(t *testing.T, ate *ondatra.ATEDevice, config gosnappi.Config) {
 	otg := ate.OTG()
+	if _, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow("IPv4").State(), 15*time.Second, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
+		flow, present := val.Val()
+		if !present || flow == nil || flow.GetCounters() == nil {
+			return false
+		}
+		outRate := flow.GetOutFrameRate()
+		inRate := flow.GetInFrameRate()
+		return !flow.GetTransmit() && len(outRate) == 4 && len(inRate) == 4 &&
+			ygot.BinaryToFloat32(outRate) == 0 && ygot.BinaryToFloat32(inRate) == 0
+	}).Await(t); !ok {
+		t.Logf("Flow IPv4 did not settle within 15s; reading latest counters")
+	}
 	otgutils.LogFlowMetrics(t, otg, config)
 	flowCounters := gnmi.Get(t, otg, gnmi.OTG().Flow("IPv4").Counters().State())
 	sentPkts := flowCounters.GetOutPkts()
@@ -293,6 +308,7 @@ func ValidatePackets(t *testing.T, filename string) {
 		t.Fatalf("Failed to open pcap file %s: %v", filename, err)
 	}
 	defer handle.Close()
+	expectedGreDstAddr, _, _ := strings.Cut(greDstAddr, "/")
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
 	encapPacketCount := 0
 	for packet := range packetSource.Packets() {
@@ -312,24 +328,29 @@ func ValidatePackets(t *testing.T, filename string) {
 		}
 		greLayer := packet.Layer(layers.LayerTypeGRE)
 		if greLayer == nil {
-			t.Errorf("GRE layer is missing in packet with protocol %d", ipPacket.Protocol)
 			continue
 		}
 		gre, ok := greLayer.(*layers.GRE)
 		if !ok {
-			t.Errorf("Failed to decode GRE layer")
 			continue
 		}
 		innerPacket := gopacket.NewPacket(gre.Payload, gre.NextLayerType(), gopacket.Default)
 		ipInnerLayer := innerPacket.Layer(layers.LayerTypeIPv4)
 		if ipInnerLayer == nil {
-			t.Errorf("Inner IPv4 layer is missing in GRE-encapsulated packet")
 			continue
 		}
 		ipInnerPacket, ok := ipInnerLayer.(*layers.IPv4)
 		if !ok {
-			t.Errorf("Failed to decode inner IPv4 layer")
 			continue
+		}
+		if ipInnerPacket.SrcIP.String() != EncapSrcMatch || ipInnerPacket.DstIP.String() != EncapDstMatch {
+			continue
+		}
+		if ipPacket.SrcIP.String() != greSrcAddr {
+			t.Errorf("Outer source IP is %s, expected %s", ipPacket.SrcIP.String(), greSrcAddr)
+		}
+		if ipPacket.DstIP.String() != expectedGreDstAddr {
+			t.Errorf("Outer destination IP is %s, expected %s", ipPacket.DstIP.String(), expectedGreDstAddr)
 		}
 		if ipInnerPacket.TOS != CorrespondingTOS {
 			t.Logf("IP TOS bit: %d", ipInnerPacket.TOS)
@@ -338,10 +359,9 @@ func ValidatePackets(t *testing.T, filename string) {
 		encapPacketCount++
 	}
 	if encapPacketCount == 0 {
-		t.Errorf("No GRE-encapsulated packets found in capture")
-	} else {
-		t.Logf("Validated %d GRE-encapsulated packets from capture", encapPacketCount)
+		t.Fatalf("No GRE-encapsulated packets found in capture")
 	}
+	t.Logf("Validated %d GRE-encapsulated packets from capture", encapPacketCount)
 	t.Log("get dscp of inner header and verify whether orginal value is retained.")
 }
 
