@@ -4,7 +4,7 @@
 uuid:  "944d8eb1-a5dd-46ea-b398-cadd9574d695"
 plan_id:  "TE-17.1"
 description:  "VRF selection policy driven TE"
-testbed:  TESTBED_DUT_ATE_8LINKS
+testbed:  TESTBED_DUT_ATE_4LINKS
 platform_exceptions:  {
   platform:  {
     vendor:  CISCO
@@ -15,6 +15,7 @@ platform_exceptions:  {
     pf_require_match_default_rule: true
     pf_require_sequential_order_pbr_rules: true   
     isis_single_topology_required: true
+    use_interface_name_for_ibgp_neighbor_transport_ipv4_local_address: true
   }
 }
 platform_exceptions:  {

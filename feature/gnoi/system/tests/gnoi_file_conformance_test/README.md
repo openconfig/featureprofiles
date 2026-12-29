@@ -6,8 +6,11 @@
     `Remove`, and `TransferToRemote`) protocol conformance, mandatory trailing
     `types.HashType` stream validation (`SHA256`, `MD5`, and rejection of
     `UNSPECIFIED`), fixed-length unsigned hex digest formatting across high-bit
-    (`>= 0x80`) and low-nibble (`< 0x10`) byte values, multi-chunk / multi-file
-    scaling, and storage/session stability on the Device Under Test (DUT).
+    (`>= 0x80`) and low-nibble (`< 0x10`) byte values, rejection of file paths
+    that contain an embedded NUL byte (`\x00`, CWE-158) by every path-taking
+    `gnoi.file.File` RPC, `..` path-traversal handling on `File.Stat` and
+    `File.Get`, multi-chunk / multi-file scaling, and storage/session
+    stability on the Device Under Test (DUT).
 *   **Interfaces Used**: `gNOI` (`file.File.Put`, `file.File.Stat`,
     `file.File.Get`, `file.File.Remove`, `file.File.TransferToRemote`), `gNMI`
     (`gNMI.Set`, `gNMI.Get`, `gNMI.Subscribe`).
@@ -31,6 +34,16 @@
     *   Storage mount-point telemetry
         (`/system/mount-points/mount-point/state/size`, `available`, and
         `utilized`) is accurately reported via gNMI.
+    *   Every `gnoi.file.File` RPC that takes a path (`Stat`, `Get`, `Put`,
+        `Remove`, and `TransferToRemote`) rejects a path containing an embedded
+        NUL byte with a non-OK gRPC error instead of silently truncating the
+        path at the NUL byte and operating on the truncated (existing) file:
+        no file metadata or contents are returned, no file is created, and no
+        existing file is removed or modified.
+    *   `File.Stat` and `File.Get` reject a relative path that starts with
+        `..`, and either reject a path that reaches an existing file only
+        through `..` after a non-existent parent directory or resolve it to
+        exactly its lexically normalized file.
 
 ## Testbed type
 
@@ -172,6 +185,20 @@ graph LR
             `b2ac06500bae108061e445f5b6f46751` (exercises `< 0x10` bytes
             `0x06`, `0x0b` and high-bit bytes `>= 0x80`: `0xb2`, `0xac`,
             `0xae`, `0x80`, `0xe4`, `0xf5`, `0xb6`, `0xf4`).
+    *   **Payload D (SHA256 Single-Chunk Embedded NUL-Byte Probe Target)**:
+        *   Target Path: `"<scratch_dir>/gnoi_conformance_nul_probe.txt"`
+            (`"harddisk:gnoi_conformance_nul_probe.txt"` when `<scratch_dir>`
+            is `"harddisk:"`)
+        *   Permissions: `644` (UNIX mode `0644`)
+        *   ASCII Content (`49` bytes):
+            `"gnoi-conformance-nul-probe-192.0.2.1-2001:db8::1\n"`
+        *   Hash Method: `types.HashType_SHA256` (`1`)
+        *   Expected 32-Byte Digest (64 lowercase hex chars):
+            `b63a1d37cd4a30c899fa91da3cf0a62142aa5788ed8a69e6808e0b549d6f6ad8`
+        *   Purpose: A dedicated file that the embedded NUL-byte `File.Put`
+            overwrite, `File.TransferToRemote`, and `File.Remove` probes in
+            `gNOI-5.4.5` Step 4 target, so a DUT that truncates the path can
+            only affect this file and never the baseline or scale files.
 
 #### Setup Execution Steps
 
@@ -215,7 +242,9 @@ graph LR
         `<scratch_dir>/gnoi_conformance_roundtrip_md5.txt`,
         `<scratch_dir>/gnoi_conformance_multichunk_256k.bin`,
         `<scratch_dir>/gnoi_conformance_incomplete_no_hash.txt`,
-        `<scratch_dir>/gnoi_conformance_hash_mismatch.txt`, and
+        `<scratch_dir>/gnoi_conformance_hash_mismatch.txt`,
+        `<scratch_dir>/gnoi_conformance_nul_probe.txt`,
+        `<scratch_dir>/gnoi_conformance_nul_test.txt`, and
         `<scratch_dir>/gnoi_conformance_scale_01.txt` through
         `<scratch_dir>/gnoi_conformance_scale_10.txt`; each formed per the
         `<scratch_dir>` path construction rule), issue
@@ -442,8 +471,12 @@ telemetry, and gNOI AAA session stability.
 ### gNOI-5.4.5 - Protocol-Level Mandatory Negative Cases and Final File.Remove Verification
 
 This subtest executes additional mandatory negative protocol checks on the
-`gnoi.file.File` service and then removes all `13` committed files created in
-`gNOI-5.4.1` and `gNOI-5.4.4`.
+`gnoi.file.File` service, verifies that a path containing an embedded NUL byte
+is rejected by every `gnoi.file.File` RPC that takes a path, verifies
+`File.Stat` and `File.Get` handling of `..` path-traversal forms (a relative
+`..` path is rejected; a `..` after a non-existent parent directory is either
+rejected or lexically normalized), and then removes all `14` committed files
+created in `gNOI-5.4.1`, `gNOI-5.4.4`, and `gNOI-5.4.5`.
 
 *   **Step 1 - Negative Case: Protocol Sequence Violation
     (`PutRequest{contents}` Sent Before `PutRequest{open}`)**:
@@ -498,12 +531,189 @@ This subtest executes additional mandatory negative protocol checks on the
         `TransferToRemoteRequest{}` and with `local_path` set without
         `remote_download`, verifying both return a non-OK gRPC error (for
         example `INVALID_ARGUMENT`, `NOT_FOUND`, or `UNIMPLEMENTED`).
-*   **Step 4 - Final `gnoi.file.File.Remove` Verification Across All 13
+*   **Step 4 - Embedded NUL-Byte Path Rejection**:
+    *   Protobuf `string` fields are length-delimited and can carry an embedded
+        NUL byte (`\x00`), but POSIX path names cannot contain one. A DUT that
+        passes the path string to filesystem calls without validating it
+        silently truncates the path at the first NUL byte (CWE-158), so a
+        caller, allowlist, or audit log that inspects the full path sees a
+        different file than the one the DUT actually reads, writes, or
+        removes (for example, `"<file>\x00.log"` passes a `.log` suffix check
+        while operating on `<file>`).
+    *   Every probe below, except the `File.Put` new-file probe in sub-step
+        4, places the NUL byte directly after the full path of a file that
+        **exists** on the DUT. Probing only a non-existent prefix (for example
+        `"/tmp/nonexistent\x00probe"`) with a read or remove RPC is not
+        sufficient, because a DUT that truncates such a path still returns
+        `NOT_FOUND` and the defect is hidden. The `File.Put` new-file probe is
+        the exception because a truncated write is directly observable: a file
+        appears at the truncated path.
+    *   All probe paths follow the `<scratch_dir>` path construction rule; the
+        existing baseline file used below is
+        `<scratch_dir>/gnoi_conformance_roundtrip_sha256.txt` (Payload A,
+        `25` bytes, committed in `gNOI-5.4.1`).
+    *   **Rejection criteria (applies to every probe in this step unless a
+        sub-step states otherwise)**: The RPC completes within the 2-minute
+        gNOI RPC timeout with a gRPC status from this allowlist:
+        `INVALID_ARGUMENT` (preferred), `FAILED_PRECONDITION`, `NOT_FOUND`,
+        `PERMISSION_DENIED`, or `UNKNOWN`; `File.TransferToRemote` may also
+        return `UNIMPLEMENTED`. Any other result is a test failure:
+        *   `StatusCode.OK` (the path was truncated and the operation was
+            performed on the existing file).
+        *   `UNAVAILABLE`, `UNAUTHENTICATED`, or a client-side
+            `DEADLINE_EXCEEDED` (server or session failure).
+        *   Any other status code not in the allowlist (for example
+            `INTERNAL`, `RESOURCE_EXHAUSTED`, `ABORTED`, `ALREADY_EXISTS`, or
+            `UNIMPLEMENTED` on an RPC other than `File.TransferToRemote`).
+    *   **Truncated-path absence checks**: Where a sub-step verifies with
+        `gnoi.file.File.Stat` that no file exists at the truncated path, the
+        `File.Stat` result follows the file-absent rule in **gNOI RPC
+        Timeout** above: `NOT_FOUND` (or another non-OK status) proves
+        absence, but `UNAVAILABLE`, `UNIMPLEMENTED`, `PERMISSION_DENIED`, and
+        `UNAUTHENTICATED` do not and fail the check.
+    1.  **Stage the probe target file**: Upload Payload D to
+        `"<scratch_dir>/gnoi_conformance_nul_probe.txt"` with a complete
+        `gnoi.file.File.Put` stream (`PutRequest{open}` with `permissions`:
+        `644`, one `PutRequest{contents}`, and `PutRequest{hash}` with
+        `HashType_SHA256` and the Payload D digest), and verify it returns
+        `StatusCode.OK` and that `gnoi.file.File.Stat` reports `size` `49`.
+    2.  **`File.Stat` with an embedded NUL byte**: Invoke
+        `gnoi.file.File.Stat` with `StatRequest.path` set to
+        `"<scratch_dir>/gnoi_conformance_roundtrip_sha256.txt\x00ignored"` and
+        to `"<scratch_dir>/gnoi_conformance_roundtrip_sha256.txt\x00.log"`.
+        *   **Validation**: Each call meets the rejection criteria and returns
+            no `StatInfo` entry (in particular, no entry reporting the `25`-byte
+            metadata of the baseline file).
+    3.  **`File.Get` with an embedded NUL byte**: Invoke the server-streaming
+        `gnoi.file.File.Get` with `GetRequest.remote_file` set to the same two
+        paths as sub-step 2.
+        *   **Validation**: Each stream ends with a status that meets the
+            rejection criteria, and the DUT streams zero
+            `GetResponse{contents}` bytes and no `GetResponse{hash}` message
+            (none of the `25` bytes of Payload A are returned).
+    4.  **`File.Put` with an embedded NUL byte**: For each of the following
+        two `PutRequest{open}` `remote_file` values, open a separate
+        `gnoi.file.File.Put` stream (`permissions`: `644`), send
+        `PutRequest{contents}` with Payload A and the valid Payload A
+        `PutRequest{hash}`, then half-close the stream and wait for the RPC to
+        complete:
+        *   **New file**:
+            `"<scratch_dir>/gnoi_conformance_nul_test.txt\x00ignored"`.
+            *   **Validation**: The RPC meets the rejection criteria, and
+                `gnoi.file.File.Stat` on the truncated path
+                `"<scratch_dir>/gnoi_conformance_nul_test.txt"` meets the
+                truncated-path absence check (for example `NOT_FOUND`),
+                proving no file was created at the truncated path.
+        *   **Existing file (overwrite)**:
+            `"<scratch_dir>/gnoi_conformance_nul_probe.txt\x00ignored"`.
+            *   **Validation**: The RPC meets the rejection criteria, and
+                `"<scratch_dir>/gnoi_conformance_nul_probe.txt"` is not
+                modified: `gnoi.file.File.Stat` reports `size` `49` (not the
+                `25` bytes of Payload A), and `gnoi.file.File.Get` returns the
+                `49` bytes of Payload D byte-for-byte.
+    5.  **`File.TransferToRemote` with an embedded NUL byte**: Invoke
+        `gnoi.file.File.TransferToRemote` with
+        `TransferToRemoteRequest.local_path` set to
+        `"<scratch_dir>/gnoi_conformance_nul_probe.txt\x00ignored"` and a
+        valid `remote_download` (`protocol`: `HTTPS`; `path`:
+        `"192.0.2.1:9/gnoi_conformance_nul_transfer.txt"`; no
+        `credentials`).
+        *   This probe runs before the `File.Remove` probe, so a DUT that
+            truncates and deletes the probe target file in sub-step 6 cannot
+            turn this probe into a `NOT_FOUND` false pass.
+        *   `remote_download` is set so the request is not rejected for a
+            missing `remote_download` alone (already covered by Step 3), and
+            the DUT has to evaluate `local_path`. The target is TCP port `9`
+            on the DUT's own RFC 5737 test loopback address `192.0.2.1` (see
+            `Topology`), where no file server listens, so a DUT that wrongly
+            accepts the truncated `local_path` and starts the upload fails
+            instead of transferring the file. A compliant DUT rejects
+            `local_path` before it opens any connection, so a timeout is a
+            test failure.
+        *   Because `TESTBED_DUT` has no file server, a transfer failure on
+            a DUT that truncated the path can return a status in the
+            allowlist (for example `UNKNOWN`) that cannot be told apart from
+            a clean path rejection. This probe is therefore a best-effort
+            guard: it fails on `StatusCode.OK`, on any returned
+            `TransferToRemoteResponse.hash`, on any status outside the
+            allowlist, and on any change to the probe target file.
+        *   **Validation**: The RPC meets the rejection criteria (including
+            `UNIMPLEMENTED`), no `TransferToRemoteResponse.hash` is returned,
+            and `"<scratch_dir>/gnoi_conformance_nul_probe.txt"` still exists
+            intact (`gnoi.file.File.Stat` reports `size` `49`).
+    6.  **`File.Remove` with an embedded NUL byte**: Invoke
+        `gnoi.file.File.Remove` with `RemoveRequest.remote_file` set to
+        `"<scratch_dir>/gnoi_conformance_nul_probe.txt\x00ignored"`.
+        *   **Validation**: The RPC meets the rejection criteria, and
+            `"<scratch_dir>/gnoi_conformance_nul_probe.txt"` still exists
+            intact: `gnoi.file.File.Stat` reports `size` `49`, and
+            `gnoi.file.File.Get` returns the `49` bytes of Payload D
+            byte-for-byte.
+    7.  **Path-traversal companion probes**: Invoke `gnoi.file.File.Stat` and
+        `gnoi.file.File.Get` with each of the following paths, both of which
+        name the existing baseline file only through a `..` path element:
+        *   A relative path that starts with `..`:
+            `"../gnoi_conformance_roundtrip_sha256.txt"` (violates the
+            absolute-path requirement of `gnoi/file/file.proto`).
+            *   **Validation**: Each call meets the rejection criteria;
+                `File.Stat` returns no `StatInfo` entry and `File.Get` streams
+                zero `GetResponse{contents}` bytes.
+        *   A path whose parent directory does not exist, so it can only reach
+            the baseline file through lexical `..` collapse:
+            `"<scratch_dir>/gnoi_conformance_nonexistent_dir/../gnoi_conformance_roundtrip_sha256.txt"`.
+            *   Build this path by raw string concatenation per the
+                `<scratch_dir>` path construction rule. Do not use a path-join
+                helper that cleans its result (for example Go `path.Join` or
+                `filepath.Join`), because it collapses `..` on the client and
+                the DUT would receive only the already-normalized path.
+            *   When `<scratch_dir>` ends with `":"` (for example
+                `"harddisk:"`), the probe path is
+                `"harddisk:gnoi_conformance_nonexistent_dir/../gnoi_conformance_roundtrip_sha256.txt"`
+                and its lexically normalized form keeps the device prefix:
+                `"harddisk:gnoi_conformance_roundtrip_sha256.txt"` (`..` is
+                collapsed only within the part after the device prefix; a
+                generic clean that drops the `harddisk:` element is not the
+                reference form). The `StatusCode.OK` case is verified by the
+                baseline file's size and contents, so the result does not
+                depend on how the DUT represents the device prefix.
+            *   `gnoi/file/file.proto` neither requires nor forbids lexical path
+                normalization, so a DUT may either resolve the path as a POSIX
+                path (the non-existent parent directory makes it fail) or
+                normalize it lexically to
+                `"<scratch_dir>/gnoi_conformance_roundtrip_sha256.txt"` first.
+            *   **Validation**: Each call either meets the rejection criteria
+                (`File.Stat` returns no `StatInfo` entry and `File.Get` streams
+                zero `GetResponse{contents}` bytes), or returns
+                `StatusCode.OK` for exactly the lexically normalized file:
+                `File.Stat` reports `size` `25`, and `File.Get` returns the
+                `25` bytes of Payload A byte-for-byte. Any other `StatusCode.OK`
+                result (different metadata or contents, meaning the path
+                resolved to a file other than its lexically normalized form) is
+                a test failure, as is any status outside the rejection criteria
+                allowlist (including `UNAVAILABLE`, `UNAUTHENTICATED`, and a
+                client-side `DEADLINE_EXCEEDED`).
+        *   An absolute path that passes through an existing directory and then
+            `..` (for example `"<scratch_dir>/../<dir>/<file>"`) is
+            intentionally **not** used, because it is a valid POSIX path rather
+            than a `gnoi/file/file.proto` violation.
+    8.  **Post-probe stability**: After the probes above, verify that the
+        DUT's gNOI and gNMI servers remain healthy and that no session was
+        exhausted by the rejected requests:
+        *   `gnoi.file.File.Stat` on `<scratch_dir>` returns `StatusCode.OK`,
+            and `gnoi.file.File.Stat` on the `3` baseline files from
+            `gNOI-5.4.1` reports their unchanged sizes (`25`, `43`, and
+            `262144` bytes).
+        *   `/system/state/current-datetime` is non-empty via `gNMI.Get` /
+            `gNMI.Subscribe` (`ONCE`).
+        *   No RPC in this step returned `UNAVAILABLE` or
+            `RESOURCE_EXHAUSTED`.
+*   **Step 5 - Final `gnoi.file.File.Remove` Verification Across All 14
     Committed Files**:
     *   Invoke `gnoi.file.File.Remove` for all `3` baseline files from
-        `gNOI-5.4.1` and all `10` scale files from `gNOI-5.4.4`, verifying each
-        returns `StatusCode.OK`.
-    *   Invoke `gnoi.file.File.Stat` for each of the `13` paths and verify each
+        `gNOI-5.4.1`, all `10` scale files from `gNOI-5.4.4`, and the Payload D
+        probe target file `<scratch_dir>/gnoi_conformance_nul_probe.txt` from
+        Step 4, verifying each returns `StatusCode.OK`.
+    *   Invoke `gnoi.file.File.Stat` for each of the `14` paths and verify each
         returns a non-OK gRPC error (for example `NOT_FOUND`).
 
 ### Cleanup
@@ -511,12 +721,14 @@ This subtest executes additional mandatory negative protocol checks on the
 *   Before any configuration is pushed, arrange a cleanup procedure that always
     runs when the test completes (whether it passes or fails) and that:
     1.  Invokes `gnoi.file.File.Remove` (`RemoveRequest{remote_file}`) for all
-        `15` test file paths
+        `17` test file paths
         (`<scratch_dir>/gnoi_conformance_roundtrip_sha256.txt`,
         `<scratch_dir>/gnoi_conformance_roundtrip_md5.txt`,
         `<scratch_dir>/gnoi_conformance_multichunk_256k.bin`,
         `<scratch_dir>/gnoi_conformance_incomplete_no_hash.txt`,
-        `<scratch_dir>/gnoi_conformance_hash_mismatch.txt`, and
+        `<scratch_dir>/gnoi_conformance_hash_mismatch.txt`,
+        `<scratch_dir>/gnoi_conformance_nul_probe.txt`,
+        `<scratch_dir>/gnoi_conformance_nul_test.txt`, and
         `<scratch_dir>/gnoi_conformance_scale_01.txt` through
         `<scratch_dir>/gnoi_conformance_scale_10.txt`; each formed per the
         `<scratch_dir>` path construction rule, with no extra `/` when

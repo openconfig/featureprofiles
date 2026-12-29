@@ -20,7 +20,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -36,6 +38,8 @@ import (
 	"github.com/openconfig/ondatra/binding"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -50,6 +54,8 @@ const (
 	minPasswordLength = 24
 	maxPasswordLength = 32
 	defaultSSHPort    = 22
+	// removePrincipalsTimeout bounds the RemoveAuthorizedPrincipals rotation.
+	removePrincipalsTimeout = 2 * time.Minute
 )
 
 var (
@@ -105,8 +111,11 @@ func GeneratePassword() string {
 }
 
 func sendHostParametersRequest(t *testing.T, dut *ondatra.DUTDevice, request *cpb.RotateHostParametersRequest) {
+	t.Helper()
 	credzClient := dut.RawAPIs().GNSI(t).Credentialz()
-	credzRotateClient, err := credzClient.RotateHostParameters(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	credzRotateClient, err := credzClient.RotateHostParameters(ctx)
 	if err != nil {
 		t.Fatalf("Failed fetching credentialz rotate host parameters client, error: %s", err)
 	}
@@ -121,19 +130,35 @@ func sendHostParametersRequest(t *testing.T, dut *ondatra.DUTDevice, request *cp
 	}
 	err = credzRotateClient.Send(&cpb.RotateHostParametersRequest{
 		Request: &cpb.RotateHostParametersRequest_Finalize{
-			Finalize: request.GetFinalize(),
+			Finalize: &cpb.FinalizeRequest{},
 		},
 	})
 	if err != nil {
 		t.Fatalf("Failed sending credentialz rotate host parameters finalize request, error: %s", err)
+	}
+	if err := credzRotateClient.CloseSend(); err != nil {
+		t.Fatalf("Failed closing credentialz rotate host parameters stream, error: %s", err)
+	}
+	// Wait for the target to close the RPC before starting another rotation.
+	for {
+		_, err := credzRotateClient.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Failed waiting for credentialz rotate host parameters completion, error: %s", err)
+		}
 	}
 	// Brief sleep for finalize to get processed.
 	time.Sleep(2 * time.Second)
 }
 
 func sendAccountCredentialsRequest(t *testing.T, dut *ondatra.DUTDevice, request *cpb.RotateAccountCredentialsRequest) {
+	t.Helper()
 	credzClient := dut.RawAPIs().GNSI(t).Credentialz()
-	credzRotateClient, err := credzClient.RotateAccountCredentials(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	credzRotateClient, err := credzClient.RotateAccountCredentials(ctx)
 	if err != nil {
 		t.Fatalf("Failed fetching credentialz rotate account credentials client, error: %s", err)
 	}
@@ -148,11 +173,24 @@ func sendAccountCredentialsRequest(t *testing.T, dut *ondatra.DUTDevice, request
 	}
 	err = credzRotateClient.Send(&cpb.RotateAccountCredentialsRequest{
 		Request: &cpb.RotateAccountCredentialsRequest_Finalize{
-			Finalize: request.GetFinalize(),
+			Finalize: &cpb.FinalizeRequest{},
 		},
 	})
 	if err != nil {
 		t.Fatalf("Failed sending credentialz rotate account credentials finalize request, error: %s", err)
+	}
+	if err := credzRotateClient.CloseSend(); err != nil {
+		t.Fatalf("Failed closing credentialz rotate account credentials stream, error: %s", err)
+	}
+	// Wait for the target to close the RPC before starting another rotation.
+	for {
+		_, err := credzRotateClient.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Failed waiting for credentialz rotate account credentials completion, error: %s", err)
+		}
 	}
 	// Brief sleep for finalize to get processed.
 	time.Sleep(time.Second)
@@ -211,6 +249,69 @@ func RotateAuthorizedPrincipal(t *testing.T, dut *ondatra.DUTDevice, username, u
 	}
 
 	sendAccountCredentialsRequest(t, dut, request)
+}
+
+// RemoveAuthorizedPrincipals removes the authorized principals of the specified username on the dut.
+// As defined by gNSI credentialz, a user policy without authorized principals clears the ones
+// currently configured. A NotFound response, returned when there is nothing to remove, is not
+// treated as a failure.
+func RemoveAuthorizedPrincipals(t *testing.T, dut *ondatra.DUTDevice, username string) {
+	t.Helper()
+	// t.Context() is canceled before cleanup functions run and this helper is also called from
+	// t.Cleanup, so a bounded background context is used to keep the rotation from blocking forever.
+	ctx, cancel := context.WithTimeout(context.Background(), removePrincipalsTimeout)
+	defer cancel()
+	credzClient := dut.RawAPIs().GNSI(t).Credentialz()
+	credzRotateClient, err := credzClient.RotateAccountCredentials(ctx)
+	if err != nil {
+		t.Fatalf("Failed fetching credentialz rotate account credentials client, error: %s", err)
+	}
+	request := &cpb.RotateAccountCredentialsRequest{
+		Request: &cpb.RotateAccountCredentialsRequest_User{
+			User: &cpb.AuthorizedUsersRequest{
+				Policies: []*cpb.UserPolicy{
+					{
+						Account: username,
+					},
+				},
+			},
+		},
+	}
+	t.Logf("Sending credentialz rotate account request: %s", PrettyPrint(request))
+	err = credzRotateClient.Send(request)
+	if err != nil {
+		t.Fatalf("Failed sending credentialz rotate account credentials request, error: %s", err)
+	}
+	_, err = credzRotateClient.Recv()
+	if status.Code(err) == codes.NotFound {
+		t.Logf("No authorized principals to remove for user %s: %v", username, err)
+		return
+	}
+	if err != nil {
+		t.Fatalf("Failed receiving credentialz rotate account credentials response, error: %s", err)
+	}
+	err = credzRotateClient.Send(&cpb.RotateAccountCredentialsRequest{
+		Request: &cpb.RotateAccountCredentialsRequest_Finalize{
+			Finalize: &cpb.FinalizeRequest{},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Failed sending credentialz rotate account credentials finalize request, error: %s", err)
+	}
+	err = credzRotateClient.CloseSend()
+	if err != nil {
+		t.Fatalf("Failed closing credentialz rotate account credentials stream, error: %s", err)
+	}
+	// Wait for the dut to complete finalize so that canceling the context does not interrupt it.
+	for {
+		_, err = credzRotateClient.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Failed finalizing credentialz rotate account credentials request, error: %s", err)
+		}
+	}
 }
 
 // RotateAuthorizedKey read user key contents from the specified directory & apply it as authorized key on the dut.
@@ -615,7 +716,7 @@ func createHibaKeysGen(t *testing.T, hibaCa, hibaGen, keysDir string) {
 		"-h",
 		"-I", dutKey,
 		"-H", "prod",
-		"-V", "+52w",
+		"-V", "-1d:+52w",
 	)
 	err = createHostCertCmd.Run()
 	if err != nil {
