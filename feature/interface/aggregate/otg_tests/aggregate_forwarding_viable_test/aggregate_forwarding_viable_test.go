@@ -240,12 +240,12 @@ func (tc *testArgs) clearAggregate(t *testing.T) {
 	t.Helper()
 
 	// Clear the members of the aggregate before deleting lag-type or LACP config.
+	resetBatch := &gnmi.SetBatch{}
 	for _, port := range tc.dutPorts[1:] {
-		resetBatch := &gnmi.SetBatch{}
 		gnmi.BatchDelete(resetBatch, gnmi.OC().Interface(port.Name()).Ethernet().AggregateId().Config())
 		gnmi.BatchDelete(resetBatch, gnmi.OC().Interface(port.Name()).ForwardingViable().Config())
-		resetBatch.Set(t, tc.dut)
 	}
+	resetBatch.Set(t, tc.dut)
 
 	// Clear the aggregate minlink.
 	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().MinLinks().Config())
