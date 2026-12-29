@@ -16,7 +16,9 @@
 package qoscfg
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -364,6 +366,18 @@ func VerifyLeaf[T comparable](t testing.TB, dut *ondatra.DUTDevice, state ygnmi.
 	verifyLeaf(t, dut, state, config, timeout, fmt.Sprintf("%v", want), func(v *ygnmi.Value[T]) bool {
 		got, present := v.Val()
 		return present && got == want
+	})
+}
+
+// VerifyLeafSet checks that a leaf-list QoS leaf contains exactly the elements
+// of want, in any order, within timeout. It reads the state path, or the
+// config path on DUTs without QoS state support.
+func VerifyLeafSet[E cmp.Ordered](t testing.TB, dut *ondatra.DUTDevice, state ygnmi.SingletonQuery[[]E], config ygnmi.ConfigQuery[[]E], want []E, timeout time.Duration) {
+	t.Helper()
+	wantSorted := slices.Sorted(slices.Values(want))
+	verifyLeaf(t, dut, state, config, timeout, fmt.Sprintf("%v (any order)", want), func(v *ygnmi.Value[[]E]) bool {
+		got, present := v.Val()
+		return present && slices.Equal(slices.Sorted(slices.Values(got)), wantSorted)
 	})
 }
 
