@@ -42,6 +42,7 @@ func TestP4RTMetadata(t *testing.T) {
 	if err := c.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
 		t.Fatalf("Could not initialize p4rt client: %v", err)
 	}
+	p4rtutils.RegisterClientCleanup(t, c, streamName)
 
 	electionIDL, err := clientArbitration(c)
 	if err != nil {
@@ -260,6 +261,7 @@ func configureDeviceID(t *testing.T, dut *ondatra.DUTDevice) {
 		t.Fatal("Couldn't find P4RT Node for port: port1")
 	}
 	t.Logf("Configuring P4RT Node: %s", p4rtNode)
+	p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
 	c := oc.Component{}
 	c.Name = ygot.String(p4rtNode)
 	c.IntegratedCircuit = &oc.Component_IntegratedCircuit{}

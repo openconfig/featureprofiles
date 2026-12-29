@@ -92,14 +92,17 @@ mandatory cleanup performs one more switchover back to `SUP-A`.
       uses the source MAC `02:00:aa:00:00:01`. Only PacketIn messages whose
       payload carries this source MAC are counted, so unrelated punted
       packets cannot cause false results.
-* Assign a P4RT interface ID to each DUT interface using
-  `/interfaces/interface/config/id`: DUT port-1 = `1`, DUT port-2 = `2`, DUT
-  port-3 = `3`, DUT port-4 = `4` and `lag1` = `10`. Verify that
-  `/interfaces/interface/state/id` reports the same values. PacketIn messages
-  identify the LAG member port (`2` or `3`); `lag1` is given an explicit ID
-  so that a DUT that automatically assigns a P4RT ID to an aggregate
-  interface without one cannot pick an ID that is already used by a member
-  port.
+* Assign a P4RT interface ID to each DUT port using
+  `/interfaces/interface/config/id`: DUT port-1 = `1001`, DUT port-2 =
+  `1002`, DUT port-3 = `1003` and DUT port-4 = `1004`. Verify that
+  `/interfaces/interface/state/id` reports the same values. No P4RT interface
+  ID is configured on `lag1`: PacketIn messages identify the LAG member port
+  (`1002` or `1003`), and PacketOut messages are sent to physical ports. The
+  IDs are chosen outside the range of aggregate interface numbers, so that a
+  P4RT interface ID that a DUT assigns automatically to `lag1` (for example
+  its LAG number) cannot collide with a port ID. If the DUT reports a P4RT
+  interface ID on `lag1`, verify that it differs from the IDs of DUT port-1 to
+  DUT port-4.
 * Configure P4RT node IDs on every integrated circuit that hosts a bound port:
     * For each of DUT port-1 to DUT port-4, read
       `/interfaces/interface/state/hardware-port` and follow
@@ -132,7 +135,9 @@ mandatory cleanup performs one more switchover back to `SUP-A`.
   mode `PRESERVE`, `SINGLE_PRIMARY` client redundancy and `RIB_AND_FIB_ACK`
   acknowledgement mode, with an election ID higher than any election ID
   currently known to the DUT (for example `{high: 0, low: 1}` on a DUT with
-  no previous gRIBI client), and verify that it becomes leader.
+  no previous gRIBI client), and verify that it becomes leader: the
+  `election_id` returned in the `ModifyResponse` equals the requested
+  election ID. The same leadership check applies to every gRIBI client below.
 * In the default network instance, program using `gRIBI.Modify`:
     * Next hop index `1` (IP `192.0.2.10`, ATE port-4) in next-hop-group ID
       `1`, and next hop index `2` (IP `2001:db8::a`, ATE port-4) in
@@ -219,10 +224,16 @@ aborted, and no `PRESERVE` gRIBI state or P4RT state is left on the DUT:
   instance) and then for the default network instance. Poll AFT telemetry
   with gNMI Subscribe `ONCE` until none of the gRIBI-programmed test prefixes
   remain in either network instance, and close all gRIBI client sessions.
-* Delete network instance `VRF-1`, delete `lag1` and its LACP
-  configuration, and restore the original configuration of DUT port-1, DUT
-  port-2, DUT port-3, DUT port-4 (including the P4RT interface IDs), the
-  integrated circuit node IDs and `/lldp/config/enabled`.
+* Delete network instance `VRF-1`, remove DUT port-2 and DUT port-3 from
+  `lag1` (`/interfaces/interface/ethernet/config/aggregate-id`), delete `lag1`
+  and its LACP configuration, and restore the original configuration of DUT
+  port-1, DUT port-2, DUT port-3, DUT port-4 (including the P4RT interface
+  IDs), the integrated circuit node IDs and `/lldp/config/enabled`. For a DUT
+  port that had no configuration before the test, remove only the
+  configuration the test added (P4RT interface ID, description, subinterface
+  `0` on DUT port-1 and DUT port-4, and `enabled`) instead of deleting the
+  interface. If the test ends after disabling DUT port-3 in P4RT-1.4.2 Step 1,
+  re-enable DUT port-3.
 * Use gNMI Subscribe to wait, up to `switchover_timeout`, until the primary
   controller card reports `/components/component/state/switchover-ready` as
   `true` (the standby controller card is ready to take over).
@@ -281,15 +292,19 @@ All parameters are configurable through test flags:
     * Counting only PacketIn messages whose payload carries source MAC
       `02:00:aa:00:00:01`, the primary P4RT client receives one PacketIn
       message for every packet sent, for each packet type and each ATE port.
-      For traceroute packets sent from the ATE LAG, the total across the LAG
-      members equals the number of packets sent. A PacketIn count of `0`, or
-      any count lower than the number of packets sent, is a failure. No
-      manual recovery action on the DUT is allowed.
+      For traceroute packets sent from the ATE LAG member ports, this applies
+      per member: 8 IPv4 and 8 IPv6 PacketIn messages with `ingress_port` `1002`
+      (sent from ATE port-2) and 8 IPv4 and 8 IPv6 PacketIn messages with
+      `ingress_port` `1003` (sent from ATE port-3). A PacketIn count of `0`, or
+      any count lower than the number of packets sent, is a failure. A
+      matching PacketIn message for a packet type or DUT port that is not
+      under test is a failure. No manual recovery action on the DUT is
+      allowed.
     * Every PacketIn message carries the `ingress_port` metadata, and its
       value equals the interface ID of the DUT port the packet was received
-      on (`1`, `2` or `3`).
+      on (`1001`, `1002` or `1003`).
     * Every traceroute PacketIn message also carries the `target_egress_port`
-      metadata with the interface ID of DUT port-4 (`4`).
+      metadata with the interface ID of DUT port-4 (`1004`).
     * The secondary P4RT client receives no matching PacketIn message.
     * `in-pkts` on each DUT port under test increased by at least the number
       of packets sent to it, which confirms that the packets reached the DUT
@@ -297,9 +312,13 @@ All parameters are configurable through test flags:
 * For each of DUT port-1 and DUT port-2 that is under test, send 10 LLDP and
   10 GDP PacketOut messages from the primary P4RT client of the node hosting
   that port, with the `egress_port` metadata set to the interface ID of the
-  port (`1` or `2`) and `submit_to_ingress` set to `0` (not set). The
+  port (`1001` or `1002`) and `submit_to_ingress` set to `0` (not set). The
   PacketOut frames use the source MAC `02:00:aa:00:00:02`. Verify that the
-  corresponding ATE port captures exactly 20 frames with this source MAC.
+  corresponding ATE port captures exactly 10 LLDP (EtherType `0x88cc`) and 10
+  GDP (EtherType `0x6007`) frames with this source MAC. Keep the capture
+  running for a few seconds after the ATE port has received the expected
+  number of frames, because other frames received on the port (for example
+  LACPDUs on DUT port-2) are also counted.
 
 #### gRIBI Get validation
 
@@ -341,7 +360,11 @@ All parameters are configurable through test flags:
   and ND (IPv6) resolution on ATE port-1 and ATE port-4.
 * Pass criteria: when the traffic is stopped, for each flow the number of
   packets received on ATE port-4 equals the number of packets transmitted
-  (0 packets lost).
+  (0 packets lost). If the ATE resets the flow counters when other flows are
+  started, the counts from before each reset are added, and up to 100 more
+  received than transmitted packets per counter reset (packets in flight at
+  the reset and counter sampling skew) are tolerated; fewer received than
+  transmitted packets is always a failure.
 
 ### P4RT-1.4.1 - Switchover 1 (`SUP-A` to `SUP-B`) with all ports and lag1 up
 
@@ -401,8 +424,9 @@ and gRIBI `Get` work on the new primary.
     * Verify with `P4Runtime.Read` that exactly the 4 punt entries are
       installed.
     * Run the link and LAG check, and verify that
-      `/interfaces/interface/state/id` still reports `1`, `2`, `3`, `4` and
-      `10`.
+      `/interfaces/interface/state/id` still reports `1001`, `1002`, `1003`
+      and `1004` for DUT port-1 to DUT port-4, and that any P4RT interface ID
+      reported on `lag1` differs from these IDs.
     * Run the PacketIn and PacketOut validation procedure on DUT port-1 and
       `lag1` (DUT port-2 and DUT port-3), and verify that it passes.
 
@@ -472,7 +496,7 @@ returns the DUT to `SUP-A` as primary.
     * Run the PacketIn and PacketOut validation procedure on DUT port-1, DUT
       port-2 and DUT port-3, and verify that it passes. In particular, the
       PacketIn count for LLDP and GDP packets sent from ATE port-3 must equal
-      the number of packets sent, with `ingress_port` set to `3`.
+      the number of packets sent, with `ingress_port` set to `1003`.
 
 * Step 4 - Reconnect gRIBI and validate Get
     * Connect a new gRIBI client (referred to as `gRIBI-C`) as in P4RT-1.4.1
@@ -547,7 +571,7 @@ Run the mandatory cleanup registered in the test environment setup.
         "config": {
           "description": "DUT port-1 to ATE port-1",
           "enabled": true,
-          "id": 1,
+          "id": 1001,
           "name": "port1",
           "type": "ethernetCsmacd"
         },
@@ -600,7 +624,7 @@ Run the mandatory cleanup registered in the test environment setup.
         "config": {
           "description": "DUT port-2 member of lag1",
           "enabled": true,
-          "id": 2,
+          "id": 1002,
           "name": "port2",
           "type": "ethernetCsmacd"
         },
@@ -615,7 +639,7 @@ Run the mandatory cleanup registered in the test environment setup.
         "config": {
           "description": "DUT port-3 member of lag1",
           "enabled": true,
-          "id": 3,
+          "id": 1003,
           "name": "port3",
           "type": "ethernetCsmacd"
         },
@@ -630,7 +654,7 @@ Run the mandatory cleanup registered in the test environment setup.
         "config": {
           "description": "DUT port-4 to ATE port-4",
           "enabled": true,
-          "id": 4,
+          "id": 1004,
           "name": "port4",
           "type": "ethernetCsmacd"
         },
@@ -688,7 +712,6 @@ Run the mandatory cleanup registered in the test environment setup.
         "config": {
           "description": "LAG to ATE port-2 and ATE port-3",
           "enabled": true,
-          "id": 10,
           "name": "lag1",
           "type": "ieee8023adLag"
         },
