@@ -21,7 +21,7 @@ platform_exceptions: {
   }
   deviations: {
     gribi_records_unsupported: true
-    acctz_record_fail_command_unsupported: true
+    acctz_record_session_channel_id_unsupported: true
     acctz_record_fail_grpc_unsupported: true
   }
 }
@@ -31,8 +31,6 @@ platform_exceptions: {
     vendor: ARISTA
   }
   deviations: {
-    gribi_aaa_role_based_authz_unsupported: true
-    p4rt_aaa_role_based_authz_unsupported: true
     p4rt_capabilities_unsupported: true
   }
 }
