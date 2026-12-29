@@ -2324,9 +2324,11 @@ func TestGribiDecap(t *testing.T) {
 		if gnmi.LookupConfig(t, dut, isisPath).IsPresent() {
 			gnmi.Delete(t, dut, isisPath)
 		}
-		staticPath := defaultNI.Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut)).Config()
-		if gnmi.LookupConfig(t, dut, staticPath).IsPresent() {
-			gnmi.Delete(t, dut, staticPath)
+		if deviations.GRIBIMACOverrideStaticARPStaticRoute(dut) {
+			staticRoutePath := defaultNI.Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_STATIC, deviations.StaticProtocolName(dut)).Static(magicIp + "/32").Config()
+			if gnmi.LookupConfig(t, dut, staticRoutePath).IsPresent() {
+				gnmi.Delete(t, dut, staticRoutePath)
+			}
 		}
 		pfPath := defaultNI.PolicyForwarding().Config()
 		if gnmi.LookupConfig(t, dut, pfPath).IsPresent() {
