@@ -519,7 +519,7 @@ func TestPlatformBreakoutConfig(t *testing.T) {
 						if responses[0].GetSource() != dutAddrs {
 							t.Errorf("Did not get a ping response from ATE source Interface. Expected %s, got %s.",
 								dutAddrs, responses[0].GetSource())
-						} else if responses[lastIndex].GetReceived() <= 0 {
+						} else if responses[lastIndex].GetReceived() == 0 {
 							t.Errorf("Ping to ATE source Interface %s received no replies: got sent=%d received=%d, want received > 0",
 								dutAddrs, responses[lastIndex].GetSent(), responses[lastIndex].GetReceived())
 						} else {
