@@ -20,7 +20,6 @@ platform_exceptions: {
     vendor: CISCO
   }
   deviations: {
-    ipv4_missing_enabled: true
     gnmi_set_mixed_origin_internal_error: true
   }
 }
@@ -30,7 +29,6 @@ platform_exceptions: {
   }
   deviations: {
     interface_enabled: true
-    default_network_instance: "default"
   }
 }
 platform_exceptions: {

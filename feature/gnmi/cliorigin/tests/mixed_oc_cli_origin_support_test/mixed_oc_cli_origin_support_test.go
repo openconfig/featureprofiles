@@ -18,6 +18,7 @@ package mixed_oc_cli_origin_support_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/helpers"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
@@ -39,8 +41,6 @@ import (
 	"github.com/openconfig/ygot/ygot"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	gpb "github.com/openconfig/gnmi/proto/gnmi"
 )
 
 const (
@@ -230,6 +230,8 @@ func runQoSMixedOriginTest(t *testing.T, dut *ondatra.DUTDevice, subTreeReplace 
 			t.Fatalf("gNMI-1.12.1 Pre-flight Step 3: failed to deep-copy baseline /qos: %v", err)
 		}
 		baselineCopy = copied.(*oc.Qos)
+		delete(baselineCopy.ForwardingGroup, qosForwardingGroupName)
+		delete(baselineCopy.Queue, qosQueueName)
 	}
 	t.Logf("gNMI-1.12.1 Pre-flight Step 3: baseline /qos present=%v", baselinePresent)
 
@@ -743,6 +745,9 @@ func TestMixedOriginCLIHealthAndRollback(t *testing.T) {
 				WantRules:      baseV6Rules,
 				WantSubstrings: []string{iterTag},
 			}, failFast)
+			if t.Failed() {
+				return
+			}
 
 			// Step 3: CLI-only update confirming CLI write path stays healthy.
 			cliOnlyCfg := profile.BuildACLCommentCLI(aclV4Name, false, seqCLI, cliTag)
@@ -757,6 +762,9 @@ func TestMixedOriginCLIHealthAndRollback(t *testing.T) {
 				Name:           aclV4Name,
 				WantSubstrings: []string{cliTag},
 			}, failFast)
+			if t.Failed() {
+				return
+			}
 
 			// Step 4: Optional informational parser process logging at i=1 and final iteration.
 			if i == 1 || isLast {
@@ -766,8 +774,10 @@ func TestMixedOriginCLIHealthAndRollback(t *testing.T) {
 				t.Logf("gNMI-1.12.3: completed iteration %d/%d", i, *validIterations)
 			}
 		}
-		completed = true
-		t.Logf("gNMI-1.12.3: all %d mixed-origin and %d CLI-only iterations passed", *validIterations, *validIterations)
+		if !t.Failed() {
+			completed = true
+			t.Logf("gNMI-1.12.3: all %d mixed-origin and %d CLI-only iterations passed", *validIterations, *validIterations)
+		}
 	})
 
 	// gNMI-1.12.4 - Atomic Rollback on Failure and Recovery.
@@ -948,7 +958,7 @@ func TestMixedOriginCLIHealthAndRollback(t *testing.T) {
 			t.Errorf("gNMI-1.12.4 Case C Step 4: failed to read /system/state/boot-time: %v", err)
 		} else if gotBootTime, ok := gotBootVal.Val(); !ok || gotBootTime != baselineBootTime {
 			t.Errorf("gNMI-1.12.4 Case C Step 4: /system/state/boot-time changed or missing: got (present=%v, %d), want %d", ok, gotBootTime, baselineBootTime)
-		} else {
+		} else if !t.Failed() {
 			t.Logf("gNMI-1.12.4 Case C: recovery passed; /system/state/boot-time unchanged (%d)", gotBootTime)
 		}
 	})
@@ -1827,28 +1837,84 @@ func aristaQoSCLIHandlerOrNil(dut *ondatra.DUTDevice) *QoSCLIHandler {
 	return aristaQoSCLIHandler(dut)
 }
 
-func aristaQoSCLIHandler(dut *ondatra.DUTDevice) *QoSCLIHandler {
+const aristaCoppCounterPrefix = "arista-platform-control-plane-traffic-counters:"
+
+// detectAristaPlatformBounded queries the Arista vendor CoPP counter container
+// on the existing gnmiClient bounded by timeout (never calling t.Fatal). On any
+// error, timeout, empty response, or missing key (for example, on cEOS), it
+// returns "" so callers fall back safely to "qos tx-queue 0".
+func detectAristaPlatformBounded(ctx context.Context, t testing.TB, gnmiClient gpb.GNMIClient, timeout time.Duration) string {
+	t.Helper()
+	if gnmiClient == nil {
+		return ""
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	resp, err := gnmiClient.Get(callCtx, &gpb.GetRequest{
+		Path: []*gpb.Path{{
+			Elem: []*gpb.PathElem{
+				{Name: "components"},
+				{Name: "component"},
+				{Name: "integrated-circuit"},
+				{Name: "pipeline-counters"},
+				{Name: "control-plane-traffic"},
+				{Name: "vendor"},
+				{Name: "arista"},
+			},
+		}},
+		Type:     gpb.GetRequest_STATE,
+		Encoding: gpb.Encoding_JSON_IETF,
+	})
+	if err != nil {
+		t.Logf("detectAristaPlatformBounded: falling back to %q (gNMI Get failed: %v)", "qos tx-queue 0", err)
+		return ""
+	}
+	for _, n := range resp.GetNotification() {
+		for _, u := range n.GetUpdate() {
+			raw := u.GetVal().GetJsonIetfVal()
+			if len(raw) == 0 {
+				continue
+			}
+			var data map[string]any
+			if err := json.Unmarshal(raw, &data); err != nil {
+				continue
+			}
+			for key := range data {
+				if strings.HasPrefix(key, aristaCoppCounterPrefix) {
+					platform := strings.TrimPrefix(key, aristaCoppCounterPrefix)
+					t.Logf("detectAristaPlatformBounded: detected %q platform", platform)
+					return platform
+				}
+			}
+		}
+	}
+	t.Logf("detectAristaPlatformBounded: CoPP platform key not present; falling back to %q", "qos tx-queue 0")
+	return ""
+}
+
+func aristaQoSCLIHandler(_ *ondatra.DUTDevice) *QoSCLIHandler {
 	var (
 		cachedTxQueueCmd   string
 		savedTCNameLine    string
 		savedQueueNameLine string
 	)
-	txQueueCmdFor := func(t testing.TB, allowDetect bool) string {
+	txQueueCmdFor := func() string {
 		if cachedTxQueueCmd != "" {
 			return cachedTxQueueCmd
-		}
-		if allowDetect {
-			if tt, ok := t.(*testing.T); ok && helpers.AristaPlatform(tt, dut) == "strata" {
-				cachedTxQueueCmd = "qos uc-tx-queue 0"
-				return cachedTxQueueCmd
-			}
 		}
 		cachedTxQueueCmd = "qos tx-queue 0"
 		return cachedTxQueueCmd
 	}
 	return &QoSCLIHandler{
 		SnapshotNonOC: func(ctx context.Context, t testing.TB, d *ondatra.DUTDevice, gnmiClient gpb.GNMIClient, profile CLIOriginProfile, timeout time.Duration) error {
-			txCmd := txQueueCmdFor(t, true)
+			if cachedTxQueueCmd == "" {
+				if detectAristaPlatformBounded(ctx, t, gnmiClient, timeout) == "strata" {
+					cachedTxQueueCmd = "qos uc-tx-queue 0"
+				} else {
+					cachedTxQueueCmd = "qos tx-queue 0"
+				}
+			}
+			txCmd := txQueueCmdFor()
 			const showCmd = "show running-config section qos"
 			var (
 				out string
@@ -1872,10 +1938,14 @@ func aristaQoSCLIHandler(dut *ondatra.DUTDevice) *QoSCLIHandler {
 			for _, rawLine := range strings.Split(out, "\n") {
 				line := strings.TrimSpace(rawLine)
 				if strings.HasPrefix(line, "qos traffic-class 0 name ") {
-					savedTCNameLine = line
+					if strings.TrimSpace(strings.TrimPrefix(line, "qos traffic-class 0 name ")) != qosForwardingGroupName {
+						savedTCNameLine = line
+					}
 				}
 				if strings.HasPrefix(line, txCmd+" name ") {
-					savedQueueNameLine = line
+					if strings.TrimSpace(strings.TrimPrefix(line, txCmd+" name ")) != qosQueueName {
+						savedQueueNameLine = line
+					}
 				}
 			}
 			return nil
@@ -1885,12 +1955,12 @@ func aristaQoSCLIHandler(dut *ondatra.DUTDevice) *QoSCLIHandler {
 			if err != nil {
 				return fmt.Errorf("create CLI ygnmi query: %w", err)
 			}
-			cfg := fmt.Sprintf("qos traffic-class 0 name %s\n%s name %s", groupName, txQueueCmdFor(nil, false), queueName)
+			cfg := fmt.Sprintf("qos traffic-class 0 name %s\n%s name %s", groupName, txQueueCmdFor(), queueName)
 			ygnmi.BatchUpdate(batch, nonOCPath, cfg)
 			return nil
 		},
 		CleanupNonOC: func(ctx context.Context, gnmiClient gpb.GNMIClient, groupName, queueName string, timeout time.Duration) error {
-			txCmd := txQueueCmdFor(nil, false)
+			txCmd := txQueueCmdFor()
 			tcLine := savedTCNameLine
 			if tcLine == "" {
 				tcLine = fmt.Sprintf("no qos traffic-class 0 name %s", groupName)
