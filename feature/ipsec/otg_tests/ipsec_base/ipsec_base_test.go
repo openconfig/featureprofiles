@@ -1695,8 +1695,12 @@ func TestIPSecWithMACSecOverAggregatedLinks(t *testing.T) {
 					t.Errorf("SPI did not change after IKE renegotiation within %v: initial=%v, final=%v", maxWait, spisInitial, spisFinal)
 				}
 
-				verifyTraffic(t, ate, top, flowIPv4Fwd, true)
-				verifyTraffic(t, ate, top, flowIPv4Bwd, true)
+				if err := verifyTraffic(t, ate, top, flowIPv4Fwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
+				if err := verifyTraffic(t, ate, top, flowIPv4Bwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
 			},
 		},
 		{
@@ -1732,7 +1736,9 @@ func TestIPSecWithMACSecOverAggregatedLinks(t *testing.T) {
 				}
 
 				runTrafficWindow(t, otg, 20*time.Second)
-				verifyTraffic(t, ate, top, flowIPv4Fwd, true)
+				if err := verifyTraffic(t, ate, top, flowIPv4Fwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
 			},
 		},
 		{
@@ -1772,8 +1778,12 @@ func TestIPSecWithMACSecOverAggregatedLinks(t *testing.T) {
 				// physical member links via the single healthy tunnel.
 				preSingle := readMemberOutPkts(t, dut1, dut1CorePorts)
 				runTrafficWindow(t, otg, 20*time.Second)
-				verifyTraffic(t, ate, top, flowIPv4Fwd, true)
-				verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, preSingle, 0.30, false)
+				if err := verifyTraffic(t, ate, top, flowIPv4Fwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
+				if err := verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, preSingle, 0.30, false); err != nil {
+					t.Errorf("load balance verification failed: %v", err)
+				}
 			},
 		},
 		{
@@ -1797,8 +1807,12 @@ func TestIPSecWithMACSecOverAggregatedLinks(t *testing.T) {
 
 				preBoth := readMemberOutPkts(t, dut1, dut1CorePorts)
 				runTrafficWindow(t, otg, 20*time.Second)
-				verifyTraffic(t, ate, top, flowIPv4Fwd, true)
-				verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, preBoth, 0.30, false)
+				if err := verifyTraffic(t, ate, top, flowIPv4Fwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
+				if err := verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, preBoth, 0.30, false); err != nil {
+					t.Errorf("load balance verification failed: %v", err)
+				}
 
 				// Introduce cipher mismatch on Tunnel2; Tunnel1 stays UP.
 				batchCipherMismatch := cfgplugins.SetMismatchedCipher(t, dut2, cfgplugins.IPSecTunnelCfg{TunnelName: tunnel2IfName, SAPolicy: "SA_POLICY_2"})
@@ -1809,8 +1823,12 @@ func TestIPSecWithMACSecOverAggregatedLinks(t *testing.T) {
 				// physical member links via the single healthy tunnel.
 				preSingle := readMemberOutPkts(t, dut1, dut1CorePorts)
 				runTrafficWindow(t, otg, 20*time.Second)
-				verifyTraffic(t, ate, top, flowIPv4Fwd, true)
-				verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, preSingle, 0.30, false)
+				if err := verifyTraffic(t, ate, top, flowIPv4Fwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
+				if err := verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, preSingle, 0.30, false); err != nil {
+					t.Errorf("load balance verification failed: %v", err)
+				}
 			},
 		},
 		{
@@ -1849,8 +1867,12 @@ func TestIPSecWithMACSecOverAggregatedLinks(t *testing.T) {
 
 				pre := readMemberOutPkts(t, dut1, dut1CorePorts)
 				runTrafficWindow(t, otg, 20*time.Second)
-				verifyTraffic(t, ate, top, flowIPv6Fwd, true)
-				verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, pre, 0.35, true)
+				if err := verifyTraffic(t, ate, top, flowIPv6Fwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
+				if err := verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, pre, 0.35, true); err != nil {
+					t.Errorf("load balance verification failed: %v", err)
+				}
 			},
 		},
 		{
@@ -1858,8 +1880,12 @@ func TestIPSecWithMACSecOverAggregatedLinks(t *testing.T) {
 			fn: func(t *testing.T) {
 				preAll := readMemberOutPkts(t, dut1, dut1CorePorts)
 				runTrafficWindow(t, otg, 15*time.Second)
-				verifyTraffic(t, ate, top, flowIPv4Fwd, true)
-				verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, preAll, 0.30, false)
+				if err := verifyTraffic(t, ate, top, flowIPv4Fwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
+				if err := verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts, preAll, 0.30, false); err != nil {
+					t.Errorf("load balance verification failed: %v", err)
+				}
 
 				downCfg := &oc.Interface{Name: ygot.String(dut1CorePorts[0].Name())}
 				downCfg.Enabled = ygot.Bool(false)
@@ -1872,8 +1898,12 @@ func TestIPSecWithMACSecOverAggregatedLinks(t *testing.T) {
 
 				preRemain := readMemberOutPkts(t, dut1, dut1CorePorts[1:])
 				runTrafficWindow(t, otg, 20*time.Second)
-				verifyTraffic(t, ate, top, flowIPv4Fwd, true)
-				verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts[1:], preRemain, 0.35, false)
+				if err := verifyTraffic(t, ate, top, flowIPv4Fwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
+				if err := verifyDUTDUTLoadBalance(t, dut1, dut1CorePorts[1:], preRemain, 0.35, false); err != nil {
+					t.Errorf("load balance verification failed: %v", err)
+				}
 				verifyTunnelOperStatus(t, dut1, tunnelIfName, oc.Interface_OperStatus_UP, lagUpTimeout)
 			},
 		},
@@ -1924,7 +1954,9 @@ func TestIPSecWithMACSecOverAggregatedLinks(t *testing.T) {
 				otg.StopTraffic(t)
 				verifyTunnelOperStatus(t, dut1, tunnelIfName, oc.Interface_OperStatus_UP, lagUpTimeout)
 				verifyTunnelOperStatus(t, dut2, tunnelIfName, oc.Interface_OperStatus_UP, lagUpTimeout)
-				verifyTraffic(t, ate, top, flowIPv4Fwd, true)
+				if err := verifyTraffic(t, ate, top, flowIPv4Fwd, true); err != nil {
+					t.Errorf("traffic verification failed: %v", err)
+				}
 			},
 		},
 	}

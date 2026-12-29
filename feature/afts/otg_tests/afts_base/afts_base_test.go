@@ -16,13 +16,13 @@ package afts_base_test
 import (
 	"flag"
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/open-traffic-generator/snappi/gosnappi"
 	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/cfgplugins"
@@ -75,7 +75,6 @@ const (
 	startingISISRouteIPv6        = "2001:db8::203:0:113:1/128"
 	aftConvergenceTime           = 30 * time.Minute
 	bgpTimeout                   = 10 * time.Minute
-	linkLocalAddress             = "fe80::200:2ff:fe02:202"
 	bgpRouteCountIPv4LowScale    = 1500000
 	bgpRouteCountIPv6LowScale64  = 460800
 	bgpRouteCountIPv6LowScale128 = 51200
@@ -112,6 +111,7 @@ var (
 	wantIPv4NHs          = map[string]bool{ateP1.IPv4: true, ateP2.IPv4: true}
 	wantIPv6NHs          = map[string]bool{ateP1.IPv6: true, ateP2.IPv6: true}
 	wantIPv4NHsPostChurn = map[string]bool{ateP1.IPv4: true}
+	linkLocalAddress     = mustLinkLocalFromMAC(port1MAC)
 	port1Name            = "port1"
 	port2Name            = "port2"
 	prevNHGIDIPv4        = uint64(0)
@@ -150,6 +150,27 @@ func getRouteCount(dut *ondatra.DUTDevice, afi IPFamily, prefixLen ...uint32) ui
 		return bgpRouteCountIPv6Default128
 	}
 	return bgpRouteCountIPv6Default64 + bgpRouteCountIPv6Default128
+}
+
+// mustLinkLocalFromMAC derives the IPv6 link-local address from a 48-bit MAC
+// address using the modified EUI-64 interface identifier format (RFC 4291
+// Appendix A).
+func mustLinkLocalFromMAC(macStr string) string {
+	mac, err := net.ParseMAC(macStr)
+	if err != nil || len(mac) != 6 {
+		panic(fmt.Sprintf("invalid 48-bit MAC %q: %v", macStr, err))
+	}
+	var b [16]byte
+	b[0], b[1] = 0xfe, 0x80
+	b[8] = mac[0] ^ 0x02
+	b[9] = mac[1]
+	b[10] = mac[2]
+	b[11] = 0xff
+	b[12] = 0xfe
+	b[13] = mac[3]
+	b[14] = mac[4]
+	b[15] = mac[5]
+	return netip.AddrFrom16(b).String()
 }
 
 // getPostChurnIPv6NH returns the expected IPv6 next hops after a churn event.
@@ -621,22 +642,12 @@ func (tc *testCase) fetchAFT(t *testing.T, aftSession1, aftSession2 *aftcache.AF
 		return nil, fmt.Errorf("error getting AFT from session 2: %v", err)
 	}
 
-	// Extract only wantPrefixes from both sessions for comparison
-	filteredAFT1 := tc.filterAFTByPrefixes(aft1, wantPrefixes)
-	filteredAFT2 := tc.filterAFTByPrefixes(aft2, wantPrefixes)
-
-	sortSlices := cmpopts.SortSlices(func(a, b uint64) bool { return a < b })
-	if diff := cmp.Diff(filteredAFT1, filteredAFT2, sortSlices); diff != "" {
-		return nil, fmt.Errorf("afts from two sessions are not consistent for wantPrefixes: %s", diff)
+	// Compare wantPrefixes and their referenced NHGs/NHs directly across both
+	// sessions without cloning full maps.
+	if err := aftcache.CompareAFTs(aft1, aft2, wantPrefixes); err != nil {
+		return nil, err
 	}
 	return aft1, nil
-}
-
-// filterAFTByPrefixes extracts only the specified prefixes and their associated NHGs/NHs from AFT data.
-// Since aftNextHopGroup and aftNextHop are unexported, we create a new AFTData by copying
-// only the wanted prefixes and their dependencies from the full AFT.
-func (tc *testCase) filterAFTByPrefixes(aft *aftcache.AFTData, wantPrefixes map[string]bool) *aftcache.AFTData {
-	return aft.FilterByPrefixes(wantPrefixes)
 }
 
 func (tc *testCase) otgInterfaceState(t *testing.T, portName string, state gosnappi.StatePortLinkStateEnum) {
@@ -772,7 +783,8 @@ func TestBGP(t *testing.T) {
 	for pfix := range netutil.GenCIDRs(t, startingISISRouteIPv6, isisRouteCount) {
 		wantISISPrefixes[pfix] = true
 	}
-	isisStoppingCondition := aftcache.InitialSyncStoppingCondition(t, dut, wantISISPrefixes, map[string]bool{ateP1.IPv4: true}, map[string]bool{ateP1.IPv6: true})
+	// Per RFC 5308 Section 5, IS-IS IPv6 routes resolve to the peer's IPv6 link-local next hop.
+	isisStoppingCondition := aftcache.InitialSyncStoppingCondition(t, dut, wantISISPrefixes, map[string]bool{ateP1.IPv4: true}, map[string]bool{linkLocalAddress: true})
 	if _, err := tc.fetchAFT(t, aftSession1, aftSession2, isisStoppingCondition, wantISISPrefixes); err != nil {
 		t.Fatalf("Failed to verify ISIS prefixes in AFT: %v", err)
 	}

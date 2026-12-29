@@ -1878,6 +1878,68 @@ func test6PacketCount(dut *ondatra.DUTDevice) uint32 {
 	return test6PktCount
 }
 
+// awaitFlowTransmitStopped waits until the OTG flow's Transmit state transitions to stopped (false).
+func awaitFlowTransmitStopped(t *testing.T, otgDev *otg.OTG, flowName string, timeout time.Duration) {
+	t.Helper()
+	_, ok := gnmi.Watch(t, otgDev, gnmi.OTG().Flow(flowName).Transmit().State(), timeout, func(val *ygnmi.Value[bool]) bool {
+		transmitting, present := val.Val()
+		return present && !transmitting
+	}).Await(t)
+	if !ok {
+		t.Logf("Warning: flow %s Transmit state did not transition to stopped within %v", flowName, timeout)
+	}
+}
+
+// pushOTGFlowsAndAwaitReady replaces active OTG flows, pushes config, waits for DUT ports UP,
+// starts OTG protocols, and completes IPv4/IPv6 ARP resolution.
+func pushOTGFlowsAndAwaitReady(t *testing.T, dut *ondatra.DUTDevice, otgDev *otg.OTG, topo gosnappi.Config, portIDs []string, flows ...gosnappi.Flow) {
+	t.Helper()
+	topo.Flows().Clear().Items()
+	topo.Flows().Append(flows...)
+	otgDev.PushConfig(t, topo)
+	for _, portID := range portIDs {
+		dp := dut.Port(t, portID)
+		gnmi.Await(t, dut, gnmi.OC().Interface(dp.Name()).OperStatus().State(), 2*time.Minute, oc.Interface_OperStatus_UP)
+	}
+	otgDev.StartProtocols(t)
+	otgutils.WaitForARP(t, otgDev, topo, "IPv4")
+	otgutils.WaitForARP(t, otgDev, topo, "IPv6")
+}
+
+// awaitFlowsStoppedAndValidate waits for fixed-packet flows to reach minTx OutPkts, stops OTG traffic,
+// awaits Transmit state == false, logs port/flow stats, reports any timed-out flows, and validates expected loss.
+func awaitFlowsStoppedAndValidate(t *testing.T, otgDev *otg.OTG, topo gosnappi.Config, flowNames []string, minTx uint64) {
+	t.Helper()
+	const (
+		txWatchTimeout   = 120 * time.Second
+		stopWatchTimeout = 30 * time.Second
+	)
+	var timedOutFlows []string
+	for _, name := range flowNames {
+		_, ok := gnmi.Watch(t, otgDev, gnmi.OTG().Flow(name).Counters().OutPkts().State(), txWatchTimeout, func(val *ygnmi.Value[uint64]) bool {
+			outPkts, present := val.Val()
+			return present && outPkts >= minTx
+		}).Await(t)
+		if !ok {
+			timedOutFlows = append(timedOutFlows, name)
+		}
+	}
+	otgDev.StopTraffic(t)
+	for _, name := range flowNames {
+		awaitFlowTransmitStopped(t, otgDev, name, stopWatchTimeout)
+	}
+
+	otgutils.LogPortMetrics(t, otgDev, topo)
+	otgutils.LogFlowMetrics(t, otgDev, topo)
+
+	for _, name := range timedOutFlows {
+		t.Errorf("Flow %s did not reach minimum transmitted packet count %d within %v", name, minTx, txWatchTimeout)
+	}
+	for _, name := range flowNames {
+		otgutils.ExpectedTrafficLoss(t, otgDev, name, 0, 1)
+	}
+}
+
 // verifyMonotonicStream awaits numSamples consecutive strictly increasing uint64 counter samples
 // from s.All()[startIdx:] by polling every 500ms up to sampleTimeout per sample increase.
 func verifyMonotonicStream(s *samplestream.SampleStream[uint64], startIdx int, numSamples int, sampleTimeout time.Duration) ([]uint64, error) {
@@ -2278,12 +2340,7 @@ func testSimultaneousEncapAndSubintfStreamingCounters(t *testing.T, args *testAr
 	pktCount := test6PacketCount(dut)
 	t.Logf("Test-6 Step 2: Starting sustained dual-stack encapsulated flows on OTG port1 (ip4_encap_stream and ip6_encap_stream, %d packets each)", pktCount)
 	encapFlows := buildTest6EncapFlows(pktCount)
-	args.topo.Flows().Clear().Items()
-	args.topo.Flows().Append(encapFlows...)
-	otgDev.PushConfig(t, args.topo)
-	otgDev.StartProtocols(t)
-	otgutils.WaitForARP(t, otgDev, args.topo, "IPv4")
-	otgutils.WaitForARP(t, otgDev, args.topo, "IPv6")
+	pushOTGFlowsAndAwaitReady(t, dut, otgDev, args.topo, portIDs, encapFlows...)
 
 	// Refresh baseline snapshot after OTG protocol/ARP setup and just before traffic transmission.
 	baseAFT, basePorts := snapshotAllCounters()
@@ -2478,22 +2535,11 @@ func testSimultaneousEncapAndSubintfStreamingCounters(t *testing.T, args *testAr
 		t.Errorf("Test-6 Step 3 monotonic check failed: %s", errMsg)
 	}
 
-	// Wait via gnmi.Watch for both encapsulated flows to finish transmitting all fixed packets.
+	var encapFlowNames []string
 	for _, f := range encapFlows {
-		gnmi.Watch(t, otgDev, gnmi.OTG().Flow(f.Name()).Counters().OutPkts().State(), 120*time.Second, func(val *ygnmi.Value[uint64]) bool {
-			outPkts, present := val.Val()
-			return present && outPkts >= uint64(pktCount)
-		}).Await(t)
+		encapFlowNames = append(encapFlowNames, f.Name())
 	}
-	otgDev.StopTraffic(t)
-
-	otgutils.LogPortMetrics(t, otgDev, args.topo)
-	otgutils.LogFlowMetrics(t, otgDev, args.topo)
-
-	// Verify 0% packet loss across both encapsulated flows.
-	for _, f := range encapFlows {
-		otgutils.ExpectedTrafficLoss(t, otgDev, f.Name(), 0, 1)
-	}
+	awaitFlowsStoppedAndValidate(t, otgDev, args.topo, encapFlowNames, uint64(pktCount))
 
 	// =========================================================================
 	// Test-6 Step 4: Post-Traffic Counter Delta & Hierarchical Distribution Accuracy
@@ -2509,9 +2555,22 @@ func testSimultaneousEncapAndSubintfStreamingCounters(t *testing.T, args *testAr
 			}
 		}
 	}
-	// Advance one settled post-traffic sample across all streams.
+	// Advance settled post-traffic samples across all streams and allow egress physical counters
+	// (port2..port5) to finish flushing after ingress (port1) settles.
 	advanceAllStreams()
 	finalAFT, finalPorts := snapshotAllCounters()
+	wantEncapEgressMin := uint64(float64(2*uint64(pktCount)) * (1.0 - test6CounterTolPct))
+	for i := 0; i < 4; i++ {
+		var sumEgress uint64
+		for _, pid := range otgDstPorts {
+			sumEgress += finalPorts[pid].physOutPkts - basePorts[pid].physOutPkts
+		}
+		if sumEgress >= wantEncapEgressMin {
+			break
+		}
+		advanceAllStreams()
+		finalAFT, finalPorts = snapshotAllCounters()
+	}
 
 	// Retrieve OTG flow TxPkts and RxPkts (N_tx_v4, N_tx_v6, and N_rx_total = N_tx_v4 + N_tx_v6).
 	txFlowV4 := gnmi.Get(t, otgDev, gnmi.OTG().Flow("ip4_encap_stream").Counters().OutPkts().State())
@@ -2671,17 +2730,14 @@ func testSimultaneousEncapAndSubintfStreamingCounters(t *testing.T, args *testAr
 	//      and out-forwarded-octets (or physical interface out-pkts/out-octets when subinterface counters are unsupported)
 	//      increment monotonically via SAMPLE streaming updates and match the native IPv6 packets and octets received on ATE port-2.
 	t.Log("Test-6 Step 4: Validating native IPv6 egress counters on port2 via ::/0 fallback route in ENCAP_TE_VRF_A")
-	baseP2PhysOutPkts := stablePorts["port2"].physOutPkts
-	baseP2PhysOutOctets := stablePorts["port2"].physOutOctets
-	baseP2V6OutPkts := stablePorts["port2"].v6OutPkts
-	baseP2V6OutOctets := stablePorts["port2"].v6OutFwdOctets
-
 	nativeV6Flow := buildTest6NativeIPv6FallbackFlow(pktCount)
-	args.topo.Flows().Clear().Items()
-	args.topo.Flows().Append(nativeV6Flow)
-	otgDev.PushConfig(t, args.topo)
-	otgDev.StartProtocols(t)
-	otgutils.WaitForARP(t, otgDev, args.topo, "IPv6")
+	pushOTGFlowsAndAwaitReady(t, dut, otgDev, args.topo, portIDs, nativeV6Flow)
+	advanceAllStreams()
+	_, postPushPorts := snapshotAllCounters()
+	baseP2PhysOutPkts := postPushPorts["port2"].physOutPkts
+	baseP2PhysOutOctets := postPushPorts["port2"].physOutOctets
+	baseP2V6OutPkts := postPushPorts["port2"].v6OutPkts
+	baseP2V6OutOctets := postPushPorts["port2"].v6OutFwdOctets
 
 	var v6Checks []monotonicCheck
 	if subintfCountersSupported {
@@ -2745,12 +2801,7 @@ func testSimultaneousEncapAndSubintfStreamingCounters(t *testing.T, args *testAr
 		t.Errorf("Test-6 Step 4 native IPv6 monotonic check failed: %s", errMsg)
 	}
 
-	gnmi.Watch(t, otgDev, gnmi.OTG().Flow(nativeV6Flow.Name()).Counters().OutPkts().State(), 120*time.Second, func(val *ygnmi.Value[uint64]) bool {
-		outPkts, present := val.Val()
-		return present && outPkts >= uint64(pktCount)
-	}).Await(t)
-	otgDev.StopTraffic(t)
-	otgutils.ExpectedTrafficLoss(t, otgDev, nativeV6Flow.Name(), 0, 1)
+	awaitFlowsStoppedAndValidate(t, otgDev, args.topo, []string{nativeV6Flow.Name()}, uint64(pktCount))
 
 	rxNativeV6 := gnmi.Get(t, otgDev, gnmi.OTG().Flow(nativeV6Flow.Name()).Counters().InPkts().State())
 	if subintfCountersSupported {
