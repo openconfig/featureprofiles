@@ -3,6 +3,7 @@ package bgp_exrr_test
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -64,8 +65,13 @@ const (
 	testebgpasn              = 600
 	newibgpasn               = 700
 	newebgpasn               = 800
+	med10                    = 10
 	med50                    = 50
 	med150                   = 150
+	staleCommunityASN        = 65535
+	staleCommunityVal        = 6
+	staleCommunityStr        = "65535:6"
+	staleCommunityUint32     = uint32((staleCommunityASN << 16) | staleCommunityVal)
 	routeCount               = 3
 )
 
@@ -123,6 +129,7 @@ type prefixAttributes struct {
 		Value    uint16
 	}
 	expectedasPath []uint32
+	advertisedmed  *uint32
 	expectedmed    *uint32
 }
 
@@ -267,7 +274,8 @@ var prefixAttrs = []prefixAttributes{
 		ipType:            "ipv4",
 		bgpPeer:           ateIBGP.Name + ".BGP4.peer",
 		advertisedbgpPeer: ateEBGP.Name + ".BGP4.peer",
-		expectedmed:       ptrToUint32(50),
+		advertisedmed:     ptrToUint32(med10),
+		expectedmed:       ptrToUint32(med50),
 		configuredCommunities: []struct {
 			ASNumber uint16
 			Value    uint16
@@ -386,7 +394,8 @@ var prefixV6Attrs = []prefixAttributes{
 		}{
 			{testebgpasn, 1}, {newibgpasn, 1},
 		},
-		expectedmed: ptrToUint32(50),
+		advertisedmed: ptrToUint32(med10),
+		expectedmed:   ptrToUint32(med50),
 	},
 }
 
@@ -558,6 +567,10 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) {
 	if deviations.ExplicitInterfaceInDefaultVRF(dut) {
 		fptest.AssignToNetworkInstance(t, dut, i1.GetName(), deviations.DefaultNetworkInstance(dut), 0)
 		fptest.AssignToNetworkInstance(t, dut, i2.GetName(), deviations.DefaultNetworkInstance(dut), 0)
+	}
+
+	if deviations.BgpRibStreamingConfigRequired(dut) {
+		cfgplugins.DeviationBgpRibStreamingConfigRequired(t, dut)
 	}
 }
 
@@ -964,8 +977,8 @@ func configureATE(t *testing.T, ate *ondatra.ATEDevice, params cfgplugins.BGPGra
 				SetAsCustom(uint32(comm.Value))
 		}
 
-		if attr.expectedmed != nil {
-			route.Advanced().SetIncludeMultiExitDiscriminator(true).SetMultiExitDiscriminator(*attr.expectedmed)
+		if attr.advertisedmed != nil {
+			route.Advanced().SetIncludeMultiExitDiscriminator(true).SetMultiExitDiscriminator(*attr.advertisedmed)
 		}
 	}
 
@@ -995,8 +1008,8 @@ func configureATE(t *testing.T, ate *ondatra.ATEDevice, params cfgplugins.BGPGra
 				SetAsCustom(uint32(comm.Value))
 		}
 
-		if attr.expectedmed != nil {
-			route.Advanced().SetIncludeMultiExitDiscriminator(true).SetMultiExitDiscriminator(*attr.expectedmed)
+		if attr.advertisedmed != nil {
+			route.Advanced().SetIncludeMultiExitDiscriminator(true).SetMultiExitDiscriminator(*attr.advertisedmed)
 		}
 
 	}
@@ -1249,7 +1262,172 @@ func mustValidateGracefulRestartHardResetCode6Subcode9(t *testing.T, ate *ondatr
 	}
 }
 
-func validateExrr(t *testing.T, flowsWithNoERR []string, flowsWithNoLoss []string, hardReset bool, params cfgplugins.BGPGracefulRestartConfig) {
+func verifyLocRibPrefixAttrs(t *testing.T, dut *ondatra.DUTDevice, wantLocalPref, wantMED uint32, wantStale bool, timeout time.Duration) {
+	t.Helper()
+	wantV4, err := netip.ParsePrefix(fmt.Sprintf("%s/%d", ipv4Prefix3, advertisedRoutesv4Prefix))
+	if err != nil {
+		t.Fatalf("Failed to parse IPv4 prefix %s/%d: %v", ipv4Prefix3, advertisedRoutesv4Prefix, err)
+	}
+	wantV6, err := netip.ParsePrefix(fmt.Sprintf("%s/%d", ipv6Prefix3, advertisedRoutesv6Prefix))
+	if err != nil {
+		t.Fatalf("Failed to parse IPv6 prefix %s/%d: %v", ipv6Prefix3, advertisedRoutesv6Prefix, err)
+	}
+
+	ribPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).
+		Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().Rib()
+
+	samePrefix := func(gotStr string, want netip.Prefix) bool {
+		got, err := netip.ParsePrefix(gotStr)
+		if err != nil {
+			return false
+		}
+		return got.Masked() == want.Masked()
+	}
+
+	formatAttrSet := func(as *oc.NetworkInstance_Protocol_Bgp_Rib_AttrSet) string {
+		if as == nil {
+			return "attr-set=<nil>"
+		}
+		lp := "<nil>"
+		if as.LocalPref != nil {
+			lp = fmt.Sprintf("%d", *as.LocalPref)
+		}
+		med := "<nil>"
+		if as.Med != nil {
+			med = fmt.Sprintf("%d", *as.Med)
+		}
+		return fmt.Sprintf("local-pref=%s, med=%s", lp, med)
+	}
+
+	attrSetMatches := func(as *oc.NetworkInstance_Protocol_Bgp_Rib_AttrSet) bool {
+		return as != nil &&
+			as.LocalPref != nil && *as.LocalPref == wantLocalPref &&
+			as.Med != nil && *as.Med == wantMED
+	}
+
+	communityHasStale := func(comm *oc.NetworkInstance_Protocol_Bgp_Rib_Community) bool {
+		if comm == nil {
+			return false
+		}
+		for _, c := range comm.GetCommunity() {
+			if c == oc.UnionString(staleCommunityStr) || c == oc.UnionUint32(staleCommunityUint32) {
+				return true
+			}
+		}
+		return false
+	}
+
+	checkRoute := func(attrIdx, commIdx *uint64) (bool, string) {
+		if deviations.SkipCheckingAttributeIndex(dut) {
+			attrVals := gnmi.LookupAll(t, dut, ribPath.AttrSetAny().State())
+			matchedAttr := false
+			for _, v := range attrVals {
+				if as, ok := v.Val(); ok && attrSetMatches(as) {
+					matchedAttr = true
+					break
+				}
+			}
+			if !matchedAttr {
+				return false, fmt.Sprintf("no attr-set matched among %d entries", len(attrVals))
+			}
+		} else {
+			if attrIdx == nil {
+				return false, "route found with nil attr-index"
+			}
+			as, ok := gnmi.Lookup(t, dut, ribPath.AttrSet(*attrIdx).State()).Val()
+			if !ok || as == nil {
+				return false, fmt.Sprintf("attr-set %d not found", *attrIdx)
+			}
+			if !attrSetMatches(as) {
+				return false, formatAttrSet(as)
+			}
+		}
+
+		if wantStale {
+			if commIdx == nil {
+				return false, fmt.Sprintf("local-pref=%d, med=%d, community-index=<nil>", wantLocalPref, wantMED)
+			}
+			comm, ok := gnmi.Lookup(t, dut, ribPath.Community(*commIdx).State()).Val()
+			if !ok || comm == nil {
+				return false, fmt.Sprintf("local-pref=%d, med=%d, community %d not found", wantLocalPref, wantMED, *commIdx)
+			}
+			if !communityHasStale(comm) {
+				return false, fmt.Sprintf("local-pref=%d, med=%d, communities=%v", wantLocalPref, wantMED, comm.GetCommunity())
+			}
+		}
+		return true, fmt.Sprintf("local-pref=%d, med=%d, stale=%v", wantLocalPref, wantMED, wantStale)
+	}
+
+	checkV4 := func() (bool, string) {
+		locRib, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Ipv4Unicast().LocRib().State()).Val()
+		if !ok || locRib == nil {
+			return false, "ipv4 loc-rib not present"
+		}
+		obs := "prefix not in loc-rib"
+		for _, r := range locRib.Route {
+			if samePrefix(r.GetPrefix(), wantV4) {
+				ok, obs = checkRoute(r.AttrIndex, r.CommunityIndex)
+				if ok {
+					return true, obs
+				}
+			}
+		}
+		return false, obs
+	}
+
+	checkV6 := func() (bool, string) {
+		locRib, ok := gnmi.Lookup(t, dut, ribPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).Ipv6Unicast().LocRib().State()).Val()
+		if !ok || locRib == nil {
+			return false, "ipv6 loc-rib not present"
+		}
+		obs := "prefix not in loc-rib"
+		for _, r := range locRib.Route {
+			if samePrefix(r.GetPrefix(), wantV6) {
+				ok, obs = checkRoute(r.AttrIndex, r.CommunityIndex)
+				if ok {
+					return true, obs
+				}
+			}
+		}
+		return false, obs
+	}
+
+	deadline := time.Now().Add(timeout)
+	v4OK, v6OK := false, false
+	v4Obs, v6Obs := "prefix not in loc-rib", "prefix not in loc-rib"
+
+	for {
+		if !v4OK {
+			v4OK, v4Obs = checkV4()
+		}
+		if !v6OK {
+			v6OK, v6Obs = checkV6()
+		}
+		if v4OK && v6OK {
+			t.Logf("DUT loc-rib verified %s and %s: local-pref=%d, MED=%d, STALE=%v", wantV4, wantV6, wantLocalPref, wantMED, wantStale)
+			return
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		sleepDur := time.Second
+		if rem := time.Until(deadline); rem < sleepDur {
+			sleepDur = rem
+		}
+		if sleepDur > 0 {
+			time.Sleep(sleepDur)
+		}
+	}
+
+	if !v4OK {
+		t.Errorf("DUT loc-rib %s mismatch: want local-pref=%d, MED=%d, STALE=%v; last observed: %s", wantV4, wantLocalPref, wantMED, wantStale, v4Obs)
+	}
+	if !v6OK {
+		t.Errorf("DUT loc-rib %s mismatch: want local-pref=%d, MED=%d, STALE=%v; last observed: %s", wantV6, wantLocalPref, wantMED, wantStale, v6Obs)
+	}
+}
+
+func validateExrr(t *testing.T, flowsWithNoERR []string, flowsWithNoLoss []string, hardReset bool, params cfgplugins.BGPGracefulRestartConfig, onExrr func(timeout time.Duration)) {
 	t.Helper()
 	ate := ondatra.ATE(t, "ate")
 
@@ -1277,12 +1455,29 @@ func validateExrr(t *testing.T, flowsWithNoERR []string, flowsWithNoLoss []strin
 	}
 
 	ate.OTG().StartTraffic(t)
-	remainingTime := time.Duration(triggerGrTimer)*time.Second - time.Since(startTime) - 5*time.Second
-	if remainingTime < 10*time.Second {
-		remainingTime = 10 * time.Second
+	burstEnd := startTime.Add(time.Duration(triggerGrTimer)*time.Second - 5*time.Second)
+	if onExrr != nil {
+		budget := time.Until(burstEnd)
+		if budget > 15*time.Second {
+			budget = 15 * time.Second
+		}
+		if budget <= 0 {
+			t.Errorf("ExRR window elapsed before loc-rib verification")
+		} else {
+			onExrr(budget)
+		}
+		if rem := time.Until(burstEnd); rem > 0 {
+			t.Logf("Running remainder of second traffic burst for %s", rem)
+			time.Sleep(rem)
+		}
+	} else {
+		remainingTime := time.Until(burstEnd)
+		if remainingTime < 10*time.Second {
+			remainingTime = 10 * time.Second
+		}
+		t.Logf("Running second traffic burst for %s", remainingTime)
+		time.Sleep(remainingTime)
 	}
-	t.Logf("Running second traffic burst for %s", remainingTime)
-	time.Sleep(remainingTime)
 	ate.OTG().StopTraffic(t)
 
 	if hardReset {
@@ -1459,7 +1654,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
 				ate.OTG().SetControlAction(t, createGracefulRestartAction(t, peers, triggerGrTimer, "none"))
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 
 				// Check Routes are re-learnt after graceful-restart completes
 				mustCheckBgpStatus(t, dut, routeCount)
@@ -1482,7 +1677,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 					SetState(gosnappi.StateProtocolBgpPeersState.DOWN)
 				ate.OTG().SetControlState(t, stopBgp)
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 
 				t.Log("Start BGP on the ATE Peer")
 				startBgp := gosnappi.NewControlState()
@@ -1517,7 +1712,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 					t.Fatalf("Failed to clear BGP neighbor: %v", err)
 				}
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 
 				mustCheckBgpStatus(t, dut, routeCount)
 
@@ -1536,7 +1731,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
 				ate.OTG().SetControlAction(t, createGracefulRestartAction(t, peers, triggerGrTimer, "soft"))
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 
 				// Check Routes are re-learnt after graceful-restart completes
 				mustCheckBgpStatus(t, dut, routeCount)
@@ -1572,7 +1767,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				otgutils.StopCapture(t, ate.OTG(), cs)
 				mustValidateGracefulRestartHardResetCode6Subcode9(t, ate)
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams, nil)
 
 				mustCheckBgpStatus(t, dut, routeCount)
 
@@ -1591,7 +1786,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
 				ate.OTG().SetControlAction(t, createGracefulRestartAction(t, peers, triggerGrTimer, "hard"))
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams, nil)
 
 				mustCheckBgpStatus(t, dut, routeCount)
 
@@ -1620,6 +1815,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				}
 
 				gnmi.Update(t, dut, gnmi.OC().RoutingPolicy().Config(), rp)
+				verifyLocRibPrefixAttrs(t, dut, 200, med150, false, 60*time.Second)
 
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
@@ -1630,7 +1826,9 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
 				ate.OTG().SetControlAction(t, createGracefulRestartAction(t, peers, triggerGrTimer, "none"))
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, func(timeout time.Duration) {
+					verifyLocRibPrefixAttrs(t, dut, 0, med150, true, timeout)
+				})
 
 				mustCheckBgpStatus(t, dut, routeCount)
 
@@ -1692,7 +1890,7 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 
 				ate.OTG().SetControlState(t, stopBgp)
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 			},
 		},
 	}
@@ -1803,7 +2001,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
 				ate.OTG().SetControlAction(t, createGracefulRestartAction(t, peers, triggerGrTimer, "none"))
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 
 				// Check Routes are re-learnt after graceful-restart completes
 				mustCheckBgpStatus(t, dut, routeCount)
@@ -1826,7 +2024,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 					SetState(gosnappi.StateProtocolBgpPeersState.DOWN)
 				ate.OTG().SetControlState(t, stopBgp)
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 
 				t.Log("Start BGP on the ATE Peer")
 				startBgp := gosnappi.NewControlState()
@@ -1861,7 +2059,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 					t.Fatalf("Failed to clear BGP neighbor: %v", err)
 				}
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 
 				mustCheckBgpStatus(t, dut, routeCount)
 
@@ -1880,7 +2078,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
 				ate.OTG().SetControlAction(t, createGracefulRestartAction(t, peers, triggerGrTimer, "soft"))
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 
 				// Check Routes are re-learnt after graceful-restart completes
 				mustCheckBgpStatus(t, dut, routeCount)
@@ -1916,7 +2114,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				otgutils.StopCapture(t, ate.OTG(), cs)
 				mustValidateGracefulRestartHardResetCode6Subcode9(t, ate)
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams, nil)
 
 				mustCheckBgpStatus(t, dut, routeCount)
 
@@ -1935,7 +2133,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
 				ate.OTG().SetControlAction(t, createGracefulRestartAction(t, peers, triggerGrTimer, "hard"))
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, true, bgpGracefulRestartConfigParams, nil)
 
 				mustCheckBgpStatus(t, dut, routeCount)
 
@@ -1964,6 +2162,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				}
 
 				gnmi.Update(t, dut, gnmi.OC().RoutingPolicy().Config(), rp)
+				verifyLocRibPrefixAttrs(t, dut, 200, med150, false, 60*time.Second)
 
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
@@ -1974,7 +2173,9 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
 				ate.OTG().SetControlAction(t, createGracefulRestartAction(t, peers, triggerGrTimer, "none"))
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, func(timeout time.Duration) {
+					verifyLocRibPrefixAttrs(t, dut, 0, med150, true, timeout)
+				})
 
 				mustCheckBgpStatus(t, dut, routeCount)
 
@@ -2037,7 +2238,7 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 
 				ate.OTG().SetControlState(t, stopBgp)
 
-				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams)
+				validateExrr(t, flowsWithNoERR, flowsWithNoLoss, false, bgpGracefulRestartConfigParams, nil)
 			},
 		},
 	}

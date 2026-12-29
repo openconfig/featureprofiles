@@ -17,5 +17,6 @@ platform_exceptions: {
     exrr_stale_route_time_unsupported: true
     gnoi_bgp_graceful_restart_unsupported: true
     bgp_actions_set_community_method_unsupported:  true
+    bgp_rib_streaming_config_required: true
   }
 }
