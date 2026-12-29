@@ -11,5 +11,31 @@ platform_exceptions: {
   }
   deviations: {
     qos_queue_requires_id: true
+    interface_enabled: true
+    explicit_interface_in_default_vrf: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    gnmi_set_mixed_origin_internal_error: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    interface_enabled: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
+  }
+  deviations: {
+    interface_ref_interface_id_format: true
   }
 }

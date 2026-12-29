@@ -2717,3 +2717,13 @@ func GrpcAaaSessionStateNativePath(dut *ondatra.DUTDevice) string {
 func BGPConfederationOCUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpConfederationOcUnsupported()
 }
+
+// GNMISetMixedOriginInternalError returns true if the device rejects a
+// mixed-origin gNMI.Set (invalid OpenConfig value or CLI syntax error) with
+// gRPC status INTERNAL carrying a structured config-rejection payload instead
+// of INVALID_ARGUMENT, FAILED_PRECONDITION, or ABORTED. The device still rolls
+// back atomically; only the status code differs.
+// Cisco: https://issuetracker.google.com/issues/600406389
+func GNMISetMixedOriginInternalError(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetGnmiSetMixedOriginInternalError()
+}

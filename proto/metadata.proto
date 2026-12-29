@@ -1728,6 +1728,15 @@ message Metadata {
     // Juniper: https://issuetracker.google.com/599290713
     bool bgp_confederation_oc_unsupported = 505;
 
+    // Devices that reject a mixed-origin gNMI.Set (invalid OpenConfig value or
+    // CLI syntax error) with gRPC status INTERNAL carrying a structured
+    // config-rejection payload instead of INVALID_ARGUMENT,
+    // FAILED_PRECONDITION, or ABORTED. The device still rolls back atomically;
+    // only the status code differs. Blank/unstructured INTERNAL errors and
+    // disconnect or parser-unavailable messages remain rejected.
+    // Cisco: https://issuetracker.google.com/issues/600406389
+    bool gnmi_set_mixed_origin_internal_error = 506;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
