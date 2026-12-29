@@ -151,7 +151,7 @@ func TestPortFlap(t *testing.T) {
 	// Turn down ports one by one.
 	dt := gnmi.OC()
 
-	createTraffic(t, ate, top)
+	createTraffic(t, ate, top, false)
 	for i := len(atePorts); i >= 2; i-- {
 		numUps := i - 1
 		numDowns := len(atePorts) - i
