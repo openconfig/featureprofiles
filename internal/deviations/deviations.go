@@ -640,7 +640,10 @@ func QosSetWeightConfigUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetQosSetWeightConfigUnsupported()
 }
 
-// QosGetStatePathUnsupported returns whether the device does not support get state leaves under qos.
+// QosGetStatePathUnsupported returns true if the device does not expose some
+// QoS operational state leaves via gNMI.
+// Arista: https://partnerissuetracker.corp.google.com/issues/598446214
+// Cisco: https://partnerissuetracker.corp.google.com/issues/598589694
 func QosGetStatePathUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetQosGetStatePathUnsupported()
 }
@@ -2716,4 +2719,12 @@ func GrpcAaaSessionStateNativePath(dut *ondatra.DUTDevice) string {
 // Juniper: https://issuetracker.google.com/599290713
 func BGPConfederationOCUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpConfederationOcUnsupported()
+}
+
+// QosDropCounterUnchangedTimestampAllowed returns true if the device retains
+// the last-change Notification.timestamp when QoS output queue drop counters
+// remain 0 and unchanged across SAMPLE intervals.
+// Arista: https://partnerissuetracker.corp.google.com/issues/599657753
+func QosDropCounterUnchangedTimestampAllowed(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetQosDropCounterUnchangedTimestampAllowed()
 }

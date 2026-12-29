@@ -39,9 +39,20 @@
 
 ### Applying configuration
 
+Read the original interface and QoS configuration with `gNMI.Get` before
+changing each section. Replace only the fields and list entries used by the
+test. Preserve unrelated configuration. Reuse queues whose names and any required
+IDs match. For existing QoS interfaces, compare the requested interface
+reference, classifier bindings, scheduler name and output queues. Add only
+missing bindings. Leave unrelated fields untouched. Other named QoS objects
+must match exactly. Verify both reused and new objects and fail before the
+QoS Set on a conflicting binding.
+
 For each section of configuration below, prepare a `gnmi.SetBatch` with all the
 configuration items appended to one `SetBatch`. Then apply the configuration to
-the DUT in one `gnmi.Set` using the `replace` option.
+the DUT in one `gnmi.Set` using `replace` for the new or changed entries.
+When `explicit_interface_in_default_vrf` is required, use a separate `Update`
+for each missing default network-instance assignment. Retain existing ones.
 
 ### Initial Setup:
 
@@ -65,6 +76,11 @@ the DUT in one `gnmi.Set` using the `replace` option.
     *   `/interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/prefix-length`
     *   `/interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/ip`
     *   `/interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/prefix-length`
+*   When required for default network-instance assignment, set the interface
+    ID, interface and subinterface under:
+    *   `/network-instances/network-instance/interfaces/interface/config/id`
+    *   `/network-instances/network-instance/interfaces/interface/config/interface`
+    *   `/network-instances/network-instance/interfaces/interface/config/subinterface`
 *   Configure `<ATE_PORT1>` with gateways `198.51.100.0` and `2001:db8::1`, and
     `<ATE_PORT2>` with gateways `198.51.100.2` and `2001:db8::5`.
 
@@ -73,6 +89,8 @@ the DUT in one `gnmi.Set` using the `replace` option.
 *   Configure queues `NC1`, `AF4`, `AF3`, `AF2`, `AF1`, `BE0`, and `BE1`, and
     forwarding-groups `target-group-<QUEUE>` -> `<QUEUE>` for each queue:
     *   `/qos/queues/queue/config/name`
+    *   `/qos/queues/queue/config/queue-id` when `qos_queue_requires_id` is
+        enabled. Assign IDs 1 through 7 in classifier term order (BE1 to NC1).
     *   `/qos/forwarding-groups/forwarding-group/config/name`
     *   `/qos/forwarding-groups/forwarding-group/config/output-queue`
 *   Configure IPv4 classifier `dscp_based_classifier_ipv4` and IPv6 classifier
@@ -113,6 +131,37 @@ the DUT in one `gnmi.Set` using the `replace` option.
     *   `/qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/weight`
     *   `/qos/interfaces/interface/output/queues/queue/config/name`
     *   `/qos/interfaces/interface/output/scheduler-policy/config/name`
+
+##### Verify QoS state
+
+*   Check both classifier names and types, term IDs, DSCP sets, target groups,
+    and the input classifier bindings on `<DUT_PORT1>`.
+*   Check the seven queue names and forwarding-group mappings, the output
+    queues and scheduler-policy binding on `<DUT_PORT2>`, and the scheduler
+    name, sequences, strict priority, input IDs, types, queues and weights.
+    Use the platform's queue names and interface keys. Where the existing
+    scheduler input weight limit applies, the strict weights are `100` and `99`.
+
+Use the physical egress interface for output queue and scheduler state. If
+configuration uses a `.0` key, use that key for configuration readback and
+cleanup. Limit concurrent requests and give each component a shared 60-second
+deadline. Divide remaining time among the remaining batches of checks so a
+missing leaf cannot consume the full budget. Give the first batch two shares,
+because it also covers convergence after the Set. Report unresolved paths,
+including checks that could not start before the deadline.
+
+For Cisco and Arista DUTs with `qos_get_state_path_unsupported`, read only
+these `config` leaves once with `gNMI.Get` after the successful Set, because
+Arista does not return their `state`:
+
+*   `/qos/forwarding-groups/forwarding-group/config/name`
+*   `/qos/forwarding-groups/forwarding-group/config/output-queue`
+*   `/qos/queues/queue/config/name`
+
+This confirms configuration, not operational state. Verify every other leaf
+from `state`. Never substitute config for a failed state watch. Both subtests
+still read and stream the output queue counters from `state` with the same
+validation criteria.
 
 ##### Configure Streaming Subscription and Standard Streaming Cadence Verification
 
@@ -169,23 +218,33 @@ criteria:
         than the absolute lag, removes any constant clock offset between the
         DUT and the test client.
     *   No counter value decreases between consecutive updates.
+    *   When `qos_drop_counter_unchanged_timestamp_allowed` is enabled, if
+        `dropped-pkts` or `dropped-octets` stays `0` and unchanged from the
+        previous sample, skip only the `Notification.timestamp` gap and lag
+        drift checks for that sample; keep `recv_time` intervals, minimum
+        update counts, non-zero drop counters, and all transmit checks strict.
 
 ### DP-1.4.1
 #### Testing output queue counter presence and increment
 ---
 
-*   Configure ATE port-1 connected to DUT port-1, and ATE port-2 connected to
-    DUT port-2, with the relevant IPv4 addresses.
-*   Send the traffic with forwarding class NC1, AF4, AF3, AF2, AF1 and BE1 over
-    the DUT.
+*   Use the dual-stack setup above. Both subtests share one continuous traffic
+    run. Before starting it, configure the 14 flows and take the baseline
+    described in DP-1.4.2. Use all seven classes: NC1, AF4, AF3, AF2, AF1,
+    BE0 and BE1.
 *   Verify that the following telemetry paths exist on the QoS output interface
-    of the DUT.
+    of the DUT. Check all 28 leaves within one 60-second deadline. An explicit
+    zero is present; an absent counter is not. Report unresolved paths and do
+    not start traffic if presence or the baseline read fails.
     *   `/qos/interfaces/interface/output/queues/queue/state/transmit-pkts`
     *   `/qos/interfaces/interface/output/queues/queue/state/transmit-octets`
     *   `/qos/interfaces/interface/output/queues/queue/state/dropped-pkts`
     *   `/qos/interfaces/interface/output/queues/queue/state/dropped-octets`
-*   Start traffic and subscribe to packet counters every 30s. Collect 10 or more
-    samples and verify if counters are being incremented for the below path.
+*   After ARP and IPv6 neighbor discovery resolve, start traffic and verify
+    every flow is transmitting. In a separate `30s` SAMPLE window, collect at
+    least `10` updates per queue within `480s` after `sync_response`. Verify
+    that the following counter strictly increases at every consecutive pair
+    of post-sync updates on each queue:
     *   `/qos/interfaces/interface/output/queues/queue/state/transmit-octets`
 
 ### DP-1.4.2
@@ -195,53 +254,75 @@ criteria:
 *   For each forwarding class (`NC1` `DSCP 56`, `AF4` `DSCP 32`, `AF3`
     `DSCP 24`, `AF2` `DSCP 16`, `AF1` `DSCP 8`, `BE0` `DSCP 4`, and `BE1`
     `DSCP 0`), create one IPv4 flow to `198.51.100.3` and one IPv6 flow to
-    `2001:db8::6` from `<ATE_PORT1>` to `<ATE_PORT2>`, keeping the combined
-    offered load **`<= 50%`** of the `<DUT_PORT2>` line rate so that no queue
-    is congested.
-*   Before starting traffic, take a baseline `gNMI.Get` of `transmit-pkts`,
-    `transmit-octets`, `dropped-pkts`, and `dropped-octets` for every output
-    queue on `<DUT_PORT2>`.
+    `2001:db8::6` from `<ATE_PORT1>` to `<ATE_PORT2>`. Offer 3% of the slower
+    link's line rate per flow (42% combined), keeping the combined load
+    **`<= 50%`** of the `<DUT_PORT2>` line rate so that no queue is congested.
+*   Before starting traffic, take a baseline with one `gNMI.Subscribe`
+    (`mode = ONCE`) of `transmit-pkts`, `transmit-octets`, `dropped-pkts`, and
+    `dropped-octets` for every output queue on `<DUT_PORT2>`.
 *   Wait for ARP (IPv4) and neighbor discovery (IPv6) to resolve on
     `<ATE_PORT1>` and `<ATE_PORT2>`, then start traffic and keep it running
-    for both subscription windows.
+    throughout DP-1.4.1 and both DP-1.4.2 subscription windows. Do not restart
+    traffic or reset the baseline between windows.
 *   Run the **Streaming Subscription** for every output queue on `<DUT_PORT2>`
     at `sample_interval = 10s` and `30s`.
 *   Validate the **Standard Streaming Cadence Verification** for every output
     queue on `<DUT_PORT2>`, and that for queues carrying traffic,
     `transmit-pkts` and `transmit-octets` **strictly increase** between every
     pair of consecutive updates (an unchanged value means a stale update).
-*   Stop traffic. Wait for the counters to stabilize by reading
+*   Stop traffic and confirm all 14 OTG flows explicitly report transmission
+    stopped within one shared `60s` deadline. A missing state is not a stop.
+    Collect the final per-flow OTG packet counts and sum the
+    received packets per queue. Wait for the counters to stabilize by reading
     `transmit-pkts` for every output queue on `<DUT_PORT2>` at a fixed
     `5s` interval, either with `gNMI.Get` or with a `SAMPLE` mode subscription
     (`sample_interval = 5s`, `suppress_redundant = false`), until two
-    consecutive reads return the same value, with a timeout of `60s`. Do not
+    consecutive reads return the same value and the increase from the baseline
+    covers the packets received for that queue. Time out after `60s`. Do not
     rely on a default `TARGET_DEFINED` or `ON_CHANGE` subscription for this
     wait, because it does not emit a second identical value once the counters
-    stop changing. Then read the final counter values.
+    stop changing. Read the final counter values. Both baseline and final
+    snapshots use one `gNMI.Subscribe` with `mode = ONCE` each, with all 28
+    explicit `state` paths, because some devices accept only `CONFIG` for
+    `gNMI.Get`. A missing leaf is an error, even for an expected zero.
 *   Validate that every IPv4 and IPv6 flow has **0% packet loss**, and that
     for each queue the `transmit-pkts` delta (final value minus pre-traffic
     baseline) is **`>=`** the sum of packets received on `<ATE_PORT2>` for the
-    IPv4 and IPv6 flows mapped to that queue, and the `dropped-pkts` delta is
-    `0`.
+    IPv4 and IPv6 flows mapped to that queue. Require both `dropped-pkts` and
+    `dropped-octets` deltas to be `0`. Check that the `transmit-octets` delta
+    is at least the sum of received packets times frame size across the two
+    flows. For the Nokia 7250 IXR-10e-gen2cp (J2C+) with `qos_octets`, these
+    untagged queues exclude the two MAC addresses and EtherType. Require at
+    least `received packets × (frame size − 14)` bytes on that platform.
+    J3 and other platforms retain the full-frame requirement. Never infer
+    the accounting mode from observed counters. Reject decreases before
+    computing unsigned deltas. All streaming, packet and drop checks apply
+    unchanged.
 
 ### Cleanup
 
 *   **ATE Cleanup**: Stop all active OTG traffic flows on `<ATE_PORT1>` and
     `<ATE_PORT2>`, and close all gNMI subscriptions.
-*   **DUT Configuration Teardown**: Using `gNMI.Set` with `delete`, remove the
-    configuration in the following order so that no object is deleted while
-    it is still referenced:
-    1.  Detach the QoS interface bindings: the input classifiers on
+*   **DUT Configuration Teardown**: Register cleanup before each change.
+    After a successful Set, restore the affected configuration even if a later
+    step fails. Only remove objects created by this test. Use `gNMI.Set` with
+    `delete` or `replace` in this order:
+    1.  Detach only the test-created QoS interface bindings: the input classifiers on
         `<DUT_PORT1>` and the output queues and `scheduler` scheduler-policy on
-        `<DUT_PORT2>` (`/qos/interfaces/interface`).
+        `<DUT_PORT2>` (`/qos/interfaces/interface`). When the parent existed
+        before the test, remove only the child entries added by the test.
     2.  Delete the `scheduler` scheduler-policy, the
         `dscp_based_classifier_ipv4` and `dscp_based_classifier_ipv6`
         classifiers, the forwarding-groups, and the queues.
-    3.  Remove only the IPv4 and IPv6 addresses on subinterface `0` of
-        `<DUT_PORT1>` and `<DUT_PORT2>`. Do not delete the physical
-        interfaces.
-
-    This restores the DUT to its pre-test baseline state.
+    3.  Remove any default network-instance interface assignments added by
+        this test. Leave pre-existing assignments in place.
+    4.  Restore the original description, enabled state and any speed
+        configured by the test on both ports. Restore the affected IPv4 and
+        IPv6 addresses and enabled settings on subinterface `0`. Delete only
+        fields or addresses that were absent before setup. If the test created
+        subinterface `0`, remove it. Never delete a physical interface or its
+        identifying name or mandatory type. Reject a conflicting configured
+        type before applying the interface Set.
 
 ## Canonical OC
 
@@ -422,10 +503,16 @@ paths:
   /interfaces/interface/config/enabled:
   /interfaces/interface/config/name:
   /interfaces/interface/config/type:
+  /interfaces/interface/ethernet/config/port-speed:
   /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/ip:
   /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/prefix-length:
+  /interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled:
   /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/ip:
   /interfaces/interface/subinterfaces/subinterface/ipv6/addresses/address/config/prefix-length:
+  /interfaces/interface/subinterfaces/subinterface/ipv6/config/enabled:
+  /network-instances/network-instance/interfaces/interface/config/id:
+  /network-instances/network-instance/interfaces/interface/config/interface:
+  /network-instances/network-instance/interfaces/interface/config/subinterface:
   /qos/classifiers/classifier/config/name:
   /qos/classifiers/classifier/config/type:
   /qos/classifiers/classifier/terms/term/actions/config/target-group:
@@ -438,9 +525,11 @@ paths:
   /qos/interfaces/interface/input/classifiers/classifier/config/name:
   /qos/interfaces/interface/input/classifiers/classifier/config/type:
   /qos/interfaces/interface/interface-ref/config/interface:
+  /qos/interfaces/interface/interface-ref/config/subinterface:
   /qos/interfaces/interface/output/queues/queue/config/name:
   /qos/interfaces/interface/output/scheduler-policy/config/name:
   /qos/queues/queue/config/name:
+  /qos/queues/queue/config/queue-id:
   /qos/scheduler-policies/scheduler-policy/config/name:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/priority:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/config/sequence:
@@ -450,6 +539,11 @@ paths:
   /qos/scheduler-policies/scheduler-policy/schedulers/scheduler/inputs/input/config/weight:
 
   ## State paths
+  /components/component/state/description:
+    platform_type: ["CHASSIS"]
+  /components/component/state/type:
+    platform_type: ["CHASSIS"]
+  /interfaces/interface/state/oper-status:
   /qos/classifiers/classifier/state/name:
   /qos/classifiers/classifier/state/type:
   /qos/classifiers/classifier/terms/term/actions/state/target-group:
@@ -459,6 +553,7 @@ paths:
   /qos/forwarding-groups/forwarding-group/state/name:
   /qos/forwarding-groups/forwarding-group/state/output-queue:
   /qos/interfaces/interface/input/classifiers/classifier/state/name:
+  /qos/interfaces/interface/input/classifiers/classifier/state/type:
   /qos/interfaces/interface/output/queues/queue/state/dropped-octets:
   /qos/interfaces/interface/output/queues/queue/state/dropped-pkts:
   /qos/interfaces/interface/output/queues/queue/state/name:
@@ -479,8 +574,10 @@ rpcs:
     gNMI.Get:
     gNMI.Set:
       Replace:
+      Update:
       Delete:
     gNMI.Subscribe:
+      once: true
       sample: true
 ```
 

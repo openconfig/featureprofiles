@@ -11,6 +11,9 @@ platform_exceptions: {
   }
   deviations: {
     ipv4_missing_enabled: true
+    qos_queue_requires_id: true
+    qos_scheduler_config_required: true
+    qos_get_state_path_unsupported: true
   }
 }
 platform_exceptions: {
@@ -30,6 +33,7 @@ platform_exceptions: {
     explicit_interface_in_default_vrf: true
     qos_octets: true
     interface_enabled: true
+    qos_queue_requires_id: true
   }
 }
 platform_exceptions: {
@@ -38,5 +42,7 @@ platform_exceptions: {
   }
   deviations: {
     interface_enabled: true
+    qos_get_state_path_unsupported: true
+    qos_drop_counter_unchanged_timestamp_allowed: true
   }
 }

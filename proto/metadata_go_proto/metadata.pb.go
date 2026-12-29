@@ -667,7 +667,9 @@ type Metadata_Deviations struct {
 	// Cisco: Device does not support set weight config under QOS ECN
 	// configuration.
 	QosSetWeightConfigUnsupported bool `protobuf:"varint,121,opt,name=qos_set_weight_config_unsupported,json=qosSetWeightConfigUnsupported,proto3" json:"qos_set_weight_config_unsupported,omitempty"`
-	// Cisco: Device does not support these get state path.
+	// Device does not expose some QoS operational state leaves via gNMI.
+	// Arista: https://partnerissuetracker.corp.google.com/issues/598446214
+	// Cisco: https://partnerissuetracker.corp.google.com/issues/598589694
 	QosGetStatePathUnsupported bool `protobuf:"varint,122,opt,name=qos_get_state_path_unsupported,json=qosGetStatePathUnsupported,proto3" json:"qos_get_state_path_unsupported,omitempty"`
 	// Devices requires enabled leaf under isis level
 	// Juniper: partnerissuetracker.corp.google.com/302661486
@@ -1784,8 +1786,12 @@ type Metadata_Deviations struct {
 	// in member-as.
 	// Juniper: https://issuetracker.google.com/599290713
 	BgpConfederationOcUnsupported bool `protobuf:"varint,505,opt,name=bgp_confederation_oc_unsupported,json=bgpConfederationOcUnsupported,proto3" json:"bgp_confederation_oc_unsupported,omitempty"`
-	unknownFields                 protoimpl.UnknownFields
-	sizeCache                     protoimpl.SizeCache
+	// Device retains the last-change Notification.timestamp when QoS output
+	// queue drop counters remain 0 and unchanged across SAMPLE intervals.
+	// Arista: https://partnerissuetracker.corp.google.com/issues/599657753
+	QosDropCounterUnchangedTimestampAllowed bool `protobuf:"varint,506,opt,name=qos_drop_counter_unchanged_timestamp_allowed,json=qosDropCounterUnchangedTimestampAllowed,proto3" json:"qos_drop_counter_unchanged_timestamp_allowed,omitempty"`
+	unknownFields                           protoimpl.UnknownFields
+	sizeCache                               protoimpl.SizeCache
 }
 
 func (x *Metadata_Deviations) Reset() {
@@ -5080,6 +5086,13 @@ func (x *Metadata_Deviations) GetBgpConfederationOcUnsupported() bool {
 	return false
 }
 
+func (x *Metadata_Deviations) GetQosDropCounterUnchangedTimestampAllowed() bool {
+	if x != nil {
+		return x.QosDropCounterUnchangedTimestampAllowed
+	}
+	return false
+}
+
 type Metadata_PlatformExceptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Platform      *Metadata_Platform     `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"`
@@ -5136,7 +5149,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\x93\xa1\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"\xf3\xa1\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5148,7 +5161,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1aŔ\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xa5\x95\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5620,7 +5633,8 @@ const file_metadata_proto_rawDesc = "" +
 	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupported\x12g\n" +
 	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf7\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChange\x12J\n" +
 	"\"grpc_aaa_session_state_native_path\x18\xf8\x03 \x01(\tR\x1dgrpcAaaSessionStateNativePath\x12H\n" +
-	" bgp_confederation_oc_unsupported\x18\xf9\x03 \x01(\bR\x1dbgpConfederationOcUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	" bgp_confederation_oc_unsupported\x18\xf9\x03 \x01(\bR\x1dbgpConfederationOcUnsupported\x12^\n" +
+	",qos_drop_counter_unchanged_timestamp_allowed\x18\xfa\x03 \x01(\bR'qosDropCounterUnchangedTimestampAllowedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
