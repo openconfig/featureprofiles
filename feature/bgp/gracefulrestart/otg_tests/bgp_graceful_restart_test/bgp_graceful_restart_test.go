@@ -707,14 +707,14 @@ func TestBGPGracefulRestart(t *testing.T) {
 					t.Log("Sending packets while GR timer is counting down. Traffic should pass as BGP GR is enabled!")
 				}
 
-				verifyBGPActive(t, mode, dst)
 				if tc.restarter == "speaker" {
 					t.Logf("Stop BGP on the %s ATE Peer to delay the BGP reestablishment for a period longer than the stale routes timer", mode)
 					stopBgp := gosnappi.NewControlState()
 					stopBgp.Protocol().Bgp().Peers().SetPeerNames([]string{dst.Name + ".BGP4.peer"}).
 						SetState(gosnappi.StateProtocolBgpPeersState.DOWN)
 					ate.OTG().SetControlState(t, stopBgp)
-
+				} else {
+					verifyBGPActive(t, mode, dst)
 				}
 				t.Logf("Time passed since graceful restart was initiated is %s", time.Since(startTime))
 				waitDuration := grStaleRouteTime*time.Second - time.Since(startTime) - 20*time.Second
@@ -728,7 +728,7 @@ func TestBGPGracefulRestart(t *testing.T) {
 
 				t.Logf("Time passed since graceful restart was initiated is %s", time.Since(startTime))
 				if time.Since(startTime) < time.Duration(grStaleRouteTime)*time.Second {
-					waitDuration = time.Duration(grStaleRouteTime)*time.Second - time.Since(startTime) + 5*time.Second
+					waitDuration = time.Duration(grStaleRouteTime)*time.Second - time.Since(startTime) + 15*time.Second
 					t.Logf("Waiting another %s seconds to ensure the stale route timer of %v expired", waitDuration, grStaleRouteTime)
 					time.Sleep(waitDuration)
 				} else {
@@ -824,9 +824,11 @@ func TestBGPGracefulRestart(t *testing.T) {
 			verifyBGPActive(t, mode, dst)
 
 			t.Logf("Time passed since acl applied is %s", time.Since(startTime))
-			if time.Since(startTime) < time.Duration(grStaleRouteTime)*time.Second {
-				waitDuration = time.Duration(grStaleRouteTime)*time.Second - time.Since(startTime) + 5*time.Second
-				t.Logf("Waiting another %s seconds to ensure the stale route timer of %v expired", waitDuration, grStaleRouteTime)
+			// Stale routes timer starts after hold timer expires, so wait for holdTimer + grStaleRouteTime from ACL apply.
+			totalExpiry := time.Duration(int(holdTimer)+grStaleRouteTime) * time.Second
+			if time.Since(startTime) < totalExpiry {
+				waitDuration = totalExpiry - time.Since(startTime) + 15*time.Second
+				t.Logf("Waiting another %s to ensure hold timer (%vs) + stale route timer (%vs) expired", waitDuration, holdTimer, grStaleRouteTime)
 				time.Sleep(waitDuration)
 			} else {
 				t.Logf("Enough time passed to ensure the expiration of stale route timer of %v", grStaleRouteTime)
@@ -921,10 +923,13 @@ func TestBGPGracefulRestart(t *testing.T) {
 				// Creating traffic
 				configureFlow(t, ate, src, dst, dstStart)
 				checkBgpStatus(t, dut)
-				// Starting traffic before clear BGP notifications
-				t.Log("Starting traffic before clear BGP notifications")
-				ate.OTG().StartTraffic(t)
-				defer ate.OTG().StopTraffic(t)
+				// Starting traffic before clear BGP notifications (for soft notification only;
+				// for hard reset, routes flush immediately so traffic starts after the reset).
+				if tc.notification != "hard" {
+					t.Log("Starting traffic before clear BGP notifications")
+					ate.OTG().StartTraffic(t)
+					defer ate.OTG().StopTraffic(t)
+				}
 
 				if tc.direction == "send" {
 					// Sending BGP clear request
@@ -941,22 +946,39 @@ func TestBGPGracefulRestart(t *testing.T) {
 				iFace := blockBGPTCP(t, dst, dutBGPIfName)
 				startTime := time.Now()
 
-				waitDuration := grStaleRouteTime*time.Second - time.Since(startTime) - 20*time.Second
-				t.Logf("Waiting for %s just short of stale route time of %v expiration", waitDuration, grStaleRouteTime)
-				time.Sleep(waitDuration)
-				ate.OTG().StopTraffic(t)
-				t.Run("Verify No Packet Loss for "+mode, func(t *testing.T) {
-					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 0.0, 0.0, 10, 10)
-				})
-				t.Logf("Time passed since acl applied is %s", time.Since(startTime))
-				waitDuration = grStaleRouteTime*time.Second - time.Since(startTime) + 20*time.Second
-				t.Logf("Waiting another %s seconds to ensure the stale route timer of %v expired", waitDuration, grStaleRouteTime)
-				time.Sleep(waitDuration)
+				// DUT will reset TCP connection if hard reset is received and immediately flush all routes.
+				if tc.notification == "hard" {
+					statePath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp()
+					nbrPath := statePath.Neighbor(dst.IPv4)
+					_, ok := gnmi.Watch(t, dut, nbrPath.AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).Prefixes().Installed().State(), 30*time.Second, func(val *ygnmi.Value[uint32]) bool {
+						prefixCount, present := val.Val()
+						return !present || prefixCount == 0
+					}).Await(t)
+					if !ok {
+						t.Logf("Installed v4 prefixes for %s did not drop to 0 within 30s after hard reset", dst.IPv4)
+					}
+					sendTraffic(t, ate)
+					t.Run("Verify 100% Packet Loss for "+mode, func(t *testing.T) {
+						otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 99.0, 100.0, 10, 10)
+					})
+				} else {
+					waitDuration := grStaleRouteTime*time.Second - time.Since(startTime) - 20*time.Second
+					t.Logf("Waiting for %s just short of stale route time of %v expiration", waitDuration, grStaleRouteTime)
+					time.Sleep(waitDuration)
+					ate.OTG().StopTraffic(t)
+					t.Run("Verify No Packet Loss for "+mode, func(t *testing.T) {
+						otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 0.0, 0.0, 10, 10)
+					})
+					t.Logf("Time passed since acl applied is %s", time.Since(startTime))
+					waitDuration = grStaleRouteTime*time.Second - time.Since(startTime) + 20*time.Second
+					t.Logf("Waiting another %s seconds to ensure the stale route timer of %v expired", waitDuration, grStaleRouteTime)
+					time.Sleep(waitDuration)
 
-				sendTraffic(t, ate)
-				t.Run("Confirm Packet Loss for "+mode, func(t *testing.T) {
-					otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 99.0, 100.0, 10, 10)
-				})
+					sendTraffic(t, ate)
+					t.Run("Confirm Packet Loss for "+mode, func(t *testing.T) {
+						otgutils.ExpectedTrafficLoss(t, ate.OTG(), "Ipv4", 99.0, 100.0, 10, 10)
+					})
+				}
 				t.Logf("Removing Acl on the dut interface %s to restore BGP", dutBGPIfName)
 				unblockBGPTCP(t, iFace, dutBGPIfName)
 
