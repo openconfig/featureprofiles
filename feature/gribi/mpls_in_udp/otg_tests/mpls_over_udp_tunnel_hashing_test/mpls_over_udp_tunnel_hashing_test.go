@@ -783,10 +783,19 @@ func formatMPLSHeader(data []byte) string {
 
 func getPortInFrames(t *testing.T, ate *ondatra.ATEDevice, portNames []string) []uint64 {
 	t.Helper()
+	if len(portNames) == 0 {
+		return nil
+	}
+	batch := gnmi.OTGBatch()
+	for _, name := range portNames {
+		batch.AddPaths(gnmi.OTG().Port(name).Counters().InFrames())
+	}
+	results := gnmi.Get(t, ate.OTG(), batch.State())
 	rxs := make([]uint64, len(portNames))
 	for i, name := range portNames {
-		metrics := gnmi.Get(t, ate.OTG(), gnmi.OTG().Port(name).State())
-		rxs[i] = metrics.GetCounters().GetInFrames()
+		if port := results.GetPort(name); port != nil {
+			rxs[i] = port.GetCounters().GetInFrames()
+		}
 	}
 	return rxs
 }
