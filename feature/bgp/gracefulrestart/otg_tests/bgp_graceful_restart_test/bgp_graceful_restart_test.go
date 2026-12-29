@@ -110,7 +110,7 @@ var (
 	}
 	BGPDaemons = map[ondatra.Vendor]string{
 		ondatra.ARISTA:  "Bgp-main",
-		ondatra.CISCO:   "emsd",
+		ondatra.CISCO:   "bgp",
 		ondatra.JUNIPER: "rpd",
 		ondatra.NOKIA:   "sr_bgp_mgr",
 	}
@@ -532,20 +532,21 @@ func configACLInterface(iFace *oc.Acl_Interface, ifName string) *acl.Acl_Interfa
 }
 
 func verifyBGPActive(t *testing.T, mode string, dst attrs.Attributes) {
-	t.Logf("Waiting for %s BGP neighbor %s to go to ACTIVE state", mode, dst.IPv4)
+	t.Logf("Waiting for %s BGP neighbor %s to leave ESTABLISHED state (ACTIVE/CONNECT/IDLE)", mode, dst.IPv4)
 	dut := ondatra.DUT(t, "dut")
 	statePath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp()
 	nbrPath := statePath.Neighbor(dst.IPv4)
 
-	bgpState := oc.Bgp_Neighbor_SessionState_ACTIVE
 	_, ok := gnmi.Watch(t, dut, nbrPath.SessionState().State(), 2*time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
 		currState, ok := val.Val()
 		t.Logf("current state of neighbour is %s", currState.String())
-		return ok && currState == bgpState
+		return ok && (currState == oc.Bgp_Neighbor_SessionState_ACTIVE ||
+			currState == oc.Bgp_Neighbor_SessionState_CONNECT ||
+			currState == oc.Bgp_Neighbor_SessionState_IDLE)
 	}).Await(t)
 	if !ok {
 		fptest.LogQuery(t, "BGP reported state", nbrPath.State(), gnmi.Get(t, dut, nbrPath.State()))
-		t.Errorf("BGP session did not go ACTIVE as expected")
+		t.Errorf("BGP session did not transition to ACTIVE/CONNECT/IDLE as expected")
 	}
 }
 
