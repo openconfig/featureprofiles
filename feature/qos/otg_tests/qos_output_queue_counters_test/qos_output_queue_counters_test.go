@@ -625,9 +625,10 @@ func (checks *qosChecks) run(ctx context.Context, t *testing.T) bool {
 	return len(errs) == 0
 }
 
-// checkStateOrConfig is only for leaves with a documented state gap on a
-// platform with qos_get_state_path_unsupported. It selects the RPC before
-// issuing any request. A failed state watch never falls back to configuration.
+// checkStateOrConfig is only for the forwarding-group and queue leaves that
+// Arista does not return in state, on a platform with
+// qos_get_state_path_unsupported. It selects the RPC before issuing any
+// request. A failed state watch never falls back to configuration.
 func checkStateOrConfig[T any](checks *qosChecks, state ygnmi.SingletonQuery[T], config ygnmi.ConfigQuery[T], want T, equal func(T, T) bool) {
 	if !checks.configReadback {
 		watchLeaf(checks, state, want, func(v T, present bool) bool { return present && equal(v, want) })
@@ -684,16 +685,16 @@ func sameDSCPSet(a, b []uint8) bool {
 }
 
 // Each component has a shared deadline rather than one full timeout per leaf.
-// Only the leaves passed to checkStateOrConfig may be read from configuration.
+// Only the forwarding-group and queue leaves passed to checkStateOrConfig may be
+// read from configuration.
 func verifyQoS(t *testing.T, dut *ondatra.DUTDevice, in, outStateID string, classes []trafficClass) {
 	q := gnmi.OC().Qos()
 	configReadback := deviations.QosGetStatePathUnsupported(dut)
 	outputState := q.Interface(outStateID).Output()
-	outputConfig := q.Interface(qoscfg.QosInterfaceID(dut, outStateID)).Output()
 	t.Run("classifiers", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), convergenceTimeout)
 		defer cancel()
-		checks := newQoSChecks(t, dut, configReadback)
+		checks := newQoSChecks(t, dut, false)
 		for _, family := range []struct {
 			name    string
 			kind    oc.E_Qos_Classifier_Type
@@ -703,24 +704,23 @@ func verifyQoS(t *testing.T, dut *ondatra.DUTDevice, in, outStateID string, clas
 			{classifier6, oc.Qos_Classifier_Type_IPV6, oc.Input_Classifier_Type_IPV6},
 		} {
 			cl := q.Classifier(family.name)
-			checkStateOrConfig(checks, cl.Name().State(), cl.Name().Config(), family.name, equal)
+			checkState(checks, cl.Name().State(), family.name)
 			checkState(checks, cl.Type().State(), family.kind)
 			binding := q.Interface(qoscfg.QosClassifierInterfaceID(dut, in)).Input().Classifier(family.binding)
-			checkStateOrConfig(checks, binding.Name().State(), binding.Name().Config(), family.name, equal)
+			checkState(checks, binding.Name().State(), family.name)
 			checkState(checks, binding.Type().State(), family.binding)
 			for i, c := range classes {
 				id := strconv.Itoa(i)
 				term := cl.Term(id)
 				checkState(checks, term.Id().State(), id)
 				checkState(checks, term.Actions().TargetGroup().State(), c.group())
-				if family.kind == oc.Qos_Classifier_Type_IPV6 {
-					watchLeaf(checks, term.Conditions().Ipv6().DscpSet().State(), c.matches, func(v []uint8, present bool) bool {
-						return present && sameDSCPSet(v, c.matches)
-					})
-				} else {
-					dscp := term.Conditions().Ipv4().DscpSet()
-					checkStateOrConfig(checks, dscp.State(), dscp.Config(), c.matches, sameDSCPSet)
+				dscp := term.Conditions().Ipv6().DscpSet().State()
+				if family.kind == oc.Qos_Classifier_Type_IPV4 {
+					dscp = term.Conditions().Ipv4().DscpSet().State()
 				}
+				watchLeaf(checks, dscp, c.matches, func(v []uint8, present bool) bool {
+					return present && sameDSCPSet(v, c.matches)
+				})
 			}
 		}
 		checks.run(ctx, t)
@@ -742,12 +742,10 @@ func verifyQoS(t *testing.T, dut *ondatra.DUTDevice, in, outStateID string, clas
 	t.Run("scheduler", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), convergenceTimeout)
 		defer cancel()
-		checks := newQoSChecks(t, dut, configReadback)
+		checks := newQoSChecks(t, dut, false)
 		policy := q.SchedulerPolicy(scheduler)
-		checkStateOrConfig(checks, policy.Name().State(), policy.Name().Config(), scheduler, equal)
-		state := outputState.SchedulerPolicy().Name().State()
-		config := outputConfig.SchedulerPolicy().Name().Config()
-		checkStateOrConfig(checks, state, config, scheduler, equal)
+		checkState(checks, policy.Name().State(), scheduler)
+		checkState(checks, outputState.SchedulerPolicy().Name().State(), scheduler)
 		for _, seq := range []uint32{0, 1} {
 			s := policy.Scheduler(seq)
 			checkState(checks, s.Sequence().State(), seq)
@@ -866,7 +864,8 @@ func queueSnapshot(queue *oc.Qos_Interface_Output_Queue) (queueCounters[uint64],
 	return queueCounters[uint64]{*queue.TransmitPkts, *queue.TransmitOctets, *queue.DroppedPkts, *queue.DroppedOctets}, nil
 }
 
-// readCounters requests every required leaf in a single Get STATE. A missing
+// readCounters requests every required leaf in a single Subscribe ONCE. Some
+// devices accept only CONFIG for gNMI Get, so Get STATE is not used. A missing
 // path invalidates the snapshot, even when the expected value would be zero.
 func readCounters(t *testing.T, dut *ondatra.DUTDevice, id string, classes []trafficClass) snapshot {
 	t.Helper()
@@ -875,24 +874,24 @@ func readCounters(t *testing.T, dut *ondatra.DUTDevice, id string, classes []tra
 		q := gnmi.OC().Qos().Interface(id).Output().Queue(c.queue)
 		batch.AddPaths(q.TransmitPkts(), q.TransmitOctets(), q.DroppedPkts(), q.DroppedOctets())
 	}
-	dev := dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithUseGet())
-	result := gnmi.Lookup(t, dev, batch.State())
+	// ygnmi.Lookup without WithUseGet sends a gNMI Subscribe with mode ONCE.
+	result := gnmi.Lookup(t, dut, batch.State())
 	root, present := result.Val()
 	if !present || root == nil || result.ComplianceErrors != nil {
-		t.Fatalf("invalid Get STATE snapshot on %s: present=%t, errors=%v", id, present, result.ComplianceErrors)
+		t.Fatalf("invalid Subscribe ONCE snapshot on %s: present=%t, errors=%v", id, present, result.ComplianceErrors)
 	}
 	output := root.GetQos().GetInterface(id).GetOutput()
 	values := make(snapshot, len(classes))
 	for _, c := range classes {
 		v, err := queueSnapshot(output.GetQueue(c.queue))
 		if err != nil {
-			t.Errorf("Get STATE %s queue %s: %v", id, c.queue, err)
+			t.Errorf("Subscribe ONCE %s queue %s: %v", id, c.queue, err)
 			continue
 		}
 		values[c.queue] = v
 	}
 	if len(values) != len(classes) {
-		t.Fatalf("incomplete Get STATE snapshot: %d/%d queues", len(values), len(classes))
+		t.Fatalf("incomplete Subscribe ONCE snapshot: %d/%d queues", len(values), len(classes))
 	}
 	return values
 }

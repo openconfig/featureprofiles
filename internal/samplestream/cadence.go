@@ -40,7 +40,7 @@ type CadenceOptions struct {
 	Timeout                     time.Duration // Post-sync collection window; also bounds initial sync separately.
 	MinUpdates                  int           // Required for each requested path.
 	TolerancePct                float64       // Percentage of Interval from 0 to 100, e.g. 50 for ±50%.
-	AllowUnchangedZeroTimestamp bool          // Skip Notification.timestamp gap and lag drift when a counter stays 0.
+	AllowUnchangedZeroTimestamp bool          // Skip Notification.timestamp gap and lag drift while a counter stays 0 and unchanged.
 }
 
 // validate rejects options that would make the cadence limits meaningless.
@@ -125,8 +125,10 @@ func receivePostSync(ctx context.Context, recv func() (*gpb.SubscribeResponse, e
 		if err != nil {
 			return fmt.Errorf("receive SAMPLE response (synced=%t): %w", !deadline.IsZero(), err)
 		}
-		if deadline.IsZero() {
-			if resp.GetSyncResponse() {
+		var n *gpb.Notification
+		switch r := resp.GetResponse().(type) {
+		case *gpb.SubscribeResponse_SyncResponse:
+			if deadline.IsZero() && r.SyncResponse {
 				// The sync can race with the timer or a cancellation. Resetting
 				// a fired timer would not revive the canceled stream.
 				if !timer.Stop() {
@@ -139,8 +141,15 @@ func receivePostSync(ctx context.Context, recv func() (*gpb.SubscribeResponse, e
 				timer.Reset(opts.Timeout)
 			}
 			continue
+		case *gpb.SubscribeResponse_Update:
+			n = r.Update
+		default:
+			// Includes in-band errors, which must fail without waiting for the timeout.
+			return fmt.Errorf("unexpected SubscribeResponse %T: %v", r, resp)
 		}
-		n := resp.GetUpdate()
+		if deadline.IsZero() {
+			continue
+		}
 		for _, d := range n.GetDelete() {
 			key, err := deletedSample(n.GetPrefix(), d, samples)
 			if err != nil {
@@ -161,6 +170,9 @@ func receivePostSync(ctx context.Context, recv func() (*gpb.SubscribeResponse, e
 			v, ok := u.GetVal().GetValue().(*gpb.TypedValue_UintVal)
 			if !ok {
 				return fmt.Errorf("%s: got %T, want uint64", key, u.GetVal().GetValue())
+			}
+			if n.GetTimestamp() <= 0 {
+				return fmt.Errorf("%s: notification timestamp %d, want positive", key, n.GetTimestamp())
 			}
 			samples[key] = append(samples[key], Update{
 				Key:          key,
@@ -253,8 +265,16 @@ func VerifyCadence(key string, updates []Update, opts CadenceOptions) []error {
 	}
 	tolerance := time.Duration(float64(opts.Interval) * opts.TolerancePct / 100)
 	low, high := opts.Interval-tolerance, opts.Interval+tolerance
+	// With AllowUnchangedZeroTimestamp, a sample is stale when its counter is 0
+	// and unchanged from its neighbor. The first sample has only a successor.
 	unchangedZero := func(i int) bool {
-		return opts.AllowUnchangedZeroTimestamp && i > 0 && updates[i].Value == 0 && updates[i-1].Value == 0
+		if !opts.AllowUnchangedZeroTimestamp || updates[i].Value != 0 {
+			return false
+		}
+		if i == 0 {
+			return len(updates) > 1 && updates[1].Value == 0
+		}
+		return updates[i-1].Value == 0
 	}
 	// The minimum may occur after the worst delay. Subtracting it removes
 	// the constant clock offset between the device and the client.
@@ -282,8 +302,21 @@ func VerifyCadence(key string, updates []Update, opts CadenceOptions) []error {
 			continue
 		}
 		prev := updates[i-1]
-		if !skipTimestamp {
-			if gap := u.Notification.Sub(prev.Notification); gap <= 0 || gap < low || gap > high {
+		gap := u.Notification.Sub(prev.Notification)
+		switch {
+		case skipTimestamp:
+			// A stale timestamp may repeat, but must never go backwards.
+			if gap < 0 {
+				errs = append(errs, fmt.Errorf("%s sample %d: notification timestamp went back by %v", key, i+1, -gap))
+			}
+		case opts.AllowUnchangedZeroTimestamp && prev.Value == 0:
+			// The counter left 0, and the previous timestamp may be the stale
+			// time of an earlier change, so only the order is meaningful.
+			if gap <= 0 {
+				errs = append(errs, fmt.Errorf("%s sample %d: notification gap %v after a zero sample, want positive", key, i+1, gap))
+			}
+		default:
+			if gap <= 0 || gap < low || gap > high {
 				errs = append(errs, fmt.Errorf("%s sample %d: notification gap %v, want positive and within [%v, %v]", key, i+1, gap, low, high))
 			}
 		}

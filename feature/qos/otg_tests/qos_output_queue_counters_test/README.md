@@ -151,17 +151,12 @@ because it also covers convergence after the Set. Report unresolved paths,
 including checks that could not start before the deadline.
 
 For Cisco and Arista DUTs with `qos_get_state_path_unsupported`, read only
-these `config` leaves once with `gNMI.Get` after the successful Set, because at
-least one of the two platforms does not return their `state`:
+these `config` leaves once with `gNMI.Get` after the successful Set, because
+Arista does not return their `state`:
 
-*   `/qos/classifiers/classifier/config/name`
-*   `/qos/classifiers/classifier/terms/term/conditions/ipv4/config/dscp-set`
-*   `/qos/interfaces/interface/input/classifiers/classifier/config/name`
-*   `/qos/interfaces/interface/output/scheduler-policy/config/name`
 *   `/qos/forwarding-groups/forwarding-group/config/name`
 *   `/qos/forwarding-groups/forwarding-group/config/output-queue`
 *   `/qos/queues/queue/config/name`
-*   `/qos/scheduler-policies/scheduler-policy/config/name`
 
 This confirms configuration, not operational state. Verify every other leaf
 from `state`. Never substitute config for a failed state watch. Both subtests
@@ -240,7 +235,7 @@ criteria:
 *   Verify that the following telemetry paths exist on the QoS output interface
     of the DUT. Check all 28 leaves within one 60-second deadline. An explicit
     zero is present; an absent counter is not. Report unresolved paths and do
-    not start traffic if presence or the baseline Get fails.
+    not start traffic if presence or the baseline read fails.
     *   `/qos/interfaces/interface/output/queues/queue/state/transmit-pkts`
     *   `/qos/interfaces/interface/output/queues/queue/state/transmit-octets`
     *   `/qos/interfaces/interface/output/queues/queue/state/dropped-pkts`
@@ -262,9 +257,9 @@ criteria:
     `2001:db8::6` from `<ATE_PORT1>` to `<ATE_PORT2>`. Offer 3% of the slower
     link's line rate per flow (42% combined), keeping the combined load
     **`<= 50%`** of the `<DUT_PORT2>` line rate so that no queue is congested.
-*   Before starting traffic, take a baseline `gNMI.Get` of `transmit-pkts`,
-    `transmit-octets`, `dropped-pkts`, and `dropped-octets` for every output
-    queue on `<DUT_PORT2>`.
+*   Before starting traffic, take a baseline with one `gNMI.Subscribe`
+    (`mode = ONCE`) of `transmit-pkts`, `transmit-octets`, `dropped-pkts`, and
+    `dropped-octets` for every output queue on `<DUT_PORT2>`.
 *   Wait for ARP (IPv4) and neighbor discovery (IPv6) to resolve on
     `<ATE_PORT1>` and `<ATE_PORT2>`, then start traffic and keep it running
     throughout DP-1.4.1 and both DP-1.4.2 subscription windows. Do not restart
@@ -287,8 +282,9 @@ criteria:
     rely on a default `TARGET_DEFINED` or `ON_CHANGE` subscription for this
     wait, because it does not emit a second identical value once the counters
     stop changing. Read the final counter values. Both baseline and final
-    snapshots use one `gNMI.Get` of type `STATE` each, with all 28 explicit
-    paths. A missing leaf is an error, even for an expected zero.
+    snapshots use one `gNMI.Subscribe` with `mode = ONCE` each, with all 28
+    explicit `state` paths, because some devices accept only `CONFIG` for
+    `gNMI.Get`. A missing leaf is an error, even for an expected zero.
 *   Validate that every IPv4 and IPv6 flow has **0% packet loss**, and that
     for each queue the `transmit-pkts` delta (final value minus pre-traffic
     baseline) is **`>=`** the sum of packets received on `<ATE_PORT2>` for the
@@ -581,6 +577,7 @@ rpcs:
       Update:
       Delete:
     gNMI.Subscribe:
+      once: true
       sample: true
 ```
 

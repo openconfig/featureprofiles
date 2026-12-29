@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -50,6 +51,10 @@ func TestReceivePostSync(t *testing.T) {
 	port := &gpb.Path{Elem: []*gpb.PathElem{{Name: "oc:interface", Key: map[string]string{"oc:name": "port:1"}}}}
 	invalid := sample("a", 1)
 	invalid.GetUpdate().Update[0].Val = &gpb.TypedValue{Value: &gpb.TypedValue_StringVal{StringVal: "1"}}
+	zeroTimestamp := sample("a", 1)
+	zeroTimestamp.GetUpdate().Timestamp = 0
+	negativeTimestamp := sample("a", 1)
+	negativeTimestamp.GetUpdate().Timestamp = -1
 	for _, tc := range []struct {
 		name      string
 		responses []*gpb.SubscribeResponse
@@ -70,6 +75,9 @@ func TestReceivePostSync(t *testing.T) {
 			sample("a", 0), sample("a", 1), sample("b", 2),
 		}, false},
 		{"delete before sync", []*gpb.SubscribeResponse{remove(port), sync, sample("a", 0), sample("a", 1), sample("b", 2)}, false},
+		{"zero timestamp", []*gpb.SubscribeResponse{sync, zeroTimestamp, sample("b", 2)}, true},
+		{"negative timestamp", []*gpb.SubscribeResponse{sync, negativeTimestamp, sample("b", 2)}, true},
+		{"empty response", []*gpb.SubscribeResponse{sync, {}, sample("a", 0), sample("a", 1), sample("b", 2)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recv := func() (*gpb.SubscribeResponse, error) {
@@ -145,7 +153,7 @@ func TestReceivePostSyncWindow(t *testing.T) {
 		defer timer.Stop()
 		responses := []*gpb.SubscribeResponse{
 			{Response: &gpb.SubscribeResponse_SyncResponse{SyncResponse: true}},
-			{Response: &gpb.SubscribeResponse_Update{Update: &gpb.Notification{Update: []*gpb.Update{{
+			{Response: &gpb.SubscribeResponse_Update{Update: &gpb.Notification{Timestamp: 1, Update: []*gpb.Update{{
 				Path: &gpb.Path{Elem: []*gpb.PathElem{{Name: "a"}}},
 				Val:  &gpb.TypedValue{Value: &gpb.TypedValue_UintVal{UintVal: 1}},
 			}}}}},
@@ -168,6 +176,41 @@ func TestReceivePostSyncWindow(t *testing.T) {
 			t.Errorf("receivePostSync() kept samples %v, want one for /a", samples)
 		}
 	})
+}
+
+// An in-band error must fail at once, before or after the sync, instead of
+// waiting for the collection timeout.
+func TestReceivePostSyncInBandError(t *testing.T) {
+	inBand := &gpb.SubscribeResponse{Response: &gpb.SubscribeResponse_Error{Error: &gpb.Error{Code: 3, Message: "no sysdb paths"}}}
+	sync := &gpb.SubscribeResponse{Response: &gpb.SubscribeResponse_SyncResponse{SyncResponse: true}}
+	for _, tc := range []struct {
+		name      string
+		responses []*gpb.SubscribeResponse
+	}{
+		{"before sync", []*gpb.SubscribeResponse{inBand, sync}},
+		{"after sync", []*gpb.SubscribeResponse{sync, inBand}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			recv := func() (*gpb.SubscribeResponse, error) {
+				if calls == len(tc.responses) {
+					return nil, io.EOF
+				}
+				calls++
+				return tc.responses[calls-1], nil
+			}
+			opts := CadenceOptions{Timeout: time.Minute, MinUpdates: 1}
+			timer := time.NewTimer(opts.Timeout)
+			defer timer.Stop()
+			err := receivePostSync(t.Context(), recv, timer, map[string][]Update{"/a": nil}, opts)
+			if want := "SubscribeResponse_Error"; err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("receivePostSync() = %v, want error containing %q", err, want)
+			}
+			if want := slices.Index(tc.responses, inBand) + 1; calls != want {
+				t.Errorf("receivePostSync() read %d responses, want to stop after %d", calls, want)
+			}
+		})
+	}
 }
 
 func TestVerifyCadenceOptions(t *testing.T) {
@@ -233,6 +276,12 @@ func TestVerifyCadence(t *testing.T) {
 		{"unchanged zero repeated timestamp allowed", []Update{sample(0, 0, 0), sample(0, 10, 0), sample(0, 20, 0)}, ""},
 		{"unchanged zero still checks receive gap", []Update{sample(0, 0, 0), sample(0, 20, 0), sample(0, 20, 0)}, "receive gap"},
 		{"unchanged nonzero still checks notification gap", []Update{sample(0, 0, 5), sample(0, 10, 5), sample(0, 20, 5)}, "notification gap"},
+		{"stale zero timestamp going backwards fails", []Update{sample(10, 0, 0), sample(10, 10, 0), sample(5, 20, 0)}, "went back"},
+		{"counter leaving zero after stale samples allowed", []Update{sample(0, 0, 0), sample(0, 10, 0), sample(0, 20, 0), sample(30, 30, 1)}, ""},
+		{"counter leaving zero with backwards timestamp fails", []Update{sample(10, 0, 0), sample(10, 10, 0), sample(5, 20, 1)}, "after a zero sample"},
+		{"counter leaving zero with repeated timestamp fails", []Update{sample(10, 0, 0), sample(10, 10, 0), sample(10, 20, 1)}, "after a zero sample"},
+		{"stale first zero sample excluded from lag baseline", []Update{sample(-50, 0, 0), sample(-50, 10, 0), sample(20, 20, 1), sample(30, 30, 2)}, ""},
+		{"changing counter after a zero keeps lag drift strict", []Update{sample(0, 0, 0), sample(10, 10, 1), sample(14, 20, 2)}, "lag drift"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			errs := VerifyCadence("counter", tc.updates, allowZeroOpts)
