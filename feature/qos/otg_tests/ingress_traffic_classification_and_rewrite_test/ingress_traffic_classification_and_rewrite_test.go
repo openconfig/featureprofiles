@@ -1046,6 +1046,7 @@ func processCapture(t *testing.T, ate *ondatra.ATEDevice, port string) string {
 
 func verifyMplsSwapPushCapture(t *testing.T, ate *ondatra.ATEDevice, port string, expLabel int, expectedEXP int, checkExp bool) {
 	pcapfilename := processCapture(t, ate, port)
+	defer os.Remove(pcapfilename)
 	handle, err := pcap.OpenOffline(pcapfilename)
 	if err != nil {
 		t.Fatal(err)
@@ -1089,6 +1090,7 @@ func verifyMplsSwapPushCapture(t *testing.T, ate *ondatra.ATEDevice, port string
 
 func verifyMplsPopCapture(t *testing.T, ate *ondatra.ATEDevice, port string) {
 	pcapfilename := processCapture(t, ate, port)
+	defer os.Remove(pcapfilename)
 	handle, err := pcap.OpenOffline(pcapfilename)
 	if err != nil {
 		t.Fatal(err)
@@ -1108,6 +1110,7 @@ func verifyMplsPopCapture(t *testing.T, ate *ondatra.ATEDevice, port string) {
 
 func verifyIpv4DscpCapture(t *testing.T, ate *ondatra.ATEDevice, port string) {
 	pcapfilename := processCapture(t, ate, port)
+	defer os.Remove(pcapfilename)
 	handle, err := pcap.OpenOffline(pcapfilename)
 	if err != nil {
 		t.Fatal(err)
@@ -1146,6 +1149,7 @@ func isAllowedRemarkedIPv6DSCP(dscp uint8) bool {
 
 func verifyIpv6DscpCapture(t *testing.T, ate *ondatra.ATEDevice, port string) {
 	pcapfilename := processCapture(t, ate, port)
+	defer os.Remove(pcapfilename)
 	handle, err := pcap.OpenOffline(pcapfilename)
 	if err != nil {
 		t.Fatal(err)
@@ -1188,7 +1192,7 @@ func verify_classifier_packets(t *testing.T, dut *ondatra.DUTDevice, classifier 
 	const timeout = 10 * time.Second
 	isPresent := func(val *ygnmi.Value[uint64]) bool { return val.IsPresent() }
 
-	_, ok := gnmi.WatchAll(t, dut.GNMIOpts().WithYGNMIOpts(opts...), gnmi.OC().Qos().Interface(dp1.Name()).Input().ClassifierAny().Term(stateTermID).MatchedPackets().State(), timeout, isPresent).Await(t)
+	_, ok := gnmi.Watch(t, dut.GNMIOpts().WithYGNMIOpts(opts...), gnmi.OC().Qos().Interface(dp1.Name()).Input().Classifier(classifier).Term(stateTermID).MatchedPackets().State(), timeout, isPresent).Await(t)
 	if !ok {
 		t.Errorf("Unable to find matched packets for classifier %v term %s", classifier, stateTermID)
 	}
@@ -1389,6 +1393,7 @@ func checkGreCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType s
 		innerLayerType = layers.LayerTypeIPv6
 	}
 	pcapfilename := processCapture(t, ate, port)
+	defer os.Remove(pcapfilename)
 	handle, err := pcap.OpenOffline(pcapfilename)
 	if err != nil {
 		t.Fatal(err)
@@ -1460,6 +1465,7 @@ func checkGreCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType s
 
 func checkGueCapture(t *testing.T, ate *ondatra.ATEDevice, port string, ipType string) {
 	pcapfilename := processCapture(t, ate, port)
+	defer os.Remove(pcapfilename)
 	handle, err := pcap.OpenOffline(pcapfilename)
 	if err != nil {
 		t.Fatal(err)
