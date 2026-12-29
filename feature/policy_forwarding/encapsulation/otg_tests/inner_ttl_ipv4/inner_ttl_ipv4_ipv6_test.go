@@ -246,12 +246,18 @@ func nextAggregates(t *testing.T, dut *ondatra.DUTDevice, n int) []string {
 	if err != nil {
 		t.Fatalf("Cannot extract integer from %q: %v", firstAgg, err)
 	}
+	existingInterfaces := make(map[string]bool)
+	for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().InterfaceAny().Name().State()) {
+		if name, present := v.Val(); present {
+			existingInterfaces[name] = true
+		}
+	}
 	aggs := []string{firstAgg}
 	for i := start + 1; len(aggs) < n; i++ {
 		agg := aggNumRE.ReplaceAllStringFunc(firstAgg, func(_ string) string {
 			return strconv.Itoa(i)
 		})
-		if _, present := gnmi.Lookup(t, dut, gnmi.OC().Interface(agg).Name().State()).Val(); !present {
+		if !existingInterfaces[agg] {
 			aggs = append(aggs, agg)
 		}
 	}
@@ -587,6 +593,26 @@ func verifyTrafficFlow(t *testing.T, ate *ondatra.ATEDevice, c gosnappi.Config, 
 	}
 }
 
+// getPortInFrames returns the current InFrames counter for each OTG port using a single batched gNMI query.
+func getPortInFrames(t *testing.T, ate *ondatra.ATEDevice, portNames []string) map[string]uint64 {
+	t.Helper()
+	counts := make(map[string]uint64, len(portNames))
+	if len(portNames) == 0 {
+		return counts
+	}
+	batch := gnmi.OTGBatch()
+	for _, name := range portNames {
+		batch.AddPaths(gnmi.OTG().Port(name).Counters().InFrames())
+	}
+	results := gnmi.Get(t, ate.OTG(), batch.State())
+	for _, name := range portNames {
+		if port := results.GetPort(name); port != nil {
+			counts[name] = port.GetCounters().GetInFrames()
+		}
+	}
+	return counts
+}
+
 // otgOperation orchestrates the entire OTG workflow for traffic validation.
 // It validates ATE packet counters, enables capture on specified ports, pushes configuration, starts protocols, ensures DUT ports are up, starts capture, runs traffic for a fixed duration, stops traffic, stops capture, verifies traffic flow, and validates captured packets.
 func otgOperation(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, otgConfig *otg.OTG, config gosnappi.Config, flow, protoType string, ttl int) {
@@ -597,24 +623,32 @@ func otgOperation(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice, 
 
 	cs := otgutils.StartCapture(t, otgConfig)
 	defer otgutils.StopCapture(t, otgConfig, cs)
+	beforeInFrames := getPortInFrames(t, ate, capturePorts)
 	otgConfig.StartTraffic(t)
 	time.Sleep(trafficDuration)
 	otgConfig.StopTraffic(t)
+	afterInFrames := getPortInFrames(t, ate, capturePorts)
 
 	otgutils.StopCapture(t, otgConfig, cs)
+	rxDelta := make(map[string]uint64, len(capturePorts))
+	for _, p := range capturePorts {
+		if afterInFrames[p] > beforeInFrames[p] {
+			rxDelta[p] = afterInFrames[p] - beforeInFrames[p]
+		}
+	}
 	verifyTrafficFlow(t, ate, config, flow)
 	if protoType == "ipv4" {
 		IPList, err := iputil.GenerateIPsWithStep(v4DstNet, dstIPcount, "0.0.0.1")
 		if err != nil {
 			t.Fatalf("Failed to generate expected IPv4 addresses: %v", err)
 		}
-		captureAndValidatePackets(t, ate, IPList, protoType, ttl)
+		captureAndValidatePackets(t, ate, IPList, protoType, ttl, rxDelta)
 	} else {
 		IPList, err := iputil.GenerateIPv6sWithStep(v6DstNet, dstIPcount, v6Step)
 		if err != nil {
 			t.Fatalf("Failed to generate expected IPv6 addresses: %v", err)
 		}
-		captureAndValidatePackets(t, ate, IPList, protoType, ttl)
+		captureAndValidatePackets(t, ate, IPList, protoType, ttl, rxDelta)
 	}
 }
 
@@ -637,36 +671,52 @@ func validateATEPkts(t *testing.T, otgConfig *otg.OTG, flowName string) {
 }
 
 // captureAndValidatePackets captures packets on all configured capture ports and validates them against expected values (outer tunnel headers, destination IPs, TTL/HopLimit, MPLS label).
-func captureAndValidatePackets(t *testing.T, ate *ondatra.ATEDevice, dstIPs []string, protocolType string, ttl int) {
+func captureAndValidatePackets(t *testing.T, ate *ondatra.ATEDevice, dstIPs []string, protocolType string, ttl int, rxDelta map[string]uint64) {
 	t.Helper()
 	totalMatched := 0
 	totalMismatched := 0
 	var firstErr string
 	for _, p := range capturePorts {
-		packetCaptureGRE := processCapture(t, ate.OTG(), p)
-		defer os.Remove(packetCaptureGRE)
-		fi, err := os.Stat(packetCaptureGRE)
-		if err != nil {
-			t.Errorf("Failed to stat capture file for %s: %v", p, err)
-			continue
-		}
-		if fi.Size() == 0 {
-			t.Logf("Capture file for port %s is empty (0 bytes); skipping", p)
-			continue
-		}
-		handle, err := pcap.OpenOffline(packetCaptureGRE)
-		if err != nil {
-			t.Errorf("Failed to open capture file for %s: %v", p, err)
-			continue
-		}
-		defer handle.Close()
-		packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-		matched, mismatched, errMsg := validatePackets(t, packetSource, dstIPs, ttl, mplsLabel, protocolType)
-		totalMatched += matched
-		totalMismatched += mismatched
-		if firstErr == "" && errMsg != "" {
-			firstErr = errMsg
-		}
+		func(port string) {
+			packetCaptureGRE := processCapture(t, ate.OTG(), port)
+			if packetCaptureGRE != "" {
+				defer os.Remove(packetCaptureGRE)
+			}
+			fi, err := os.Stat(packetCaptureGRE)
+			if err != nil {
+				t.Errorf("Failed to stat capture file for %s: %v", port, err)
+				return
+			}
+			if fi.Size() == 0 {
+				if rxDelta[port] > 0 {
+					t.Errorf("Capture for port %s has 0 packets (size=%d bytes) despite receiving %d frames during capture", port, fi.Size(), rxDelta[port])
+				} else {
+					t.Logf("Capture file for port %s is empty (0 bytes) and received 0 frames during capture", port)
+				}
+				return
+			}
+			handle, err := pcap.OpenOffline(packetCaptureGRE)
+			if err != nil {
+				t.Errorf("Failed to open capture file for %s: %v", port, err)
+				return
+			}
+			defer handle.Close()
+			packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
+			capturedPkts, matched, mismatched, errMsg := validatePackets(t, packetSource, dstIPs, ttl, mplsLabel, protocolType)
+			if capturedPkts == 0 {
+				if rxDelta[port] > 0 {
+					t.Errorf("Capture for port %s has 0 packets (size=%d bytes) despite receiving %d frames during capture", port, fi.Size(), rxDelta[port])
+				} else {
+					t.Logf("Capture for port %s has 0 packets (size=%d bytes) and received 0 frames during capture", port, fi.Size())
+				}
+				return
+			}
+			totalMatched += matched
+			totalMismatched += mismatched
+			if firstErr == "" && errMsg != "" {
+				firstErr = errMsg
+			}
+		}(p)
 	}
 	if totalMismatched > 0 {
 		t.Errorf("packet validation failed for protocol=%s: %d mismatched packets (matched %d); first mismatch: %s", protocolType, totalMismatched, totalMatched, firstErr)
@@ -678,7 +728,7 @@ func captureAndValidatePackets(t *testing.T, ate *ondatra.ATEDevice, dstIPs []st
 }
 
 // validatePackets iterates through captured packets and validates outer GRE/MPLS tunnel headers and inner IP TTL/HopLimit.
-func validatePackets(t *testing.T, packetSource *gopacket.PacketSource, expectedIPs []string, expectedTTL, expectedLabel int, protocolType string) (matchedCount, mismatchCount int, firstErr string) {
+func validatePackets(t *testing.T, packetSource *gopacket.PacketSource, expectedIPs []string, expectedTTL, expectedLabel int, protocolType string) (capturedPkts, matchedCount, mismatchCount int, firstErr string) {
 	t.Helper()
 	expectedTunnelDsts := []string{IPv4TunnelDstA, IPv4TunnelDstB}
 	recordErr := func(msg string) {
@@ -689,6 +739,7 @@ func validatePackets(t *testing.T, packetSource *gopacket.PacketSource, expected
 	}
 
 	for packet := range packetSource.Packets() {
+		capturedPkts++
 		var outerIPv4 *layers.IPv4
 		var innerIPv4 *layers.IPv4
 		var innerIPv6 *layers.IPv6
@@ -785,7 +836,7 @@ func validatePackets(t *testing.T, packetSource *gopacket.PacketSource, expected
 
 		matchedCount++
 	}
-	return matchedCount, mismatchCount, firstErr
+	return capturedPkts, matchedCount, mismatchCount, firstErr
 }
 
 // enableCapture configures packet capture on the provided OTG configuration for the specified port names. The captures are stored in PCAP format.
