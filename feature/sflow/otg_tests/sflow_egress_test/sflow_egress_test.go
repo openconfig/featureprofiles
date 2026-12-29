@@ -295,7 +295,7 @@ func TestSFlowEgressTraffic(t *testing.T) {
 			v, present := val.Val()
 			return !present || !v
 		}).Await(t); !ok {
-			t.Errorf("sFlow interface %s enabled state did not become disabled or absent: got %v", p2.Name(), val)
+			t.Fatalf("sFlow interface %s enabled state did not become disabled or absent: got %v", p2.Name(), val)
 		}
 		// SFLOW-2.2.2_IPv6 replaces /sampling/sflow/config with only the IPv6 collector.
 		teardownIP := IPv6
