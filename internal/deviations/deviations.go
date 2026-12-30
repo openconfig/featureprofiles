@@ -2719,3 +2719,12 @@ func GrpcAaaSessionStateNativePath(dut *ondatra.DUTDevice) string {
 func BGPConfederationOCUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpConfederationOcUnsupported()
 }
+
+// BgpRouteReflectorClientViaClusterID returns true if the device rejects the
+// BGP neighbor route-reflector-client config leaf and instead makes the
+// neighbor a route-reflector client when route-reflector-cluster-id is
+// configured.
+// Juniper: https://issuetracker.google.com/534122367
+func BgpRouteReflectorClientViaClusterID(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpRouteReflectorClientViaClusterId()
+}
