@@ -17,12 +17,13 @@ can clear the condition.
 This test reads the component inventory of the DUT once and compares the
 total number of `FAN_TRAY_CONTROLLER` components, populated or empty, with
 the number expected for the DUT platform. The expected number is supplied as
-a test parameter, so the same procedure applies to every platform: platforms
-without separate fan tray controllers expect `0`, and platforms with them
-expect their physical controller count.
+a test parameter whose default is `0`, so the same procedure applies to every
+platform: platforms without separate fan tray controllers use the default,
+and platforms with them set their physical controller count.
 
 Hardware inventory positions are static while the DUT is in steady state, so
-a single gNMI `Get` snapshot is sufficient to evaluate them. Streaming
+a single gNMI `Subscribe` snapshot with mode `ONCE` is sufficient to evaluate
+them. Streaming
 interval validation does not apply to this test.
 
 The test is read-only. It performs no gNMI `Set` and changes no state on the
@@ -36,8 +37,8 @@ DUT.
 
 | Parameter | Kind | Default | Description |
 | :-------- | :--- | :------ | :---------- |
-| `arg_num_fan_tray_controllers` | Command-line flag | `-1` | Expected total number of components of type `FAN_TRAY_CONTROLLER` on the DUT, populated and empty combined. `-1` means the expected number is not configured, and PLT-1.4.1 is reported as Skipped without issuing any RPC. `0` means the platform has no fan tray controller positions. Any value less than `-1` is invalid, and PLT-1.4.1 is reported as Failed without issuing any RPC. |
-| `rpc_timeout` | Test constant (not a flag) | `60s` | Upper bound for the single gNMI `Get` of `/components/component`. A single inventory read completes well within this bound on modular chassis, and the bound is far below the per-test run time. |
+| `arg_num_fan_tray_controllers` | Command-line flag defined by this test | `0` | Expected total number of components of type `FAN_TRAY_CONTROLLER` on the DUT, populated and empty combined. The default `0` means that no platform is expected to report a `FAN_TRAY_CONTROLLER` component unless its physical count is configured with this flag. `-1` disables the check, and PLT-1.4.1 is reported as Skipped without issuing any RPC. Any value less than `-1` is invalid, and PLT-1.4.1 is reported as Failed without issuing any RPC. |
+| `rpc_timeout` | Test constant (not a flag) | `180s` | Upper bound for the single gNMI `Subscribe` with mode `ONCE` for `/components/component`, from the request until the final `sync_response`. Large modular chassis can need more than a minute to return the full inventory, so the bound leaves margin while staying far below the per-test run time. |
 
 ## Result strings
 
@@ -46,15 +47,16 @@ reused verbatim in the procedure and in the Pass, Fail and Skipped criteria.
 
 | ID | Result | Exact string |
 | :- | :----- | :----------- |
-| R1 | Skipped | `expected FAN_TRAY_CONTROLLER count not configured (arg_num_fan_tray_controllers=-1)` |
+| R1 | Skipped | `FAN_TRAY_CONTROLLER check disabled (arg_num_fan_tray_controllers=-1)` |
 | R2 | Failed | `invalid arg_num_fan_tray_controllers {value}: must be -1 or >= 0` |
 | R3 | Failed | `component inventory not verified: {reason}` |
 | R4 | Passed | `FAN_TRAY_CONTROLLER components: got {got}, want {want}` |
 | R5 | Passed | `FAN_TRAY_CONTROLLER components: got 0, want 0 (no FAN_TRAY_CONTROLLER components reported)` |
 | R6 | Failed | `FAN_TRAY_CONTROLLER components: got {got} [{name} (empty={empty}), ...], want {want}` |
 | L1 | Log | `FAN_TRAY_CONTROLLER component: {name} (empty={empty})` |
-| L2 | Log | `components without type: [{name}, ...]` |
+| L2 | Log | `components without type: {count} [{name}, ...]` |
 | L3 | Log | `FAN_TRAY components: populated {count} [{name}, ...], empty {count} [{name}, ...]` |
+| L4 | Log | `noncompliant data not used by the verdict: {count} errors, first: {detail}` |
 
 The `{reason}` in R3 is exactly one of the following, listed in the order in
 which they are evaluated in Setup step 3:
@@ -76,6 +78,17 @@ R6 is a single line. When `got` is `0` and `want` is greater than `0`, the
 component list is printed as `[]`, which is intentional and shows that no
 `FAN_TRAY_CONTROLLER` component was reported.
 
+In L4, `{count}` is the number of noncompliant items that do not affect the
+verdict and `{detail}` is the path and error of the first one.
+
+In L2, `{count}` is the number of components without `state/type`; at most
+the first 20 names are listed, followed by `, ...` when the list is
+truncated.
+
+L4 is expected on all platforms, because devices also report vendor
+extensions that are outside the OpenConfig schema. It is informational only
+and never changes the verdict.
+
 ## Procedure
 
 ### Test environment setup
@@ -84,40 +97,45 @@ The setup steps run in the order below. The first step that produces a
 verdict ends the test with that verdict.
 
 *   Setup step 1 - Validate the parameter before contacting the DUT.
-    *   If `arg_num_fan_tray_controllers` is `-1`, report PLT-1.4.1 as Skipped
-        with R1. No RPC is issued to the DUT.
+    *   If `arg_num_fan_tray_controllers` is `-1`, the check is disabled:
+        report PLT-1.4.1 as Skipped with R1. No RPC is issued to the DUT.
     *   If `arg_num_fan_tray_controllers` is less than `-1`, report PLT-1.4.1
         as Failed with R2. No RPC is issued to the DUT.
+    *   Otherwise, including the default `0`, continue with Setup step 2.
 *   Setup step 2 - Read the component inventory.
     *   The DUT is booted, has completed initialization, and is reachable via
         gNMI. No configuration is pushed to the DUT.
-    *   Issue exactly one gNMI `Get` RPC with the following `GetRequest`
-        fields, bounded by `rpc_timeout`:
-        *   path: `/components/component`
+    *   Issue exactly one gNMI `Subscribe` RPC with a `SubscriptionList` of
+        mode `ONCE`, bounded by `rpc_timeout`:
+        *   path: `/components/component` (no list key, so every component is
+            returned)
         *   origin: `openconfig`
-        *   type: `STATE`
-        *   encoding: `JSON_IETF`
-    *   The gNMI `Get` RPC is used by design, not a gNMI `Subscribe` with mode
-        `ONCE`. `Get` is a single request and response that matches how
-        inventory is read by management systems, and it opens no stream on
-        the DUT. A `Get` that returns `NOT_FOUND` for the path is treated as a
-        response with no components.
-    *   No gNMI `Subscribe` stream is opened and no further RPC is issued, so
-        every check below evaluates the same snapshot.
+        *   encoding: `PROTO`
+    *   A subscription with mode `ONCE` returns the current state followed by
+        a `sync_response`, after which the DUT closes the RPC. It is the read
+        mode used by the gNMI-1.4 inventory test on every platform. Some
+        platforms accept gNMI `Get` only with `type: CONFIG`, so `Get` with
+        `type: STATE` is not used. A request that returns `NOT_FOUND` for the
+        path is treated as a response with no components.
+    *   No `STREAM` or `POLL` subscription is opened and no further RPC is
+        issued, so every check below evaluates the same snapshot.
 *   Setup step 3 - Check that the snapshot can be evaluated. Evaluate the
     conditions in the order below and report PLT-1.4.1 as Failed with R3 and
     the reason of the first condition that matches:
-    *   The `Get` does not complete within `rpc_timeout`, including a
+    *   The request does not complete within `rpc_timeout`, including a
         `DEADLINE_EXCEEDED` status: `timeout after {rpc_timeout}`. This is
         checked before any other error so that a timeout is never reported
         as a generic error.
-    *   The `Get` returns any other error, other than `NOT_FOUND`, which is
+    *   The request returns any other error, other than `NOT_FOUND`, which is
         handled as described in Setup step 2: `get error: {err}`.
-    *   The response cannot be decoded against the OpenConfig schema, for
-        example because a leaf carries a value that is not defined in the
-        model: `schema decode error at {path}: {err}`. The `{path}` names
-        the failing node, so a reader can see whether the defect is in a
-        fan-related component or elsewhere in the inventory. Decoding comes
+    *   A leaf used by the verdict, `/components/component/state/name`,
+        `/components/component/state/type` or
+        `/components/component/state/empty`, cannot be decoded against the
+        OpenConfig schema, for example because it carries a value that is not
+        defined in the model: `schema decode error at {path}: {err}`. Other
+        noncompliant data, such as leaves outside the OpenConfig schema that
+        the DUT also reports, does not affect the verdict and is logged with
+        L4. Decoding comes
         before the checks below because they need the decoded components.
     *   The decoded response contains no components:
         `no components returned`.
@@ -178,11 +196,11 @@ verdict.
 
 | Condition | Result |
 | :-------- | :----- |
-| `arg_num_fan_tray_controllers` is `-1` | Skipped with R1; no RPC issued |
+| `arg_num_fan_tray_controllers` is `-1` (check disabled) | Skipped with R1; no RPC issued |
 | `arg_num_fan_tray_controllers` is less than `-1` | Failed with R2; no RPC issued |
-| Setup `Get` does not complete within `rpc_timeout` | Failed with R3 `timeout after {rpc_timeout}` |
-| Setup `Get` returns any other error, other than `NOT_FOUND` | Failed with R3 `get error: {err}` |
-| Response cannot be decoded against the OpenConfig schema | Failed with R3 `schema decode error at {path}: {err}` |
+| Setup request does not complete within `rpc_timeout` | Failed with R3 `timeout after {rpc_timeout}` |
+| Setup request returns any other error, other than `NOT_FOUND` | Failed with R3 `get error: {err}` |
+| A leaf used by the verdict (`state/name`, `state/type` or `state/empty`) cannot be decoded against the OpenConfig schema | Failed with R3 `schema decode error at {path}: {err}` |
 | Decoded response contains no components | Failed with R3 `no components returned` |
 | No component reports `/components/component/state/type` | Failed with R3 `no component reports state/type` |
 | Number of `FAN_TRAY_CONTROLLER` components, populated and empty, equals `arg_num_fan_tray_controllers` and is greater than `0` | Passed with R4 |
@@ -235,9 +253,9 @@ readability:
 
 ### Cleanup
 
-*   The test issues at most one gNMI `Get` request and makes no configuration
-    or operational changes to the DUT, so there is no state to restore. The
-    DUT is left exactly as it was before the test.
+*   The test issues at most one gNMI `Subscribe` request with mode `ONCE` and
+    makes no configuration or operational changes to the DUT, so there is no
+    state to restore. The DUT is left exactly as it was before the test.
 *   This holds for every outcome, including Passed, Failed, Skipped, a setup
     failure, an `rpc_timeout` expiry, or a test run that is aborted at any
     point. No step modifies the DUT, so stopping at any step cannot leave the
@@ -247,7 +265,8 @@ readability:
     *   No gNOI operation, including reboot, file, or component operations.
     *   No interface, protocol, or hardware component state change.
     *   No CLI or vendor-native configuration commands.
-    *   No gNMI `Subscribe` stream.
+    *   No gNMI `Subscribe` in `STREAM` or `POLL` mode; only the single `ONCE`
+        subscription of Setup step 2.
     *   Every gNMI request is bounded by `rpc_timeout`, so the test never holds
         an open session on the DUT after it ends.
 
@@ -274,7 +293,8 @@ paths:
 
 rpcs:
   gnmi:
-    gNMI.Get:
+    gNMI.Subscribe:
+      once: true
 ```
 
 ## Required DUT platform
@@ -285,5 +305,6 @@ rpcs:
     controller positions, the expected count is `0`.
 *   vRX - A virtual device.
 
-On every platform type, PLT-1.4.1 is reported as Skipped unless an expected
-count is configured in `arg_num_fan_tray_controllers`.
+On every platform type, the default expected count is `0`. Platforms that
+have physical fan tray controllers set `arg_num_fan_tray_controllers` to their
+count.
