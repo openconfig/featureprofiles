@@ -237,16 +237,23 @@ func (tc *testArgs) setupAggregateAtomically(t *testing.T) {
 
 // clearAggregate delete any previously existing members of aggregate.
 func (tc *testArgs) clearAggregate(t *testing.T) {
-	// Clear the aggregate minlink.
-	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().MinLinks().Config())
+	t.Helper()
 
-	// Clear the members of the aggregate.
+	// Clear the members of the aggregate before deleting lag-type or LACP config.
+	resetBatch := &gnmi.SetBatch{}
 	for _, port := range tc.dutPorts[1:] {
-		resetBatch := &gnmi.SetBatch{}
 		gnmi.BatchDelete(resetBatch, gnmi.OC().Interface(port.Name()).Ethernet().AggregateId().Config())
 		gnmi.BatchDelete(resetBatch, gnmi.OC().Interface(port.Name()).ForwardingViable().Config())
-		resetBatch.Set(t, tc.dut)
 	}
+	resetBatch.Set(t, tc.dut)
+
+	// Clear the aggregate minlink.
+	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().MinLinks().Config())
+	// Clear the aggregate lag type.
+	gnmi.Delete(t, tc.dut, gnmi.OC().Interface(tc.aggID).Aggregation().LagType().Config())
+
+	// Clear the aggregate LACP configuration.
+	gnmi.Delete(t, tc.dut, gnmi.OC().Lacp().Interface(tc.aggID).Config())
 }
 
 // verifyDUT confirms if all the DUT ports are in operational enabled status.
@@ -607,6 +614,8 @@ func TestAggregateForwardingViable(t *testing.T) {
 			aggID:    aggID,
 		}
 		t.Run(fmt.Sprintf("LagType=%s", lagType), func(t *testing.T) {
+			t.Cleanup(func() { args.clearAggregate(t) })
+			args.clearAggregate(t)
 			args.configureATE(t)
 			args.configureDUT(t)
 			args.verifyDUT(t)
