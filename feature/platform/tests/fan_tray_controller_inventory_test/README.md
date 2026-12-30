@@ -14,12 +14,13 @@ health-monitoring systems count controller slots that are not there. A
 healthy chassis then appears to have unpopulated slots, and no physical action
 can clear the condition.
 
-This test reads the component inventory of the DUT once and compares the
-total number of `FAN_TRAY_CONTROLLER` components, populated or empty, with
-the number expected for the DUT platform. The expected number is supplied as
-a test parameter whose default is `0`, so the same procedure applies to every
-platform: platforms without separate fan tray controllers use the default,
-and platforms with them set their physical controller count.
+This test reads the component inventory of the DUT once and fails when any
+`FAN_TRAY_CONTROLLER` component is reported as an empty position. The check
+needs no platform-specific input, so the same procedure applies to every
+platform: platforms without fan tray controllers report none, and platforms
+with fan tray controllers report them populated. Optionally, the exact total
+number of `FAN_TRAY_CONTROLLER` components can also be checked by setting a
+test parameter.
 
 Hardware inventory positions are static while the DUT is in steady state, so
 a single gNMI `Subscribe` snapshot with mode `ONCE` is sufficient to evaluate
@@ -37,22 +38,23 @@ DUT.
 
 | Parameter | Kind | Default | Description |
 | :-------- | :--- | :------ | :---------- |
-| `arg_num_fan_tray_controllers` | Command-line flag defined by this test | `0` | Expected total number of components of type `FAN_TRAY_CONTROLLER` on the DUT, populated and empty combined. The default `0` means that no platform is expected to report a `FAN_TRAY_CONTROLLER` component unless its physical count is configured with this flag. `-1` disables the check, and PLT-1.4.1 is reported as Skipped without issuing any RPC. Any value less than `-1` is invalid, and PLT-1.4.1 is reported as Failed without issuing any RPC. |
+| `arg_num_fan_tray_controllers` | Command-line flag defined by this test (optional) | `-1` | Optional exact total number of components of type `FAN_TRAY_CONTROLLER` on the DUT, populated and empty combined. The default `-1` means that the exact count is not checked; the check for empty `FAN_TRAY_CONTROLLER` positions always runs and needs no parameter. A value of `0` or more also requires the total count to equal this value. Any value less than `-1` is invalid, and PLT-1.4.1 is reported as Failed without issuing any RPC. |
 | `rpc_timeout` | Test constant (not a flag) | `180s` | Upper bound for the single gNMI `Subscribe` with mode `ONCE` for `/components/component`, from the request until the final `sync_response`. Large modular chassis can need more than a minute to return the full inventory, so the bound leaves margin while staying far below the per-test run time. |
 
 ## Result strings
 
 Every log line and verdict reason used by the test is defined once here and
-reused verbatim in the procedure and in the Pass, Fail and Skipped criteria.
+reused verbatim in the procedure and in the Pass and Fail criteria.
 
 | ID | Result | Exact string |
 | :- | :----- | :----------- |
-| R1 | Skipped | `FAN_TRAY_CONTROLLER check disabled (arg_num_fan_tray_controllers=-1)` |
+| R1 | Failed | `FAN_TRAY_CONTROLLER positions reported as empty: {count} [{name}, ...]` |
 | R2 | Failed | `invalid arg_num_fan_tray_controllers {value}: must be -1 or >= 0` |
 | R3 | Failed | `component inventory not verified: {reason}` |
 | R4 | Passed | `FAN_TRAY_CONTROLLER components: got {got}, want {want}` |
 | R5 | Passed | `FAN_TRAY_CONTROLLER components: got 0, want 0 (no FAN_TRAY_CONTROLLER components reported)` |
 | R6 | Failed | `FAN_TRAY_CONTROLLER components: got {got} [{name} (empty={empty}), ...], want {want}` |
+| R7 | Passed | `FAN_TRAY_CONTROLLER components: {got} reported, none empty (exact count not checked)` |
 | L1 | Log | `FAN_TRAY_CONTROLLER component: {name} (empty={empty})` |
 | L2 | Log | `components without type: {count} [{name}, ...]` |
 | L3 | Log | `FAN_TRAY components: populated {count} [{name}, ...], empty {count} [{name}, ...]` |
@@ -67,14 +69,15 @@ which they are evaluated in Setup step 3:
 *   `no components returned`
 *   `no component reports state/type`
 
-In R6 and L1 to L3, `{name}` is the value of
+In R1, R6 and L1 to L3, `{name}` is the value of
 `/components/component/state/name`, or the list key `name` of the component
 when the DUT does not report the `state/name` leaf. In R6 and L1, `{empty}`
 is `true` or `false` as reported by the DUT, or `false (absent)` when the DUT
 does not report the leaf, so that a reported `false` can be distinguished
 from the default value.
 
-R6 is a single line. When `got` is `0` and `want` is greater than `0`, the
+R1 lists every `FAN_TRAY_CONTROLLER` component reported as empty. R1 and R6
+are single lines. When `got` is `0` and `want` is greater than `0`, the
 component list is printed as `[]`, which is intentional and shows that no
 `FAN_TRAY_CONTROLLER` component was reported.
 
@@ -97,11 +100,11 @@ The setup steps run in the order below. The first step that produces a
 verdict ends the test with that verdict.
 
 *   Setup step 1 - Validate the parameter before contacting the DUT.
-    *   If `arg_num_fan_tray_controllers` is `-1`, the check is disabled:
-        report PLT-1.4.1 as Skipped with R1. No RPC is issued to the DUT.
     *   If `arg_num_fan_tray_controllers` is less than `-1`, report PLT-1.4.1
         as Failed with R2. No RPC is issued to the DUT.
-    *   Otherwise, including the default `0`, continue with Setup step 2.
+    *   Otherwise, continue with Setup step 2. With the default `-1`, the
+        exact count is not checked in PLT-1.4.1 Step 3; the check for empty
+        positions always runs.
 *   Setup step 2 - Read the component inventory.
     *   The DUT is booted, has completed initialization, and is reachable via
         gNMI. No configuration is pushed to the DUT.
@@ -147,10 +150,10 @@ verdict ends the test with that verdict.
 
 ### PLT-1.4.1 - Fan tray controller component count
 
-This subtest checks that the number of `FAN_TRAY_CONTROLLER` components
-reported by the DUT matches the number of fan tray controller positions that
-physically exist on the platform. It runs only when the setup produced no
-verdict.
+This subtest checks that the DUT reports no `FAN_TRAY_CONTROLLER` component
+as an empty position, and, when `arg_num_fan_tray_controllers` is `0` or
+more, that the total number of `FAN_TRAY_CONTROLLER` components equals it. It
+runs only when the setup produced no verdict.
 
 *   Step 1 - Select the `FAN_TRAY_CONTROLLER` components.
     *   From the inventory snapshot, select every component whose
@@ -159,10 +162,11 @@ verdict.
         the value with or without the module prefix, that is both
         `openconfig-platform-types:FAN_TRAY_CONTROLLER` and
         `FAN_TRAY_CONTROLLER`.
-    *   Count populated and empty components together. Empty components are
-        counted because an empty entry still claims that a controller position
-        exists. Populated components are counted so that a platform reporting
-        controllers it does not have is also detected.
+    *   Keep populated and empty components together. An empty entry claims
+        that a controller position exists but is not populated, which is the
+        condition checked in Step 3. Populated components are kept so that the
+        optional exact count also detects a platform reporting controllers it
+        does not have.
     *   For each selected component, log L1 with its name and
         `/components/component/state/empty`. The name is
         `/components/component/state/name`, or the list key `name` when the
@@ -172,7 +176,8 @@ verdict.
         excluded from the count and listed with L2. They do not change the
         verdict.
     *   On a DUT with more than one chassis, count components across all
-        chassis. `arg_num_fan_tray_controllers` is the total for the DUT.
+        chassis. When set, `arg_num_fan_tray_controllers` is the total for the
+        DUT.
 
 *   Step 2 - Log the fan tray population for context.
     *   Select every component whose `/components/component/state/type` is
@@ -182,9 +187,14 @@ verdict.
         and the empty components. This step is informational only and does
         not affect the verdict.
 
-*   Step 3 - Compare the count with the expected number.
+*   Step 3 - Evaluate the selected components, in the order below.
+    *   If any selected component reports `/components/component/state/empty`
+        as `true`, report the subtest as Failed with R1, listing every such
+        component. An absent `empty` leaf is not an empty position. This
+        check always runs and needs no parameter.
     *   Let `got` be the number of components selected in Step 1 and `want` be
         `arg_num_fan_tray_controllers`.
+    *   If `want` is `-1` (default), report the subtest as Passed with R7.
     *   If `got` equals `want` and is greater than `0`, report the subtest as
         Passed with R4.
     *   If `got` and `want` are both `0`, report the subtest as Passed with
@@ -192,44 +202,61 @@ verdict.
     *   If `got` differs from `want`, report the subtest as Failed with R6,
         listing every selected component.
 
-#### Pass, Fail and Skipped criteria
+#### Pass and Fail criteria
 
 | Condition | Result |
 | :-------- | :----- |
-| `arg_num_fan_tray_controllers` is `-1` (check disabled) | Skipped with R1; no RPC issued |
 | `arg_num_fan_tray_controllers` is less than `-1` | Failed with R2; no RPC issued |
 | Setup request does not complete within `rpc_timeout` | Failed with R3 `timeout after {rpc_timeout}` |
 | Setup request returns any other error, other than `NOT_FOUND` | Failed with R3 `get error: {err}` |
 | A leaf used by the verdict (`state/name`, `state/type` or `state/empty`) cannot be decoded against the OpenConfig schema | Failed with R3 `schema decode error at {path}: {err}` |
 | Decoded response contains no components | Failed with R3 `no components returned` |
 | No component reports `/components/component/state/type` | Failed with R3 `no component reports state/type` |
-| Number of `FAN_TRAY_CONTROLLER` components, populated and empty, equals `arg_num_fan_tray_controllers` and is greater than `0` | Passed with R4 |
+| Any `FAN_TRAY_CONTROLLER` component reports `state/empty` as `true` | Failed with R1 |
+| No empty `FAN_TRAY_CONTROLLER` component and `arg_num_fan_tray_controllers` is `-1` (default) | Passed with R7 |
+| No empty `FAN_TRAY_CONTROLLER` component and the number of `FAN_TRAY_CONTROLLER` components equals `arg_num_fan_tray_controllers`, which is greater than `0` | Passed with R4 |
 | No `FAN_TRAY_CONTROLLER` components reported and `arg_num_fan_tray_controllers` is `0` | Passed with R5 |
-| Number of `FAN_TRAY_CONTROLLER` components, populated and empty, differs from `arg_num_fan_tray_controllers` | Failed with R6 |
+| No empty `FAN_TRAY_CONTROLLER` component and the number of `FAN_TRAY_CONTROLLER` components differs from `arg_num_fan_tray_controllers` (`0` or more) | Failed with R6 |
 
 Examples, using illustrative component names `fan-ctl-0` to `fan-ctl-2`. Each
 result string below is a single line; long lines are wrapped here only for
 readability:
 
-*   The platform has no separate fan tray controllers
-    (`arg_num_fan_tray_controllers` is `0`) and the DUT reports 3
-    `FAN_TRAY_CONTROLLER` components with `empty` set to `true`: Failed with
-    R6:
+*   The platform has no fan tray controllers and the DUT reports 3
+    `FAN_TRAY_CONTROLLER` components with `empty` set to `true` (no parameter
+    set): Failed with R1:
 
     ```text
-    FAN_TRAY_CONTROLLER components: got 3 [fan-ctl-0 (empty=true),
-    fan-ctl-1 (empty=true), fan-ctl-2 (empty=true)], want 0
+    FAN_TRAY_CONTROLLER positions reported as empty: 3 [fan-ctl-0, fan-ctl-1,
+    fan-ctl-2]
     ```
 
-*   The platform has no separate fan tray controllers and the DUT reports the
-    same 3 components with `empty` set to `false`: Failed with R6:
+*   The platform has 2 fan tray controllers and the DUT reports both with
+    `empty` set to `false` (no parameter set): Passed with R7:
+
+    ```text
+    FAN_TRAY_CONTROLLER components: 2 reported, none empty (exact count not
+    checked)
+    ```
+
+*   The DUT reports no `FAN_TRAY_CONTROLLER` components (no parameter set):
+    Passed with R7:
+
+    ```text
+    FAN_TRAY_CONTROLLER components: 0 reported, none empty (exact count not
+    checked)
+    ```
+
+*   `arg_num_fan_tray_controllers` is `0` and the DUT reports 3
+    `FAN_TRAY_CONTROLLER` components with `empty` set to `false`: Failed with
+    R6:
 
     ```text
     FAN_TRAY_CONTROLLER components: got 3 [fan-ctl-0 (empty=false),
     fan-ctl-1 (empty=false), fan-ctl-2 (empty=false)], want 0
     ```
 
-*   The platform has no separate fan tray controllers and the DUT reports no
+*   `arg_num_fan_tray_controllers` is `0` and the DUT reports no
     `FAN_TRAY_CONTROLLER` components: Passed with R5:
 
     ```text
@@ -237,8 +264,8 @@ readability:
     components reported)
     ```
 
-*   The platform has 2 fan tray controllers (`arg_num_fan_tray_controllers`
-    is `2`) and the DUT reports none: Failed with R6:
+*   `arg_num_fan_tray_controllers` is `2` and the DUT reports none: Failed
+    with R6:
 
     ```text
     FAN_TRAY_CONTROLLER components: got 0 [], want 2
@@ -256,7 +283,7 @@ readability:
 *   The test issues at most one gNMI `Subscribe` request with mode `ONCE` and
     makes no configuration or operational changes to the DUT, so there is no
     state to restore. The DUT is left exactly as it was before the test.
-*   This holds for every outcome, including Passed, Failed, Skipped, a setup
+*   This holds for every outcome, including Passed, Failed, a setup
     failure, an `rpc_timeout` expiry, or a test run that is aborted at any
     point. No step modifies the DUT, so stopping at any step cannot leave the
     DUT in a partially changed state.
@@ -301,10 +328,9 @@ rpcs:
 
 *   MFF - A modular form factor device containing fan trays and, where the
     platform has them, fan tray controllers.
-*   FFF - A fixed form factor device. For platforms without fan tray
-    controller positions, the expected count is `0`.
+*   FFF - A fixed form factor device.
 *   vRX - A virtual device.
 
-On every platform type, the default expected count is `0`. Platforms that
-have physical fan tray controllers set `arg_num_fan_tray_controllers` to their
-count.
+On every platform type, the check for empty `FAN_TRAY_CONTROLLER` positions
+runs without any parameter. `arg_num_fan_tray_controllers` is needed only to
+also check the exact total count.
