@@ -27,6 +27,7 @@ import (
 	"flag"
 
 	"github.com/openconfig/featureprofiles/internal/attrs"
+	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/ondatra"
@@ -846,6 +847,15 @@ func forEachPushOp(
 	dut *ondatra.DUTDevice,
 	f func(t *testing.T, op pushOp, config *oc.Root),
 ) {
+	if deviations.CLITakesPrecedenceOverOC(dut) {
+		// CLI configured interface descriptions would mask the descriptions pushed by
+		// this test, so they are removed for the duration of the test.
+		var intfs []string
+		for _, p := range dut.Ports() {
+			intfs = append(intfs, p.Name())
+		}
+		cfgplugins.RemoveCLIInterfaceDescriptions(t, dut, intfs...)
+	}
 	baselineConfigOnce.Do(func() {
 		baselineConfig = fptest.GetDeviceConfig(t, dut)
 		for _, ni := range baselineConfig.NetworkInstance {
