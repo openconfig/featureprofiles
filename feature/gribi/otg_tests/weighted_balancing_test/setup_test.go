@@ -480,16 +480,13 @@ func collectTaggedDstMACPkts(t *testing.T, ate *ondatra.ATEDevice) (map[uint64]u
 		}
 		return taggedSum >= c.GetInPkts() && c.GetInPkts()*100 >= c.GetOutPkts()*99
 	}).Await(t)
-	if !ok {
-		t.Logf("Flow %s tagged metrics did not fully settle within %v; evaluating latest counters", flowName, egressMetricTimeout)
-	}
-
 	f, present := val.Val()
 	if !present {
 		f = gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flowName).State())
 	}
+	c := f.GetCounters()
 	t.Logf("Flow %s counters: outPkts=%d, inPkts=%d, taggedMetricCount=%d",
-		flowName, f.GetCounters().GetOutPkts(), f.GetCounters().GetInPkts(), len(f.TaggedMetric))
+		flowName, c.GetOutPkts(), c.GetInPkts(), len(f.TaggedMetric))
 
 	pktsByMAC := make(map[uint64]uint64)
 	var total uint64
@@ -505,6 +502,10 @@ func collectTaggedDstMACPkts(t *testing.T, ate *ondatra.ATEDevice) (map[uint64]u
 		pkts := tm.GetCounters().GetInPkts()
 		pktsByMAC[macByte] += pkts
 		total += pkts
+	}
+	if !ok {
+		t.Fatalf("Flow %s tagged metrics did not settle within %v: outPkts=%d, inPkts=%d, taggedPkts=%d (want taggedPkts >= inPkts and inPkts >= 99%% of outPkts)",
+			flowName, egressMetricTimeout, c.GetOutPkts(), c.GetInPkts(), total)
 	}
 	return pktsByMAC, total
 }
