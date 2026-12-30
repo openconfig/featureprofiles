@@ -23,6 +23,7 @@ platform_exceptions: {
   deviations: {
     skip_static_nexthop_check: true
     interface_ref_interface_id_format: true
+    cli_takes_precedence_over_oc: true
   }
 }
 platform_exceptions: {

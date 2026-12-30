@@ -1341,6 +1341,7 @@ func TestTraceRoute(t *testing.T) {
 	if err := follower.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
 		t.Fatalf("Could not initialize p4rt client: %v", err)
 	}
+	registerP4RTCleanup(t, dut, leader, follower)
 	args := &testArgs{
 		ctx:        ctx,
 		client:     client,

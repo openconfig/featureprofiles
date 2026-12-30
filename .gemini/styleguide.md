@@ -296,6 +296,39 @@
         t.Fatalf("No decapsulated IPv6 packet with dst %s found in capture", wantDstIP)
         ```
     *   **SSH and AAA State:** Pay special attention to AAA and SSH configurations. If a test modifies SSH authentication (e.g., `management ssh authentication protocol password`), the cleanup routine MUST explicitly negate that specific command (e.g., `management ssh \n no authentication protocol`) rather than relying on generic default commands that might wipe baseline lab configurations.
+    *   **Ephemeral Daemon State Cleanup (CRITICAL / HIGH PRIORITY):**
+        - **Anti-pattern:** Reverting only OpenConfig/gNMI config leaves (or omitting teardown of gRPC/P4RT/gRIBI/gNSI sessions) when a test creates ephemeral, in-memory, or out-of-band runtime state in device daemons. Under central reservation, DUTs are reused across tests without restarting these daemons, so stale election IDs, active streams/sessions, programmed entries, or security state leak into subsequent tests.
+        - **Ephemeral Daemons & Runtime State Requiring Cleanup:** Reviewers MUST flag tests that interact with any of the following daemons/services without tearing down sessions and resetting runtime state in `t.Cleanup()`:
+            - **P4RT (`gnoi.P4RT` — e.g., `P4Runtime`, `p4-switch`, `emsd`, `sr_grpc_server`):** Holds `highest_election_id`, open `StreamChannel` arbitration sessions, forwarding pipeline config, and table entries that persist even after deleting `/components/component/integrated-circuit/config/node-id`.
+            - **gRIBI (`gnoi.GRIBI` — e.g., `Gribi` / `GribiRoute`, `rpd`, `emsd`, `sr_grpc_server`):** Holds active client sessions, `highest_election_id`, and programmed AFT/RIB entries.
+            - **gNSI (`certz`, `authz`, `credentialz`, `acctz`):** Holds out-of-band TLS certificates, trust bundles, gRPC authorization policies, and credentials outside OpenConfig config containers.
+            - **Routing, Forwarding, System & Container Daemons (`gnoi.ROUTING`, `gnoi.ISIS`, `gnoi.GNPSI`, `gnoi.OCAGENT`, `SandL3Unicast`, `containerz`):** Hold dynamic protocol/gNPSI sessions, non-config runtime forwarding state, deployed containers, or temporary files on the device.
+        - **Correction:** Register teardown in `t.Cleanup()` in LIFO order so clients/streams and dynamic entries are cleaned up first, config leaves second, and standalone daemon resets last where required. For P4RT tests, call `p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)` before pushing `/components/component/integrated-circuit/config/node-id` and `p4rtutils.RegisterClientCleanup(t, client, streamName)` right after `P4rtClientSet`; for gRIBI tests, flush programmed entries (`gribi.FlushAll` / `client.FlushAll(t)`) and close client sessions (`client.Close(t)`) in `t.Cleanup()`.
+        - **BAD (Do not do this):**
+            ```go
+            gnmi.Replace(t, dut, gnmi.OC().Component(p4rtNode).Config(), &oc.Component{
+                Name:              ygot.String(p4rtNode),
+                IntegratedCircuit: &oc.Component_IntegratedCircuit{NodeId: ygot.Uint64(deviceID)},
+            })
+            c := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
+            if err := c.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
+                t.Fatalf("Could not initialize p4rt client: %v", err)
+            }
+            // Missing RegisterNodeIDCleanup, RegisterClientCleanup, and ResetP4RTState.
+            ```
+        - **GOOD (Do this instead):**
+            ```go
+            p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
+            gnmi.Replace(t, dut, gnmi.OC().Component(p4rtNode).Config(), &oc.Component{
+                Name:              ygot.String(p4rtNode),
+                IntegratedCircuit: &oc.Component_IntegratedCircuit{NodeId: ygot.Uint64(deviceID)},
+            })
+            c := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
+            if err := c.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
+                t.Fatalf("Could not initialize p4rt client: %v", err)
+            }
+            p4rtutils.RegisterClientCleanup(t, c, streamName)
+            ```
     *   **Use `t.Cleanup()`:** All cleanup operations, whether for gNMI configurations or raw CLI commands, must be registered using `t.Cleanup()` to guarantee they are executed even if the test fails or panics early.
     *   **README Cleanup Specification:** All test plan `README.md` files must explicitly include a cleanup/teardown step (or `### Cleanup` section) specifying that any state or configuration modified during the test (e.g., disabled interfaces, drained links, altered protocol states) is reverted and the DUT is restored to its baseline operational state upon test completion. Reviewers must flag `README.md` test plans that leave interfaces or protocols in a degraded/disabled state without an explicit cleanup step.
     
