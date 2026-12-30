@@ -148,7 +148,7 @@ verdict ends the test with that verdict.
         selection below would find 0 components and could pass without
         checking anything.
 
-### PLT-1.4.1 - Fan tray controller component count
+### PLT-1.4.1 - Fan tray controller empty positions
 
 This subtest checks that the DUT reports no `FAN_TRAY_CONTROLLER` component
 as an empty position, and, when `arg_num_fan_tray_controllers` is `0` or
