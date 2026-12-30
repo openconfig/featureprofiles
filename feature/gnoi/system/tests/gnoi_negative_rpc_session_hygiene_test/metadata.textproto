@@ -5,3 +5,23 @@ uuid: "079bd09d-8a92-4f08-b94f-79b88aae0d1e"
 plan_id: "gNOI-5.5"
 description: "gNOI Negative RPC Error-Path and Management Session Hygiene"
 testbed: TESTBED_DUT
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    grpc_aaa_session_state_native_path: "native:/system/aaa/authentication/session"
+  }
+}
+# IOS-XR releases before 26.2.1 report /system/mount-points/mount-point/state
+# only through the ciscoxr-mount-ft functional translator; 26.2.1 and later
+# report it natively.
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+    software_version_regex: "^(([0-9]|1[0-9]|2[0-5])\\.|26\\.[01]\\.|26\\.2\\.0([^0-9]|$))"
+  }
+  deviations: {
+    system_mount_point_state_ft: "ciscoxr-mount-ft"
+  }
+}

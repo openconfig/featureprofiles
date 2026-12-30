@@ -84,7 +84,7 @@ family is the one provided by the testbed.
 | `<probe_budget>` | The smaller of `300` x `<effective_interval>` (`25` minutes at a `5`-second interval) and, when the harness reports a test deadline, the time from Setup Step 1 to that deadline minus `<rpc_timeout>`, `<invariant_budget>`, and `<cleanup_budget>` (Setup Step 2), measured from Setup Step 1; reaching it trips the circuit breaker |
 | `<invariant_budget>` | `10` minutes: total time allowed for gNOI-5.5.3 Steps 5 to 8 |
 | `<cleanup_budget>` | `15` minutes: total time allowed for Cleanup |
-| `<settle_timeout>` | The larger of `30` seconds and `4` x `<effective_interval>`, per session and connection convergence check |
+| `<settle_timeout>` | The larger of `30` seconds and `4` x `<effective_interval>` (for the oracle, the longest oracle stream interval), per session and connection convergence check. Every oracle wait bounded by `<settle_timeout>` or `<sentinel_gap>` also allows a completion margin: half of the longest oracle stream interval (the silence that completes the last sample) plus the re-check period (a quarter of the shortest oracle stream interval) |
 | `<poll_interval>` | `<settle_timeout>` / `6` (`5` seconds at a `30`-second `<settle_timeout>`) between calls of the bounded gNOI poll (see `No static waits`) |
 | `<sample_interval>` | `5` seconds requested gNMI `SAMPLE` interval for convergence watches; `<effective_interval>` is the larger of this value and the interval the DUT actually streams at, measured from steady-state samples of the sentinel (Setup Step 2) |
 | `<repeat_factor>` | `5` sequential passes in gNOI-5.5.3 |
@@ -93,7 +93,7 @@ family is the one provided by the testbed.
 | `<max_residual>` | `82`: upper bound of sessions a defective DUT can retain when the repetition steps of gNOI-5.5.3 are suppressed; it covers the at most `82` RPCs issued before those steps (breakdown under `Residual state on failure`) |
 | `<baseline_session_limit>` | `16` sessions for the test client identity at the start of the test (headroom guard) |
 | `<burst_total>` | `142` error-path RPCs issued by the repetition steps of gNOI-5.5.3 |
-| `<sentinel_gap>` | `3` x `<effective_interval>` (`15` seconds when the DUT honours the requested `5`-second interval): longest allowed gap between sentinel samples |
+| `<sentinel_gap>` | `3` x `<effective_interval>` (`15` seconds when the DUT honours the requested `5`-second interval): longest allowed gap between sentinel samples; for an oracle stream, `3` x that stream's interval |
 | `<staging_tolerance>` | `10` megabytes (the unit of `/system/mount-points/mount-point/state/available`): largest allowed decrease of free space on the OS staging mount point |
 | `<scratch_dir>` | The first of `harddisk:`, `harddisk:/`, `/misc/disk1`, `/tmp`, `/var/tmp`, and `/mnt/flash` (the gNOI-5.4 candidate order) to which `<probe_file>` can be written with `file.File.Put`, in which `file.File.Stat` then lists it, and from which it can be removed with `file.File.Remove` (Setup Step 6) |
 | `<probe_file>` | `<scratch_dir>/gnoi_conformance_scratch_probe.txt` with contents `"scratch-probe"` |
@@ -105,7 +105,7 @@ family is the one provided by the testbed.
 | `<undefined_method>` | `/gnoi.system.System/GnoiConformanceUndefinedMethod`: a method that no gNOI service defines (U9) |
 | `<ping_destination>` | `192.0.2.1` (RFC 5737 documentation address) |
 | `<ping_count>` | `60` echo requests, `1` second apart: keeps the gNOI visibility stream of gNOI-5.5.1 Step 1 open; the client cancels it once the check is done |
-| Sensitive leaves | Leaves of `<config_subtrees>` whose name contains `password`, `secret`, or `key` (for example `secret-key` or `password`). They are compared like every other leaf, but their values are logged as `<redacted>` |
+| Sensitive leaves | Leaves of `<config_subtrees>` whose name contains `password`, `secret`, or `key` (for example `secret-key` or `password`). They are compared like every other leaf, but their values are logged as `<redacted>`. A JSON value that cannot be unpacked into leaves is compared by its SHA-256 digest and never logged in clear |
 
 When `<scratch_dir>` ends with `":"` or `"/"` (for example `"harddisk:"` or
 `"harddisk:/"`), file paths are formed as `<scratch_dir><filename>` with no
@@ -130,7 +130,7 @@ extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
     `<rpc_timeout>`; a liveness signal fails (a positive control
     `system.System.Time` does not return `OK`, the sentinel subscription is
     interrupted, or the oracle subscription ends or delivers no sample for
-    `3` x `<effective_interval>`, so that a leak verdict cannot be given); the ledger reaches `<leak_stop_threshold>`
+    `3` x that stream's interval, so that a leak verdict cannot be given); the ledger reaches `<leak_stop_threshold>`
     leaked entries; or `<probe_budget>` has elapsed. It records the reason
     (`circuit breaker tripped`, `leak stop threshold reached`, or
     `probe budget exhausted`), skips every remaining probe step, and proceeds
@@ -172,13 +172,16 @@ extra `/`; otherwise `<scratch_dir>` and `<filename>` are joined with a single
     `<settle_timeout>`, the presence rule, and the second-snapshot spacing of
     the leaked session rule) therefore uses
     `<effective_interval>`, never the requested value, so a slower streaming
-    cadence is not mistaken for a management server restart. An oracle
-    stream can sample more slowly than the sentinel (for example, a
-    native-schema session stream): Setup Step 4 measures each oracle stream's
-    interval from its warm-up samples, and when a stream is slower than
-    `<effective_interval>`, the oracle's own limits (`<settle_timeout>` of its
-    convergence checks, the presence rule, the second-snapshot spacing, and
-    the oracle stall gap) use that slower interval instead.
+    cadence is not mistaken for a management server restart. Each oracle
+    stream has its own interval, because an oracle stream can sample more
+    slowly than the sentinel (for example, a native-schema session stream):
+    Setup Step 4 measures it from that stream's warm-up samples (never less
+    than `<effective_interval>`), and every per-stream limit (the half
+    interval that separates its samples, the presence rule, and its stall
+    gap) uses that stream's own interval, so that a slower stream or a
+    warm-up spike on one stream never affects another stream. The oracle-wide
+    waits (`<settle_timeout>` of its convergence checks and the
+    second-snapshot spacing) use the longest oracle stream interval.
 *   **No static waits**: all convergence checks on gNMI state are
     `gNMI.Subscribe` watches with a predicate and an explicit timeout. A
     convergence check that only a gNOI RPC can answer (the `<cancel_file>`
@@ -213,7 +216,12 @@ The same oracle is used after every probe.
     The OpenConfig subscription also samples `/system/state/current-datetime`
     as a heartbeat, so that it keeps streaming when the connection list is
     empty; a subscription that ends, or that stays silent for longer than
-    `<sentinel_gap>` after delivering data, invalidates the oracle. The
+    `<sentinel_gap>` (`3` x that stream's interval) after delivering data,
+    invalidates the oracle. Liveness counts any notification, while the list
+    samples (connection or session entries) and the heartbeat samples of a
+    stream are tracked separately, so that a heartbeat that the DUT samples
+    out of phase with the list never merges into, or closes, a list sample.
+    The
     oracle subscription is opened on that client at the start of Setup Step 4,
     before the baseline is recorded, and kept open until gNOI-5.5.3 Step 8, so
     its own sessions and connections are part of the baseline and are never
@@ -289,24 +297,34 @@ The same oracle is used after every probe.
     Session IDs are compared as sets, never
     as counts or maximum values, because IDs may wrap.
 *   **Presence rule**: an entry is present in a snapshot until the oracle
-    stream that carries it has delivered a sample at least `1.5` x
-    `<effective_interval>` after the entry was last seen. Absence is
-    therefore always decided from a fresh sample on that stream; a stalled
-    stream never makes an entry look released, because a gap longer than
-    `<sentinel_gap>` invalidates the oracle instead (see `State reader`). A
-    probe counts as converged only once every oracle stream has delivered a
-    sample at least `<effective_interval>` after the probe's last channel
-    closed, and the second snapshot of condition (b) holds only entries seen
-    in a sample received after the first snapshot. If no such sample arrives
-    within `<sentinel_gap>`, no leak verdict is given and the oracle is
-    treated as stalled. Here a sample is one complete `SAMPLE` cycle of a
-    stream: a DUT may split one cycle into several notifications (for
-    example, the heartbeat and each list entry), so notifications that arrive
-    less than half an `<effective_interval>` apart belong to the same sample,
-    and a sample is complete once its stream has been silent for half an
-    `<effective_interval>` or the next sample has started. A notification
-    without updates is ignored. A partly received sample therefore never
-    decides convergence, absence, or the second snapshot.
+    stream that carries it has delivered a list sample that started at least
+    `1.5` x that stream's interval after the entry was last seen or, on the
+    OpenConfig stream (whose connection list is not streamed while it is
+    empty), a heartbeat sample that started at least `3` x its interval after
+    it. Absence is therefore always decided from a fresh sample on that
+    stream; a stalled stream never makes an entry look released, because a
+    gap longer than `<sentinel_gap>` invalidates the oracle instead (see
+    `State reader`). A probe counts as converged only once every oracle
+    stream has delivered a sample at least its own interval after the
+    probe's last channel closed, and the second snapshot of condition (b)
+    holds only entries seen in a sample received after the first snapshot.
+    If no such sample arrives within `<sentinel_gap>` plus `1.5` x the
+    longest oracle stream interval (for the heartbeat rule below) and the
+    completion margin (see `<settle_timeout>`), no leak verdict is given and
+    the oracle is treated as stalled. Here a sample is one complete `SAMPLE` cycle of
+    one kind of data on a stream (its list entries, or its heartbeat): a DUT
+    may split one cycle into several notifications, so notifications of the
+    same kind that arrive less than half of that stream's interval apart,
+    and less than half an interval after the sample's first notification,
+    belong to the same sample. A sample is complete once no notification of
+    its kind has arrived for half of that stream's interval, or the next
+    sample has started. On the OpenConfig stream, a heartbeat sample that
+    started at least `1.5` x its interval after a given time also counts as
+    a sample of that stream after that time, so that an empty connection list
+    or a list that the DUT samples out of phase with the heartbeat never
+    stalls convergence. A notification without updates is ignored. A partly
+    received sample therefore never decides convergence, absence, or the
+    second snapshot.
 *   **Ledger**: the test keeps a cumulative ledger of every probe, including
     the gNOI RPCs issued during setup, its result, and any leaked connection
     or session ID. Each subtest appends to the ledger, and gNOI-5.5.3 asserts
@@ -344,7 +362,9 @@ baseline.
     *   Read `/system/state/hostname`, `/system/state/boot-time`, and
         `/system/state/current-datetime`, and store them for the final
         invariant check.
-    *   Take a `gNMI.Get` snapshot (data type `CONFIG`) of each path in
+    *   Take a `gNMI.Get` snapshot (data type `CONFIG`, OpenConfig origin in
+        the request prefix; `JSON_IETF` and `JSON` values are unpacked into
+        leaves) of each path in
         `<config_subtrees>`, each bounded by `<gnmi_timeout>`, and store them
         as `<config_snapshot>`. A subtree for which the DUT returns
         `NOT_FOUND` is recorded as empty, and an empty `<config_snapshot>` is
@@ -409,10 +429,16 @@ baseline.
     baseline, initialize the ledger, and apply the headroom guard**:
     *   Open the oracle subscription described under `State reader` and wait
         for its first sample (a `sync_response` also counts) and then until
-        every oracle stream has started `3` samples, bounded by
-        `<settle_timeout>`. The largest gap between the last `2` of them is
-        that stream's interval (see `Sample interval honoured by the DUT`);
-        gaps during this warm-up are not counted as an oracle stall. All
+        every oracle stream has started `3` samples (heartbeat samples on the
+        OpenConfig stream, session samples on the native-schema stream),
+        bounded by the larger of `<settle_timeout>` and `<rpc_timeout>`, so
+        that a slowly sampling stream is not cut off. The gap between the
+        last `2` of them is that stream's interval (never less than
+        `<effective_interval>`; see `Sample interval honoured by the DUT`);
+        gaps during this warm-up are not counted as an oracle stall. If a
+        stream ends, or any stream has not started `3` samples within that
+        bound (including a stream that delivers no data), the test stops with
+        a setup failure. All
         connection and session sets below are taken
         from its samples. A one-off `gNMI.Get` of the session table taken
         just before the subscription opens identifies the subscription's own
@@ -436,9 +462,10 @@ baseline.
     *   Record the connection set for `<gnoi_server>` and the session set for
         the test client identity, as defined in the oracle above, before any
         further gNOI RPC is sent and once every oracle stream has delivered a
-        sample at least `2.5` x `<effective_interval>` after the observation
-        channels of Steps 3 and 4 closed (bounded by `<settle_timeout>`), so
-        that their entries are not part of the baseline.
+        sample at least `2.5` x its own interval after the observation
+        channels of Steps 3 and 4 closed (bounded by `<settle_timeout>` plus
+        `1.5` x the longest oracle stream interval and the completion
+        margin), so that their entries are not part of the baseline.
     *   Initialize the ledger with zero probes and zero leaked entries.
     *   **Headroom guard** (only when the session set is available):
         OpenConfig does not model a gRPC session limit, so the test bounds its
@@ -541,10 +568,11 @@ without ports, and certificate queries do not change state.
     *   Cancel the subscription and close the channel.
     *   **Validation**: within `<settle_timeout>`, that session is no longer
         present. An entry counts as present until a sample of its oracle
-        stream received at least `1.5` x `<effective_interval>` after the
+        stream received at least `1.5` x that stream's interval after the
         entry was last seen no longer contains it (see `Presence rule`), and
         only a sample received after the channel closed counts, so the test
-        waits up to that much longer. If the oracle subscription
+        waits up to that much longer (plus the completion margin, see
+        `<settle_timeout>`). If the oracle subscription
         stops or stalls during either wait, the step fails.
     *   **gNOI visibility**: on a new gNOI channel, start
         `system.System.Ping` with `PingRequest{destination:
@@ -683,7 +711,9 @@ oracle to these exit paths. N2 (client cancel) has no gNOI-5.4 counterpart.
         `PutRequest{open: {remote_file: <cancel_file>, permissions: 644}}` and
         one `PutRequest{contents: "cancel-after-open-192.0.2.1-2001:db8::1"}`,
         then cancel the RPC from the client (`RST_STREAM CANCEL`) without
-        sending `PutRequest{hash}`.
+        sending `PutRequest{hash}`. If the DUT ends the RPC before the client
+        cancels it (a send fails), the test reports the DUT's final status
+        instead, so that an early rejection is never masked as `CANCELLED`.
         *   **Accepted**: the client observes `CANCELLED`.
         *   **Non-mutation check**: `<cancel_file>` is absent under the file
             absence rule within `<settle_timeout>` (bounded poll every

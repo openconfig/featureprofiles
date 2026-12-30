@@ -1320,6 +1320,11 @@ func TestStaticRouteResiliency(t *testing.T) {
 		// RT-1.73.3 Step 3: Perform an unrelated gNMI Set operation (updating description on standalone DUT Port 4)
 		// and verify it succeeds without throwing an "unreachable next-hop" error and is applied in state.
 		dutP4 := dut.Port(t, "port4").Name()
+		if deviations.CLITakesPrecedenceOverOC(dut) {
+			// A CLI configured interface description would mask the description configured by
+			// this step, so it is removed for the duration of the subtest.
+			cfgplugins.RemoveCLIInterfaceDescriptions(t, dut, dutP4)
+		}
 		t.Cleanup(func() {
 			gnmi.Delete(t, dut, gnmi.OC().Interface(dutP4).Description().Config())
 		})
