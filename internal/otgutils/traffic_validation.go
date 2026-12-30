@@ -32,11 +32,11 @@ import (
 // then fails the test with a standard error message if the validation fails.
 func ExpectedTrafficLoss(t testing.TB, otg *otg.OTG, flowName string, minLossPct, maxLossPct float64, waitTime ...time.Duration) {
 	t.Helper()
-	var waitT time.Duration = 45
-	if len(waitTime) > 0 {
+	waitT := 45 * time.Second
+	if len(waitTime) > 0 && waitTime[0] > 0 {
 		waitT = waitTime[0]
 	}
-	_, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow(flowName).State(), waitT*time.Second, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
+	_, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow(flowName).State(), waitT, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
 		recvMetric, present := val.Val()
 		if !present || recvMetric == nil || recvMetric.GetCounters() == nil {
 			return false
