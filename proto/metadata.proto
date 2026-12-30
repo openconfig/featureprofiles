@@ -375,8 +375,9 @@ message Metadata {
     // Device set received prefix limits explicitly under prefix-limit-received
     // rather than "prefix-limit"
     bool bgp_explicit_prefix_limit_received = 127;
-    // Device does not configure BGP maximum routes correctly when max-prefixes
-    // leaf is configured
+    // Device requires BGP global prefix-limit-received (Arista augment)
+    // because the default received-route limit is not lifted by standard
+    // OC max-prefixes. Minimum software: EOS 4.37.0F.
     bool bgp_missing_oc_max_prefixes_configuration = 128;
     // Devices which needs to skip checking AFI-SAFI disable.
     // Juniper: b/310698466
@@ -1727,6 +1728,14 @@ message Metadata {
     // in member-as.
     // Juniper: https://issuetracker.google.com/599290713
     bool bgp_confederation_oc_unsupported = 505;
+
+    // Device rejects the BGP neighbor
+    // route-reflector/config/route-reflector-client leaf and instead makes the
+    // neighbor a route-reflector client when
+    // route-reflector/config/route-reflector-cluster-id is configured (state
+    // route-reflector-client then reports true).
+    // Juniper: https://issuetracker.google.com/534122367
+    bool bgp_route_reflector_client_via_cluster_id = 506;
 
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
