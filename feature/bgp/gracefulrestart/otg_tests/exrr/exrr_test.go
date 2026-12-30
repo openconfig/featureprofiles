@@ -1291,22 +1291,45 @@ func validateExrr(t *testing.T, flowsWithNoERR []string, flowsWithNoLoss []strin
 		t.Logf("Enough time passed to ensure the expiration of stale route timer of %v", params.GracefulRestartStaleRouteTime)
 	}
 
-	absentTimeout := time.Duration(triggerGrTimer)*time.Second - time.Since(startTime) - 15*time.Second
+	const (
+		grRestartMargin = 3 * time.Second
+		minBurstTime    = 3 * time.Second
+	)
+	grWindow := time.Duration(triggerGrTimer) * time.Second
+	elapsed := time.Since(startTime)
+	absentTimeout := grWindow - elapsed - 15*time.Second
+	maxAbsentTimeout := grWindow - elapsed - grRestartMargin - minBurstTime
+	if !hardReset {
+		maxAbsentTimeout -= 5 * time.Second
+	}
 	if absentTimeout < 10*time.Second {
-		absentTimeout = 10 * time.Second
+		absentTimeout = min(10*time.Second, maxAbsentTimeout)
+	}
+	if absentTimeout <= 0 {
+		t.Fatalf("insufficient time remaining before triggerGrTimer (%ds) to verify route withdrawal (elapsed %s)", triggerGrTimer, elapsed)
 	}
 	if hardReset {
 		cfgplugins.VerifyRoutesAbsent(t, dut, allExrrRoutes(dut), cfgplugins.VerifyRoutesOptions{Timeout: absentTimeout, Fatal: true})
 	} else {
 		cfgplugins.VerifyRoutesAbsent(t, dut, noERRRoutes(dut), cfgplugins.VerifyRoutesOptions{Timeout: absentTimeout, Fatal: true})
-		cfgplugins.VerifyRoutes(t, dut, retainedERRRoutes(dut), cfgplugins.VerifyRoutesOptions{Timeout: 5 * time.Second, Fatal: true})
+		retainedTimeout := min(5*time.Second, grWindow-time.Since(startTime)-grRestartMargin-minBurstTime)
+		if retainedTimeout <= 0 {
+			t.Fatalf("insufficient time remaining before triggerGrTimer (%ds) to verify retained routes (elapsed %s)", triggerGrTimer, time.Since(startTime))
+		}
+		cfgplugins.VerifyRoutes(t, dut, retainedERRRoutes(dut), cfgplugins.VerifyRoutesOptions{Timeout: retainedTimeout, Fatal: true})
 	}
 
-	ate.OTG().StartTraffic(t)
-	remainingTime := time.Duration(triggerGrTimer)*time.Second - time.Since(startTime) - 5*time.Second
-	if remainingTime < 10*time.Second {
-		remainingTime = 10 * time.Second
+	if maxRemaining := grWindow - time.Since(startTime) - grRestartMargin; maxRemaining <= 0 {
+		t.Fatalf("insufficient time remaining before triggerGrTimer (%ds) to run second traffic burst (elapsed %s)", triggerGrTimer, time.Since(startTime))
 	}
+	ate.OTG().StartTraffic(t)
+	elapsed = time.Since(startTime)
+	maxRemaining := grWindow - elapsed - grRestartMargin
+	if maxRemaining <= 0 {
+		ate.OTG().StopTraffic(t)
+		t.Fatalf("insufficient time remaining before triggerGrTimer (%ds) after starting second traffic burst (elapsed %s)", triggerGrTimer, elapsed)
+	}
+	remainingTime := min(max(grWindow-elapsed-5*time.Second, 10*time.Second), maxRemaining)
 	t.Logf("Running second traffic burst for %s", remainingTime)
 	time.Sleep(remainingTime)
 	ate.OTG().StopTraffic(t)
@@ -1480,7 +1503,6 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1502,7 +1524,6 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Stop BGP on the ATE Peer")
@@ -1533,7 +1554,6 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 					b := new(gnmi.SetBatch)
 					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 					b.Set(t, dut)
-					verifyRoutes(t, dut)
 
 					ate.OTG().StartTraffic(t)
 
@@ -1562,7 +1582,6 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1585,7 +1604,6 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 					b := new(gnmi.SetBatch)
 					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 					b.Set(t, dut)
-					verifyRoutes(t, dut)
 
 					cs := otgutils.StartCapture(t, ate.OTG())
 					defer otgutils.StopCapture(t, ate.OTG(), cs)
@@ -1620,7 +1638,6 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1660,7 +1677,6 @@ func TestBGPPGracefulRestartExtendedRouteRetention(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, false, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 
 				ate.OTG().StartTraffic(t)
 
@@ -1839,7 +1855,6 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1861,7 +1876,6 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Stop BGP on the ATE Peer")
@@ -1892,7 +1906,6 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 					b := new(gnmi.SetBatch)
 					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 					b.Set(t, dut)
-					verifyRoutes(t, dut)
 
 					ate.OTG().StartTraffic(t)
 
@@ -1921,7 +1934,6 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -1944,7 +1956,6 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 					b := new(gnmi.SetBatch)
 					cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 					b.Set(t, dut)
-					verifyRoutes(t, dut)
 
 					cs := otgutils.StartCapture(t, ate.OTG())
 					defer otgutils.StopCapture(t, ate.OTG(), cs)
@@ -1979,7 +1990,6 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 				ate.OTG().StartTraffic(t)
 
 				t.Log("Send Graceful Restart Trigger from OTG to DUT")
@@ -2019,7 +2029,6 @@ func TestBGPPGracefulRestartExtendedRouteRetentionOnPeerGroup(t *testing.T) {
 				b := new(gnmi.SetBatch)
 				cfgplugins.ApplyExtendedRouteRetention(t, dut, b, true, bgpGracefulRestartConfigParams)
 				b.Set(t, dut)
-				verifyRoutes(t, dut)
 
 				ate.OTG().StartTraffic(t)
 

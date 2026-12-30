@@ -293,6 +293,20 @@ func TestAsPathSet(t *testing.T) {
 			configureImportBGPPolicy(t, bs.DUT, ipv4, ipv6, tc.aspathSetName, tc.aspathMatch, tc.matchSetOptions)
 			sleepTime := time.Duration(totalPackets/trafficPps) + 5
 
+			// Collect accepted prefixes for this subtest (not always index 0, e.g. INVERT)
+			// as a FIB convergence barrier before asserting rejected prefixes are absent.
+			acceptedV4 := make(map[string]cfgplugins.RouteInfo)
+			acceptedV6 := make(map[string]cfgplugins.RouteInfo)
+			for i, wantAccept := range tc.testResults {
+				if !wantAccept {
+					continue
+				}
+				acceptedV4[prefixesV4[i][0]+"/"+strconv.Itoa(prefixV4Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv4}
+				acceptedV4[prefixesV4[i][1]+"/"+strconv.Itoa(prefixV4Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv4}
+				acceptedV6[prefixesV6[i][0]+"/"+strconv.Itoa(prefixV6Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv6}
+				acceptedV6[prefixesV6[i][1]+"/"+strconv.Itoa(prefixV6Len)] = cfgplugins.RouteInfo{IPType: cfgplugins.IPv6}
+			}
+
 			for index, prefixPairV4 := range prefixesV4 {
 				t.Logf("Running traffic test for IPv4 prefixes: [%s, %s]. Expected Result: [%t]", prefixPairV4[0], prefixPairV4[1], tc.testResults[index])
 				configureFlow(bs, prefixPairV4, "ipv4", dstMac, index)
@@ -306,6 +320,9 @@ func TestAsPathSet(t *testing.T) {
 				if tc.testResults[index] {
 					cfgplugins.VerifyRoutes(t, bs.DUT, routesV4, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				} else {
+					if len(acceptedV4) > 0 {
+						cfgplugins.VerifyRoutes(t, bs.DUT, acceptedV4, cfgplugins.VerifyRoutesOptions{Fatal: true})
+					}
 					cfgplugins.VerifyRoutesAbsent(t, bs.DUT, routesV4, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				}
 				bs.ATE.OTG().StartTraffic(t)
@@ -322,6 +339,9 @@ func TestAsPathSet(t *testing.T) {
 				if tc.testResults[index] {
 					cfgplugins.VerifyRoutes(t, bs.DUT, routesV6, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				} else {
+					if len(acceptedV6) > 0 {
+						cfgplugins.VerifyRoutes(t, bs.DUT, acceptedV6, cfgplugins.VerifyRoutesOptions{Fatal: true})
+					}
 					cfgplugins.VerifyRoutesAbsent(t, bs.DUT, routesV6, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				}
 				bs.ATE.OTG().StartTraffic(t)

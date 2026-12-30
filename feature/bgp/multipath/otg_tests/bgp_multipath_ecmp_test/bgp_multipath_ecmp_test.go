@@ -265,7 +265,6 @@ func TestBGPSetup(t *testing.T) {
 			t.Logf("Verify OTG BGP sessions up")
 			cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE)
 
-			aftsPath := gnmi.OC().NetworkInstance(dni).Afts()
 			prefixes := make([]string, 0, prefixesCount)
 			addr := netip.MustParseAddr(prefixesStart)
 			for i := 0; i < prefixesCount; i++ {
@@ -275,23 +274,16 @@ func TestBGPSetup(t *testing.T) {
 
 			if deviations.BgpMaxMultipathPathsUnsupported(bs.DUT) {
 				tc.expectedPaths = 3
+				wantMinPaths := 1
+				if tc.enableMultipath && !tc.enableMultiAS {
+					wantMinPaths = 2
+				}
 				for _, prefix := range prefixes {
-					cfgplugins.VerifyRouteNextHopCount(t, bs.DUT, dni, prefix, cfgplugins.IPv4, 1, cfgplugins.VerifyRoutesOptions{Fatal: true})
+					cfgplugins.VerifyRouteNextHopCount(t, bs.DUT, dni, prefix, cfgplugins.IPv4, wantMinPaths, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				}
 			} else {
 				for _, prefix := range prefixes {
-					cfgplugins.VerifyRouteNextHopCount(t, bs.DUT, dni, prefix, cfgplugins.IPv4, tc.expectedPaths, cfgplugins.VerifyRoutesOptions{Fatal: true})
-					if tc.expectedPaths == 1 {
-						ipv4Entry := gnmi.Get[*oc.NetworkInstance_Afts_Ipv4Entry](t, bs.DUT, aftsPath.Ipv4Entry(prefix).State())
-						nhgNI := ipv4Entry.GetNextHopGroupNetworkInstance()
-						if nhgNI == "" {
-							nhgNI = dni
-						}
-						hopGroup := gnmi.Get[*oc.NetworkInstance_Afts_NextHopGroup](t, bs.DUT, gnmi.OC().NetworkInstance(nhgNI).Afts().NextHopGroup(ipv4Entry.GetNextHopGroup()).State())
-						if got := len(hopGroup.NextHop); got != tc.expectedPaths {
-							t.Errorf("prefix: %s, found %d hops, want %d", ipv4Entry.GetPrefix(), got, tc.expectedPaths)
-						}
-					}
+					awaitExactNextHopCount(t, bs.DUT, dni, prefix, tc.expectedPaths, time.Minute)
 				}
 			}
 			sleepTime := time.Duration(totalPackets/trafficPps) + 10
@@ -304,4 +296,78 @@ func TestBGPSetup(t *testing.T) {
 			verifyECMPLoadBalance(t, bs.ATE, int(cfgplugins.PortCount4), tc.expectedPaths)
 		})
 	}
+}
+
+// awaitExactNextHopCount watches the DUT's AFT until prefix resolves to a
+// NextHopGroup containing exactly wantCount next-hops, handling both in-place
+// NextHopGroup updates and NextHopGroup ID reallocations.
+func awaitExactNextHopCount(t *testing.T, dut *ondatra.DUTDevice, dni, prefix string, wantCount int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	entryPath := gnmi.OC().NetworkInstance(dni).Afts().Ipv4Entry(prefix).State()
+
+	watchNHG := func(dur time.Duration, prevID uint64) (uint64, string, bool) {
+		val, ok := gnmi.Watch(t, dut, entryPath, dur, func(v *ygnmi.Value[*oc.NetworkInstance_Afts_Ipv4Entry]) bool {
+			if v == nil {
+				return false
+			}
+			e, present := v.Val()
+			if !present || e == nil {
+				return false
+			}
+			id := e.GetNextHopGroup()
+			return id != 0 && id != prevID
+		}).Await(t)
+		if !ok {
+			return 0, "", false
+		}
+		e, _ := val.Val()
+		nhgNI := e.GetNextHopGroupNetworkInstance()
+		if nhgNI == "" {
+			nhgNI = dni
+		}
+		return e.GetNextHopGroup(), nhgNI, true
+	}
+
+	nhgID, nhgNI, ok := watchNHG(timeout, 0)
+	if !ok {
+		t.Fatalf("prefix %s in VRF %q did not install with a non-zero NextHopGroup within %v", prefix, dni, timeout)
+	}
+
+	lastCount := -1
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		nhgPath := gnmi.OC().NetworkInstance(nhgNI).Afts().NextHopGroup(nhgID).State()
+		_, matched := gnmi.Watch(t, dut, nhgPath, min(rem, 5*time.Second), func(v *ygnmi.Value[*oc.NetworkInstance_Afts_NextHopGroup]) bool {
+			if v == nil {
+				return false
+			}
+			nhg, present := v.Val()
+			if !present || nhg == nil {
+				return false
+			}
+			lastCount = len(nhg.NextHop)
+			return lastCount == wantCount
+		}).Await(t)
+		if matched {
+			t.Logf("Prefix %s (VRF %q, NHG %d in %q) converged with %d next-hops (want %d)", prefix, dni, nhgID, nhgNI, lastCount, wantCount)
+			return
+		}
+		rem = time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		if nextID, nextNI, changed := watchNHG(min(rem, 5*time.Second), nhgID); changed {
+			nhgID, nhgNI = nextID, nextNI
+			lastCount = -1
+		}
+	}
+
+	if lastCount < 0 {
+		t.Fatalf("prefix %s (VRF %q, NHG %d in %q) NextHopGroup not populated within %v (want %d hops)", prefix, dni, nhgID, nhgNI, timeout, wantCount)
+	}
+	t.Fatalf("prefix %s (VRF %q, NHG %d in %q) found %d hops, want %d within %v", prefix, dni, nhgID, nhgNI, lastCount, wantCount, timeout)
 }

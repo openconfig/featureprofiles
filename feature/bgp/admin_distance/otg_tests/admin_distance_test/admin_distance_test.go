@@ -1053,22 +1053,30 @@ func setOTGFlowsTransmitState(t *testing.T, ts *isissession.TestSession, flowNam
 
 func verifyRouteNextHopsForPort(t *testing.T, ts *isissession.TestSession, wantPort string) {
 	t.Helper()
-	var v4NH, v6NH string
+	var v4NH, v6NH, v6LL string
 	switch wantPort {
 	case "port1":
 		v4NH = isissession.ATEISISAttrs.IPv4
 		v6NH = isissession.ATEISISAttrs.IPv6
+		v6LL = snhMACToLinkLocal(isissession.ATEISISAttrs.MAC)
 	case "port2":
 		v4NH = isissession.ATETrafficAttrs.IPv4
 		v6NH = isissession.ATETrafficAttrs.IPv6
+		v6LL = snhMACToLinkLocal(isissession.ATETrafficAttrs.MAC)
 	default:
 		t.Fatalf("unexpected wantPort %q (want port1 or port2)", wantPort)
+	}
+	if v6LL == "" {
+		t.Fatalf("failed to derive EUI-64 link-local IPv6 next-hop for %s", wantPort)
 	}
 	dni := deviations.DefaultNetworkInstance(ts.DUT)
 	v4Prefix := fmt.Sprintf("%s/%d", advertisedIPv4.address, advertisedIPv4.prefix)
 	v6Prefix := fmt.Sprintf("%s/%d", advertisedIPv6.address, advertisedIPv6.prefix)
 	cfgplugins.VerifyRouteNextHops(t, ts.DUT, dni, v4Prefix, cfgplugins.IPv4, []string{v4NH}, cfgplugins.VerifyRoutesOptions{Fatal: true})
-	cfgplugins.VerifyRouteNextHops(t, ts.DUT, dni, v6Prefix, cfgplugins.IPv6, []string{v6NH}, cfgplugins.VerifyRoutesOptions{Fatal: true})
+	cfgplugins.VerifyRouteNextHops(t, ts.DUT, dni, v6Prefix, cfgplugins.IPv6, []string{v6NH}, cfgplugins.VerifyRoutesOptions{
+		Fatal:             true,
+		LinkLocalNextHops: map[string]string{v6NH: v6LL},
+	})
 }
 
 // verifyTrafficOnPort runs only the flows that expect traffic on wantPort and
