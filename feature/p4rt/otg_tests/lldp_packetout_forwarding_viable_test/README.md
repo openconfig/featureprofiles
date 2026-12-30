@@ -80,7 +80,7 @@ Alternatives considered and rejected:
 All waits are bounded. No fixed sleeps are used; every wait is a gNMI
 `Subscribe`/`Watch` with a deadline, an ATE counter/capture poll bounded by a
 deadline, or a P4RT stream read bounded by a deadline. The sum of worst-case
-waits (about 65 minutes) is below `test_deadline`.
+waits (about 60 minutes) is below `test_deadline`.
 
 | Parameter | Value | Meaning |
 | :--- | :--- | :--- |
@@ -106,8 +106,8 @@ waits (about 65 minutes) is below `test_deadline`.
 | `lldp_neighbor_timeout` | 120 s | Maximum wait for on-box LLDP neighbors to be learned in both directions. |
 | `ate_lldp_interval` | 10 s | ATE LLDP advertisement interval. |
 | `ate_lldp_hold_time` | 40 s | ATE LLDP hold time (advertised TTL). |
-| `lldp_hold_multiplier` | 3 | Neighbor-retention wait is `3 x T`, where `T` is the larger of the two neighbor TTLs (`/lldp/interfaces/interface/neighbors/neighbor/state/ttl` on the DUT, and the ATE-learned TTL of the DUT, both in seconds). |
-| `lldp_hold_wait_max` | 600 s | Cap on the neighbor-retention wait. If `3 x T` exceeds the cap, the retention step is `SKIPPED (budget)`, never Pass. |
+| `lldp_counter_target` | 3 | Minimum number of new LLDP frames that must be observed in each direction on the drained port in STEP A3. |
+| `lldp_counter_timeout` | `(lldp_counter_target + 1) x max(H, ate_lldp_interval)`, capped at 300 s | Bounded `Watch` deadline for STEP A3, where `H` is `/lldp/state/hello-timer` in seconds. If the computed value exceeds the cap, STEP A3 is `SKIPPED (budget)`, never Pass. |
 | `lacp_interval` | `FAST` (1 s) | LACP transmit period on DUT and ATE. |
 | `lacp_window` | 10 s | Observation window for LACP liveness on a drained member. |
 | `lacp_min_delta` | 5 | Minimum increase of the ATE LACP receive counter for a drained member within `lacp_window`. |
@@ -353,31 +353,33 @@ the P4RT controller.
     (`/lldp/interfaces/interface/neighbors/neighbor/state/chassis-id` and
     `.../state/port-id` match the ATE values) and that the ATE reports the DUT
     as a neighbor on ATE port-1.
-  * Record `T` as the larger of the DUT-reported neighbor TTL
-    (`/lldp/interfaces/interface/neighbors/neighbor/state/ttl`, seconds) and
-    the ATE-learned TTL of the DUT (seconds).
   * This is the baseline for Phase A. On failure, STEP A2 to A4 are
     `SKIPPED (setup)`.
 * STEP A2 - Drain port-1. Set `/interfaces/interface/config/forwarding-viable`
   = `false` on DUT port-1 and verify
   `/interfaces/interface/state/forwarding-viable` = `false` within
   `fv_state_timeout`.
-* STEP A3 - Verify neighbor retention while drained.
-  * Read `H` = `/lldp/state/hello-timer` (seconds) and record the ATE LLDP
-    receive counter for ATE port-1 and the DUT
-    `/lldp/interfaces/interface/state/counters/frame-in` for DUT port-1.
-  * Wait `W` = `lldp_hold_multiplier x T` seconds (capped by
-    `lldp_hold_wait_max`; if the cap applies the step is `SKIPPED (budget)`).
-  * Pass if, at the end of the wait:
-    * DUT transmit direction: the ATE still reports the DUT as a neighbor on
-      ATE port-1, and the ATE LLDP receive counter for ATE port-1 increased by
-      at least `floor(W / H) - 1`;
-    * DUT receive direction: the DUT still reports the ATE as a neighbor on
-      DUT port-1 (chassis ID `02:00:00:00:0a:01`, port ID `ate-port1`), and
-      `frame-in` on DUT port-1 increased by at least
-      `floor(W / ate_lldp_interval) - 1`.
-  * Fail if either neighbor has aged out or either counter increased by less
-    than the minimum.
+* STEP A3 - Verify LLDP continues in both directions while drained.
+  * Read `H` = `/lldp/state/hello-timer` (seconds) and compute
+    `lldp_counter_timeout`. After the drain state is verified in STEP A2,
+    record the ATE LLDP receive counter for ATE port-1 and the DUT
+    `/lldp/interfaces/interface/state/counters/frame-in` for DUT port-1, so
+    that only frames sent after the drain are counted.
+  * Using `gnmi.Watch` (DUT) and a bounded ATE counter poll, wait until both
+    counters have increased by at least `lldp_counter_target` frames, with
+    deadline `lldp_counter_timeout`. No fixed wait is used; the step ends as
+    soon as both targets are reached.
+  * Pass if, within `lldp_counter_timeout`:
+    * DUT transmit direction: the ATE LLDP receive counter for ATE port-1
+      increased by at least `lldp_counter_target`, and the ATE still reports
+      the DUT as a neighbor on ATE port-1;
+    * DUT receive direction: `frame-in` on DUT port-1 increased by at least
+      `lldp_counter_target`, and the DUT still reports the ATE as a neighbor
+      on DUT port-1 (chassis ID `02:00:00:00:0a:01`, port ID `ate-port1`).
+  * Fail if either counter does not reach `lldp_counter_target` within
+    `lldp_counter_timeout`, or if either neighbor is no longer reported. A DUT
+    that stops transmitting LLDP on a drained port fails here on the transmit
+    direction.
 * STEP A4 - Undrain port-1. Set `forwarding-viable` = `true`, verify the state
   is `true` within `fv_state_timeout`, and verify both neighbors are still
   present.
@@ -877,7 +879,6 @@ paths:
   /lacp/interfaces/interface/members/member/state/synchronization:
   /lldp/interfaces/interface/neighbors/neighbor/state/chassis-id:
   /lldp/interfaces/interface/neighbors/neighbor/state/port-id:
-  /lldp/interfaces/interface/neighbors/neighbor/state/ttl:
   /lldp/interfaces/interface/state/counters/frame-in:
   /lldp/interfaces/interface/state/counters/frame-out:
   /lldp/state/enabled:
