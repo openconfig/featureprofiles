@@ -176,6 +176,7 @@ type testCase struct {
 	applyPolicy   func(t *testing.T, dut *ondatra.DUTDevice)
 	validate      func(t *testing.T, dut *ondatra.DUTDevice, ate *ondatra.ATEDevice)
 	ipv4          bool
+	routePrefix   string
 	flowConfig    flowConfig
 	cleanupPolicy func(t *testing.T, dut *ondatra.DUTDevice)
 }
@@ -210,6 +211,8 @@ func TestBgp3LevelNestedPolicy(t *testing.T) {
 	defer ate.OTG().StopProtocols(t)
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv4")
 	otgutils.WaitForARP(t, ate.OTG(), top, "IPv6")
+	td.verifyDUTBGPEstablished(t)
+	td.verifyOTGBGPEstablished(t)
 	port1Mac := gnmi.Get(t, td.dut, gnmi.OC().Interface(td.dut.Port(t, "port1").Name()).Ethernet().MacAddress().State())
 	port2Mac := gnmi.Get(t, td.dut, gnmi.OC().Interface(td.dut.Port(t, "port2").Name()).Ethernet().MacAddress().State())
 
@@ -220,6 +223,7 @@ func TestBgp3LevelNestedPolicy(t *testing.T) {
 			applyPolicy:   configureImportRoutingPolicyV4,
 			validate:      validateImportRoutingPolicyV4,
 			ipv4:          true,
+			routePrefix:   advertisedIPv41.cidr(t),
 			flowConfig:    flowConfig{src: atePort2, srcPort: td.top.Ports().Items()[1].Name(), dstPort: []string{td.top.Ports().Items()[0].Name()}, dstMac: port2Mac, dstIP: v41TrafficStart, flowType: "ipv4", flowName: v4Flow},
 			cleanupPolicy: unconfigureImportRoutingPolicyV4,
 		},
@@ -229,6 +233,7 @@ func TestBgp3LevelNestedPolicy(t *testing.T) {
 			applyPolicy:   configureExportRoutingPolicyV4,
 			validate:      validateExportRoutingPolicyV4,
 			ipv4:          true,
+			routePrefix:   advertisedIPv42.cidr(t),
 			flowConfig:    flowConfig{src: atePort1, srcPort: td.top.Ports().Items()[0].Name(), dstPort: []string{td.top.Ports().Items()[1].Name()}, dstMac: port1Mac, dstIP: v42TrafficStart, flowType: "ipv4", flowName: v4Flow},
 			cleanupPolicy: unconfigureExportRoutingPolicyV4,
 		},
@@ -238,6 +243,7 @@ func TestBgp3LevelNestedPolicy(t *testing.T) {
 			applyPolicy:   configureImportRoutingPolicyV6,
 			validate:      validateImportRoutingPolicyV6,
 			ipv4:          false,
+			routePrefix:   advertisedIPv61.cidr(t),
 			flowConfig:    flowConfig{src: atePort2, srcPort: td.top.Ports().Items()[1].Name(), dstPort: []string{td.top.Ports().Items()[0].Name()}, dstMac: port2Mac, dstIP: v61TrafficStart, flowType: "ipv6", flowName: v6Flow},
 			cleanupPolicy: unconfigureImportRoutingPolicyV6,
 		},
@@ -247,6 +253,7 @@ func TestBgp3LevelNestedPolicy(t *testing.T) {
 			applyPolicy:   configureExportRoutingPolicyV6,
 			validate:      validateExportRoutingPolicyV6,
 			ipv4:          false,
+			routePrefix:   advertisedIPv62.cidr(t),
 			flowConfig:    flowConfig{src: atePort1, srcPort: td.top.Ports().Items()[0].Name(), dstPort: []string{td.top.Ports().Items()[1].Name()}, dstMac: port1Mac, dstIP: v62TrafficStart, flowType: "ipv6", flowName: v6Flow},
 			cleanupPolicy: unconfigureExportRoutingPolicyV6,
 		},
@@ -261,11 +268,17 @@ func TestBgp3LevelNestedPolicy(t *testing.T) {
 				createFlow(t, td, tc.flowConfig)
 				td.verifyDUTBGPEstablished(t)
 				td.verifyOTGBGPEstablished(t)
+				cfgplugins.VerifyRoutes(t, dut, map[string]cfgplugins.RouteInfo{
+					tc.routePrefix: {VRF: deviations.DefaultNetworkInstance(dut), IPType: cfgplugins.IPv4},
+				}, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				checkTraffic(t, td, v4Flow)
 			} else {
 				createFlow(t, td, tc.flowConfig)
 				td.verifyDUTBGPEstablished(t)
 				td.verifyOTGBGPEstablished(t)
+				cfgplugins.VerifyRoutes(t, dut, map[string]cfgplugins.RouteInfo{
+					tc.routePrefix: {VRF: deviations.DefaultNetworkInstance(dut), IPType: cfgplugins.IPv6},
+				}, cfgplugins.VerifyRoutesOptions{Fatal: true})
 				checkTraffic(t, td, v6Flow)
 			}
 
@@ -905,6 +918,8 @@ func createFlow(t *testing.T, td testData, fc flowConfig) {
 
 	td.ate.OTG().PushConfig(t, td.top)
 	td.ate.OTG().StartProtocols(t)
+	otgutils.WaitForARP(t, td.ate.OTG(), td.top, "IPv4")
+	otgutils.WaitForARP(t, td.ate.OTG(), td.top, "IPv6")
 }
 
 // checkTraffic validate the traffic counters.
