@@ -259,20 +259,37 @@ func sendTraffic(t *testing.T, ate *ondatra.ATEDevice) {
 // captureTrafficStats Captures traffic statistics and verifies for the loss
 func captureTrafficStats(t *testing.T, ate *ondatra.ATEDevice, config gosnappi.Config) {
 	otg := ate.OTG()
-	if _, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow("IPv4").State(), 15*time.Second, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
+	var prevOut, prevIn uint64
+	var havePrev bool
+	flowVal, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow("IPv4").State(), 15*time.Second, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
 		flow, present := val.Val()
-		if !present || flow == nil || flow.GetCounters() == nil {
+		if !present || flow == nil || flow.GetCounters() == nil || flow.GetTransmit() {
+			havePrev = false
 			return false
 		}
 		outRate := flow.GetOutFrameRate()
 		inRate := flow.GetInFrameRate()
-		return !flow.GetTransmit() && len(outRate) == 4 && len(inRate) == 4 &&
-			ygot.BinaryToFloat32(outRate) == 0 && ygot.BinaryToFloat32(inRate) == 0
-	}).Await(t); !ok {
-		t.Logf("Flow IPv4 did not settle within 15s; reading latest counters")
+		if len(outRate) == 4 && len(inRate) == 4 {
+			return ygot.BinaryToFloat32(outRate) == 0 && ygot.BinaryToFloat32(inRate) == 0
+		}
+		c := flow.GetCounters()
+		outPkts, inPkts := c.GetOutPkts(), c.GetInPkts()
+		if havePrev && outPkts == prevOut && inPkts == prevIn {
+			return true
+		}
+		prevOut, prevIn, havePrev = outPkts, inPkts, true
+		return false
+	}).Await(t)
+	var flowCounters *otgtelemetry.Flow_Counters
+	if ok {
+		if flow, present := flowVal.Val(); present && flow != nil && flow.GetCounters() != nil {
+			flowCounters = flow.GetCounters()
+		}
 	}
-	otgutils.LogFlowMetrics(t, otg, config)
-	flowCounters := gnmi.Get(t, otg, gnmi.OTG().Flow("IPv4").Counters().State())
+	if flowCounters == nil {
+		t.Logf("Flow IPv4 did not settle within 15s; reading latest counters")
+		flowCounters = gnmi.Get(t, otg, gnmi.OTG().Flow("IPv4").Counters().State())
+	}
 	sentPkts := flowCounters.GetOutPkts()
 	rxPkts := flowCounters.GetInPkts()
 	if sentPkts == 0 {
@@ -326,21 +343,34 @@ func ValidatePackets(t *testing.T, filename string) {
 			}
 			continue
 		}
+		isExpectedOuterGRE := ipPacket.SrcIP.String() == greSrcAddr && ipPacket.DstIP.String() == expectedGreDstAddr
 		greLayer := packet.Layer(layers.LayerTypeGRE)
 		if greLayer == nil {
+			if isExpectedOuterGRE {
+				t.Errorf("GRE layer is missing in packet with protocol %d (%s -> %s)", ipPacket.Protocol, ipPacket.SrcIP, ipPacket.DstIP)
+			}
 			continue
 		}
 		gre, ok := greLayer.(*layers.GRE)
 		if !ok {
+			if isExpectedOuterGRE {
+				t.Errorf("Failed to decode GRE layer in packet (%s -> %s)", ipPacket.SrcIP, ipPacket.DstIP)
+			}
 			continue
 		}
 		innerPacket := gopacket.NewPacket(gre.Payload, gre.NextLayerType(), gopacket.Default)
 		ipInnerLayer := innerPacket.Layer(layers.LayerTypeIPv4)
 		if ipInnerLayer == nil {
+			if isExpectedOuterGRE {
+				t.Errorf("Inner IPv4 layer is missing in GRE-encapsulated packet (%s -> %s)", ipPacket.SrcIP, ipPacket.DstIP)
+			}
 			continue
 		}
 		ipInnerPacket, ok := ipInnerLayer.(*layers.IPv4)
 		if !ok {
+			if isExpectedOuterGRE {
+				t.Errorf("Failed to decode inner IPv4 layer in GRE-encapsulated packet (%s -> %s)", ipPacket.SrcIP, ipPacket.DstIP)
+			}
 			continue
 		}
 		if ipInnerPacket.SrcIP.String() != EncapSrcMatch || ipInnerPacket.DstIP.String() != EncapDstMatch {
