@@ -120,6 +120,42 @@
                 This prevents initial packets from being dropped due to unresolved
                 neighbor entries and makes traffic validation deterministic.
 
+    *   **OTG Flow Entropy for Load-Balancing Tests (ECMP / WCMP / LAG) (CRITICAL / HIGH PRIORITY):**
+        *   **Anti-pattern:** Asserting ECMP, WCMP, or LAG traffic load-balancing ratios (for example, 40%–60% split or weighted next-hop tolerances) using low-entropy or lockstep OTG traffic flows. Because hardware forwarding cores and ingress ports use different hash seeds and polynomials, low-entropy or lockstep flows can pass on one ingress port / ASIC core while severely skewing on another, causing port-dependent failures that escape single-run sanity checks. Common forms include:
+            - Using a single fixed source/destination IP pair or only a small number of distinct 5-tuples (for example, 1–2 destination IPs and ~100 packets).
+            - Incrementing L4 `SrcPort` and `DstPort` (or L3 and L4 fields) in lockstep with identical `SetStep(1)` and equal or non-coprime `SetCount` values (for example, `SrcPort` `10000..10099` and `DstPort` `20000..20099` with `SetStep(1)` and `SetCount(100)`, or identical `SrcPort`/`DstPort` ranges where `srcPort == dstPort` cancels out under symmetric XOR hashing). When counts share a common factor (such as 2 destination IPs with port count 100), fields lock together by parity and produce far fewer distinct 5-tuples than expected.
+            - Using wall-clock-seeded RNG (`time.Now().UnixNano()`) for `SetValues(...)` lists (non-reproducible across runs), or relying solely on IPv6 `FlowLabel` without L3/L4 5-tuple entropy (not all ATEs support IPv6 flow labels).
+        *   **Correction:** For any flow used to assert ECMP, WCMP, or LAG load distribution, generate high, deterministic 5-tuple entropy across thousands of distinct flows and transmit enough packets during the measurement window (at least 1,000 packets per flow) so sampling variance is well below the balance tolerance:
+            - **Break lockstep coupling with pairwise-coprime counts and distinct coprime steps:** Include a UDP (or TCP) header whose `SrcPort` and `DstPort` use pairwise-coprime `SetCount` values (primes coprime to each other and to the IP address counts, such as `53` and `59` or `1009` and `1013`) and distinct coprime `SetStep` values over disjoint port ranges within `1024..65535`, or deterministic fixed-seed pseudo-random `SetValues(...)` lists (`rand.New(rand.NewSource(seed))`) of coprime lengths. Prefer `Increment()` with coprime counts and distinct steps when configuring many concurrent flow groups to stay within ATE hardware value-list memory limits.
+            - **Vary L3 addresses when the subnet/prefix allows:** Increment `Src` and/or `Dst` IP addresses with counts coprime to the L4 port counts (for example, `253` source IPs within a `/24` subnet) whenever topology constraints permit. For encapsulated traffic (IP-in-IP, GRE, MPLS-in-UDP, GUE), apply entropy to the header fields the DUT hashes on (typically the inner 5-tuple).
+            - **IPv6 `FlowLabel` portability:** Always include L3/L4 5-tuple entropy on IPv6 flows; if additionally varying `FlowLabel`, guard it with `!deviations.ATEIPv6FlowLabelUnsupported(ate)`.
+            - **Scope:** Do not flag single-flow tests or negative tests that intentionally send zero-entropy traffic (for example, ordered single-flow delivery or verifying no hashing without entropy).
+        *   **BAD (Do not do this):**
+            ```go
+            // Only 2 destination IPs + lockstep +1 UDP ports (count 100 is divisible by 2):
+            // emits only 100 distinct 5-tuples with even/odd ports pinned to each dst IP,
+            // which can polarize on specific ASIC hash seeds/cores.
+            ip4 := flow.Packet().Add().Ipv4()
+            ip4.Src().SetValue("198.51.100.2")
+            ip4.Dst().SetValues([]string{"203.0.113.1", "203.0.113.2"})
+            udp := flow.Packet().Add().Udp()
+            udp.SrcPort().Increment().SetStart(10000).SetStep(1).SetCount(100)
+            udp.DstPort().Increment().SetStart(20000).SetStep(1).SetCount(100)
+            ```
+        *   **GOOD (Do this instead):**
+            ```go
+            // Pairwise-coprime counts (253, 2, 53, 59) and distinct coprime port steps
+            // (257, 331) over disjoint ranges break lockstep correlation, vary both port
+            // octets, and avoid ATE value-list memory limits (or use fixed-seed
+            // pseudo-random SetValues lists of coprime lengths such as 1009 and 1013).
+            ip4 := flow.Packet().Add().Ipv4()
+            ip4.Src().Increment().SetStart("198.51.100.2").SetStep("0.0.0.1").SetCount(253) // or SetValue if constrained to a /30 or /31
+            ip4.Dst().SetValues([]string{"203.0.113.1", "203.0.113.2"})
+            udp := flow.Packet().Add().Udp()
+            udp.SrcPort().Increment().SetStart(10000).SetStep(257).SetCount(53)
+            udp.DstPort().Increment().SetStart(30000).SetStep(331).SetCount(59)
+            ```
+
 *   **Handling Stale Process PID Telemetry Post-Reset:**
     *   **Anti-pattern:** Querying a process PID from telemetry and immediately attempting to kill or restart it without retrying on failure. Telemetry may briefly report a stale PID right after a device startup or reset, leading to intermittent failures.
     *   **Correction:** Implement a retry loop with a backoff when attempting to kill or restart a process based on telemetry-derived PIDs, allowing the telemetry state to refresh.
