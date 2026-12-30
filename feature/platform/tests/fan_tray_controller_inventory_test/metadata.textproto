@@ -1,0 +1,7 @@
+# proto-file: third_party/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "65080e15-dd21-4f12-99db-1f29741c554c"
+plan_id: "PLT-1.4"
+description: "Fan Tray Controller Inventory Consistency"
+testbed: TESTBED_DUT
