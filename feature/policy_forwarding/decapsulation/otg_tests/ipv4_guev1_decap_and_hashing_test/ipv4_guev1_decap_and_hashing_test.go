@@ -1104,22 +1104,35 @@ func verifySinglePathTraffic(t *testing.T, ate *ondatra.ATEDevice, otgConfig gos
 	for _, flowName := range flowNames {
 		totalTx += gnmi.Get(t, ate.OTG(), gnmi.OTG().Flow(flowName).Counters().OutPkts().State())
 	}
-	// Threshold of 1% of transmitted packets ignores background BGP/IS-IS control frames on idle paths.
-	activeThreshold := totalTx / 100
-	if activeThreshold < tolerance {
-		activeThreshold = tolerance
+	if totalTx == 0 {
+		t.Fatalf("Expected transmitted packets for flows %v, got 0", flowNames)
+	}
+	// Threshold of 0.01% (minimum 100 frames) ignores background BGP/IS-IS control frames on idle paths.
+	activeThreshold := totalTx / 10000
+	if activeThreshold < 100 {
+		activeThreshold = 100
 	}
 
+	var totalRx uint64
 	activePaths := 0
 	for _, port := range []string{port2Name, port3Name, port4Name} {
 		rxPkts := deltaRx[port]
+		totalRx += rxPkts
 		t.Logf("Port %s received %d delta frames (threshold %d)", port, rxPkts, activeThreshold)
 		if rxPkts > activeThreshold {
 			activePaths++
 		}
 	}
+	// Allow up to 0.1% loss (minimum tolerance frames) to catch significant drops while ignoring minor transient loss.
+	maxLoss := totalTx / 1000
+	if maxLoss < tolerance {
+		maxLoss = tolerance
+	}
+	if totalRx+maxLoss < totalTx {
+		t.Fatalf("Significant packet loss detected: totalRx=%d, totalTx=%d (max allowed loss %d)", totalRx, totalTx, maxLoss)
+	}
 	if activePaths != 1 {
 		t.Fatalf("Expected traffic to follow a single path (activePaths == 1), got %d active paths", activePaths)
 	}
-	t.Logf("PASS: All traffic followed a single path as expected")
+	t.Logf("PASS: All traffic followed a single path as expected (totalTx=%d, totalRx=%d)", totalTx, totalRx)
 }
