@@ -143,6 +143,26 @@
         }
         ```
 
+*   **BGP Session State Verification:**
+    *   **Anti-pattern:** Watching only for `oc.Bgp_Neighbor_SessionState_ACTIVE` when verifying that a BGP session has left the `ESTABLISHED` state (e.g., during graceful restart or teardown), which can cause timeouts on platforms that transition to `IDLE` or `CONNECT` instead.
+    *   **Correction:** Watch for a combination of `ACTIVE`, `CONNECT`, and `IDLE` states to ensure the session state transition is reliably detected across all vendors.
+    *   **BAD (Do not do this):**
+        ```go
+        gnmi.Watch(t, dut, nbrPath.SessionState().State(), 2*time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+            currState, ok := val.Val()
+            return ok && currState == oc.Bgp_Neighbor_SessionState_ACTIVE
+        }).Await(t)
+        ```
+    *   **GOOD (Do this instead):**
+        ```go
+        gnmi.Watch(t, dut, nbrPath.SessionState().State(), 2*time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+            currState, ok := val.Val()
+            return ok && (currState == oc.Bgp_Neighbor_SessionState_ACTIVE ||
+                currState == oc.Bgp_Neighbor_SessionState_CONNECT ||
+                currState == oc.Bgp_Neighbor_SessionState_IDLE)
+        }).Await(t)
+        ```
+
 *   **Enums:**
 
     *   Do not use numerical enum values (e.g., `6`). Use the ygot-generated
