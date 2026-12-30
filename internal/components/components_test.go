@@ -191,6 +191,78 @@ func TestExtractNetworkInstanceInterfaceName(t *testing.T) {
 	}
 }
 
+func TestFilterNetworkInstanceInterfaces(t *testing.T) {
+	lowerDefault := strings.ToLower("DEFAULT")
+	tests := []struct {
+		desc      string
+		entries   []networkInstanceInterfaceEntry
+		wantNIs   []string
+		testPorts map[string]bool
+		want      map[string]bool
+	}{
+		{
+			desc: "matches DEFAULT while ignoring absent aliases and unrelated VRFs",
+			entries: []networkInstanceInterfaceEntry{
+				{ni: "DEFAULT", intf: "Bundle-Ether1", id: "Bundle-Ether1", pathID: "Bundle-Ether1"},
+				{ni: "DEFAULT", intf: "Loopback0", id: "Loopback0", pathID: "Loopback0"},
+				{ni: "otherVrf", intf: "Bundle-Ether9", id: "Bundle-Ether9", pathID: "Bundle-Ether9"},
+				{ni: "**iid", intf: "Null0", id: "Null0", pathID: "Null0"},
+				{ni: "", intf: "Bundle-Ether8", id: "Bundle-Ether8", pathID: "Bundle-Ether8"},
+			},
+			wantNIs: []string{"DEFAULT", "global-vrf", "vrf-MGMT"},
+			want:    map[string]bool{"Bundle-Ether1": true, "Loopback0": true},
+		},
+		{
+			desc: "matches lowercase default alias when DEFAULT is absent",
+			entries: []networkInstanceInterfaceEntry{
+				{ni: lowerDefault, intf: "Port-Channel1", id: "Port-Channel1.0"},
+				{ni: "MGMT", intf: "Management1", id: "Management1"},
+				{ni: "custVrf", intf: "Ethernet5", id: "Ethernet5"},
+			},
+			wantNIs: []string{"DEFAULT", "MGMT", lowerDefault},
+			want:    map[string]bool{"Port-Channel1": true, "Management1": true},
+		},
+		{
+			desc: "prefers interface leaf over id and pathID and excludes test ports",
+			entries: []networkInstanceInterfaceEntry{
+				{ni: "mgmtVrf", intf: "ae1", id: "ae1.0", pathID: "ignored.0"},
+				{ni: "mgmtVrf", id: "lag1.1", pathID: "ignored.1"},
+				{ni: "mgmtVrf", pathID: "lag2.1"},
+				{ni: "mgmtVrf"},
+				{ni: "mgmtVrf", intf: "et-0/0/0", id: "et-0/0/0.0"},
+				{ni: "mgmtVrf", id: "et-0/0/1.0"},
+			},
+			wantNIs:   []string{"mgmtVrf"},
+			testPorts: map[string]bool{"et-0/0/0": true, "et-0/0/1": true},
+			want:      map[string]bool{"ae1": true, "lag1": true, "lag2": true},
+		},
+		{
+			desc: "empty wantNIs returns empty map",
+			entries: []networkInstanceInterfaceEntry{
+				{ni: "DEFAULT", intf: "ae1", id: "ae1.0"},
+			},
+			want: map[string]bool{},
+		},
+		{
+			desc: "unmatched and empty NI names return empty map",
+			entries: []networkInstanceInterfaceEntry{
+				{ni: "", intf: "ae1", id: "ae1.0"},
+				{ni: "otherVrf", intf: "ae2", id: "ae2.0"},
+			},
+			wantNIs: []string{"", "global-vrf"},
+			want:    map[string]bool{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			got := filterNetworkInstanceInterfaces(tc.entries, tc.wantNIs, tc.testPorts)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("filterNetworkInstanceInterfaces() diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestClassifyManagementLinecards(t *testing.T) {
 	compTypes := map[string]oc.Component_Type_Union{
 		"FPC0":             oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_LINECARD,

@@ -1035,6 +1035,41 @@ func extractNetworkInstanceInterfaceName(intf, id string) string {
 	return base
 }
 
+type networkInstanceInterfaceEntry struct {
+	ni     string
+	intf   string
+	id     string
+	pathID string
+}
+
+// filterNetworkInstanceInterfaces returns the base names of non-testbed
+// interfaces belonging to any network instance in wantNIs.
+func filterNetworkInstanceInterfaces(entries []networkInstanceInterfaceEntry, wantNIs []string, testPorts map[string]bool) map[string]bool {
+	out := make(map[string]bool)
+	if len(wantNIs) == 0 {
+		return out
+	}
+	wantSet := make(map[string]bool, len(wantNIs))
+	for _, ni := range wantNIs {
+		if ni != "" {
+			wantSet[ni] = true
+		}
+	}
+	for _, e := range entries {
+		if !wantSet[e.ni] {
+			continue
+		}
+		id := e.id
+		if id == "" {
+			id = e.pathID
+		}
+		if name := extractNetworkInstanceInterfaceName(e.intf, id); name != "" && !testPorts[name] {
+			out[name] = true
+		}
+	}
+	return out
+}
+
 func classifyManagementLinecards(
 	uplinks []inBandUplink,
 	operStatus map[string]oc.E_Interface_OperStatus,
@@ -1254,8 +1289,9 @@ func LinecardParent(t testing.TB, dut *ondatra.DUTDevice, startComponentName str
 // reserved testbed ports and out-of-band controller-card management ports).
 //
 // It inspects the interfaces bound to network instances serving enabled gRPC
-// servers (/system/grpc-servers/grpc-server/state/network-instance and
-// /network-instances/network-instance/interfaces/interface), resolves aggregate
+// servers (/system/grpc-servers/grpc-server/state/network-instance and a
+// wildcard lookup of /network-instances/network-instance/interfaces/interface
+// filtered against the normalized network-instance names), resolves aggregate
 // interfaces to their physical member ports via
 // /interfaces/interface/ethernet/state/aggregate-id, and walks each member's
 // /interfaces/interface/state/hardware-port up the component tree to its parent
@@ -1307,26 +1343,33 @@ func InBandManagementLinecards(t testing.TB, dut *ondatra.DUTDevice) (*Managemen
 	}
 
 	grpcNIs := normalizeGRPCNetworkInstances(niByServer, enabledByServer, deviations.DefaultNetworkInstance(dut))
-	niMgmtIntfs := make(map[string]bool)
-	for _, ni := range grpcNIs {
+	var niEntries []networkInstanceInterfaceEntry
+	if len(grpcNIs) > 0 {
+		// Query all network-instance interfaces with a single wildcard
+		// subscription and filter in memory instead of querying each
+		// candidate alias (e.g. "global-vrf" alongside "DEFAULT") or
+		// pre-listing NetworkInstanceAny().Name().State(). This avoids
+		// NotFound/InvalidArgument errors for non-existent synthetic
+		// aliases and platforms that reject state/name, while keeping
+		// the lookup strictly fail-closed on gNMI errors.
 		if errMsg := testt.CaptureFatal(t, func(t testing.TB) {
-			for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstance(ni).InterfaceAny().State()) {
+			for _, v := range gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstanceAny().InterfaceAny().State()) {
 				niIntf, ok := v.Val()
 				if !ok {
 					continue
 				}
-				id := niIntf.GetId()
-				if id == "" {
-					id = pathKey(v.Path, "interface", "id")
-				}
-				if name := extractNetworkInstanceInterfaceName(niIntf.GetInterface(), id); name != "" && !testPorts[name] {
-					niMgmtIntfs[name] = true
-				}
+				niEntries = append(niEntries, networkInstanceInterfaceEntry{
+					ni:     pathKey(v.Path, "network-instance", "name"),
+					intf:   niIntf.GetInterface(),
+					id:     niIntf.GetId(),
+					pathID: pathKey(v.Path, "interface", "id"),
+				})
 			}
 		}); errMsg != nil {
-			lookupErrs = append(lookupErrs, fmt.Errorf("network-instance %q interface lookup failed: %s", ni, *errMsg))
+			lookupErrs = append(lookupErrs, fmt.Errorf("network-instance interface lookup failed: %s", *errMsg))
 		}
 	}
+	niMgmtIntfs := filterNetworkInstanceInterfaces(niEntries, grpcNIs, testPorts)
 
 	aggByMember := make(map[string]string)
 	membersByAgg := make(map[string][]string)
