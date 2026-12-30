@@ -2696,6 +2696,28 @@ func AFTOriginProtocolStaleOnSharedNHPrefChange(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetAftOriginProtocolStaleOnSharedNhPrefChange()
 }
 
+// GrpcAaaSessionStateNativePath returns the native-schema gNMI path, as
+// "<origin>:<path>", of the list that reports the active authenticated
+// management sessions, because OpenConfig does not model this session table.
+// It returns an empty string when the device exposes no session table.
+// The AAA session table is available only in the native schema; read it
+// with the origin "native".
+// Nokia: https://issuetracker.google.com/issues/579093831#comment9
+func GrpcAaaSessionStateNativePath(dut *ondatra.DUTDevice) string {
+	return lookupDUTDeviations(dut).GetGrpcAaaSessionStateNativePath()
+}
+
+// BGPConfederationOCUnsupported returns true if the DUT does not support configuring
+// BGP confederations via OpenConfig bgp/global/confederation, or does not enable the
+// confederation from that configuration.
+// Nokia: OpenConfig confederation container not supported.
+// Nokia: https://issuetracker.google.com/525233486
+// Juniper: confederation is not enabled unless the local AS is also listed in member-as.
+// Juniper: https://issuetracker.google.com/599290713
+func BGPConfederationOCUnsupported(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpConfederationOcUnsupported()
+}
+
 // BgpRouteReflectorClientViaClusterID returns true if the device rejects the
 // BGP neighbor route-reflector-client config leaf and instead makes the
 // neighbor a route-reflector client when route-reflector-cluster-id is

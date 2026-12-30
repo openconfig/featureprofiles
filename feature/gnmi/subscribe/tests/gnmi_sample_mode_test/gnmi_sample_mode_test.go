@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/openconfig/featureprofiles/internal/attrs"
+	"github.com/openconfig/featureprofiles/internal/cfgplugins"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/isissession"
@@ -31,6 +32,12 @@ func TestGNMISampleMode(t *testing.T) {
 	dut := ondatra.DUT(t, "dut")
 
 	p1 := dut.Port(t, "port1")
+
+	if deviations.CLITakesPrecedenceOverOC(dut) {
+		// A CLI configured interface description would mask the descriptions configured by
+		// this test, so it is removed for the duration of the test.
+		cfgplugins.RemoveCLIInterfaceDescriptions(t, dut, p1.Name())
+	}
 
 	p1Stream := samplestream.New(t, dut, gnmi.OC().Interface(p1.Name()).Description().State(), 10*time.Second)
 	defer p1Stream.Close()
