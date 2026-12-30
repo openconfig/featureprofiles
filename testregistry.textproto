@@ -644,6 +644,11 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/lldp_packetout_test/lldp_packetout_test.go"
 }
 test: {
+  id: "P4RT-7.3"
+  description: "LLDP: PacketOut/PacketIn on forwarding-viable=false ports"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/p4rt/otg_tests/lldp_packetout_forwarding_viable_test/README.md"
+}
+test: {
   id: "PF-1.1"
   description: "IPv4/IPv6 policy-forwarding to indirect NH matching DSCP/TC."
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/policy_forwarding/otg_tests/match_dscp_indirect_next_hop/README.md"
