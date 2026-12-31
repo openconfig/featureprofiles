@@ -159,7 +159,7 @@
         like `192.168.0.0/16`.
     *   **IS-IS IPv6 Next-Hop and Link-Local Derivation:**
         *   **Anti-pattern:** Expecting IS-IS IPv6 routes to resolve to the peer's global IPv6 address, or hardcoding EUI-64 link-local addresses in tests.
-        *   **Correction:** Per RFC 5308 Section 5, IS-IS IPv6 routes resolve to the peer's link-local next hop. Derive the link-local address dynamically from the peer's MAC address using the modified EUI-64 format (RFC 4291 Appendix A).
+        *   **Correction:** Per RFC 5308 Section 3 (TLV 232 specifies link-local IPv6 addresses in IIH PDUs), IS-IS IPv6 routes resolve to the peer's link-local next hop. Derive the link-local address dynamically from the peer's MAC address using the modified EUI-64 format (RFC 4291 Appendix A).
         *   **BAD (Do not do this):**
             ```go
             // Expecting global IPv6 address for IS-IS next hop
@@ -171,7 +171,16 @@
         *   **GOOD (Do this instead):**
             ```go
             // Derive link-local address dynamically from MAC using modified EUI-64 (RFC 4291 Appendix A)
-            linkLocalAddress := mustLinkLocalFromMAC(port1MAC)
+            mac, err := net.ParseMAC(port1MAC)
+            if err != nil || len(mac) != 6 {
+                t.Fatalf("invalid 48-bit MAC %q: %v", port1MAC, err)
+            }
+            var b [16]byte
+            b[0], b[1] = 0xfe, 0x80
+            b[8], b[9], b[10] = mac[0]^0x02, mac[1], mac[2]
+            b[11], b[12] = 0xff, 0xfe
+            b[13], b[14], b[15] = mac[3], mac[4], mac[5]
+            linkLocalAddress := netip.AddrFrom16(b).String()
             isisStoppingCondition := aftcache.InitialSyncStoppingCondition(t, dut, wantISISPrefixes, map[string]bool{ateP1.IPv4: true}, map[string]bool{linkLocalAddress: true})
             ```
 
