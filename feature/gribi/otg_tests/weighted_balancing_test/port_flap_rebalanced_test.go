@@ -90,7 +90,7 @@ func testNextHopRemaining(
 	})
 }
 
-const portFlapDesc = "With NHG 10 containing 8 next-hops, with a weight of 1 assigned to each, sequentially remove each next-hop by turning down the port at the ATE (invalidates nexthop), ensure that traffic is rebalanced across remaining NHs until only one NH remains"
+const portFlapDesc = "With NHG 10 containing 3 next-hops, with a weight of 1 assigned to each, sequentially remove each next-hop by turning down the port at the ATE (invalidates nexthop), ensure that traffic is rebalanced across remaining NHs until only one NH remains"
 
 func TestPortFlap(t *testing.T) {
 	// Dial gRIBI
@@ -130,9 +130,9 @@ func TestPortFlap(t *testing.T) {
 	gribi.BecomeLeader(t, c)
 
 	// Flush all entries before test.
-	if err := gribi.FlushAll(c); err != nil {
-		t.Errorf("Cannot flush: %v", err)
-	}
+	flushAll(t, c)
+	// Flush all entries after test.
+	defer flushAll(t, c)
 
 	ents, wants := buildNextHops(t, dut, nexthops, 1)
 
@@ -151,7 +151,7 @@ func TestPortFlap(t *testing.T) {
 	// Turn down ports one by one.
 	dt := gnmi.OC()
 
-	createTraffic(t, ate, top)
+	createTraffic(t, ate, top, false)
 	for i := len(atePorts); i >= 2; i-- {
 		numUps := i - 1
 		numDowns := len(atePorts) - i
@@ -205,4 +205,12 @@ func setDUTInterfaceState(t testing.TB, dut *ondatra.DUTDevice, p *ondatra.Port,
 	i.Type = ethernetCsmacd
 	i.Name = ygot.String(p.Name())
 	gnmi.Update(t, dut, dc.Interface(p.Name()).Config(), i)
+}
+
+// flushAll removes all gRIBI entries across all network instances.
+func flushAll(t testing.TB, c *fluent.GRIBIClient) {
+	t.Helper()
+	if err := gribi.FlushAll(c); err != nil {
+		t.Fatalf("Cannot flush: %v", err)
+	}
 }

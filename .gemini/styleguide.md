@@ -143,6 +143,26 @@
         }
         ```
 
+*   **BGP Session State Verification:**
+    *   **Anti-pattern:** Watching only for `oc.Bgp_Neighbor_SessionState_ACTIVE` when verifying that a BGP session has left the `ESTABLISHED` state (e.g., during graceful restart or teardown), which can cause timeouts on platforms that transition to `IDLE` or `CONNECT` instead.
+    *   **Correction:** Watch for a combination of `ACTIVE`, `CONNECT`, and `IDLE` states to ensure the session state transition is reliably detected across all vendors.
+    *   **BAD (Do not do this):**
+        ```go
+        gnmi.Watch(t, dut, nbrPath.SessionState().State(), 2*time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+            currState, ok := val.Val()
+            return ok && currState == oc.Bgp_Neighbor_SessionState_ACTIVE
+        }).Await(t)
+        ```
+    *   **GOOD (Do this instead):**
+        ```go
+        gnmi.Watch(t, dut, nbrPath.SessionState().State(), 2*time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+            currState, ok := val.Val()
+            return ok && (currState == oc.Bgp_Neighbor_SessionState_ACTIVE ||
+                currState == oc.Bgp_Neighbor_SessionState_CONNECT ||
+                currState == oc.Bgp_Neighbor_SessionState_IDLE)
+        }).Await(t)
+        ```
+
 *   **Enums:**
 
     *   Do not use numerical enum values (e.g., `6`). Use the ygot-generated
@@ -322,6 +342,39 @@
         t.Fatalf("No decapsulated IPv6 packet with dst %s found in capture", wantDstIP)
         ```
     *   **SSH and AAA State:** Pay special attention to AAA and SSH configurations. If a test modifies SSH authentication (e.g., `management ssh authentication protocol password`), the cleanup routine MUST explicitly negate that specific command (e.g., `management ssh \n no authentication protocol`) rather than relying on generic default commands that might wipe baseline lab configurations.
+    *   **Ephemeral Daemon State Cleanup (CRITICAL / HIGH PRIORITY):**
+        - **Anti-pattern:** Reverting only OpenConfig/gNMI config leaves (or omitting teardown of gRPC/P4RT/gRIBI/gNSI sessions) when a test creates ephemeral, in-memory, or out-of-band runtime state in device daemons. Under central reservation, DUTs are reused across tests without restarting these daemons, so stale election IDs, active streams/sessions, programmed entries, or security state leak into subsequent tests.
+        - **Ephemeral Daemons & Runtime State Requiring Cleanup:** Reviewers MUST flag tests that interact with any of the following daemons/services without tearing down sessions and resetting runtime state in `t.Cleanup()`:
+            - **P4RT (`gnoi.P4RT` — e.g., `P4Runtime`, `p4-switch`, `emsd`, `sr_grpc_server`):** Holds `highest_election_id`, open `StreamChannel` arbitration sessions, forwarding pipeline config, and table entries that persist even after deleting `/components/component/integrated-circuit/config/node-id`.
+            - **gRIBI (`gnoi.GRIBI` — e.g., `Gribi` / `GribiRoute`, `rpd`, `emsd`, `sr_grpc_server`):** Holds active client sessions, `highest_election_id`, and programmed AFT/RIB entries.
+            - **gNSI (`certz`, `authz`, `credentialz`, `acctz`):** Holds out-of-band TLS certificates, trust bundles, gRPC authorization policies, and credentials outside OpenConfig config containers.
+            - **Routing, Forwarding, System & Container Daemons (`gnoi.ROUTING`, `gnoi.ISIS`, `gnoi.GNPSI`, `gnoi.OCAGENT`, `SandL3Unicast`, `containerz`):** Hold dynamic protocol/gNPSI sessions, non-config runtime forwarding state, deployed containers, or temporary files on the device.
+        - **Correction:** Register teardown in `t.Cleanup()` in LIFO order so clients/streams and dynamic entries are cleaned up first, config leaves second, and standalone daemon resets last where required. For P4RT tests, call `p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)` before pushing `/components/component/integrated-circuit/config/node-id` and `p4rtutils.RegisterClientCleanup(t, client, streamName)` right after `P4rtClientSet`; for gRIBI tests, flush programmed entries (`gribi.FlushAll` / `client.FlushAll(t)`) and close client sessions (`client.Close(t)`) in `t.Cleanup()`.
+        - **BAD (Do not do this):**
+            ```go
+            gnmi.Replace(t, dut, gnmi.OC().Component(p4rtNode).Config(), &oc.Component{
+                Name:              ygot.String(p4rtNode),
+                IntegratedCircuit: &oc.Component_IntegratedCircuit{NodeId: ygot.Uint64(deviceID)},
+            })
+            c := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
+            if err := c.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
+                t.Fatalf("Could not initialize p4rt client: %v", err)
+            }
+            // Missing RegisterNodeIDCleanup, RegisterClientCleanup, and ResetP4RTState.
+            ```
+        - **GOOD (Do this instead):**
+            ```go
+            p4rtutils.RegisterNodeIDCleanup(t, dut, p4rtNode)
+            gnmi.Replace(t, dut, gnmi.OC().Component(p4rtNode).Config(), &oc.Component{
+                Name:              ygot.String(p4rtNode),
+                IntegratedCircuit: &oc.Component_IntegratedCircuit{NodeId: ygot.Uint64(deviceID)},
+            })
+            c := p4rt_client.NewP4RTClient(&p4rt_client.P4RTClientParameters{})
+            if err := c.P4rtClientSet(dut.RawAPIs().P4RT(t)); err != nil {
+                t.Fatalf("Could not initialize p4rt client: %v", err)
+            }
+            p4rtutils.RegisterClientCleanup(t, c, streamName)
+            ```
     *   **Use `t.Cleanup()`:** All cleanup operations, whether for gNMI configurations or raw CLI commands, must be registered using `t.Cleanup()` to guarantee they are executed even if the test fails or panics early.
     *   **README Cleanup Specification:** All test plan `README.md` files must explicitly include a cleanup/teardown step (or `### Cleanup` section) specifying that any state or configuration modified during the test (e.g., disabled interfaces, drained links, altered protocol states) is reverted and the DUT is restored to its baseline operational state upon test completion. Reviewers must flag `README.md` test plans that leave interfaces or protocols in a degraded/disabled state without an explicit cleanup step.
     
@@ -431,16 +484,16 @@ To preserve hardware device availability in lab pools and prevent scheduling bot
     *   **Anti-pattern:** Selecting `TESTBED_DUT_ATE_2LINKS` only because a test configures `dut.Port(...)` or checks `OperStatus == UP`, `AdminStatus == UP`, or optical RX input power on `dut.Port(...)`, or assuming `TESTBED_DUT` (`dut.testbed`) provides DUT ports. `dut.testbed` (`TESTBED_DUT`) has 0 ports in its topology definition, while `atedut_2.testbed` consumes 2 Ixia ports solely to keep links up.
     *   **Correction:** If a test does not access `dut.Port(...)` or `dut.Ports()`, use `TESTBED_DUT`. If a test touches `dut.Port(...)` or `dut.Ports()` (even for config/telemetry only without waiting for physical link-up), declare `TESTBED_DUT_2LINKS` (`dut_2links.testbed`) because `TESTBED_DUT` has 0 ports in its topology definition.
 
-*   **Match Declared Link & Topology Size to Minimum Code Requirements (No Oversized `4LINKS` / Split `8LINKS_LAG`):**
-    *   **Anti-pattern:** Declaring `TESTBED_DUT_ATE_4LINKS` when the Go test only configures `port1`–`port2` or iterates `dut.Ports()` without requiring 4+ physical links, declaring `TESTBED_DUT_ATE_8LINKS_LAG` (`atedut_8_lag.testbed`) separately when `TESTBED_DUT_ATE_8LINKS` (`atedut_8.testbed`) supports those LAG/aggregate tests, or leaving `metadata.textproto` `testbed` out of sync with the testbed specified in `README.md`.
-    *   **Correction:** Size `metadata.textproto` `testbed` strictly to the highest `portN` and peer requirement actually exercised in `.go` code (for example, use `TESTBED_DUT_2LINKS` when `dut.Port(...)` / `dut.Ports()` loops work with 2 ports and no ATE, and `TESTBED_DUT_ATE_2LINKS` when only `port1`–`port2` use ATE), prefer `TESTBED_DUT_ATE_8LINKS` over `TESTBED_DUT_ATE_8LINKS_LAG` unless `group: "lag"` ATE port constraints are strictly required, and ensure `metadata.textproto` matches `README.md`.
+*   **Match Declared Link & Topology Size to Minimum Code Requirements (No Oversized `4LINKS` or Deprecated `8LINKS`):**
+    *   **Anti-pattern:** Declaring `TESTBED_DUT_ATE_4LINKS` when the Go test only configures `port1`–`port2` or iterates `dut.Ports()` without requiring 4+ physical links, declaring deprecated 8-link topologies (`TESTBED_DUT_ATE_8LINKS`, `TESTBED_DUT_ATE_8LINKS_LAG`, `TESTBED_DUT_DUT_ATE_8LINKS`), or leaving `metadata.textproto` `testbed` out of sync with the testbed specified in `README.md`.
+    *   **Correction:** Size `metadata.textproto` `testbed` strictly to the highest `portN` and peer requirement actually exercised in `.go` code (for example, use `TESTBED_DUT_2LINKS` when `dut.Port(...)` / `dut.Ports()` loops work with 2 ports and no ATE, and `TESTBED_DUT_ATE_2LINKS` when only `port1`–`port2` use ATE), never use deprecated 8-link testbeds, and ensure `metadata.textproto` matches `README.md`.
 
 *   **Avoid Complex and High-Link-Count Topologies (e.g., 8-Link+ Testbeds):**
-    *   **Anti-pattern:** Selecting complex multi-device or high-link-count topologies (such as 8-link or larger testbeds like `atedut_8.testbed` / `TESTBED_DUT_ATE_8LINKS`, `atedut_8_lag.testbed` / `TESTBED_DUT_ATE_8LINKS_LAG`, `dut_8_loop_2_ate.testbed` / `TESTBED_DUT_8_LOOP_2_ATE`, `dutdutate_8.testbed` / `TESTBED_DUT_DUT_ATE_8LINKS`, `atedut_9.testbed`, `atedut_9_lag.testbed` / `TESTBED_DUT_ATE_9LINKS_LAG`, or `atedut_12.testbed`) for functional tests that do not strictly require that link or device count. High-link-count topologies severely limit matching testbed availability across labs, increase reservation contention, and cause avoidable scheduling failures.
-    *   **Correction:** Always choose the minimal topology capable of validating the feature under test (for example, `dut.testbed` / `TESTBED_DUT`, `dut_2links.testbed` / `TESTBED_DUT_2LINKS`, `atedut_2.testbed` / `TESTBED_DUT_ATE_2LINKS`, or `atedut_4.testbed` / `TESTBED_DUT_ATE_4LINKS`). Reserve 8-link and higher-port-count topologies strictly for dedicated scale or wide-ECMP/LAG tests that cannot be verified on fewer links, keep those tests separate from baseline functional tests, and justify the link count in `README.md`.
+    *   **Anti-pattern:** Selecting complex multi-device or high-link-count topologies (such as removed/deprecated 8-link+ testbeds like `TESTBED_DUT_ATE_8LINKS`, `TESTBED_DUT_ATE_8LINKS_LAG`, `TESTBED_DUT_DUT_ATE_8LINKS`, or remaining large testbeds like `dut_8_loop_2_ate.testbed` / `TESTBED_DUT_8_LOOP_2_ATE` or `atedut_9_lag.testbed` / `TESTBED_DUT_ATE_9LINKS_LAG`) for functional tests that do not strictly require that link or device count. High-link-count topologies severely limit matching testbed availability across labs, increase reservation contention, and cause avoidable scheduling failures.
+    *   **Correction:** Always choose the minimal topology capable of validating the feature under test (for example, `dut.testbed` / `TESTBED_DUT`, `dut_2links.testbed` / `TESTBED_DUT_2LINKS`, `atedut_2.testbed` / `TESTBED_DUT_ATE_2LINKS`, or `atedut_4.testbed` / `TESTBED_DUT_ATE_4LINKS`). Reserve high-port-count topologies strictly for dedicated scale or wide-ECMP/LAG tests that cannot be verified on fewer links, keep those tests separate from baseline functional tests, and justify the link count in `README.md`.
 
 *   **Avoid DUT-DUT (Multi-DUT) Topologies:**
-    *   **Anti-pattern:** Selecting or introducing DUT-to-DUT topologies (such as `dutdut.testbed` / `TESTBED_DUT_DUT_4LINKS`, `dutdutate.testbed` / `TESTBED_DUT_DUT_ATE_2LINKS`, `dutdutate_8.testbed` / `TESTBED_DUT_DUT_ATE_8LINKS`, or `ate_dut1_4links_dut2_ate.testbed` / `TESTBED_ATE_DUT1_4LINKS_DUT2_ATE`) when the feature under test can be validated with a single DUT. Requiring two physical DUTs doubles hardware consumption, compounds lab reservation contention, and blocks execution on single-DUT testbeds.
+    *   **Anti-pattern:** Selecting or introducing DUT-to-DUT topologies (such as `dutdut.testbed` / `TESTBED_DUT_DUT_4LINKS`, `dutdutate.testbed` / `TESTBED_DUT_DUT_ATE_2LINKS`, or `ate_dut1_4links_dut2_ate.testbed` / `TESTBED_ATE_DUT1_4LINKS_DUT2_ATE`) when the feature under test can be validated with a single DUT. Requiring two physical DUTs doubles hardware consumption, compounds lab reservation contention, and blocks execution on single-DUT testbeds.
     *   **Correction:** Prefer a single-DUT topology (`dut.testbed`, `dut_2links.testbed`, `atedut_2.testbed`, or `atedut_4.testbed`), modeling peer protocol interactions or traffic flows with the ATE/OTG (`otg_tests`) or single-DUT loopback links where applicable. Only use a DUT-DUT topology when direct DUT-to-DUT behavior cannot be emulated with an ATE/OTG or loopback (such as genuine multi-device interoperability or physical hardware-to-hardware handoff), and explicitly justify requiring the second DUT in `README.md`.
 
 *   **Avoid Mixed-Speed Topologies (Keep Per-Speed Tests Separate):**

@@ -1,8 +1,8 @@
 # proto-file: github.com/openconfig/ondatra/blob/main/proto/testbed.proto
 # proto-message: ondatra.Testbed
 
-# This testbed provides 2 DUTs and 2 ATE connected serially. 
-# This is used for control plane testing, not traffic testing.
+# This testbed provides 2 DUTs and an ATE connected via 4 ATE links (1 customer
+# link and 1 SPAN capture link per DUT) plus 1 DUT-DUT transit link.
 
 duts {
   id: "dut1"
@@ -11,12 +11,9 @@ duts {
   }
   ports {
     id: "port2"
-  }  
+  }
   ports {
     id: "port3"
-  }  
-  ports {
-    id: "port4"
   }
 }
 
@@ -27,12 +24,9 @@ duts {
   }
   ports {
     id: "port2"
-  }  
+  }
   ports {
     id: "port3"
-  }  
-  ports {
-    id: "port4"
   }
 }
 
@@ -50,15 +44,6 @@ ates {
   ports {
     id: "port4"
   }
-  ports {
-    id: "port5"
-  }
-  ports {
-    id: "port6"
-  }
-  ports {
-    id: "port7"
-  }
 }
 
 links {
@@ -67,8 +52,13 @@ links {
 }
 
 links {
-  a: "dut1:port2"
+  a: "dut2:port1"
   b: "ate:port2"
+}
+
+links {
+  a: "dut1:port2"
+  b: "dut2:port2"
 }
 
 links {
@@ -77,22 +67,6 @@ links {
 }
 
 links {
-  a: "dut1:port4"
-  b: "dut2:port4"
-}
-
-links {
-  a: "dut2:port1"
-  b: "ate:port5"
-}
-
-links {
-  a: "dut2:port2"
-  b: "ate:port6"
-}
-
-links {
   a: "dut2:port3"
-  b: "ate:port7"
+  b: "ate:port4"
 }
-

@@ -850,6 +850,6 @@ rpcs:
     gNMI.Set:
 ```
 
-## Required DUT platform
+## Minimum DUT platform requirement
 
-*   vRX
+vRX - virtual router device

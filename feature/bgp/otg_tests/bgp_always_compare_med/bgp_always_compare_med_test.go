@@ -27,6 +27,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
@@ -62,6 +63,7 @@ const (
 	ateAS4                   = 65504
 	confedID                 = 65510
 	confedExtAS              = 65505
+	confedLocalPref          = 100
 	plenIPv4                 = 30
 	plenIPv6                 = 126
 	rplAllowPolicy           = "ALLOW"
@@ -369,36 +371,61 @@ func valOrZero[T any](v *ygnmi.Value[T]) (T, bool) {
 	return v.Val()
 }
 
+// pendingWatch is a started gnmi.Watch and the check that reports it if it times out.
+type pendingWatch[T any] struct {
+	watcher *gnmi.Watcher[T]
+	onFail  func(*ygnmi.Value[T])
+}
+
+// awaitAll awaits watches that were all started up front, so their timeouts run concurrently.
+func awaitAll[T any](t *testing.T, watches []pendingWatch[T]) {
+	t.Helper()
+	for _, w := range watches {
+		if val, ok := w.watcher.Await(t); !ok {
+			w.onFail(val)
+		}
+	}
+}
+
+// watchCount starts a watch for a counter leaf to reach want; desc names the leaf in the failure message.
+func watchCount(t *testing.T, dut *ondatra.DUTDevice, q ygnmi.SingletonQuery[uint32], want uint32, desc string) pendingWatch[uint32] {
+	t.Helper()
+	w := gnmi.Watch(t, dut, q, time.Minute, func(v *ygnmi.Value[uint32]) bool {
+		got, present := v.Val()
+		return present && got == want
+	})
+	return pendingWatch[uint32]{watcher: w, onFail: func(val *ygnmi.Value[uint32]) {
+		got, _ := valOrZero(val)
+		t.Errorf("%s = %d, want %d", desc, got, want)
+	}}
+}
+
 func verifyOTGBGPTelemetry(t *testing.T, otg *otg.OTG, c gosnappi.Config, wantState string) {
 	t.Helper()
+	var watches []pendingWatch[otgtelemetry.E_BgpPeer_SessionState]
+	watchPeer := func(name string) {
+		w := gnmi.Watch(t, otg, gnmi.OTG().BgpPeer(name).SessionState().State(), time.Minute, func(v *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
+			currState, present := v.Val()
+			return present && currState.String() == wantState
+		})
+		watches = append(watches, pendingWatch[otgtelemetry.E_BgpPeer_SessionState]{watcher: w, onFail: func(val *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) {
+			gotState, _ := valOrZero(val)
+			t.Errorf("OTG BgpPeer(%q).SessionState = %v, want %s", name, gotState, wantState)
+		}})
+	}
 	for _, d := range c.Devices().Items() {
 		for _, ip := range d.Bgp().Ipv4Interfaces().Items() {
 			for _, configPeer := range ip.Peers().Items() {
-				nbrPath := gnmi.OTG().BgpPeer(configPeer.Name())
-				val, ok := gnmi.Watch(t, otg, nbrPath.SessionState().State(), time.Minute, func(v *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
-					currState, present := v.Val()
-					return present && currState.String() == wantState
-				}).Await(t)
-				if !ok {
-					gotState, _ := valOrZero(val)
-					t.Errorf("OTG BgpPeer(%q).SessionState = %v, want %s", configPeer.Name(), gotState, wantState)
-				}
+				watchPeer(configPeer.Name())
 			}
 		}
 		for _, ip := range d.Bgp().Ipv6Interfaces().Items() {
 			for _, configPeer := range ip.Peers().Items() {
-				nbrPath := gnmi.OTG().BgpPeer(configPeer.Name())
-				val, ok := gnmi.Watch(t, otg, nbrPath.SessionState().State(), time.Minute, func(v *ygnmi.Value[otgtelemetry.E_BgpPeer_SessionState]) bool {
-					currState, present := v.Val()
-					return present && currState.String() == wantState
-				}).Await(t)
-				if !ok {
-					gotState, _ := valOrZero(val)
-					t.Errorf("OTG BgpPeer(%q).SessionState = %v, want %s", configPeer.Name(), gotState, wantState)
-				}
+				watchPeer(configPeer.Name())
 			}
 		}
 	}
+	awaitAll(t, watches)
 }
 
 // verifyBgpTelemetryForNeighbors checks that the DUT has established BGP sessions for the given neighbors.
@@ -408,23 +435,24 @@ func verifyBgpTelemetryForNeighbors(t *testing.T, dut *ondatra.DUTDevice, nbrIPs
 	bgpPath := bgpProtocolPath(dut).Bgp()
 	want := oc.Bgp_Neighbor_SessionState_ESTABLISHED
 
+	var watches []pendingWatch[oc.E_Bgp_Neighbor_SessionState]
 	for _, nbr := range nbrIPs {
 		nbrPath := bgpPath.Neighbor(nbr)
 		t.Logf("Waiting for BGP neighbor %s to establish...", nbr)
-		status, ok := gnmi.Watch(t, dut, nbrPath.SessionState().State(), time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+		w := gnmi.Watch(t, dut, nbrPath.SessionState().State(), time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
 			state, present := val.Val()
 			return present && state == want
-		}).Await(t)
-		if !ok {
+		})
+		watches = append(watches, pendingWatch[oc.E_Bgp_Neighbor_SessionState]{watcher: w, onFail: func(status *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) {
 			gotState, _ := valOrZero(status)
 			if st, present := gnmi.Lookup(t, dut, nbrPath.State()).Val(); present {
 				fptest.LogQuery(t, "BGP reported state", nbrPath.State(), st)
 			}
 			t.Fatalf("BGP Neighbor(%q).SessionState = %v, want %v", nbr, gotState, want)
-		}
-		state, _ := valOrZero(status)
-		t.Logf("BGP adjacency for %s: %v", nbr, state)
+		}})
 	}
+	awaitAll(t, watches)
+	t.Logf("BGP adjacencies established for %v", nbrIPs)
 }
 
 // verifyBgpTelemetry checks that the DUT has established BGP sessions for all 6 non-confederated IPv4 and IPv6 neighbors.
@@ -622,7 +650,9 @@ func configureConfedOTG(t *testing.T, otg *otg.OTG) gosnappi.Config {
 	iDut2Bgp6Peer := iDut2Bgp.Ipv6Interfaces().Add().SetIpv6Name(iDut2Ipv6.Name()).Peers().Add().SetName(ateDst1.Name + ".BGP6.peer")
 	iDut2Bgp6Peer.SetPeerAddress(iDut2Ipv6.Gateway()).SetAsNumber(ateAS2).SetAsType(gosnappi.BgpV6PeerAsType.EBGP)
 
-	// Link 4: confederation cBGP (member-AS 65504).
+	// Link 4: confederation cBGP (member-AS 65504). LOCAL_PREF is carried across confederation
+	// sub-AS boundaries (RFC 5065), so set it explicitly to match the iBGP default; otherwise some
+	// ATEs send 0 and the cBGP path loses on LOCAL_PREF before MED is compared.
 	iDut4Bgp := iDut4Dev.Bgp().SetRouterId(iDut4Ipv4.Address())
 	iDut4Bgp4Peer := iDut4Bgp.Ipv4Interfaces().Add().SetIpv4Name(iDut4Ipv4.Name()).Peers().Add().SetName(ateDst3.Name + ".BGP4.peer")
 	iDut4Bgp4Peer.SetPeerAddress(iDut4Ipv4.Gateway()).SetAsNumber(ateAS4).SetAsType(gosnappi.BgpV4PeerAsType.EBGP)
@@ -651,6 +681,7 @@ func configureConfedOTG(t *testing.T, otg *otg.OTG) gosnappi.Config {
 		SetNextHopMode(gosnappi.BgpV4RouteRangeNextHopMode.MANUAL)
 	p4SetAV4.AsPath().SetAsSetMode(gosnappi.BgpAsPathAsSetMode.INCLUDE_AS_CONFED_SEQ).
 		Segments().Add().SetType(gosnappi.BgpAsPathSegmentType.AS_SEQ).SetAsNumbers([]uint32{confedExtAS})
+	p4SetAV4.Advanced().SetIncludeLocalPreference(true).SetLocalPreference(confedLocalPref)
 	p4SetAV4.Addresses().Add().SetAddress(advertisedRoutesv4Net).SetPrefix(advertisedRoutesv4Prefix).SetCount(routeCount)
 
 	p4SetAV6 := iDut4Bgp6Peer.V6Routes().Add().SetName(ateDst3.Name + ".SetA.BGP6")
@@ -659,6 +690,7 @@ func configureConfedOTG(t *testing.T, otg *otg.OTG) gosnappi.Config {
 		SetNextHopMode(gosnappi.BgpV6RouteRangeNextHopMode.MANUAL)
 	p4SetAV6.AsPath().SetAsSetMode(gosnappi.BgpAsPathAsSetMode.INCLUDE_AS_CONFED_SEQ).
 		Segments().Add().SetType(gosnappi.BgpAsPathSegmentType.AS_SEQ).SetAsNumbers([]uint32{confedExtAS})
+	p4SetAV6.Advanced().SetIncludeLocalPreference(true).SetLocalPreference(confedLocalPref)
 	p4SetAV6.Addresses().Add().SetAddress(advertisedRoutesv6Net).SetPrefix(advertisedRoutesv6Prefix).SetCount(routeCount)
 
 	// Prefix Set B (iBGP vs cBGP): Port 1 advertises empty AS_PATH + MED 100; Port 4 advertises pure AS_CONFED_SEQ (65504).
@@ -683,6 +715,7 @@ func configureConfedOTG(t *testing.T, otg *otg.OTG) gosnappi.Config {
 		SetNextHopAddressType(gosnappi.BgpV4RouteRangeNextHopAddressType.IPV4).
 		SetNextHopMode(gosnappi.BgpV4RouteRangeNextHopMode.MANUAL)
 	p4SetBV4.AsPath().SetAsSetMode(gosnappi.BgpAsPathAsSetMode.INCLUDE_AS_CONFED_SEQ)
+	p4SetBV4.Advanced().SetIncludeLocalPreference(true).SetLocalPreference(confedLocalPref)
 	p4SetBV4.Addresses().Add().SetAddress(advertisedSetBv4Net).SetPrefix(advertisedRoutesv4Prefix).SetCount(routeCount)
 
 	p4SetBV6 := iDut4Bgp6Peer.V6Routes().Add().SetName(ateDst3.Name + ".SetB.BGP6")
@@ -690,6 +723,7 @@ func configureConfedOTG(t *testing.T, otg *otg.OTG) gosnappi.Config {
 		SetNextHopAddressType(gosnappi.BgpV6RouteRangeNextHopAddressType.IPV6).
 		SetNextHopMode(gosnappi.BgpV6RouteRangeNextHopMode.MANUAL)
 	p4SetBV6.AsPath().SetAsSetMode(gosnappi.BgpAsPathAsSetMode.INCLUDE_AS_CONFED_SEQ)
+	p4SetBV6.Advanced().SetIncludeLocalPreference(true).SetLocalPreference(confedLocalPref)
 	p4SetBV6.Addresses().Add().SetAddress(advertisedSetBv6Net).SetPrefix(advertisedRoutesv6Prefix).SetCount(routeCount)
 
 	// Traffic flows for Prefix Set A (Port 1 -> Port 2 / Port 4) and Prefix Set B (Port 2 -> Port 4 / Port 1).
@@ -805,12 +839,79 @@ func setImportPolicies(t *testing.T, dut *ondatra.DUTDevice, pg2Policy, pg3Polic
 	}
 }
 
+// signedSetMED returns the signed set-med value, for example "+50" or "-20", that expresses an ADD or
+// SUBTRACT policy on DUTs without set-med-action support. It returns "" for every other policy.
+func signedSetMED(dut *ondatra.DUTDevice, spec medPolicySpec) string {
+	if !deviations.BGPSetMedActionUnsupported(dut) {
+		return ""
+	}
+	switch spec.action {
+	case oc.BgpPolicy_BgpSetMedAction_ADD:
+		return fmt.Sprintf("+%d", spec.med)
+	case oc.BgpPolicy_BgpSetMedAction_SUBTRACT:
+		return fmt.Sprintf("-%d", spec.med)
+	}
+	return ""
+}
+
+// signedMEDPolicyJSON is a policy definition whose only statement applies a signed set-med value. Its
+// arguments are the policy name, the statement name and the value.
+const signedMEDPolicyJSON = `{
+  "openconfig-routing-policy:name": %[1]q,
+  "openconfig-routing-policy:config": {"name": %[1]q},
+  "openconfig-routing-policy:statements": {
+    "statement": [{
+      "name": %[2]q,
+      "config": {"name": %[2]q},
+      "actions": {
+        "config": {"policy-result": "ACCEPT_ROUTE"},
+        "openconfig-bgp-policy:bgp-actions": {"config": {"set-med": %[3]q}}
+      }
+    }]
+  }
+}`
+
+// configSignedMEDPolicies configures the signed set-med policies with a raw gNMI Set, because the
+// generated set-med type cannot hold a string.
+func configSignedMEDPolicies(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	req := &gpb.SetRequest{}
+	for _, spec := range medPolicySpecs {
+		value := signedSetMED(dut, spec)
+		if value == "" {
+			continue
+		}
+		req.Replace = append(req.Replace, &gpb.Update{
+			Path: &gpb.Path{
+				Origin: "openconfig",
+				Elem: []*gpb.PathElem{
+					{Name: "routing-policy"},
+					{Name: "policy-definitions"},
+					{Name: "policy-definition", Key: map[string]string{"name": spec.name}},
+				},
+			},
+			Val: &gpb.TypedValue{Value: &gpb.TypedValue_JsonIetfVal{
+				JsonIetfVal: fmt.Appendf(nil, signedMEDPolicyJSON, spec.name, aclStatement20, value),
+			}},
+		})
+	}
+	if len(req.Replace) == 0 {
+		return
+	}
+	if _, err := dut.RawAPIs().GNMI(t).Set(t.Context(), req); err != nil {
+		t.Fatalf("Set of signed MED policies failed: %v", err)
+	}
+}
+
 // configPolicy configures all routing policies required by RT-1.12.1 through RT-1.12.6 on the DUT.
 func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	rp := (&oc.Root{}).GetOrCreateRoutingPolicy()
 	bPolicy := &gnmi.SetBatch{}
 	for _, spec := range medPolicySpecs {
+		if signedSetMED(dut, spec) != "" {
+			continue
+		}
 		pdef := rp.GetOrCreatePolicyDefinition(spec.name)
 		stmtName := allowStatementID
 		if spec.hasMED {
@@ -825,7 +926,9 @@ func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 		if spec.hasMED {
 			bgpActions := actions.GetOrCreateBgpActions()
 			bgpActions.SetMed = oc.UnionUint32(spec.med)
-			bgpActions.SetMedAction = spec.action
+			if !deviations.BGPSetMedActionUnsupported(dut) {
+				bgpActions.SetMedAction = spec.action
+			}
 			if deviations.BGPSetMedRequiresEqualOspfSetMetric(dut) {
 				actions.GetOrCreateOspfActions().GetOrCreateSetMetric().SetMetric(uint16(spec.med))
 			}
@@ -834,6 +937,32 @@ func configPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	}
 
 	bPolicy.Set(t, dut)
+	configSignedMEDPolicies(t, dut)
+}
+
+// setMEDState returns the set-med state value as text, or "" if v does not carry one. Some devices
+// encode the numeric value as a JSON string. The generated type rejects that, so ygnmi reports the
+// raw value as a type error instead.
+func setMEDState(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) string {
+	if pd, ok := v.Val(); ok {
+		if med := pd.GetStatement(aclStatement20).GetActions().GetBgpActions().GetSetMed(); med != nil {
+			return fmt.Sprint(med)
+		}
+	}
+	if v.ComplianceErrors == nil {
+		return ""
+	}
+	for _, e := range v.ComplianceErrors.TypeErrors {
+		elems := e.Path.GetElem()
+		if len(elems) == 0 || elems[len(elems)-1].GetName() != "set-med" {
+			continue
+		}
+		if s := e.Value.GetStringVal(); s != "" {
+			return s
+		}
+		return strings.Trim(string(e.Value.GetJsonIetfVal()), `"`)
+	}
+	return ""
 }
 
 // verifyPolicyTelemetry validates set-med and set-med-action state leaves on configured MED policies.
@@ -841,31 +970,25 @@ func verifyPolicyTelemetry(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
 	rpPath := gnmi.OC().RoutingPolicy()
 	for _, spec := range medPolicySpecs {
-		if !spec.hasMED {
+		// The generated set-med type cannot represent signed values. verifySetMed checks their effect.
+		if !spec.hasMED || signedSetMED(dut, spec) != "" {
 			continue
 		}
-		val, ok := gnmi.Watch(t, dut, rpPath.PolicyDefinition(spec.name).State(), 30*time.Second, func(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) bool {
-			pd, present := v.Val()
-			if !present {
-				return false
+		checkAction := !deviations.BGPSetMedActionUnsupported(dut)
+		// Type errors are only reported with the update that caused them, so keep the last value seen.
+		var gotMED string
+		var gotAction oc.E_BgpPolicy_BgpSetMedAction
+		_, ok := gnmi.Watch(t, dut, rpPath.PolicyDefinition(spec.name).State(), 2*time.Minute, func(v *ygnmi.Value[*oc.RoutingPolicy_PolicyDefinition]) bool {
+			if med := setMEDState(v); med != "" {
+				gotMED = med
 			}
-			st := pd.GetStatement(aclStatement20)
-			if st == nil {
-				return false
+			if pd, present := v.Val(); present {
+				gotAction = pd.GetStatement(aclStatement20).GetActions().GetBgpActions().GetSetMedAction()
 			}
-			ba := st.GetActions().GetBgpActions()
-			return ba.GetSetMed() == oc.UnionUint32(spec.med) && ba.GetSetMedAction() == spec.action
+			return gotMED == fmt.Sprint(spec.med) && (!checkAction || gotAction == spec.action)
 		}).Await(t)
 		if !ok {
-			var gotMED oc.RoutingPolicy_PolicyDefinition_Statement_Actions_BgpActions_SetMed_Union
-			var gotAction oc.E_BgpPolicy_BgpSetMedAction
-			if pd, present := valOrZero(val); present {
-				if st := pd.GetStatement(aclStatement20); st != nil {
-					gotMED = st.GetActions().GetBgpActions().GetSetMed()
-					gotAction = st.GetActions().GetBgpActions().GetSetMedAction()
-				}
-			}
-			t.Errorf("Policy(%q) bgp-actions state = (set-med=%v, set-med-action=%v), want (%d, %v)", spec.name, gotMED, gotAction, spec.med, spec.action)
+			t.Errorf("Policy(%q) bgp-actions state = (set-med=%q, set-med-action=%v), want (%d, %v), set-med-action checked: %v", spec.name, gotMED, gotAction, spec.med, spec.action, checkAction)
 		}
 	}
 }
@@ -963,6 +1086,7 @@ func verifyConfedPort4Routes(t *testing.T, dut *ondatra.DUTDevice, wantInstalled
 	t.Helper()
 	const wantPort4Received = uint32(2 * routeCount)
 	bgpPath := bgpProtocolPath(dut).Bgp()
+	var watches []pendingWatch[uint32]
 	for _, af := range []struct {
 		name    string
 		p1IP    string
@@ -973,39 +1097,32 @@ func verifyConfedPort4Routes(t *testing.T, dut *ondatra.DUTDevice, wantInstalled
 		{name: "IPv6", p1IP: ateSrc.IPv6, p4IP: ateDst3.IPv6, afiSafi: oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST},
 	} {
 		p1Prefixes := bgpPath.Neighbor(af.p1IP).AfiSafi(af.afiSafi).Prefixes()
-		if val, ok := gnmi.Watch(t, dut, p1Prefixes.Received().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
-			got, present := v.Val()
-			return present && got == routeCount
-		}).Await(t); !ok {
-			got, _ := valOrZero(val)
-			t.Errorf("%s iBGP Neighbor(%q) received prefixes = %d, want %d", af.name, af.p1IP, got, routeCount)
-		}
+		watches = append(watches, watchCount(t, dut, p1Prefixes.Received().State(), routeCount,
+			fmt.Sprintf("%s iBGP Neighbor(%q) received prefixes", af.name, af.p1IP)))
 		p4Prefixes := bgpPath.Neighbor(af.p4IP).AfiSafi(af.afiSafi).Prefixes()
-		if val, ok := gnmi.Watch(t, dut, p4Prefixes.Received().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
-			got, present := v.Val()
-			return present && got == wantPort4Received
-		}).Await(t); !ok {
-			got, _ := valOrZero(val)
-			t.Errorf("%s cBGP Neighbor(%q) received prefixes = %d, want %d", af.name, af.p4IP, got, wantPort4Received)
-		}
+		watches = append(watches, watchCount(t, dut, p4Prefixes.Received().State(), wantPort4Received,
+			fmt.Sprintf("%s cBGP Neighbor(%q) received prefixes", af.name, af.p4IP)))
 		if wantInstalled > 0 {
-			if val, ok := gnmi.Watch(t, dut, p4Prefixes.Installed().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
-				got, present := v.Val()
-				return present && got == wantInstalled
-			}).Await(t); !ok {
-				got, _ := valOrZero(val)
-				t.Errorf("%s cBGP Neighbor(%q) installed prefixes = %d, want %d", af.name, af.p4IP, got, wantInstalled)
-			}
+			watches = append(watches, watchCount(t, dut, p4Prefixes.Installed().State(), wantInstalled,
+				fmt.Sprintf("%s cBGP Neighbor(%q) installed prefixes", af.name, af.p4IP)))
 		}
 	}
+	awaitAll(t, watches)
 }
 
 func verifyAlwaysCompareMEDState(t *testing.T, dut *ondatra.DUTDevice, want bool) {
 	t.Helper()
 	statePath := bgpProtocolPath(dut).Bgp().Global().RouteSelectionOptions().AlwaysCompareMed().State()
+	// Devices with MissingValueForDefaults omit the leaf when it equals its default (false).
+	absentMeansFalse := !want && deviations.MissingValueForDefaults(dut)
+	if absentMeansFalse {
+		if got, present := gnmi.Lookup(t, dut, statePath).Val(); !present || got == want {
+			return
+		}
+	}
 	val, ok := gnmi.Watch(t, dut, statePath, time.Minute, func(v *ygnmi.Value[bool]) bool {
 		got, present := v.Val()
-		return present && got == want
+		return (!present && absentMeansFalse) || (present && got == want)
 	}).Await(t)
 	if !ok {
 		got, present := valOrZero(val)
@@ -1052,6 +1169,7 @@ func verifyBGPCapabilities(t *testing.T, dut *ondatra.DUTDevice) {
 func verifyPrefixesTelemetry(t *testing.T, dut *ondatra.DUTDevice, wantInstalled, wantSent uint32) {
 	t.Helper()
 	bgpPath := bgpProtocolPath(dut).Bgp()
+	var watches []pendingWatch[uint32]
 	for _, af := range []struct {
 		name    string
 		nbrIP   string
@@ -1061,21 +1179,13 @@ func verifyPrefixesTelemetry(t *testing.T, dut *ondatra.DUTDevice, wantInstalled
 		{name: "IPv6", nbrIP: ateSrc.IPv6, afiSafi: oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST},
 	} {
 		prefixes := bgpPath.Neighbor(af.nbrIP).AfiSafi(af.afiSafi).Prefixes()
-		if val, ok := gnmi.Watch(t, dut, prefixes.Installed().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
-			got, present := v.Val()
-			return present && got == wantInstalled
-		}).Await(t); !ok {
-			got, _ := valOrZero(val)
-			t.Errorf("%s Neighbor(%q) installed prefixes = %d, want %d", af.name, af.nbrIP, got, wantInstalled)
-		}
-		if val, ok := gnmi.Watch(t, dut, prefixes.Sent().State(), time.Minute, func(v *ygnmi.Value[uint32]) bool {
-			got, present := v.Val()
-			return present && got == wantSent
-		}).Await(t); !ok {
-			got, _ := valOrZero(val)
-			t.Errorf("%s Neighbor(%q) sent prefixes = %d, want %d", af.name, af.nbrIP, got, wantSent)
-		}
+		watches = append(watches,
+			watchCount(t, dut, prefixes.Installed().State(), wantInstalled,
+				fmt.Sprintf("%s Neighbor(%q) installed prefixes", af.name, af.nbrIP)),
+			watchCount(t, dut, prefixes.Sent().State(), wantSent,
+				fmt.Sprintf("%s Neighbor(%q) sent prefixes", af.name, af.nbrIP)))
 	}
+	awaitAll(t, watches)
 }
 
 // refreshEBGPSessions bounces eBGP neighbors and brings Port 2 up before Port 3 for deterministic tie-breaking.
@@ -1102,13 +1212,14 @@ func refreshEBGPSessions(t *testing.T, dut *ondatra.DUTDevice, otg *otg.OTG, otg
 	}
 	bDisable.Set(t, dut)
 
+	var downWatches []pendingWatch[oc.E_Bgp_Neighbor_SessionState]
 	for _, nbrIP := range ebgpNbrs {
 		nbrPath := bgpPath.Neighbor(nbrIP)
-		status, ok := gnmi.Watch(t, dut, nbrPath.SessionState().State(), 60*time.Second, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+		w := gnmi.Watch(t, dut, nbrPath.SessionState().State(), 60*time.Second, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
 			state, present := val.Val()
 			return !present || state != oc.Bgp_Neighbor_SessionState_ESTABLISHED
-		}).Await(t)
-		if !ok {
+		})
+		downWatches = append(downWatches, pendingWatch[oc.E_Bgp_Neighbor_SessionState]{watcher: w, onFail: func(status *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) {
 			gotState, present := valOrZero(status)
 			if !present {
 				gotState, present = gnmi.Lookup(t, dut, nbrPath.SessionState().State()).Val()
@@ -1119,8 +1230,9 @@ func refreshEBGPSessions(t *testing.T, dut *ondatra.DUTDevice, otg *otg.OTG, otg
 				}
 				t.Fatalf("BGP Neighbor(%q).SessionState = %v, want non-ESTABLISHED within timeout", nbrIP, gotState)
 			}
-		}
+		}})
 	}
+	awaitAll(t, downWatches)
 
 	// Bring Port 2 (ateDst1) up first so its routes are both oldest and lowest neighbor IP.
 	port2Nbrs := []string{ateDst1.IPv4, ateDst1.IPv6}
@@ -1130,17 +1242,18 @@ func refreshEBGPSessions(t *testing.T, dut *ondatra.DUTDevice, otg *otg.OTG, otg
 		gnmi.BatchReplace(bPort2, bgpPath.Neighbor(nbrIP).Enabled().Config(), true)
 	}
 	bPort2.Set(t, dut)
+	var port2Watches []pendingWatch[oc.E_Bgp_Neighbor_SessionState]
 	for _, nbrIP := range port2Nbrs {
-		nbrPath := bgpPath.Neighbor(nbrIP)
-		status, ok := gnmi.Watch(t, dut, nbrPath.SessionState().State(), time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
+		w := gnmi.Watch(t, dut, bgpPath.Neighbor(nbrIP).SessionState().State(), time.Minute, func(val *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) bool {
 			state, present := val.Val()
 			return present && state == oc.Bgp_Neighbor_SessionState_ESTABLISHED
-		}).Await(t)
-		if !ok {
+		})
+		port2Watches = append(port2Watches, pendingWatch[oc.E_Bgp_Neighbor_SessionState]{watcher: w, onFail: func(status *ygnmi.Value[oc.E_Bgp_Neighbor_SessionState]) {
 			gotState, _ := valOrZero(status)
 			t.Fatalf("Port 2 BGP Neighbor(%q).SessionState = %v, want %v", nbrIP, gotState, oc.Bgp_Neighbor_SessionState_ESTABLISHED)
-		}
+		}})
 	}
+	awaitAll(t, port2Watches)
 
 	bPort3 := &gnmi.SetBatch{}
 	for _, nbrIP := range []string{ateDst2.IPv4, ateDst2.IPv6} {
@@ -1273,6 +1386,9 @@ func TestAlwaysCompareMED(t *testing.T) {
 	})
 
 	t.Run("RT-1.12.6_BGP_Confederation_AlwaysCompareMED", func(t *testing.T) {
+		if deviations.BGPConfederationOCUnsupported(dut) {
+			t.Skip("Skipping RT-1.12.6: DUT does not support BGP confederation via OpenConfig (bgp_confederation_oc_unsupported)")
+		}
 		otg.StopProtocols(t)
 		gnmi.Delete(t, dut, dutConfPath.Config())
 		dutConf := bgpCreateConfedNbr(dutAS, dut, false)

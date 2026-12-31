@@ -29,7 +29,6 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
-	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
@@ -147,37 +146,8 @@ func verifyECMPLoadBalance(t *testing.T, ate *ondatra.ATEDevice, pc int, expecte
 }
 
 func checkPacketLoss(t *testing.T, ate *ondatra.ATEDevice) {
-	gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow("flow").State(), 45*time.Second, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
-		recvMetric, present := val.Val()
-		if !present {
-			return false
-		}
-		txPackets := float32(recvMetric.GetCounters().GetOutPkts())
-		rxPackets := float32(recvMetric.GetCounters().GetInPkts())
-		if txPackets == 0 {
-			return false
-		}
-		if rxPackets > txPackets {
-			return false
-		}
-		lossPct := float32(txPackets-rxPackets) * 100 / float32(txPackets)
-		return int(lossPct) == int(lossTolerancePct)
-	}).Await(t)
-
-	countersPath := gnmi.OTG().Flow("flow").Counters()
-	rxPackets := float32(gnmi.Get(t, ate.OTG(), countersPath.InPkts().State()))
-	txPackets := float32(gnmi.Get(t, ate.OTG(), countersPath.OutPkts().State()))
-	lostPackets := txPackets - rxPackets
-	if txPackets == 0 {
-		t.Fatalf("IXIA traffic generation failed: TxPkts = 0 for flow flow")
-	}
-	if rxPackets > txPackets {
-		t.Fatalf("IXIA traffic validation anomaly: RxPkts (%v) > TxPkts (%v)", rxPackets, txPackets)
-	}
-
-	if got := float32(lostPackets) * 100 / float32(txPackets); int(got) != int(lossTolerancePct) {
-		t.Errorf("Generic Test Assertion Failure: Flow flow: got %v, want == %v", got, lossTolerancePct)
-	}
+	t.Helper()
+	otgutils.ExpectedTrafficLoss(t, ate.OTG(), "flow", 0, lossTolerancePct)
 }
 
 type testCase struct {
@@ -223,21 +193,28 @@ func TestBGPSetup(t *testing.T) {
 					//BGP multipath enable/disable at the peer-group level not required b/376799583
 					t.Logf("BGP Multipath enable/disable not required under Peer-group by %s hence skipping", bs.DUT.Vendor())
 				default:
-					bgp.GetOrCreatePeerGroup(cfgplugins.BGPPeerGroup1).GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).GetOrCreateUseMultiplePaths().Enabled = ygot.Bool(true)
+					if deviations.MultipathUnsupportedNeighborOrAfisafi(bs.DUT) {
+						bgp.GetOrCreatePeerGroup(cfgplugins.BGPPeerGroup1).GetOrCreateUseMultiplePaths().Enabled = ygot.Bool(true)
+					} else {
+						bgp.GetOrCreatePeerGroup(cfgplugins.BGPPeerGroup1).GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).GetOrCreateUseMultiplePaths().Enabled = ygot.Bool(true)
+					}
 				}
 				t.Logf("Enable Maximum Paths")
 				if deviations.EnableMultipathUnderAfiSafi(bs.DUT) {
+					t.Logf("Enable Maximum Paths")
 					gEBGP.MaximumPaths = ygot.Uint32(maxPaths)
 				} else {
-					bgp.GetOrCreateGlobal().GetOrCreateUseMultiplePaths().GetOrCreateEbgp().MaximumPaths = ygot.Uint32(maxPaths)
+					if !deviations.BgpMaxMultipathPathsUnsupported(bs.DUT) {
+						t.Logf("Enable Maximum Paths")
+						bgp.GetOrCreateGlobal().GetOrCreateUseMultiplePaths().GetOrCreateEbgp().MaximumPaths = ygot.Uint32(maxPaths)
+					}
 				}
 			}
 			if tc.enableMultiAS && !deviations.SkipSettingAllowMultipleAS(bs.DUT) && deviations.SkipAfiSafiPathForBgpMultipleAs(bs.DUT) {
 				t.Logf("Enable MultiAS ")
 				gEBGP := bgp.GetOrCreateGlobal().GetOrCreateUseMultiplePaths().GetOrCreateEbgp()
 				gEBGP.AllowMultipleAs = ygot.Bool(true)
-			}
-			if tc.enableMultiAS && !deviations.SkipSettingAllowMultipleAS(bs.DUT) && !deviations.SkipAfiSafiPathForBgpMultipleAs(bs.DUT) {
+			} else if tc.enableMultiAS && !deviations.SkipSettingAllowMultipleAS(bs.DUT) && !deviations.SkipAfiSafiPathForBgpMultipleAs(bs.DUT) {
 				t.Logf("Enable MultiAS ")
 				gEBGP.AllowMultipleAs = ygot.Bool(true)
 			}
