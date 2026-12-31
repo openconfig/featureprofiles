@@ -1,0 +1,17 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "61f7ee13-2b4d-4190-bc1c-e421fa1d4d53"
+plan_id: "OC-1.3"
+description: "Forwarding database MAC learning by VLAN"
+testbed: TESTBED_DUT_ATE_4LINKS
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    default_network_instance: "default"
+    interface_enabled: true
+    missing_value_for_defaults: true
+  }
+}
