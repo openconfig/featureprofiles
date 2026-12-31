@@ -73,6 +73,10 @@ import (
 
 const (
 	syncResponseWaitTimeOut = 300 * time.Second
+	postSyncDrainQuiet      = 5 * time.Second
+	postSyncDrainMaxWait    = 15 * time.Second
+	drainQuietPeriod        = 2 * time.Second
+	drainMaxWait            = 10 * time.Second
 )
 
 var (
@@ -600,13 +604,40 @@ func startStreamReader(t testing.TB, stream gpb.GNMI_SubscribeClient) <-chan *gp
 	return notifCh
 }
 
-// drainChannel empties the notification buffer of any background noise
-// before we trigger a specific action.
-func drainChannel(ch <-chan *gpb.Notification) {
+// drainChannel discards buffered and in-flight notifications until the channel
+// stays quiet for quietPeriod, maxWait elapses, or ch is closed. maxWait bounds
+// the wait on devices that emit continuous background updates (such as
+// component sensor telemetry).
+func drainChannel(t testing.TB, ch <-chan *gpb.Notification, quietPeriod, maxWait time.Duration) {
+	t.Helper()
+	quietTimer := time.NewTimer(quietPeriod)
+	defer quietTimer.Stop()
+	maxTimer := time.NewTimer(maxWait)
+	defer maxTimer.Stop()
+
+	drained := 0
 	for {
 		select {
-		case <-ch:
-		default:
+		case _, ok := <-ch:
+			if !ok {
+				t.Logf("Notification channel closed while draining (drained %d notification(s))", drained)
+				return
+			}
+			drained++
+			if !quietTimer.Stop() {
+				select {
+				case <-quietTimer.C:
+				default:
+				}
+			}
+			quietTimer.Reset(quietPeriod)
+		case <-quietTimer.C:
+			if drained > 0 {
+				t.Logf("Drained %d notification(s) before stream settled for %v", drained, quietPeriod)
+			}
+			return
+		case <-maxTimer.C:
+			t.Logf("Drained %d notification(s); reached max drain wait %v", drained, maxWait)
 			return
 		}
 	}
@@ -744,19 +775,74 @@ func verifyNotificationPaths(t *testing.T, notifications []*gpb.Notification, ex
 	}
 }
 
-// verifyUpdateValue verifies the value of the leaf, extracting it from JSON objects if grouped.
-func verifyUpdateValue(t testing.TB, notifications []*gpb.Notification, dut *ondatra.DUTDevice, actionState string) {
+// interfaceStatePath extracts the interface name and optional leaf name from a
+// gNMI path targeting /interfaces/interface[name=<intf>] (grouped at the
+// interface or state container, where leafName is "") or
+// /interfaces/interface[name=<intf>]/state/<leaf>. It returns ok=false for all
+// other paths (such as /components/component/state/oper-status, /lacp/...,
+// ethernet, or subinterface paths).
+func interfaceStatePath(elems []*gpb.PathElem) (intfName, leafName string, ok bool) {
+	if len(elems) < 2 || len(elems) > 4 {
+		return "", "", false
+	}
+	if elems[0].GetName() != "interfaces" || elems[1].GetName() != "interface" {
+		return "", "", false
+	}
+	name := elems[1].GetKey()["name"]
+	if name == "" {
+		return "", "", false
+	}
+	if len(elems) == 2 {
+		return name, "", true
+	}
+	if elems[2].GetName() != "state" {
+		return "", "", false
+	}
+	if len(elems) == 4 {
+		if elems[3].GetName() == "" {
+			return "", "", false
+		}
+		return name, elems[3].GetName(), true
+	}
+	return name, "", true
+}
+
+// verifyUpdateValue verifies that each interface in targetIntfs reached the
+// expected final admin-status and oper-status in notifications, extracting
+// values from grouped JSON objects when present. Updates for non-target
+// interfaces (and non-interface paths) are ignored, and earlier or intermediate
+// updates are superseded by later updates for the same interface and leaf.
+func verifyUpdateValue(t testing.TB, notifications []*gpb.Notification, dut *ondatra.DUTDevice, targetIntfs []string, actionState string) {
 	t.Helper()
 	var expectedUpdateValue []string
-	if actionState == "UP" {
+	switch actionState {
+	case "UP":
 		expectedUpdateValue = []string{"UP"}
-	} else if actionState == "DOWN" {
+	case "DOWN":
 		switch dut.Vendor() {
 		case ondatra.ARISTA, ondatra.JUNIPER:
 			expectedUpdateValue = []string{"LOWER_LAYER_DOWN", "DOWN"}
 		default:
 			expectedUpdateValue = []string{"DOWN"}
 		}
+	default:
+		t.Fatalf("Unsupported actionState %q: want UP or DOWN", actionState)
+	}
+
+	statusLeaves := []string{"admin-status", "oper-status"}
+	latest := make(map[string]map[string]string)
+	nonJSONCount := 0
+
+	record := func(kind, intfName, leaf, valStr string, ts int64) {
+		if !slices.Contains(targetIntfs, intfName) {
+			t.Logf("Ignoring %s %s update for non-target interface %s: %s (timestamp=%d)", kind, leaf, intfName, valStr, ts)
+			return
+		}
+		t.Logf("Observed %s %s for interface %s: %s (timestamp=%d)", kind, leaf, intfName, valStr, ts)
+		if latest[intfName] == nil {
+			latest[intfName] = make(map[string]string)
+		}
+		latest[intfName][leaf] = valStr
 	}
 
 	for _, notification := range notifications {
@@ -769,56 +855,75 @@ func verifyUpdateValue(t testing.TB, notifications []*gpb.Notification, dut *ond
 				allElems = append(allElems, update.GetPath().GetElem()...)
 			}
 
-			leafName := ""
-			if len(allElems) > 0 {
-				leafName = allElems[len(allElems)-1].GetName()
+			intfName, leafName, ok := interfaceStatePath(allElems)
+			if !ok {
+				continue
+			}
+			if leafName != "" && !slices.Contains(statusLeaves, leafName) {
+				continue
 			}
 
 			jsonBytes := update.GetVal().GetJsonVal()
 			if jsonBytes == nil {
+				if update.GetVal().GetValue() != nil {
+					nonJSONCount++
+				}
 				continue
 			}
 
-			var val interface{}
+			// Case 1: The update is bundled in a parent JSON object (/interfaces/interface or .../state).
+			if leafName == "" {
+				var m map[string]any
+				if err := json.Unmarshal(jsonBytes, &m); err != nil {
+					continue
+				}
+				if len(allElems) == 2 {
+					stateMap, ok := m["state"].(map[string]any)
+					if !ok {
+						continue
+					}
+					m = stateMap
+				}
+				for _, leaf := range statusLeaves {
+					if raw, exists := m[leaf]; exists {
+						record("grouped", intfName, leaf, fmt.Sprintf("%v", raw), notification.GetTimestamp())
+					}
+				}
+				continue
+			}
+
+			// Case 2: The update was sent directly to the exact leaf path.
+			var val any
 			if err := json.Unmarshal(jsonBytes, &val); err != nil {
 				continue
 			}
-
-			// Case 1: The update is bundled in a parent JSON object
-			if m, ok := val.(map[string]interface{}); ok {
-				if adminStatus, exists := m["admin-status"]; exists {
-					adminStr := fmt.Sprintf("%v", adminStatus)
-					if slices.Contains(expectedUpdateValue, adminStr) {
-						t.Logf("Found grouped admin-status: %v", adminStr)
-					} else {
-						t.Errorf("Error: Grouped admin-status: %v, want: %v", adminStr, expectedUpdateValue)
-					}
-				}
-				if operStatus, exists := m["oper-status"]; exists {
-					operStr := fmt.Sprintf("%v", operStatus)
-					if slices.Contains(expectedUpdateValue, operStr) {
-						t.Logf("Found grouped oper-status: %v", operStr)
-					} else {
-						t.Errorf("Error: Grouped oper-status: %v, want: %v", operStr, expectedUpdateValue)
-					}
-				}
+			valStr, ok := val.(string)
+			if !ok {
+				valStr = fmt.Sprintf("%v", val)
 			}
+			record("direct", intfName, leafName, valStr, notification.GetTimestamp())
+		}
+	}
 
-			// Case 2: The update was sent directly to the exact leaf path
-			if leafName == "admin-status" || leafName == "oper-status" {
-				valStr := ""
-				if s, ok := val.(string); ok {
-					valStr = s
-				} else {
-					valStr = fmt.Sprintf("%v", val)
-				}
+	// Preserve existing behavior for targets that encode ON_CHANGE updates using
+	// non-json_val TypedValue variants (e.g., json_ietf_val or string_val).
+	if len(latest) == 0 && nonJSONCount > 0 {
+		t.Logf("Skipping json_val status check for %v: observed %d non-json_val interface state update(s) and no json_val updates", targetIntfs, nonJSONCount)
+		return
+	}
 
-				if slices.Contains(expectedUpdateValue, valStr) {
-					t.Logf("Found direct %s: %v", leafName, valStr)
-				} else {
-					t.Errorf("Error: Direct %s: %v, want: %v", leafName, valStr, expectedUpdateValue)
-				}
+	for _, intf := range targetIntfs {
+		for _, leaf := range statusLeaves {
+			got, ok := latest[intf][leaf]
+			if !ok {
+				t.Errorf("Error: Missing %s update for interface %s, want: %v", leaf, intf, expectedUpdateValue)
+				continue
 			}
+			if !slices.Contains(expectedUpdateValue, got) {
+				t.Errorf("Error: Final %s for interface %s: got %v, want: %v", leaf, intf, got, expectedUpdateValue)
+				continue
+			}
+			t.Logf("Verified final %s for interface %s: %v", leaf, intf, got)
 		}
 	}
 }
@@ -995,10 +1100,14 @@ func TestBreakoutSubscription(t *testing.T) {
 	stream := newSubscribeRequest(ctx, t, dut)
 	checkSyncResponse(t, stream)
 	notifCh := startStreamReader(t, stream)
+	// Let buffered or in-flight post-sync notifications settle before
+	// triggering interface state changes.
+	drainChannel(t, notifCh, postSyncDrainQuiet, postSyncDrainMaxWait)
+	// Only the toggled ports (port 1 and port 3) are expected to change both
+	// admin-status and oper-status; the aggregate interface stays admin UP.
+	targetIntfs := []string{tc.dutPorts[0].Name(), tc.dutPorts[2].Name()}
 
 	t.Run("PLT-1.2.1 Check response after a triggered interface state change", func(t *testing.T) {
-		drainChannel(notifCh)
-
 		portsRestored := false
 		t.Cleanup(func() {
 			if !portsRestored {
@@ -1022,15 +1131,15 @@ func TestBreakoutSubscription(t *testing.T) {
 			expectedUpdatePaths = append(expectedUpdatePaths, "/lacp/interfaces/interface/members/member/state/interface")
 		}
 		verifyNotificationPaths(t, receivedNotifications, expectedUpdatePaths)
-		verifyUpdateValue(t, receivedNotifications, dut, "DOWN")
+		verifyUpdateValue(t, receivedNotifications, dut, targetIntfs, "DOWN")
 
-		drainChannel(notifCh)
+		drainChannel(t, notifCh, drainQuietPeriod, drainMaxWait)
 
 		setDUTInterfaceWithState(t, dut, tc.dutPorts[0], true)
 		setDUTInterfaceWithState(t, dut, tc.dutPorts[2], true)
 		portsRestored = true
 		receivedNotifications, _ = recieveUpdateWithTimeout(ctx, t, notifCh, updateTimeout)
-		verifyUpdateValue(t, receivedNotifications, dut, "UP")
+		verifyUpdateValue(t, receivedNotifications, dut, targetIntfs, "UP")
 	})
 
 	// Check response after a triggered interface flap
@@ -1046,7 +1155,7 @@ func TestBreakoutSubscription(t *testing.T) {
 		var receivedNotifications []*gpb.Notification
 		var err error
 		for i := 0; i < counter; i++ {
-			drainChannel(notifCh)
+			drainChannel(t, notifCh, drainQuietPeriod, drainMaxWait)
 
 			portsRestored = false
 			setDUTInterfaceWithState(t, dut, tc.dutPorts[0], false)
@@ -1056,15 +1165,15 @@ func TestBreakoutSubscription(t *testing.T) {
 			if err != nil {
 				t.Logf("Received error(possibly end of updates): %v", err)
 			}
-			verifyUpdateValue(t, receivedNotifications, dut, "DOWN")
+			verifyUpdateValue(t, receivedNotifications, dut, targetIntfs, "DOWN")
 
-			drainChannel(notifCh)
+			drainChannel(t, notifCh, drainQuietPeriod, drainMaxWait)
 
 			setDUTInterfaceWithState(t, dut, tc.dutPorts[0], true)
 			setDUTInterfaceWithState(t, dut, tc.dutPorts[2], true)
 			portsRestored = true
 			receivedNotifications, _ = recieveUpdateWithTimeout(ctx, t, notifCh, updateTimeout)
-			verifyUpdateValue(t, receivedNotifications, dut, "UP")
+			verifyUpdateValue(t, receivedNotifications, dut, targetIntfs, "UP")
 		}
 		expectedUpdatePaths := []string{
 			"/interfaces/interface/state/admin-status",
