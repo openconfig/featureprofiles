@@ -95,9 +95,6 @@ func TestRouteReflector(t *testing.T) {
 
 	t.Run("Verify ISIS session status on DUT", func(t *testing.T) {
 		dutIsisPeerIntf := []string{bs.OndatraDUTPorts[1].Name(), bs.OndatraDUTPorts[2].Name()}
-		if deviations.ExplicitInterfaceInDefaultVRF(bs.DUT) {
-			dutIsisPeerIntf = []string{bs.OndatraDUTPorts[1].Name() + ".0", bs.OndatraDUTPorts[2].Name() + ".0"}
-		}
 		verifyISISTelemetry(t, bs.DUT, dutIsisPeerIntf)
 	})
 
@@ -158,10 +155,14 @@ func configureDUT(t *testing.T, bs *cfgplugins.BGPSession) *cfgplugins.BGPSessio
 	if !deviations.PrefixLimitConfigUnsupported(bs.DUT) {
 		afiSafiV4 := bgp.GetOrCreatePeerGroup(cfgplugins.BGPPeerGroup1).GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST)
 		afiSafiV4.GetOrCreateIpv4Unicast().GetOrCreatePrefixLimitReceived().MaxPrefixes = ygot.Uint32(10000000)
-		afiSafiV4.GetOrCreateIpv4Unicast().GetOrCreatePrefixLimit().MaxPrefixes = ygot.Uint32(2000000)
+		if !deviations.BGPExplicitPrefixLimitReceived(bs.DUT) {
+			afiSafiV4.GetOrCreateIpv4Unicast().GetOrCreatePrefixLimit().MaxPrefixes = ygot.Uint32(2000000)
+		}
 		afiSafiV6 := bgp.GetOrCreatePeerGroup(cfgplugins.BGPPeerGroup1).GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST)
 		afiSafiV6.GetOrCreateIpv6Unicast().GetOrCreatePrefixLimitReceived().MaxPrefixes = ygot.Uint32(10000000)
-		afiSafiV6.GetOrCreateIpv6Unicast().GetOrCreatePrefixLimit().MaxPrefixes = ygot.Uint32(2000000)
+		if !deviations.BGPExplicitPrefixLimitReceived(bs.DUT) {
+			afiSafiV6.GetOrCreateIpv6Unicast().GetOrCreatePrefixLimit().MaxPrefixes = ygot.Uint32(2000000)
+		}
 	}
 	localAddressLeaf := dutLoopback.IPv4
 	if deviations.UseInterfaceNameForIBGPNeighborTransportIpv4LocalAddress(bs.DUT) {
@@ -174,9 +175,7 @@ func configureDUT(t *testing.T, bs *cfgplugins.BGPSession) *cfgplugins.BGPSessio
 	ateIBGPN2IPv4.Enabled = ygot.Bool(true)
 	bgpNbrT := ateIBGPN2IPv4.GetOrCreateTransport()
 	bgpNbrT.LocalAddress = ygot.String(localAddressLeaf)
-	routeReflector := ateIBGPN2IPv4.GetOrCreateRouteReflector()
-	routeReflector.RouteReflectorClient = ygot.Bool(true)
-	// routeReflector.RouteReflectorClusterId = oc.UnionString(dutLoopback.IPv4)
+	configureRouteReflectorClient(bs.DUT, ateIBGPN2IPv4)
 
 	ateIBGPN2IPv4AF := ateIBGPN2IPv4.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST)
 	ateIBGPN2IPv4AF.SetEnabled(true)
@@ -190,9 +189,7 @@ func configureDUT(t *testing.T, bs *cfgplugins.BGPSession) *cfgplugins.BGPSessio
 	ateIBGPN2IPv6.Enabled = ygot.Bool(true)
 	bgpNbrT = ateIBGPN2IPv6.GetOrCreateTransport()
 	bgpNbrT.LocalAddress = ygot.String(dutLoopback.IPv6)
-	routeReflector = ateIBGPN2IPv6.GetOrCreateRouteReflector()
-	routeReflector.RouteReflectorClient = ygot.Bool(true)
-	// routeReflector.RouteReflectorClusterId = oc.UnionString(dutLoopback.IPv4)
+	configureRouteReflectorClient(bs.DUT, ateIBGPN2IPv6)
 
 	ateIBGPN2IPv6AF := ateIBGPN2IPv6.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST)
 	ateIBGPN2IPv6AF.SetEnabled(true)
@@ -207,9 +204,7 @@ func configureDUT(t *testing.T, bs *cfgplugins.BGPSession) *cfgplugins.BGPSessio
 	ateIBGPN3IPv4.Enabled = ygot.Bool(true)
 	bgpNbrT = ateIBGPN3IPv4.GetOrCreateTransport()
 	bgpNbrT.LocalAddress = ygot.String(localAddressLeaf)
-	routeReflector = ateIBGPN3IPv4.GetOrCreateRouteReflector()
-	routeReflector.RouteReflectorClient = ygot.Bool(true)
-	// routeReflector.RouteReflectorClusterId = oc.UnionString(dutLoopback.IPv4)
+	configureRouteReflectorClient(bs.DUT, ateIBGPN3IPv4)
 
 	ateIBGPN3IPv4AF := ateIBGPN3IPv4.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST)
 	ateIBGPN3IPv4AF.SetEnabled(true)
@@ -223,9 +218,7 @@ func configureDUT(t *testing.T, bs *cfgplugins.BGPSession) *cfgplugins.BGPSessio
 	ateIBGPN3IPv6.Enabled = ygot.Bool(true)
 	bgpNbrT = ateIBGPN3IPv6.GetOrCreateTransport()
 	bgpNbrT.LocalAddress = ygot.String(dutLoopback.IPv6)
-	routeReflector = ateIBGPN3IPv6.GetOrCreateRouteReflector()
-	routeReflector.RouteReflectorClient = ygot.Bool(true)
-	// routeReflector.RouteReflectorClusterId = oc.UnionString(dutLoopback.IPv4)
+	configureRouteReflectorClient(bs.DUT, ateIBGPN3IPv6)
 
 	ateIBGPN3IPv6AF := ateIBGPN3IPv6.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST)
 	ateIBGPN3IPv6AF.SetEnabled(true)
@@ -234,6 +227,16 @@ func configureDUT(t *testing.T, bs *cfgplugins.BGPSession) *cfgplugins.BGPSessio
 	ateIBGPN3IPv6AFPolicy.SetExportPolicy([]string{cfgplugins.RPLPermitAll})
 
 	return bs
+}
+
+// configureRouteReflectorClient makes the DUT treat nbr as a route-reflector client.
+func configureRouteReflectorClient(dut *ondatra.DUTDevice, nbr *oc.NetworkInstance_Protocol_Bgp_Neighbor) {
+	rr := nbr.GetOrCreateRouteReflector()
+	if deviations.BgpRouteReflectorClientViaClusterID(dut) {
+		rr.RouteReflectorClusterId = oc.UnionString(dutLoopback.IPv4)
+		return
+	}
+	rr.RouteReflectorClient = ygot.Bool(true)
 }
 
 func configureOTG(t *testing.T, bs *cfgplugins.BGPSession) {

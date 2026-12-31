@@ -63,11 +63,13 @@ func Client(t *testing.T, dut *ondatra.DUTDevice) *client.Client {
 				!
 			`
 		}
-		helpers.GnmiCLIConfig(t, dut, config)
+		// After a reboot, EOS rejects Sets with Unavailable until all agents
+		// are ready, which can be minutes after gNMI starts serving reads.
+		gnmiCLIWithRetry(t, dut, config, 5*time.Minute)
 		// Configuring the containerz gNOI service may cause Octa to restart,
 		// making gNMI temporarily unavailable. Retry write memory until it
 		// succeeds or we exceed the deadline.
-		gnmiSaveWithRetry(t, dut, 2*time.Minute)
+		gnmiCLIWithRetry(t, dut, "write memory", 2*time.Minute)
 		waitForGNOI(t, dut, 2*time.Minute)
 		// EOS management namespace (ns-mgmt) has a default DROP policy.
 		// A per-VRF CP ACL could open port 60061, but the AclAgent restart
@@ -146,27 +148,28 @@ func waitForGNOI(t *testing.T, dut *ondatra.DUTDevice, timeout time.Duration) {
 	}
 }
 
-// gnmiSaveWithRetry retries "write memory" via gNMI until it succeeds or the
-// deadline elapses. This handles transient Octa restarts after config changes.
-func gnmiSaveWithRetry(t *testing.T, dut *ondatra.DUTDevice, timeout time.Duration) {
+// gnmiCLIWithRetry retries a CLI-origin gNMI Set until it succeeds or the
+// deadline elapses. This handles Octa being temporarily unavailable, either
+// restarting after config changes or still initializing after a reboot.
+func gnmiCLIWithRetry(t *testing.T, dut *ondatra.DUTDevice, config string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for attempt := 1; ; attempt++ {
 		gnmiClient := dut.RawAPIs().GNMI(t)
-		req, err := buildGNMICLISetRequest("write memory")
+		req, err := buildGNMICLISetRequest(config)
 		if err != nil {
-			t.Fatalf("Cannot build gNMI SetRequest for write memory: %v", err)
+			t.Fatalf("Cannot build gNMI CLI SetRequest: %v", err)
 		}
 		setCtx, setCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, err = gnmiClient.Set(setCtx, req)
 		setCancel()
 		if err == nil {
-			t.Logf("write memory succeeded (attempt %d)", attempt)
+			t.Logf("gNMI CLI Set succeeded (attempt %d)", attempt)
 			return
 		}
-		t.Logf("write memory attempt %d failed: %v", attempt, err)
+		t.Logf("gNMI CLI Set attempt %d failed: %v", attempt, err)
 		if time.Now().After(deadline) {
-			t.Fatalf("write memory did not succeed within %v (last error: %v)", timeout, err)
+			t.Fatalf("gNMI CLI Set did not succeed within %v (last error: %v)", timeout, err)
 		}
 		time.Sleep(10 * time.Second)
 	}

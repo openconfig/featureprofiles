@@ -764,7 +764,7 @@ func TestSSOSoftwareStability(t *testing.T) {
 	t.Log("Waiting for BGP traffic to converge and stabilize with 0% loss...")
 	bs.ATE.OTG().StartTraffic(t)
 	for _, flow := range []string{"AF4_Flow", "BE0_Flow"} {
-		otgutils.ExpectedTrafficLoss(t, bs.ATE.OTG(), flow, 0, 0, 60)
+		otgutils.ExpectedTrafficLoss(t, bs.ATE.OTG(), flow, 0, 0, 60*time.Second)
 	}
 
 	// Start continuous background traffic for the duration of the test (resets flow counters cleanly).

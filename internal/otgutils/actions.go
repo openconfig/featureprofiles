@@ -22,6 +22,8 @@ import (
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/otg"
 	"github.com/openconfig/ygnmi/ygnmi"
+
+	fperrorspb "github.com/openconfig/featureprofiles/internal/fperrors/fperrors_go_proto"
 )
 
 // StartCapture starts packet capture on all configured OTG capture ports and
@@ -78,6 +80,10 @@ func GetFlowStats(t testing.TB, otg *otg.OTG, flowName string, timeout time.Dura
 // GetFlowLossPct checks to see if all the flows are completely stopped and
 // returns the loss percentage for the given flow
 func GetFlowLossPct(t testing.TB, otg *otg.OTG, flowName string, timeout time.Duration) (lossPct float64) {
+	t.Helper()
 	tx, rx := GetFlowStats(t, otg, flowName, timeout)
+	if tx == 0 {
+		t.Fatalf("[%s] OTG traffic generation failed: TxPkts = 0 for flow %s", fperrorspb.ErrorCategory_ERROR_CATEGORY_TRAFFIC_GENERATION_FAILED.String(), flowName)
+	}
 	return (float64(tx) - float64(rx)) * 100 / float64(tx)
 }

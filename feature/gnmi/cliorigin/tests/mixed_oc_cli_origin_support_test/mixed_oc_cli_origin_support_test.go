@@ -188,7 +188,7 @@ func getTestcase(t *testing.T, dut *ondatra.DUTDevice) testCase {
 		// nokia deviates and uses native yang model rather than cli since its all the same thing
 		// for srlinux
 		tc.addNonOcBatchUpdateF = func(t *testing.T, mixedQuery *gnmi.SetBatch) {
-			nonOCConfigPath, err := schemaless.NewConfig[map[string]interface{}]("/qos", "srl_nokia")
+			nonOCConfigPath, err := schemaless.NewConfig[map[string]interface{}]("/qos", "native")
 			if err != nil {
 				t.Fatalf("Failed to create CLI ygnmi query: %v", err)
 			}
