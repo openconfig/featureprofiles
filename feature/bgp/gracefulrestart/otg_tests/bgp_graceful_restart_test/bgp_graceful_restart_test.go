@@ -109,7 +109,7 @@ var (
 		IPv6Len: plenIPv6,
 	}
 	BGPDaemons = map[ondatra.Vendor]string{
-		ondatra.ARISTA:  "Bgp-main",
+		ondatra.ARISTA:  "Bgp",
 		ondatra.CISCO:   "bgp",
 		ondatra.JUNIPER: "rpd",
 		ondatra.NOKIA:   "sr_bgp_mgr",
