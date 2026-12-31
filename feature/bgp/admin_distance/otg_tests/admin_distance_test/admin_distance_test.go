@@ -2361,13 +2361,21 @@ func (env *snhEnv) configureAllTrafficFlows() {
 // raise L3 ECMP hash entropy within each /24 or /64 destination prefix.
 func snhFlowDstHosts(pfxs []snhPrefix, hostsPerPrefix int) []string {
 	dstHosts := make([]string, 0, len(pfxs)*hostsPerPrefix)
+	parsedIPs := make([]net.IP, len(pfxs))
+	for i, p := range pfxs {
+		parsedIPs[i] = net.ParseIP(p.network)
+	}
 	for offset := 0; offset < hostsPerPrefix; offset++ {
 		for pi, p := range pfxs {
 			if offset == 0 {
 				dstHosts = append(dstHosts, p.host)
 				continue
 			}
-			base := net.ParseIP(p.network)
+			base := parsedIPs[pi]
+			if base == nil {
+				dstHosts = append(dstHosts, p.host)
+				continue
+			}
 			if v4 := base.To4(); v4 != nil {
 				ip := make(net.IP, len(v4))
 				copy(ip, v4)
