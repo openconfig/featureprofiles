@@ -1358,6 +1358,7 @@ func ConfigureQoS(t *testing.T, dut *ondatra.DUTDevice) {
 	}}
 
 	t.Logf("qos output interface config: %v", schedulerIntfs)
+	profileName := qoscfg.BuildRequiredECNProfile(dut, q)
 	for _, tc := range schedulerIntfs {
 		i := q.GetOrCreateInterface(dp3.Name())
 		i.SetInterfaceId(dp3.Name())
@@ -1370,6 +1371,9 @@ func ConfigureQoS(t *testing.T, dut *ondatra.DUTDevice) {
 		schedulerPolicy.SetName(tc.scheduler)
 		queue := output.GetOrCreateQueue(tc.queueName)
 		queue.SetName(tc.queueName)
+		if profileName != "" {
+			queue.SetQueueManagementProfile(profileName)
+		}
 		gnmi.Replace(t, dut, gnmi.OC().Qos().Config(), q)
 	}
 }

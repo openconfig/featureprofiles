@@ -673,8 +673,10 @@ func BGPExplicitPrefixLimitReceived(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpExplicitPrefixLimitReceived()
 }
 
-// BGPMissingOCMaxPrefixesConfiguration returns true for devices that does not configure BGP
-// maximum routes correctly when max-prefixes OC leaf is configured.
+// BGPMissingOCMaxPrefixesConfiguration returns true for devices that require
+// setting BGP global prefix-limit-received (Arista augment) because the
+// default received-route limit is not lifted by standard OC max-prefixes.
+// Arista: requires EOS 4.37.0F or later.
 func BGPMissingOCMaxPrefixesConfiguration(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpMissingOcMaxPrefixesConfiguration()
 }
@@ -2716,4 +2718,13 @@ func GrpcAaaSessionStateNativePath(dut *ondatra.DUTDevice) string {
 // Juniper: https://issuetracker.google.com/599290713
 func BGPConfederationOCUnsupported(dut *ondatra.DUTDevice) bool {
 	return lookupDUTDeviations(dut).GetBgpConfederationOcUnsupported()
+}
+
+// BgpRouteReflectorClientViaClusterID returns true if the device rejects the
+// BGP neighbor route-reflector-client config leaf and instead makes the
+// neighbor a route-reflector client when route-reflector-cluster-id is
+// configured.
+// Juniper: https://issuetracker.google.com/534122367
+func BgpRouteReflectorClientViaClusterID(dut *ondatra.DUTDevice) bool {
+	return lookupDUTDeviations(dut).GetBgpRouteReflectorClientViaClusterId()
 }

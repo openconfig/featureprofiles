@@ -86,10 +86,8 @@ func testbedPathFromMetadata() (string, error) {
 		mpb.Metadata_TESTBED_DUT_DUT_4LINKS:           "dutdut.testbed",
 		mpb.Metadata_TESTBED_DUT_ATE_2LINKS:           "atedut_2.testbed",
 		mpb.Metadata_TESTBED_DUT_ATE_4LINKS:           "atedut_4.testbed",
-		mpb.Metadata_TESTBED_DUT_ATE_8LINKS_LAG:       "atedut_8_lag.testbed",
 		mpb.Metadata_TESTBED_DUT_ATE_9LINKS_LAG:       "atedut_9_lag.testbed",
 		mpb.Metadata_TESTBED_DUT_DUT_ATE_2LINKS:       "dutdutate.testbed",
-		mpb.Metadata_TESTBED_DUT_ATE_8LINKS:           "atedut_8.testbed",
 		mpb.Metadata_TESTBED_DUT_400ZR:                "dut_400zr.testbed",
 		mpb.Metadata_TESTBED_DUT_400ZR_PLUS:           "dut_400zr_plus.testbed",
 		mpb.Metadata_TESTBED_DUT_400ZR_100G_4LINKS:    "dut_400zr_100g_4links.testbed",
@@ -99,7 +97,6 @@ func testbedPathFromMetadata() (string, error) {
 		mpb.Metadata_TESTBED_DUT_8_LOOP_2_ATE:         "dut_8_loop_2_ate.testbed",
 		mpb.Metadata_TESTBED_DUT_2_LOOP_100G:          "dut_2_loop_100g.testbed",
 		mpb.Metadata_TESTBED_ATE_DUT1_4LINKS_DUT2_ATE: "ate_dut1_4links_dut2_ate.testbed",
-		mpb.Metadata_TESTBED_DUT_DUT_ATE_8LINKS:       "dutdutate_8.testbed",
 		mpb.Metadata_TESTBED_DUT_DUT_1LINK_ATE_4LINKS: "dutdut_1link_ate_4links.testbed",
 	}
 	testbedFile, ok := testbedToFile[testbed]

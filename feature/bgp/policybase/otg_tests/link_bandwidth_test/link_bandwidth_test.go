@@ -339,10 +339,7 @@ func applyImportPolicyDut(t *testing.T, dut *ondatra.DUTDevice, policyName strin
 func applyExportPolicyDut(t *testing.T, dut *ondatra.DUTDevice, policyName string) {
 	root := &oc.Root{}
 	dni := deviations.DefaultNetworkInstance(dut)
-	removeImportAndExportPolicy(t, dut)
-	if deviations.ExplicitlyApplyAllowAllImportPolicy(dut) {
-		applyImportPolicyDut(t, dut, "allow-all")
-	}
+	applyImportPolicyDut(t, dut, "allow-all")
 
 	// Apply ipv4 policy to bgp neighbour.
 	path := gnmi.OC().NetworkInstance(dni).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpName).Bgp().Neighbor(atePort2.IPv4).AfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).ApplyPolicy()
@@ -597,9 +594,11 @@ func validateRouteCommunityV4Prefix(t *testing.T, td testData, community, v4Pref
 	}
 
 	bgpPrefixes := getV4Prefixes(t, td)
+	v4PrefixFound := false
 	for _, bgpPrefix := range bgpPrefixes {
 		if bgpPrefix.GetAddress() == v4Prefix {
 			t.Logf("V4 prefix %s matched on OTG", bgpPrefix.GetAddress())
+			v4PrefixFound = true
 			switch community {
 			case "none":
 				if len(bgpPrefix.Community) != 0 {
@@ -612,22 +611,29 @@ func validateRouteCommunityV4Prefix(t *testing.T, td testData, community, v4Pref
 					}
 				}
 			case "100:100":
+				communityFound := false
 				for _, gotCommunity := range bgpPrefix.Community {
 					t.Logf("community AS:%d val: %d", gotCommunity.GetCustomAsNumber(), gotCommunity.GetCustomAsValue())
 					if gotCommunity.GetCustomAsNumber() != 100 || gotCommunity.GetCustomAsValue() != 100 {
 						t.Errorf("community is not 100:100 got AS number:%d AS value:%d", gotCommunity.GetCustomAsNumber(), gotCommunity.GetCustomAsValue())
 					}
+					communityFound = true
+				}
+				if !communityFound {
+					t.Errorf("expected community 100:100 not found")
 				}
 			default:
 				if len(bgpPrefix.ExtendedCommunity) == 0 {
 					t.Errorf("extended community is empty, expected %v", community)
 					return
 				}
+				lbwFound := false
 				for _, ec := range bgpPrefix.ExtendedCommunity {
 					gotBW, globalAS, ok := getLinkBandwidthV4(ec)
 					if !ok {
 						continue
 					}
+					lbwFound = true
 					t.Logf("V4 Bandwidth from OTG: %v (AS=%d)", gotBW, globalAS)
 					if globalAS != 23456 && globalAS != 32002 && globalAS != 32001 {
 						t.Errorf("AS number should be 23456 or %d got %d", ateAS, globalAS)
@@ -642,8 +648,14 @@ func validateRouteCommunityV4Prefix(t *testing.T, td testData, community, v4Pref
 						}
 					}
 				}
+				if !lbwFound {
+					t.Errorf("no ext-community of type link-bandwidth present")
+				}
 			}
 		}
+	}
+	if !v4PrefixFound {
+		t.Errorf("V4 prefix %s not found on OTG", v4Prefix)
 	}
 }
 
@@ -700,9 +712,11 @@ func validateRouteCommunityV6Prefix(t *testing.T, td testData, community, v6Pref
 	}
 
 	bgpPrefixes := getV6Prefixes(t, td)
+	v6PrefixFound := false
 	for _, bgpPrefix := range bgpPrefixes {
 		if bgpPrefix.GetAddress() == v6Prefix {
 			t.Logf("V6 prefix %s matched on OTG", bgpPrefix.GetAddress())
+			v6PrefixFound = true
 			switch community {
 			case "none":
 				if len(bgpPrefix.Community) != 0 {
@@ -715,22 +729,29 @@ func validateRouteCommunityV6Prefix(t *testing.T, td testData, community, v6Pref
 					}
 				}
 			case "100:100":
+				communityFound := false
 				for _, gotCommunity := range bgpPrefix.Community {
 					t.Logf("community AS:%d val: %d", gotCommunity.GetCustomAsNumber(), gotCommunity.GetCustomAsValue())
 					if gotCommunity.GetCustomAsNumber() != 100 || gotCommunity.GetCustomAsValue() != 100 {
 						t.Errorf("community is not 100:100 got AS number:%d AS value:%d", gotCommunity.GetCustomAsNumber(), gotCommunity.GetCustomAsValue())
 					}
+					communityFound = true
+				}
+				if !communityFound {
+					t.Errorf("expected community 100:100 not found")
 				}
 			default:
 				if len(bgpPrefix.ExtendedCommunity) == 0 {
 					t.Errorf("extended community is empty, expected %v", community)
 					return
 				}
+				lbwFound := false
 				for _, ec := range bgpPrefix.ExtendedCommunity {
 					gotBW, globalAS, ok := getLinkBandwidthV6(ec)
 					if !ok {
 						continue
 					}
+					lbwFound = true
 					t.Logf("V6 Bandwidth from OTG: %v (AS=%d)", gotBW, globalAS)
 					if globalAS != 23456 && globalAS != 32002 && globalAS != 32001 {
 						t.Errorf("AS number should be 23456 or %d got %d", ateAS, globalAS)
@@ -745,8 +766,14 @@ func validateRouteCommunityV6Prefix(t *testing.T, td testData, community, v6Pref
 						}
 					}
 				}
+				if !lbwFound {
+					t.Errorf("no ext-community of type link-bandwidth present")
+				}
 			}
 		}
+	}
+	if !v6PrefixFound {
+		t.Errorf("V6 prefix %s not found on OTG", v6Prefix)
 	}
 }
 
@@ -1138,52 +1165,11 @@ func checkTraffic(t *testing.T, td testData, flowName string) {
 	t.Helper()
 	defer otgutils.LogFlowMetrics(t, td.ate.OTG(), td.top)
 	defer otgutils.LogPortMetrics(t, td.ate.OTG(), td.top)
-	const maxAttempts = 2
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		td.ate.OTG().StartTraffic(t)
-		time.Sleep(time.Second * 30)
-		td.ate.OTG().StopTraffic(t)
+	td.ate.OTG().StartTraffic(t)
+	time.Sleep(time.Second * 30)
+	td.ate.OTG().StopTraffic(t)
 
-		gnmi.Watch(t, td.ate.OTG(), gnmi.OTG().Flow(flowName).State(), 45*time.Second, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
-			recvMetric, ok := val.Val()
-			if !ok {
-				return false
-			}
-			txPackets := float32(recvMetric.GetCounters().GetOutPkts())
-			rxPackets := float32(recvMetric.GetCounters().GetInPkts())
-			if txPackets == 0 {
-				return false
-			}
-			if rxPackets > txPackets {
-				return false
-			}
-			lossPct := (txPackets - rxPackets) * 100 / txPackets
-			return int(lossPct) <= int(1)
-		}).Await(t)
-
-		recvMetric := gnmi.Get(t, td.ate.OTG(), gnmi.OTG().Flow(flowName).State())
-		txPackets := recvMetric.GetCounters().GetOutPkts()
-		rxPackets := recvMetric.GetCounters().GetInPkts()
-
-		if txPackets == 0 {
-			t.Fatalf("IXIA traffic generation failed: TxPkts = 0 for flow %s", flowName)
-		}
-		if rxPackets > txPackets {
-			t.Fatalf("IXIA traffic validation anomaly: RxPkts (%v) > TxPkts (%v)", rxPackets, txPackets)
-		}
-
-		lostPackets := txPackets - rxPackets
-		lossPct := float32(lostPackets) * 100 / float32(txPackets)
-
-		if int(lossPct) <= int(1) {
-			return
-		}
-		if attempt < maxAttempts {
-			t.Logf("checkTraffic attempt %d: %v%% packet loss for %s, retrying...", attempt, lossPct, flowName)
-			continue
-		}
-		t.Errorf("Generic Test Assertion Failure: Flow %s: got %v, want <= 1", flowName, lossPct)
-	}
+	otgutils.ExpectedTrafficLoss(t, td.ate.OTG(), flowName, 0, 1)
 }
 
 func (td *testData) advertiseRoutesWithEBGP(t *testing.T) {
@@ -1378,10 +1364,14 @@ func baseSetupConfigAndVerification(t *testing.T, td testData) {
 	createFlow(t, td, flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev1", dstIP: v41TrafficStart})
 	createFlow(t, td, flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev2", dstIP: v42TrafficStart})
 	createFlow(t, td, flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev3", dstIP: v43TrafficStart})
+	td.verifyDUTBGPEstablished(t)
+	td.verifyOTGBGPEstablished(t)
 	checkTraffic(t, td, v4Flow)
 	createFlowV6(t, td, flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev1", dstIP: v61TrafficStart})
 	createFlowV6(t, td, flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev2", dstIP: v62TrafficStart})
 	createFlowV6(t, td, flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev3", dstIP: v63TrafficStart})
+	td.verifyDUTBGPEstablished(t)
+	td.verifyOTGBGPEstablished(t)
 	checkTraffic(t, td, v6Flow)
 }
 
