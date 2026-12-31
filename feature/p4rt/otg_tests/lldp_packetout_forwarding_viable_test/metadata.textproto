@@ -5,3 +5,23 @@ uuid: "3dec93af-473b-49f9-afbc-3689bd7bff4c"
 plan_id: "P4RT-7.3"
 description: "LLDP: PacketOut on forwarding-viable=false ports"
 testbed: TESTBED_DUT_ATE_2LINKS
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    explicit_interface_in_default_vrf: true
+    aggregate_atomic_update: true
+    missing_value_for_defaults: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    aggregate_atomic_update: true
+    default_network_instance: "default"
+    missing_value_for_defaults: true
+  }
+}
