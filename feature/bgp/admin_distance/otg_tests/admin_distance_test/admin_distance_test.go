@@ -16,6 +16,7 @@ package admin_distance_test
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"net"
@@ -1111,8 +1112,15 @@ const (
 	snhECMPMinPct           = float64(40.0)
 	snhECMPMaxPct           = float64(60.0)
 	snhGNMITimeout          = 60 * time.Second
-	snhMinTxPkts            = uint64(500)
+	snhMinTxPkts            = uint64(1000)
 	snhTrafficTimeout       = 30 * time.Second
+	snhHostsPerPrefix       = 17
+	snhUDPSrcPortStart      = uint32(10000)
+	snhUDPSrcPortStep       = uint32(257)
+	snhUDPSrcPortCount      = uint32(53)
+	snhUDPDstPortStart      = uint32(30000)
+	snhUDPDstPortStep       = uint32(331)
+	snhUDPDstPortCount      = uint32(59)
 
 	// Pre-configured named OTG flows covering all prefix groups.
 	snhFlowSharedV4        = "sharedV4"
@@ -2348,6 +2356,39 @@ func (env *snhEnv) configureAllTrafficFlows() {
 	env.addTrackedFlow(snhFlowEBGPOnlyV6Port2, true, snhEBGPOnlyV6Prefixes, rxPort2V6)
 }
 
+// snhFlowDstHosts generates hostsPerPrefix deterministic host addresses per prefix
+// (interleaved across prefixes so consecutive packets sweep all prefixes evenly) to
+// raise L3 ECMP hash entropy within each /24 or /64 destination prefix.
+func snhFlowDstHosts(pfxs []snhPrefix, hostsPerPrefix int) []string {
+	dstHosts := make([]string, 0, len(pfxs)*hostsPerPrefix)
+	for offset := 0; offset < hostsPerPrefix; offset++ {
+		for pi, p := range pfxs {
+			if offset == 0 {
+				dstHosts = append(dstHosts, p.host)
+				continue
+			}
+			base := net.ParseIP(p.network)
+			if v4 := base.To4(); v4 != nil {
+				ip := make(net.IP, len(v4))
+				copy(ip, v4)
+				// Spread host octets across [1, 254] using coprime step 13 (gcd(13, 254) == 1).
+				ip[3] = byte(1 + (offset*13)%254)
+				dstHosts = append(dstHosts, ip.String())
+			} else if v6 := base.To16(); v6 != nil {
+				ip := make(net.IP, len(v6))
+				copy(ip, v6)
+				// Spread deterministically across all 64 host IID bits while avoiding ::0.
+				iid := (uint64(offset)*0x9E3779B97F4A7C15 + uint64(pi)*0xBF58476D1CE4E5B9) | 1
+				binary.BigEndian.PutUint64(ip[8:], iid)
+				dstHosts = append(dstHosts, ip.String())
+			} else {
+				dstHosts = append(dstHosts, p.host)
+			}
+		}
+	}
+	return dstHosts
+}
+
 func (env *snhEnv) addTrackedFlow(name string, isV6 bool, pfxs []snhPrefix, rxNames []string) {
 	flow := env.ateTop.Flows().Add().SetName(name)
 	flow.Metrics().SetEnable(true)
@@ -2362,10 +2403,7 @@ func (env *snhEnv) addTrackedFlow(name string, isV6 bool, pfxs []snhPrefix, rxNa
 
 	eth := flow.Packet().Add().Ethernet()
 	eth.Src().SetValue(snhAtePort3.MAC)
-	dstHosts := make([]string, 0, len(pfxs))
-	for _, p := range pfxs {
-		dstHosts = append(dstHosts, p.host)
-	}
+	dstHosts := snhFlowDstHosts(pfxs, snhHostsPerPrefix)
 	if isV6 {
 		ip6 := flow.Packet().Add().Ipv6()
 		ip6.Src().SetValue(snhAtePort3.IPv6)
@@ -2375,9 +2413,12 @@ func (env *snhEnv) addTrackedFlow(name string, isV6 bool, pfxs []snhPrefix, rxNa
 		ip4.Src().SetValue(snhAtePort3.IPv4)
 		ip4.Dst().SetValues(dstHosts)
 	}
+	// Use pairwise-coprime counts (dstHosts 34/51/85, SrcPort 53, DstPort 59) and
+	// distinct coprime port steps over disjoint ranges to break lockstep hash
+	// polarization across ASIC cores and avoid symmetric XOR cancellation.
 	udp := flow.Packet().Add().Udp()
-	udp.SrcPort().Increment().SetStart(10000).SetStep(1).SetCount(100)
-	udp.DstPort().Increment().SetStart(20000).SetStep(1).SetCount(100)
+	udp.SrcPort().Increment().SetStart(snhUDPSrcPortStart).SetStep(snhUDPSrcPortStep).SetCount(snhUDPSrcPortCount)
+	udp.DstPort().Increment().SetStart(snhUDPDstPortStart).SetStep(snhUDPDstPortStep).SetCount(snhUDPDstPortCount)
 }
 
 type snhPortCount struct {
