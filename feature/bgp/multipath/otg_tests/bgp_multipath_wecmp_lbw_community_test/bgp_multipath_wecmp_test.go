@@ -211,7 +211,11 @@ func TestBGPSetup(t *testing.T) {
 		default:
 			t.Fatalf("Unsupported vendor %s for deviation 'SkipSettingAllowMultipleAS'", bs.DUT.Vendor())
 		}
-	} else if !deviations.MultipathUnsupportedNeighborOrAfisafi(bs.DUT) {
+	} else if deviations.MultipathUnsupportedNeighborOrAfisafi(bs.DUT) {
+		if !deviations.BgpMaxMultipathPathsUnsupported(bs.DUT) {
+			bgp.GetOrCreateGlobal().GetOrCreateUseMultiplePaths().GetOrCreateEbgp().SetMaximumPaths(maxPaths)
+		}
+	} else {
 		gEBGP := bgp.GetOrCreateGlobal().GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV4_UNICAST).GetOrCreateUseMultiplePaths().GetOrCreateEbgp()
 		gEBGP.SetAllowMultipleAs(true)
 		gEBGP.SetMaximumPaths(maxPaths)
