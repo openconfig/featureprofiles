@@ -46,7 +46,6 @@ Validate that a static route configured with more than 128 equal-cost next-hops 
 *   **Destination prefixes:** IPv4 `203.0.113.1/32` and IPv6 `2001:db8:203::1/128`.
 *   **Traffic profile:** From ATE Port `1`, send IPv4 and IPv6 flows to the destination prefixes at 2000 packets per second each, well below line rate. For ECMP hashing entropy, each flow uses 253 incrementing source addresses (`198.51.100.1` onwards for IPv4, `2001:db8:198::1` onwards for IPv6) and pseudo-random UDP source and destination ports (1009 and 1013 values). Enable ATE egress tracking on the low-order 9 bits of the received VLAN ID, which hold every VLAN ID `101` to `356`, so packets received on each next-hop (VLAN) can be counted.
 *   Wait until all subinterfaces are oper `UP` and every next-hop is ARP / ND resolved before each validation.
-*   Remove all test configuration (static routes, VLAN subinterfaces, LAG configuration and member `aggregate-id` bindings, and interface addressing) via `t.Cleanup`. Like the other tests that use `cfgplugins.FeatureHierarchicalFIB`, the hierarchical FEC/FIB resolution configuration is left in place.
 
 #### Canonical OC
 
@@ -231,6 +230,15 @@ Run IPv4 and IPv6 traffic from ATE Port `1` throughout this subtest. After each 
     *   Verify the AFT has 128 next-hops and none of them are the removed next-hops.
     *   Verify VLANs `101` to `228` each receive traffic and VLANs `229` to `356` receive none.
 *   **Step 6:** Stop traffic.
+
+### Cleanup
+
+*   On test completion, pass or fail, revert all state and configuration changed by the test and restore the DUT to its baseline operational state, using `t.Cleanup` registered before each change:
+    *   Delete the static routes `203.0.113.1/32` and `2001:db8:203::1/128`.
+    *   Delete the VLAN subinterfaces from DUT Port `2` and `LAG1`, delete `LAG1` and remove the `aggregate-id` of DUT Ports `2` and `3`.
+    *   Remove the IPv4/IPv6 addressing from DUT Port `1`.
+    *   Restore the hierarchical FEC/FIB resolution setting to its value before the test.
+    *   Stop ATE traffic and protocols.
 
 ## OpenConfig Path and RPC Coverage
 
