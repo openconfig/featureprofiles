@@ -505,12 +505,13 @@ rpcs:
     gNMI.Set:
     gNMI.Subscribe:
       on_change: true
-  # P4Runtime RPCs exercised by this test (P4Runtime is not part of the
-  # OpenConfig RPC schema used for coverage parsing):
-  #   P4Runtime.StreamChannel (MasterArbitrationUpdate, PacketOut)
-  #   P4Runtime.SetForwardingPipelineConfig
-  #   P4Runtime.Write (INSERT, DELETE)
-  #   P4Runtime.Read
+  # P4Runtime RPCs exercised by this test, kept as comments because the README
+  # checker only validates RPCs from OpenConfig repositories:
+  # p4runtime:
+  #   p4.v1.P4Runtime.StreamChannel:
+  #   p4.v1.P4Runtime.SetForwardingPipelineConfig:
+  #   p4.v1.P4Runtime.Write:
+  #   p4.v1.P4Runtime.Read:
 ```
 
 ## Required DUT platform
