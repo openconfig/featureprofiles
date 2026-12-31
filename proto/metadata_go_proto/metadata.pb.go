@@ -41,26 +41,29 @@ const (
 type Metadata_Testbed int32
 
 const (
-	Metadata_TESTBED_UNSPECIFIED              Metadata_Testbed = 0
-	Metadata_TESTBED_DUT                      Metadata_Testbed = 1
-	Metadata_TESTBED_DUT_DUT_4LINKS           Metadata_Testbed = 2
-	Metadata_TESTBED_DUT_ATE_2LINKS           Metadata_Testbed = 3
-	Metadata_TESTBED_DUT_ATE_4LINKS           Metadata_Testbed = 4
-	Metadata_TESTBED_DUT_ATE_9LINKS_LAG       Metadata_Testbed = 5
-	Metadata_TESTBED_DUT_DUT_ATE_2LINKS       Metadata_Testbed = 6
-	Metadata_TESTBED_DUT_ATE_8LINKS           Metadata_Testbed = 7
-	Metadata_TESTBED_DUT_400ZR                Metadata_Testbed = 8
-	Metadata_TESTBED_DUT_400ZR_PLUS           Metadata_Testbed = 9
-	Metadata_TESTBED_DUT_400ZR_100G_4LINKS    Metadata_Testbed = 10
-	Metadata_TESTBED_DUT_400FR_100G_4LINKS    Metadata_Testbed = 11
-	Metadata_TESTBED_DUT_ATE_5LINKS           Metadata_Testbed = 12
-	Metadata_TESTBED_DUT_800ZR                Metadata_Testbed = 13
-	Metadata_TESTBED_DUT_800ZR_PLUS           Metadata_Testbed = 14
-	Metadata_TESTBED_DUT_2LINKS               Metadata_Testbed = 15
-	Metadata_TESTBED_DUT_ATE_34LINKS          Metadata_Testbed = 16
+	Metadata_TESTBED_UNSPECIFIED        Metadata_Testbed = 0
+	Metadata_TESTBED_DUT                Metadata_Testbed = 1
+	Metadata_TESTBED_DUT_DUT_4LINKS     Metadata_Testbed = 2
+	Metadata_TESTBED_DUT_ATE_2LINKS     Metadata_Testbed = 3
+	Metadata_TESTBED_DUT_ATE_4LINKS     Metadata_Testbed = 4
+	Metadata_TESTBED_DUT_ATE_9LINKS_LAG Metadata_Testbed = 5
+	Metadata_TESTBED_DUT_DUT_ATE_2LINKS Metadata_Testbed = 6
+	// Deprecated: Marked as deprecated in metadata.proto.
+	Metadata_TESTBED_DUT_ATE_8LINKS        Metadata_Testbed = 7
+	Metadata_TESTBED_DUT_400ZR             Metadata_Testbed = 8
+	Metadata_TESTBED_DUT_400ZR_PLUS        Metadata_Testbed = 9
+	Metadata_TESTBED_DUT_400ZR_100G_4LINKS Metadata_Testbed = 10
+	Metadata_TESTBED_DUT_400FR_100G_4LINKS Metadata_Testbed = 11
+	Metadata_TESTBED_DUT_ATE_5LINKS        Metadata_Testbed = 12
+	Metadata_TESTBED_DUT_800ZR             Metadata_Testbed = 13
+	Metadata_TESTBED_DUT_800ZR_PLUS        Metadata_Testbed = 14
+	Metadata_TESTBED_DUT_2LINKS            Metadata_Testbed = 15
+	Metadata_TESTBED_DUT_ATE_34LINKS       Metadata_Testbed = 16
+	// Deprecated: Marked as deprecated in metadata.proto.
 	Metadata_TESTBED_DUT_ATE_8LINKS_LAG       Metadata_Testbed = 17
 	Metadata_TESTBED_DUT_8_LOOP_2_ATE         Metadata_Testbed = 18
 	Metadata_TESTBED_ATE_DUT1_4LINKS_DUT2_ATE Metadata_Testbed = 19
+	// Deprecated: Marked as deprecated in metadata.proto.
 	Metadata_TESTBED_DUT_DUT_ATE_8LINKS       Metadata_Testbed = 20
 	Metadata_TESTBED_DUT_1_LOOP_100G          Metadata_Testbed = 21
 	Metadata_TESTBED_DUT_1_LOOP_400G          Metadata_Testbed = 22
@@ -685,8 +688,9 @@ type Metadata_Deviations struct {
 	// Device set received prefix limits explicitly under prefix-limit-received
 	// rather than "prefix-limit"
 	BgpExplicitPrefixLimitReceived bool `protobuf:"varint,127,opt,name=bgp_explicit_prefix_limit_received,json=bgpExplicitPrefixLimitReceived,proto3" json:"bgp_explicit_prefix_limit_received,omitempty"`
-	// Device does not configure BGP maximum routes correctly when max-prefixes
-	// leaf is configured
+	// Device requires BGP global prefix-limit-received (Arista augment)
+	// because the default received-route limit is not lifted by standard
+	// OC max-prefixes. Minimum software: EOS 4.37.0F.
 	BgpMissingOcMaxPrefixesConfiguration bool `protobuf:"varint,128,opt,name=bgp_missing_oc_max_prefixes_configuration,json=bgpMissingOcMaxPrefixesConfiguration,proto3" json:"bgp_missing_oc_max_prefixes_configuration,omitempty"`
 	// Devices which needs to skip checking AFI-SAFI disable.
 	// Juniper: b/310698466
@@ -1767,11 +1771,36 @@ type Metadata_Deviations struct {
 	// route becomes preferred via a static preference update or deletion.
 	// Juniper: https://issuetracker.google.com/issues/596908291
 	AftOriginProtocolStaleOnSharedNhPrefChange bool `protobuf:"varint,503,opt,name=aft_origin_protocol_stale_on_shared_nh_pref_change,json=aftOriginProtocolStaleOnSharedNhPrefChange,proto3" json:"aft_origin_protocol_stale_on_shared_nh_pref_change,omitempty"`
+	// Native-schema gNMI path, as "<origin>:<path>", of the list that reports
+	// the active authenticated management sessions (one entry per session ID
+	// with a username leaf). OpenConfig does not model this session table yet,
+	// so tests that check management session hygiene read it from this path.
+	// Empty means the device exposes no session table over gNMI.
+	// The AAA session table is available only in the native schema; read it
+	// with the origin "native".
+	// Nokia: https://issuetracker.google.com/issues/579093831#comment9
+	GrpcAaaSessionStateNativePath string `protobuf:"bytes,504,opt,name=grpc_aaa_session_state_native_path,json=grpcAaaSessionStateNativePath,proto3" json:"grpc_aaa_session_state_native_path,omitempty"`
+	// Device does not support configuring BGP confederations via OpenConfig
+	// (bgp/global/confederation), or does not enable the confederation from
+	// it, so confederation-dependent subtests are skipped.
+	// Nokia: OpenConfig confederation container not supported.
+	// Nokia: https://issuetracker.google.com/525233486
+	// Juniper: confederation is not enabled unless the local AS is also listed
+	// in member-as.
+	// Juniper: https://issuetracker.google.com/599290713
+	BgpConfederationOcUnsupported bool `protobuf:"varint,505,opt,name=bgp_confederation_oc_unsupported,json=bgpConfederationOcUnsupported,proto3" json:"bgp_confederation_oc_unsupported,omitempty"`
+	// Device rejects the BGP neighbor
+	// route-reflector/config/route-reflector-client leaf and instead makes the
+	// neighbor a route-reflector client when
+	// route-reflector/config/route-reflector-cluster-id is configured (state
+	// route-reflector-client then reports true).
+	// Juniper: https://issuetracker.google.com/534122367
+	BgpRouteReflectorClientViaClusterId bool `protobuf:"varint,506,opt,name=bgp_route_reflector_client_via_cluster_id,json=bgpRouteReflectorClientViaClusterId,proto3" json:"bgp_route_reflector_client_via_cluster_id,omitempty"`
 	// Device does not support gNMI Subscribe during switchover recovery and
 	// requires gNMI Get polling instead.
 	// Arista: https://partnerissuetracker.corp.google.com/issues/573824242
 	// Cisco:  https://partnerissuetracker.corp.google.com/issues/574372534
-	SwitchoverSubscribeUnsupported bool `protobuf:"varint,504,opt,name=switchover_subscribe_unsupported,json=switchoverSubscribeUnsupported,proto3" json:"switchover_subscribe_unsupported,omitempty"`
+	SwitchoverSubscribeUnsupported bool `protobuf:"varint,507,opt,name=switchover_subscribe_unsupported,json=switchoverSubscribeUnsupported,proto3" json:"switchover_subscribe_unsupported,omitempty"`
 	unknownFields                  protoimpl.UnknownFields
 	sizeCache                      protoimpl.SizeCache
 }
@@ -5054,6 +5083,27 @@ func (x *Metadata_Deviations) GetAftOriginProtocolStaleOnSharedNhPrefChange() bo
 	return false
 }
 
+func (x *Metadata_Deviations) GetGrpcAaaSessionStateNativePath() string {
+	if x != nil {
+		return x.GrpcAaaSessionStateNativePath
+	}
+	return ""
+}
+
+func (x *Metadata_Deviations) GetBgpConfederationOcUnsupported() bool {
+	if x != nil {
+		return x.BgpConfederationOcUnsupported
+	}
+	return false
+}
+
+func (x *Metadata_Deviations) GetBgpRouteReflectorClientViaClusterId() bool {
+	if x != nil {
+		return x.BgpRouteReflectorClientViaClusterId
+	}
+	return false
+}
+
 func (x *Metadata_Deviations) GetSwitchoverSubscribeUnsupported() bool {
 	if x != nil {
 		return x.SwitchoverSubscribeUnsupported
@@ -5117,7 +5167,7 @@ var File_metadata_proto protoreflect.FileDescriptor
 
 const file_metadata_proto_rawDesc = "" +
 	"\n" +
-	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"Ƞ\x02\n" +
+	"\x0emetadata.proto\x12\x12openconfig.testing\x1a1github.com/openconfig/ondatra/proto/testbed.proto\"â\x02\n" +
 	"\bMetadata\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x17\n" +
 	"\aplan_id\x18\x02 \x01(\tR\x06planId\x12 \n" +
@@ -5129,7 +5179,7 @@ const file_metadata_proto_rawDesc = "" +
 	"\bPlatform\x12.\n" +
 	"\x06vendor\x18\x01 \x01(\x0e2\x16.ondatra.Device.VendorR\x06vendor\x120\n" +
 	"\x14hardware_model_regex\x18\x03 \x01(\tR\x12hardwareModelRegex\x124\n" +
-	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xfa\x93\x02\n" +
+	"\x16software_version_regex\x18\x04 \x01(\tR\x14softwareVersionRegexJ\x04\b\x02\x10\x03R\x0ehardware_model\x1a\xe9\x95\x02\n" +
 	"\n" +
 	"Deviations\x120\n" +
 	"\x14ipv4_missing_enabled\x18\x01 \x01(\bR\x12ipv4MissingEnabled\x129\n" +
@@ -5599,14 +5649,17 @@ const file_metadata_proto_rawDesc = "" +
 	"+subinterface_counters_in_errors_unsupported\x18\xf4\x03 \x01(\bR'subinterfaceCountersInErrorsUnsupported\x12c\n" +
 	".subinterface_counters_out_discards_unsupported\x18\xf5\x03 \x01(\bR*subinterfaceCountersOutDiscardsUnsupported\x12_\n" +
 	",subinterface_counters_out_errors_unsupported\x18\xf6\x03 \x01(\bR(subinterfaceCountersOutErrorsUnsupported\x12g\n" +
-	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf7\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChange\x12I\n" +
-	" switchover_subscribe_unsupported\x18\xf8\x03 \x01(\bR\x1eswitchoverSubscribeUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
+	"2aft_origin_protocol_stale_on_shared_nh_pref_change\x18\xf7\x03 \x01(\bR*aftOriginProtocolStaleOnSharedNhPrefChange\x12J\n" +
+	"\"grpc_aaa_session_state_native_path\x18\xf8\x03 \x01(\tR\x1dgrpcAaaSessionStateNativePath\x12H\n" +
+	" bgp_confederation_oc_unsupported\x18\xf9\x03 \x01(\bR\x1dbgpConfederationOcUnsupported\x12W\n" +
+	")bgp_route_reflector_client_via_cluster_id\x18\xfa\x03 \x01(\bR#bgpRouteReflectorClientViaClusterId\x12I\n" +
+	" switchover_subscribe_unsupported\x18\xfb\x03 \x01(\bR\x1eswitchoverSubscribeUnsupportedJ\x06\b\x85\x02\x10\x86\x02J\x04\bT\x10UJ\x04\b\t\x10\n" +
 	"J\x04\b\x1c\x10\x1dJ\x04\b\x14\x10\x15J\x04\b&\x10'J\x04\b+\x10,J\x04\bZ\x10[J\x04\ba\x10bJ\x04\b7\x108J\x04\bY\x10ZJ\x04\b\x13\x10\x14J\x04\b$\x10%J\x04\b#\x10$J\x04\b(\x10)J\x04\bq\x10rJ\x06\b\x83\x01\x10\x84\x01J\x06\b\x8d\x01\x10\x8e\x01J\x06\b\xad\x01\x10\xae\x01J\x06\b\xea\x01\x10\xeb\x01J\x06\b\xfe\x01\x10\xff\x01J\x06\b\xe7\x01\x10\xe8\x01J\x06\b\xac\x02\x10\xad\x02J\x06\b\xf1\x01\x10\xf2\x01J\x04\b1\x102J\x06\b\xb9\x02\x10\xba\x02J\x06\b\xbf\x02\x10\xc0\x02J\x06\b\xd9\x02\x10\xda\x02\x1a\xa0\x01\n" +
 	"\x12PlatformExceptions\x12A\n" +
 	"\bplatform\x18\x01 \x01(\v2%.openconfig.testing.Metadata.PlatformR\bplatform\x12G\n" +
 	"\n" +
 	"deviations\x18\x02 \x01(\v2'.openconfig.testing.Metadata.DeviationsR\n" +
-	"deviations\"\x9a\x06\n" +
+	"deviations\"\xa6\x06\n" +
 	"\aTestbed\x12\x17\n" +
 	"\x13TESTBED_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vTESTBED_DUT\x10\x01\x12\x1a\n" +
@@ -5614,8 +5667,8 @@ const file_metadata_proto_rawDesc = "" +
 	"\x16TESTBED_DUT_ATE_2LINKS\x10\x03\x12\x1a\n" +
 	"\x16TESTBED_DUT_ATE_4LINKS\x10\x04\x12\x1e\n" +
 	"\x1aTESTBED_DUT_ATE_9LINKS_LAG\x10\x05\x12\x1e\n" +
-	"\x1aTESTBED_DUT_DUT_ATE_2LINKS\x10\x06\x12\x1a\n" +
-	"\x16TESTBED_DUT_ATE_8LINKS\x10\a\x12\x15\n" +
+	"\x1aTESTBED_DUT_DUT_ATE_2LINKS\x10\x06\x12\x1e\n" +
+	"\x16TESTBED_DUT_ATE_8LINKS\x10\a\x1a\x02\b\x01\x12\x15\n" +
 	"\x11TESTBED_DUT_400ZR\x10\b\x12\x1a\n" +
 	"\x16TESTBED_DUT_400ZR_PLUS\x10\t\x12!\n" +
 	"\x1dTESTBED_DUT_400ZR_100G_4LINKS\x10\n" +
@@ -5625,11 +5678,11 @@ const file_metadata_proto_rawDesc = "" +
 	"\x11TESTBED_DUT_800ZR\x10\r\x12\x1a\n" +
 	"\x16TESTBED_DUT_800ZR_PLUS\x10\x0e\x12\x16\n" +
 	"\x12TESTBED_DUT_2LINKS\x10\x0f\x12\x1b\n" +
-	"\x17TESTBED_DUT_ATE_34LINKS\x10\x10\x12\x1e\n" +
-	"\x1aTESTBED_DUT_ATE_8LINKS_LAG\x10\x11\x12\x1c\n" +
+	"\x17TESTBED_DUT_ATE_34LINKS\x10\x10\x12\"\n" +
+	"\x1aTESTBED_DUT_ATE_8LINKS_LAG\x10\x11\x1a\x02\b\x01\x12\x1c\n" +
 	"\x18TESTBED_DUT_8_LOOP_2_ATE\x10\x12\x12$\n" +
-	" TESTBED_ATE_DUT1_4LINKS_DUT2_ATE\x10\x13\x12\x1e\n" +
-	"\x1aTESTBED_DUT_DUT_ATE_8LINKS\x10\x14\x12\x1b\n" +
+	" TESTBED_ATE_DUT1_4LINKS_DUT2_ATE\x10\x13\x12\"\n" +
+	"\x1aTESTBED_DUT_DUT_ATE_8LINKS\x10\x14\x1a\x02\b\x01\x12\x1b\n" +
 	"\x17TESTBED_DUT_1_LOOP_100G\x10\x15\x12\x1b\n" +
 	"\x17TESTBED_DUT_1_LOOP_400G\x10\x16\x12\x1b\n" +
 	"\x17TESTBED_DUT_1_LOOP_800G\x10\x17\x12\x1a\n" +

@@ -1138,52 +1138,11 @@ func checkTraffic(t *testing.T, td testData, flowName string) {
 	t.Helper()
 	defer otgutils.LogFlowMetrics(t, td.ate.OTG(), td.top)
 	defer otgutils.LogPortMetrics(t, td.ate.OTG(), td.top)
-	const maxAttempts = 2
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		td.ate.OTG().StartTraffic(t)
-		time.Sleep(time.Second * 30)
-		td.ate.OTG().StopTraffic(t)
+	td.ate.OTG().StartTraffic(t)
+	time.Sleep(time.Second * 30)
+	td.ate.OTG().StopTraffic(t)
 
-		gnmi.Watch(t, td.ate.OTG(), gnmi.OTG().Flow(flowName).State(), 45*time.Second, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
-			recvMetric, ok := val.Val()
-			if !ok {
-				return false
-			}
-			txPackets := float32(recvMetric.GetCounters().GetOutPkts())
-			rxPackets := float32(recvMetric.GetCounters().GetInPkts())
-			if txPackets == 0 {
-				return false
-			}
-			if rxPackets > txPackets {
-				return false
-			}
-			lossPct := (txPackets - rxPackets) * 100 / txPackets
-			return int(lossPct) <= int(1)
-		}).Await(t)
-
-		recvMetric := gnmi.Get(t, td.ate.OTG(), gnmi.OTG().Flow(flowName).State())
-		txPackets := recvMetric.GetCounters().GetOutPkts()
-		rxPackets := recvMetric.GetCounters().GetInPkts()
-
-		if txPackets == 0 {
-			t.Fatalf("IXIA traffic generation failed: TxPkts = 0 for flow %s", flowName)
-		}
-		if rxPackets > txPackets {
-			t.Fatalf("IXIA traffic validation anomaly: RxPkts (%v) > TxPkts (%v)", rxPackets, txPackets)
-		}
-
-		lostPackets := txPackets - rxPackets
-		lossPct := float32(lostPackets) * 100 / float32(txPackets)
-
-		if int(lossPct) <= int(1) {
-			return
-		}
-		if attempt < maxAttempts {
-			t.Logf("checkTraffic attempt %d: %v%% packet loss for %s, retrying...", attempt, lossPct, flowName)
-			continue
-		}
-		t.Errorf("Generic Test Assertion Failure: Flow %s: got %v, want <= 1", flowName, lossPct)
-	}
+	otgutils.ExpectedTrafficLoss(t, td.ate.OTG(), flowName, 0, 1)
 }
 
 func (td *testData) advertiseRoutesWithEBGP(t *testing.T) {
@@ -1378,10 +1337,14 @@ func baseSetupConfigAndVerification(t *testing.T, td testData) {
 	createFlow(t, td, flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev1", dstIP: v41TrafficStart})
 	createFlow(t, td, flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev2", dstIP: v42TrafficStart})
 	createFlow(t, td, flowConfig{src: atePort2, dstNw: "v4-bgpNet-dev3", dstIP: v43TrafficStart})
+	td.verifyDUTBGPEstablished(t)
+	td.verifyOTGBGPEstablished(t)
 	checkTraffic(t, td, v4Flow)
 	createFlowV6(t, td, flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev1", dstIP: v61TrafficStart})
 	createFlowV6(t, td, flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev2", dstIP: v62TrafficStart})
 	createFlowV6(t, td, flowConfig{src: atePort2, dstNw: "v6-bgpNet-dev3", dstIP: v63TrafficStart})
+	td.verifyDUTBGPEstablished(t)
+	td.verifyOTGBGPEstablished(t)
 	checkTraffic(t, td, v6Flow)
 }
 

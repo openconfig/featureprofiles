@@ -33,7 +33,7 @@ import (
 )
 
 var (
-	// The next hop group has ports ate:port{2-9}, since ate:port1
+	// The next hop group uses egress ports ate:port{2-4}, since ate:port1
 	// is the traffic source.
 	cases = []struct {
 		TestName    string
@@ -51,13 +51,17 @@ var (
 			NextHops:    []nextHop{{"ate:port2", 0, 0.5}, {"ate:port3", 0, 0.5}},
 		},
 		{
+			TestName:    "ThreeNextHops",
+			Description: "With NHG 10 containing 3 next hops with no associated weights assigned, 33.33% of traffic is forwarded to each next-hop.",
+			NextHops:    []nextHop{{"ate:port2", 0, 1.0 / 3.0}, {"ate:port3", 0, 1.0 / 3.0}, {"ate:port4", 0, 1.0 / 3.0}},
+		},
+		{
 			TestName:    "SevenNextHops",
-			Description: "With NHG 10 containing 7 next hops, with no associated weights assigned, 14.29% of traffic is forwarded to each next-hop.",
+			Description: "With NHG 10 containing 7 next hops across ports 2-4 with no associated weights assigned, 14.29% of traffic is forwarded to each next-hop.",
 			NextHops: []nextHop{
-				{"ate:port2", 0, 0.1429}, {"ate:port3", 0, 0.1429},
-				{"ate:port4", 0, 0.1429}, {"ate:port5", 0, 0.1429},
-				{"ate:port6", 0, 0.1429}, {"ate:port7", 0, 0.1429},
-				{"ate:port8", 0, 0.1429},
+				{"ate:port2", 0, 1.0 / 7.0}, {"ate:port2_nh2", 0, 1.0 / 7.0}, {"ate:port2_nh3", 0, 1.0 / 7.0},
+				{"ate:port3", 0, 1.0 / 7.0}, {"ate:port3_nh2", 0, 1.0 / 7.0},
+				{"ate:port4", 0, 1.0 / 7.0}, {"ate:port4_nh2", 0, 1.0 / 7.0},
 			},
 		},
 
@@ -166,8 +170,10 @@ func testNextHop(
 		chk.HasResult(t, res, want)
 	}
 
-	// Generate and analyze traffic.
-	atePorts, inPkts, outPkts := generateTraffic(t, ate, top)
+	// Generate and analyze traffic. Enable OTG destination-MAC egress tracking
+	// whenever multiple next hops share a physical egress port.
+	trackDstMAC := hasSharedPhysicalPorts(nexthops)
+	atePorts, inPkts, outPkts, pktsByMAC, taggedTotal := generateTraffic(t, ate, top, trackDstMAC)
 	t.Logf("atePorts = %v", atePorts)
 	t.Logf("inPkts = %v", inPkts)
 	t.Logf("outPkts = %v", outPkts)
@@ -183,12 +189,92 @@ func testNextHop(
 			t.Errorf("Packet distribution ratios -want,+got:\n%s", diff)
 		}
 	})
+	if trackDstMAC {
+		t.Run("NextHopRatio", func(t *testing.T) {
+			macByDev := deviceMACLastByte(t, top)
+			if taggedTotal == 0 {
+				t.Fatalf("Egress tracking received 0 tagged packets for flow %q", flowName)
+			}
+			portIdxByKey := make(map[string]int, len(atePorts))
+			for i, ap := range atePorts {
+				portIdxByKey["ate:"+ap.ID()] = i
+			}
+			expectedMACs := make(map[uint64]string, len(nexthops))
+			nhPkts := make([]uint64, len(nexthops))
+			portTaggedSum := make(map[string]uint64, len(atePorts))
+			for i, nh := range nexthops {
+				macByte, ok := macByDev[nh.Port]
+				if !ok {
+					t.Fatalf("No configured OTG MAC found for next hop %q", nh.Port)
+				}
+				expectedMACs[macByte] = nh.Port
+				nhPkts[i] = pktsByMAC[macByte]
+				portTaggedSum[physicalATEPort(nh.Port)] += nhPkts[i]
+			}
+			for macByte, pkts := range pktsByMAC {
+				if _, ok := expectedMACs[macByte]; !ok && pkts > 0 {
+					t.Errorf("Received %d unexpected packets with dst MAC last byte 0x%02x (not in configured next hops)", pkts, macByte)
+				}
+			}
+			// Combine hardware per-port traffic share with same-port tagged
+			// destination-MAC proportions (P(port) * P(NH | port)) so cross-slot
+			// ATE flow-tracker sampling skew does not distort per-next-hop ratios.
+			gotNH := make([]float64, len(nexthops))
+			wantNH := make([]float64, len(nexthops))
+			for i, nh := range nexthops {
+				wantNH[i] = nh.Want
+				physPort := physicalATEPort(nh.Port)
+				portIdx, ok := portIdxByKey[physPort]
+				if !ok {
+					t.Fatalf("No physical ATE port found for next hop %q", nh.Port)
+				}
+				pSum := portTaggedSum[physPort]
+				if pSum == 0 {
+					if nh.Want > 0 {
+						t.Errorf("Received 0 tagged packets on physical port %s for next hop %q", physPort, nh.Port)
+					}
+					continue
+				}
+				gotNH[i] = got[portIdx] * (float64(nhPkts[i]) / float64(pSum))
+			}
+			t.Logf("Per-next-hop tagged packets (total=%d): %v", taggedTotal, nhPkts)
+			t.Logf("Per-next-hop normalized got: %v", gotNH)
+			t.Logf("Per-next-hop weights want: %v", wantNH)
+			if diff := cmp.Diff(wantNH, gotNH, approxOpt); diff != "" {
+				t.Errorf("Per-next-hop packet distribution ratios -want,+got:\n%s", diff)
+			}
+		})
+	}
 	t.Run("Loss", func(t *testing.T) {
 		if outPkts[0] > inSum {
 			t.Errorf("Traffic flow sent %d packets, received only %d",
 				outPkts[0], inSum)
 		}
 	})
+}
+
+// hasSharedPhysicalPorts reports whether any two next hops share the same
+// physical ATE egress port, requiring OTG egress destination-MAC tracking to
+// verify per-next-hop traffic ratios.
+func hasSharedPhysicalPorts(nexthops []nextHop) bool {
+	seen := make(map[string]struct{}, len(nexthops))
+	for _, nh := range nexthops {
+		port := physicalATEPort(nh.Port)
+		if _, exists := seen[port]; exists {
+			return true
+		}
+		seen[port] = struct{}{}
+	}
+	return false
+}
+
+// requiredPorts returns the minimum number of physical ports needed (1 ingress + unique egress ports).
+func requiredPorts(nexthops []nextHop) int {
+	uniquePorts := make(map[string]struct{})
+	for _, nh := range nexthops {
+		uniquePorts[physicalATEPort(nh.Port)] = struct{}{}
+	}
+	return len(uniquePorts) + 1
 }
 
 func TestWeightedBalancing(t *testing.T) {
@@ -216,7 +302,7 @@ func TestWeightedBalancing(t *testing.T) {
 				t.Run(c.TestName, func(t *testing.T) {
 					t.Logf("Description: %s", c.Description)
 					t.Logf("NextHops: %+v", c.NextHops)
-					if got, want := len(dutPorts), len(c.NextHops)+1; got < want {
+					if got, want := len(dutPorts), requiredPorts(c.NextHops); got < want {
 						t.Skipf("Testbed provides only %d ports, but test case needs %d.", got, want)
 					}
 					testNextHop(ctx, t, c.NextHops, s.Scale, gribic, ate, dut, top)
