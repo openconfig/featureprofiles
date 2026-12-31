@@ -37,7 +37,7 @@ The test has no command-line parameters.
 
 | Parameter | Kind | Value | Description |
 | :-------- | :--- | :---- | :---------- |
-| `rpc_timeout` | Test constant (not a flag) | `180s` | Upper bound for the single gNMI `Subscribe` with mode `ONCE` for `/components/component`, from the request until the final `sync_response`. Large modular chassis can need more than a minute to return the full inventory, so the bound leaves margin while staying far below the per-test run time. |
+| `rpc_timeout` | Test constant (not a flag) | `300s` | Upper bound for the single gNMI `Subscribe` with mode `ONCE` for `/components/component[name=*]`, from the request until the `sync_response`. Large modular chassis can need more than two minutes to return the full inventory, so the bound leaves margin while staying far below the per-test run time. |
 
 ## Result strings
 
@@ -57,7 +57,8 @@ The `{reason}` in R2 is exactly one of the following, listed in the order in
 which they are evaluated in Setup step 2:
 
 *   `timeout after {rpc_timeout}`
-*   `get error: {err}`
+*   `subscribe error: {err}`
+*   `stream closed without sync_response`
 *   `schema decode error at {path}: {err}`
 *   `no components returned`
 *   `no component reports state/type`
@@ -73,10 +74,11 @@ R1 lists every `FAN_TRAY_CONTROLLER` component reported as empty and is a
 single line.
 
 In L3, `{count}` is the number of noncompliant items that do not affect the
-verdict and `{detail}` is the path and error of the first one. L3 is expected
-on all platforms, because devices also report vendor extensions that are
-outside the OpenConfig schema. It is informational only and never changes the
-verdict.
+verdict and `{detail}` is the path and error of the first one. These include
+vendor extensions outside the OpenConfig schema and `state/type` values that
+are not defined in the model on components other than
+`FAN_TRAY_CONTROLLER` (Setup step 2). L3 is expected on all platforms. It is
+informational only and never changes the verdict.
 
 ## Procedure
 
@@ -90,36 +92,49 @@ verdict ends the test with that verdict.
         gNMI. No configuration is pushed to the DUT.
     *   Issue exactly one gNMI `Subscribe` RPC with a `SubscriptionList` of
         mode `ONCE`, bounded by `rpc_timeout`:
-        *   path: `/components/component` (no list key, so every component is
-            returned)
+        *   path: `/components/component[name=*]` (wildcard list key, so every
+            component is returned)
         *   origin: `openconfig`
         *   encoding: `PROTO`
     *   A subscription with mode `ONCE` returns the current state followed by
-        a `sync_response`, after which the DUT closes the RPC. It is the read
-        mode used by the gNMI-1.4 inventory test on every platform. Some
-        platforms accept gNMI `Get` only with `type: CONFIG`, so `Get` with
-        `type: STATE` is not used. A request that returns `NOT_FOUND` for the
-        path is treated as a response with no components.
+        a `sync_response`, after which the DUT closes the RPC. The snapshot is
+        complete only when the `sync_response` has been received; data
+        received before a stream that closes without it is not evaluated.
+        This is the read mode used by the gNMI-1.4 inventory test on every
+        platform. Some platforms accept gNMI `Get` only with `type: CONFIG`,
+        so `Get` with `type: STATE` is not used.
     *   No `STREAM` or `POLL` subscription is opened and no further RPC is
         issued, so every check below evaluates the same snapshot.
 *   Setup step 2 - Check that the snapshot can be evaluated. Evaluate the
     conditions in the order below and report PLT-1.4.1 as Failed with R2 and
     the reason of the first condition that matches:
-    *   The request does not complete within `rpc_timeout`, including a
-        `DEADLINE_EXCEEDED` status: `timeout after {rpc_timeout}`. This is
+    *   The `sync_response` is not received within `rpc_timeout`, including
+        a `DEADLINE_EXCEEDED` status: `timeout after {rpc_timeout}`. This is
         checked before any other error so that a timeout is never reported
         as a generic error.
-    *   The request returns any other error, other than `NOT_FOUND`, which is
-        handled as described in Setup step 1: `get error: {err}`.
+    *   The `Subscribe` RPC returns any other error, including `NOT_FOUND`:
+        `subscribe error: {err}`.
+    *   The DUT closes the stream without sending a `sync_response`:
+        `stream closed without sync_response`. A truncated snapshot is never
+        evaluated.
     *   A leaf used by the verdict, `/components/component/state/name`,
         `/components/component/state/type` or
         `/components/component/state/empty`, cannot be decoded against the
-        OpenConfig schema, for example because it carries a value that is not
-        defined in the model: `schema decode error at {path}: {err}`. Other
-        noncompliant data, such as leaves outside the OpenConfig schema that
-        the DUT also reports, does not affect the verdict and is logged with
-        L3. Decoding comes before the checks below because they need the
-        decoded components.
+        OpenConfig schema in one of the following cases:
+        `schema decode error at {path}: {err}`.
+        *   Wire-type error, on any component: the gNMI value has the wrong
+            type for the leaf. `state/name` and `state/type` must be string
+            values and `state/empty` must be a boolean value.
+        *   `FAN_TRAY_CONTROLLER` error: any of the three leaves of a component
+            whose `state/type` is `FAN_TRAY_CONTROLLER` cannot be decoded, or
+            a `state/type` value that names `FAN_TRAY_CONTROLLER`, with or
+            without the module prefix, cannot be decoded.
+    *   Other noncompliant data does not affect the verdict and is logged
+        with L3. This includes a `state/type` value that is not defined in
+        the model on a component other than `FAN_TRAY_CONTROLLER`, and leaves
+        outside the OpenConfig schema that the DUT also reports. Decoding
+        comes before the checks below because they need the decoded
+        components.
     *   The decoded response contains no components:
         `no components returned`.
     *   No component in the decoded response reports
@@ -173,9 +188,11 @@ as an empty position. It runs only when the setup produced no verdict.
 
 | Condition | Result |
 | :-------- | :----- |
-| Setup request does not complete within `rpc_timeout` | Failed with R2 `timeout after {rpc_timeout}` |
-| Setup request returns any other error, other than `NOT_FOUND` | Failed with R2 `get error: {err}` |
-| A leaf used by the verdict (`state/name`, `state/type` or `state/empty`) cannot be decoded against the OpenConfig schema | Failed with R2 `schema decode error at {path}: {err}` |
+| `sync_response` not received within `rpc_timeout` | Failed with R2 `timeout after {rpc_timeout}` |
+| `Subscribe` RPC returns any other error, including `NOT_FOUND` | Failed with R2 `subscribe error: {err}` |
+| Stream closes without `sync_response` | Failed with R2 `stream closed without sync_response` |
+| Wire-type error on a verdict leaf (`state/name`, `state/type` or `state/empty`) of any component, or a decode error on a verdict leaf of a `FAN_TRAY_CONTROLLER` component | Failed with R2 `schema decode error at {path}: {err}` |
+| `state/type` value not defined in the model on a component other than `FAN_TRAY_CONTROLLER` | Logged with L3; no effect on the verdict |
 | Decoded response contains no components | Failed with R2 `no components returned` |
 | No component reports `/components/component/state/type` | Failed with R2 `no component reports state/type` |
 | Any `FAN_TRAY_CONTROLLER` component reports `state/empty` as `true` | Failed with R1 |
@@ -262,12 +279,9 @@ rpcs:
 
 ## Required DUT platform
 
-*   MFF - A modular form factor device containing fan trays and, where the
-    platform has them, fan tray controllers.
-*   FFF - A fixed form factor device.
-*   vRX - A virtual device.
+*   FFF - A fixed form factor device. This is the minimum; modular form
+    factor (MFF) devices are also supported.
 
-On every platform type, the check runs without any parameter. Run the test on
-a fully populated chassis: a fan tray controller position that physically
-exists but has no controller installed is also reported as empty and fails
-R1.
+The check runs without any parameter. Run the test on a fully populated
+chassis: a fan tray controller position that physically exists but has no
+controller installed is also reported as empty and fails R1.
