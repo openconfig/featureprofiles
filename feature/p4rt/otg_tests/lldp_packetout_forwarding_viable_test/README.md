@@ -152,6 +152,13 @@ These rules apply to every step and every subtest.
   * `/interfaces/interface/state/oper-status` of DUT port-1 and port-2.
   * `/system/state/boot-time`, used to detect a DUT reboot or crash during the
     test.
+  * Whether subinterface `0` exists on DUT port-1
+    (`/interfaces/interface/subinterfaces/subinterface/config/index`), because
+    writing its IPv4 leaves creates it when it is absent.
+  * The subinterface configuration of DUT port-2
+    (`/interfaces/interface/subinterfaces/subinterface`), read only. The test
+    does not write it, but adding a port to an aggregate can make some DUTs
+    remove configuration from that port.
   * An aggregate interface name that is not present in the baseline is chosen
     for `lag1`, so no existing aggregate is modified.
   * If the baseline cannot be read, the test stops with `FAIL (setup)` before
@@ -449,15 +456,23 @@ because another object still references what it removes.
   verify with `Get` that each binding is gone before their subinterfaces or
   interfaces are changed.
 * Step 6 - Remove the IPv4 addresses added by the test on DUT port-1 and
-  `lag1`.
+  `lag1`, then delete subinterface `0` of DUT port-1 if it was absent at
+  baseline.
 * Step 7 - Remove the aggregate. Either order is accepted, whichever the DUT
   accepts: remove `/interfaces/interface/ethernet/config/aggregate-id` from
   DUT port-2 and wait (`Watch`, `oper_state_timeout`) until
   `/interfaces/interface/ethernet/state/aggregate-id` is empty, then delete
   the `lag1` LACP configuration and interface `lag1`; or delete the `lag1`
   LACP configuration and interface `lag1` first, then remove the member
-  `aggregate-id`. In both cases verify that `lag1` no longer exists and that
-  DUT port-2 has no `aggregate-id`.
+  `aggregate-id`. The `lag1` LACP configuration is deleted before interface
+  `lag1`, or after it if the DUT rejects that order (a LACP configuration
+  that the DUT removed together with `lag1` counts as deleted). In both cases
+  verify that `lag1` no longer exists and that DUT port-2 has its baseline
+  `aggregate-id` (none if it was absent at baseline). Then, if any DUT
+  port-2 subinterface leaf recorded at baseline is missing or different (for
+  example removed by the DUT when port-2 joined `lag1`), write the baseline
+  subinterfaces back with a merge (`Update`) and verify them. Nothing is
+  deleted from DUT port-2 in this step.
 * Step 8 - Restore the remaining journaled port leaves on DUT port-1 and
   port-2 (`/interfaces/interface/config/forwarding-viable`, `id`, type,
   description, enabled and port speed) to their baseline values, or delete
@@ -468,7 +483,11 @@ because another object still references what it removes.
     `missing_value_for_defaults`).
   * Every journaled leaf read with gNMI `Get` equals its baseline value (or is
     absent if it was absent), and `lag1` no longer exists. Only journaled
-    leaves are compared; configuration the test did not write is not checked.
+    leaves and the recorded DUT port-2 subinterface configuration (below) are
+    compared; no other configuration is checked.
+  * Subinterface `0` of DUT port-1 exists only if it existed at baseline, and
+    every DUT port-2 subinterface leaf recorded at baseline is present with
+    its baseline value.
   * `/interfaces/interface/state/oper-status` of DUT port-1 and port-2
     returns to its baseline value within `oper_state_timeout`.
   * `/lldp/state/enabled` equals its baseline value (a missing value for a
@@ -519,6 +538,7 @@ paths:
   /interfaces/interface/aggregation/config/lag-type:
   /interfaces/interface/aggregation/config/min-links:
   /interfaces/interface/ethernet/config/aggregate-id:
+  /interfaces/interface/subinterfaces/subinterface/config/index:
   /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/ip:
   /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/prefix-length:
   /interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled:
