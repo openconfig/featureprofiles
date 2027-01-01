@@ -10,7 +10,6 @@ platform_exceptions: {
     vendor: NOKIA
   }
   deviations: {
-    explicit_interface_in_default_vrf: true
     aggregate_atomic_update: true
     missing_value_for_defaults: true
   }
@@ -21,7 +20,6 @@ platform_exceptions: {
   }
   deviations: {
     aggregate_atomic_update: true
-    default_network_instance: "default"
     missing_value_for_defaults: true
   }
 }

@@ -48,7 +48,6 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 	"github.com/open-traffic-generator/snappi/gosnappi"
-	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
@@ -85,13 +84,11 @@ const (
 	lldpRxTolerance        = 0                      // lldp_rx_tolerance
 	lacpFastTimeout        = 3 * time.Second        // lacp_fast_timeout
 
-	ipv4PrefixLen   = 30
-	lldpTTL         = 120
-	lldpTablePrio   = 1
-	pipelineCookie  = 159
-	streamName      = "p4rt73"
-	tagPrefix       = "p4rt73"
-	subinterfaceIdx = 0
+	lldpTTL        = 120
+	lldpTablePrio  = 1
+	pipelineCookie = 159
+	streamName     = "p4rt73"
+	tagPrefix      = "p4rt73"
 
 	// PacketOut metadata IDs of the WBB P4Info controller_packet_metadata
 	// "packet_out": egress_port (1) and submit_to_ingress (2).
@@ -112,10 +109,9 @@ var (
 	controllerMAC = net.HardwareAddr{0x00, 0xaa, 0x00, 0xaa, 0x00, 0xaa}
 
 	// README: Test environment setup (DUT and ATE addressing).
-	dutPort1 = attrs.Attributes{IPv4: "192.0.2.1", IPv4Len: ipv4PrefixLen}
-	atePort1 = attrs.Attributes{Name: "atePort1", MAC: "02:00:01:01:01:01", IPv4: "192.0.2.2", IPv4Len: ipv4PrefixLen}
-	dutLAG   = attrs.Attributes{IPv4: "192.0.2.5", IPv4Len: ipv4PrefixLen}
-	ateLAG   = attrs.Attributes{Name: "ateLAG", MAC: "02:00:02:01:01:01", IPv4: "192.0.2.6", IPv4Len: ipv4PrefixLen}
+	// README: Test environment setup (ATE MACs; no IP addressing).
+	atePort1MAC = "02:00:01:01:01:01"
+	ateLAGMAC   = "02:00:02:01:01:01"
 	// ateLAGMemberMAC is the MAC of the single ATE aggregate member port.
 	ateLAGMemberMAC = "02:00:02:01:01:02"
 )
@@ -377,7 +373,7 @@ type changeJournal struct {
 	mu      sync.Mutex
 	entries []journalEntry
 	// notes lists leaves retained by the DUT after their revert (README
-	// Cleanup rules), logged by Cleanup Step 9.
+	// Cleanup rules), logged by Cleanup Step 7.
 	notes []string
 }
 
@@ -604,7 +600,6 @@ type testEnv struct {
 	atePort1ID   string // ATE port IDs.
 	atePort2ID   string
 	lagName      string
-	ni           string
 
 	// sessions maps a DUT port name to the P4RT session of its device ID.
 	sessions map[string]*p4rtSession
@@ -774,7 +769,6 @@ func TestLLDPPacketOutForwardingViable(t *testing.T) {
 	e.port2 = e.dut.Port(t, "port2").Name()
 	e.atePort1ID = e.ate.Port(t, "port1").ID()
 	e.atePort2ID = e.ate.Port(t, "port2").ID()
-	e.ni = deviations.DefaultNetworkInstance(e.dut)
 	e.missingDefaultOK = deviations.MissingValueForDefaults(e.dut)
 
 	dutC, err := ygnmi.NewClient(e.dut.RawAPIs().GNMI(t), ygnmi.WithTarget(e.dut.Name()))
@@ -848,8 +842,8 @@ func (e *testEnv) recordBaseline(ctx context.Context, t *testing.T) {
 	// README: an aggregate interface name that is not present in the
 	// baseline is chosen for lag1.
 	e.lagName = netutil.NextAggregateInterface(t, e.dut)
-	t.Logf("README Setup: baseline recorded (boot-time %d, oper-status %v, /lldp/state/enabled %v present %t); lag1 = %s, network instance = %s",
-		e.baseBootTime, e.baseOperStatus, e.baseLLDPState, e.baseLLDPPresent, e.lagName, e.ni)
+	t.Logf("README Setup: baseline recorded (boot-time %d, oper-status %v, /lldp/state/enabled %v present %t); lag1 = %s",
+		e.baseBootTime, e.baseOperStatus, e.baseLLDPState, e.baseLLDPPresent, e.lagName)
 
 	// README: Configure P4RT - discover the integrated circuit hosting each
 	// DUT port (hardware-port -> component parent -> type
@@ -900,7 +894,7 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 		must(fn(sctx), what)
 	}
 
-	// Journal the port leaves written below (Cleanup Step 8 reverts them):
+	// Journal the port leaves written below (Cleanup Step 6 reverts them):
 	// type, enabled and id on DUT port-1 and port-2, forwarding-viable on
 	// DUT port-1 and port-2 (written by the drain/undrain steps), and port
 	// speed only under the explicit_port_speed deviation. type is mandatory
@@ -916,12 +910,12 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 	})
 	for _, p := range []string{e.port1, e.port2} {
 		path := gnmi.OC().Interface(p)
-		must(journalLeaf(ctx, c, j, 8, p+" config/type", path.Type().Config(), keepType), "journal type")
-		must(journalLeaf(ctx, c, j, 8, p+" config/enabled", path.Enabled().Config()), "journal enabled")
-		must(journalLeaf(ctx, c, j, 8, p+" config/id", path.Id().Config()), "journal id")
-		must(journalLeaf(ctx, c, j, 8, p+" config/forwarding-viable", path.ForwardingViable().Config(), keepFVDefault), "journal forwarding-viable")
+		must(journalLeaf(ctx, c, j, 6, p+" config/type", path.Type().Config(), keepType), "journal type")
+		must(journalLeaf(ctx, c, j, 6, p+" config/enabled", path.Enabled().Config()), "journal enabled")
+		must(journalLeaf(ctx, c, j, 6, p+" config/id", path.Id().Config()), "journal id")
+		must(journalLeaf(ctx, c, j, 6, p+" config/forwarding-viable", path.ForwardingViable().Config(), keepFVDefault), "journal forwarding-viable")
 		if deviations.ExplicitPortSpeed(e.dut) {
-			must(journalLeaf(ctx, c, j, 8, p+" ethernet/config/port-speed", path.Ethernet().PortSpeed().Config()), "journal port-speed")
+			must(journalLeaf(ctx, c, j, 6, p+" ethernet/config/port-speed", path.Ethernet().PortSpeed().Config()), "journal port-speed")
 		}
 	}
 
@@ -946,58 +940,14 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 
 	// README: Configure aggregate lag1 with DUT port-2 as its member. The
 	// aggregate is journaled as one entry because it is created by the test
-	// (absent at baseline); Cleanup Step 7 removes it in either order. The
+	// (absent at baseline); Cleanup Step 5 removes it in either order. The
 	// DUT port-2 subinterface configuration is recorded first (read only), so
-	// that Cleanup Step 7 restores it after the aggregate is removed if the DUT
+	// that Cleanup Step 5 restores it after the aggregate is removed if the DUT
 	// removed it when port-2 joined lag1.
 	must(e.journalMemberSubinterfaces(ctx), "record port-2 subinterfaces")
 	must(e.journalAggregate(ctx), "journal aggregate")
 	e.configureAggregate(ctx, t)
 	t.Logf("README Setup: %s ieee8023adLag, lag-type LACP, min-links 1, LACP ACTIVE/FAST, enabled true; member %s type ethernetCsmacd, id %d (forwarding-viable not written)", e.lagName, e.port2, port2P4RTID)
-
-	// README: subinterface 0 IPv4 (enabled true) on DUT port-1 and lag1
-	// (Cleanup Step 6 removes them). Whether subinterface 0 exists on DUT
-	// port-1 is journaled first, so Cleanup Step 6 deletes it after its IPv4
-	// leaves if the test created it.
-	must(e.journalSubinterfaceCreation(ctx, e.port1), "journal port-1 subinterface 0")
-	for _, a := range []struct {
-		intf string
-		at   attrs.Attributes
-	}{{e.port1, dutPort1}, {e.lagName, dutLAG}} {
-		v4 := gnmi.OC().Interface(a.intf).Subinterface(subinterfaceIdx).Ipv4()
-		must(journalLeaf(ctx, c, j, 6, a.intf+" ipv4/config/enabled", v4.Enabled().Config()), "journal ipv4 enabled")
-		must(journalLeaf(ctx, c, j, 6, a.intf+" ipv4 address "+a.at.IPv4, v4.Address(a.at.IPv4).Config()), "journal ipv4 address")
-		// Subinterface 0 is written as one entry, with its key leaf
-		// config/index, so that DUTs that require the list entry to exist
-		// before its children accept it.
-		si := &oc.Interface_Subinterface{Index: ygot.Uint32(subinterfaceIdx)}
-		siV4 := si.GetOrCreateIpv4()
-		siV4.Enabled = ygot.Bool(true)
-		siV4.GetOrCreateAddress(a.at.IPv4).PrefixLength = ygot.Uint8(a.at.IPv4Len)
-		set("configuring subinterface 0 IPv4 "+a.at.IPv4CIDR()+" on "+a.intf, func(ctx context.Context) error {
-			_, err := ygnmi.Update(ctx, c, gnmi.OC().Interface(a.intf).Subinterface(subinterfaceIdx).Config(), si)
-			return err
-		})
-		t.Logf("README Setup: %s subinterface %d (index %d) IPv4 enabled, %s", a.intf, subinterfaceIdx, subinterfaceIdx, a.at.IPv4CIDR())
-	}
-
-	// README: subinterface 0 in network instance DEFAULT (Cleanup Step 5).
-	if deviations.ExplicitInterfaceInDefaultVRF(e.dut) {
-		for _, intf := range []string{e.port1, e.lagName} {
-			id := fmt.Sprintf("%s.%d", intf, subinterfaceIdx)
-			binding := gnmi.OC().NetworkInstance(e.ni).Interface(id)
-			must(journalLeaf(ctx, c, j, 5, "network-instance "+e.ni+" interface "+id, binding.Config()), "journal network-instance binding")
-			set("binding "+id+" to network instance "+e.ni, func(ctx context.Context) error {
-				_, err := ygnmi.Update(ctx, c, binding.Config(), &oc.NetworkInstance_Interface{
-					Id:           ygot.String(id),
-					Interface:    ygot.String(intf),
-					Subinterface: ygot.Uint32(subinterfaceIdx),
-				})
-				return err
-			})
-			t.Logf("README Setup: %s bound to network instance %s", id, e.ni)
-		}
-	}
 
 	// README: Disable on-box LLDP and verify /lldp/state/enabled = false
 	// (Cleanup Step 4 restores it).
@@ -1010,49 +960,10 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 	t.Log("README Setup: on-box LLDP disabled, /lldp/state/enabled = false")
 }
 
-// journalSubinterfaceCreation records whether subinterface 0 exists on intf
-// (gNMI Get type CONFIG) before the test writes its IPv4 leaves, which create
-// it when it is absent. Cleanup Step 6 deletes it if it was absent at baseline
-// (after the IPv4 leaves are reverted), and Step 9 verifies it exists only if
-// it existed at baseline.
-func (e *testEnv) journalSubinterfaceCreation(ctx context.Context, intf string) error {
-	c := e.dutC
-	q := gnmi.OC().Interface(intf).Subinterface(subinterfaceIdx).Config()
-	rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
-	defer cancel()
-	base, err := readConfig(rctx, c, q)
-	if err != nil {
-		return fmt.Errorf("reading baseline subinterface %d of %s: %v", subinterfaceIdx, intf, err)
-	}
-	present := base.IsPresent()
-	desc := fmt.Sprintf("%s subinterface %d (present at baseline: %t)", intf, subinterfaceIdx, present)
-	e.journal.add(journalEntry{
-		step: 6,
-		desc: desc,
-		revert: func(ctx context.Context) error {
-			if present {
-				return nil
-			}
-			return deleteIfPresent(ctx, c, q)
-		},
-		verify: func(ctx context.Context) error {
-			cur, err := readConfig(ctx, c, q)
-			if err != nil {
-				return err
-			}
-			if cur.IsPresent() != present {
-				return fmt.Errorf("%s: present = %t", desc, cur.IsPresent())
-			}
-			return nil
-		},
-	})
-	return nil
-}
-
 // journalMemberSubinterfaces records the DUT port-2 subinterface configuration
 // (gNMI Get type CONFIG, read only). The test never writes it, but adding a
 // port to an aggregate can make some DUTs remove configuration from that port.
-// After the aggregate is removed (Cleanup Step 7), any recorded leaf that is
+// After the aggregate is removed (Cleanup Step 5), any recorded leaf that is
 // missing or different is written back with a merge (Update) and verified;
 // nothing is deleted from DUT port-2.
 func (e *testEnv) journalMemberSubinterfaces(ctx context.Context) error {
@@ -1075,7 +986,7 @@ func (e *testEnv) journalMemberSubinterfaces(ctx context.Context) error {
 		return missingSubinterfaceLeaves(baseVal, curVal)
 	}
 	e.journal.add(journalEntry{
-		step: 7,
+		step: 5,
 		desc: fmt.Sprintf("%s subinterfaces recorded at baseline (%d)", port, len(baseVal)),
 		// One read plus one Update per recorded subinterface.
 		timeout: time.Duration(len(baseVal)+2) * rpcTimeout,
@@ -1160,7 +1071,7 @@ func leafValues(s ygot.GoStruct) (map[string]string, error) {
 }
 
 // journalAggregate journals lag1, its LACP entry and the member aggregate-id
-// as one entry. Cleanup Step 7 removes the aggregate member-first and, if the
+// as one entry. Cleanup Step 5 removes the aggregate member-first and, if the
 // DUT rejects that order, aggregate-first.
 func (e *testEnv) journalAggregate(ctx context.Context) error {
 	c := e.dutC
@@ -1209,7 +1120,7 @@ func (e *testEnv) journalAggregate(ctx context.Context) error {
 	}
 
 	e.journal.add(journalEntry{
-		step: 7,
+		step: 5,
 		// Member release wait (oper_state_timeout) plus up to six RPCs
 		// (member, LACP and lag1 in either order).
 		timeout: operStateTimeout + 6*rpcTimeout,
@@ -1249,7 +1160,16 @@ func (e *testEnv) journalAggregate(ctx context.Context) error {
 				return err
 			}
 			if lag.IsPresent() {
-				return fmt.Errorf("%s still exists after waiting up to %v (watch: %v)", e.lagName, operStateTimeout, werr)
+				residue := ""
+				if v, ok := lag.Val(); ok {
+					if js, jerr := ygot.EmitJSON(v, &ygot.EmitJSONConfig{Format: ygot.RFC7951}); jerr == nil {
+						if len(js) > 800 {
+							js = js[:800] + "..."
+						}
+						residue = strings.Join(strings.Fields(js), " ")
+					}
+				}
+				return fmt.Errorf("%s still exists after waiting up to %v (watch: %v); DUT still reports: %s", e.lagName, operStateTimeout, werr, residue)
 			}
 			cur, err := readConfig(ctx, c, memberAgg.Config())
 			if err != nil {
@@ -1343,26 +1263,26 @@ func (e *testEnv) configureATE(t *testing.T) {
 	t.Helper()
 	top := gosnappi.NewConfig()
 
-	// ATE port-1: MAC 02:00:01:01:01:01, IPv4 192.0.2.2/30.
-	atePort1.AddToOTG(top, e.ate.Port(t, "port1"), &dutPort1)
+	// ATE port-1: MAC 02:00:01:01:01:01 (layer 2 only, no IP addressing).
+	top.Ports().Add().SetName(e.atePort1ID)
+	dev1 := top.Devices().Add().SetName("atePort1.dev")
+	dev1.Ethernets().Add().SetName("atePort1.Eth").SetMac(atePort1MAC).Connection().SetPortName(e.atePort1ID)
 
 	// ATE port-2: one-member LACP aggregate (ACTIVE, interval FAST), MAC
-	// 02:00:02:01:01:01, IPv4 192.0.2.6/30.
+	// 02:00:02:01:01:01 (layer 2 only).
 	top.Ports().Add().SetName(e.atePort2ID)
-	lag := top.Lags().Add().SetName(ateLAG.Name)
-	lag.Protocol().Lacp().SetActorKey(1).SetActorSystemPriority(1).SetActorSystemId(ateLAG.MAC)
+	lag := top.Lags().Add().SetName("ateLAG")
+	lag.Protocol().Lacp().SetActorKey(1).SetActorSystemPriority(1).SetActorSystemId(ateLAGMAC)
 	lagPort := lag.Ports().Add().SetPortName(e.atePort2ID)
-	lagPort.Ethernet().SetMac(ateLAGMemberMAC).SetName(ateLAG.Name + ".member")
+	lagPort.Ethernet().SetMac(ateLAGMemberMAC).SetName("ateLAG.member")
 	lagPort.Lacp().
 		SetActorActivity(gosnappi.LagPortLacpActorActivity.ACTIVE).
 		SetActorPortNumber(1).
 		SetActorPortPriority(1).
 		SetLacpduPeriodicTimeInterval(1) // FAST: 1 s.
-	dev := top.Devices().Add().SetName(ateLAG.Name + ".dev")
-	eth := dev.Ethernets().Add().SetName(ateLAG.Name + ".Eth").SetMac(ateLAG.MAC)
+	dev := top.Devices().Add().SetName("ateLAG.dev")
+	eth := dev.Ethernets().Add().SetName("ateLAG.Eth").SetMac(ateLAGMAC)
 	eth.Connection().SetLagName(lag.Name())
-	eth.Ipv4Addresses().Add().SetName(ateLAG.Name + ".IPv4").
-		SetAddress(ateLAG.IPv4).SetGateway(dutLAG.IPv4).SetPrefix(uint32(ateLAG.IPv4Len))
 
 	// Packet captures on ATE port-1 and port-2 (software filter on
 	// EtherType 0x88cc, see countLLDPFrames).
@@ -1373,8 +1293,7 @@ func (e *testEnv) configureATE(t *testing.T) {
 	e.ate.OTG().PushConfig(t, top)
 	e.ateConfigured = true
 	e.ate.OTG().StartProtocols(t)
-	t.Logf("README Setup: ATE port-1 %s %s, ATE port-2 LACP aggregate (ACTIVE, FAST) %s %s, captures on both ports",
-		atePort1.MAC, atePort1.IPv4CIDR(), ateLAG.MAC, ateLAG.IPv4CIDR())
+	t.Logf("README Setup: ATE port-1 %s, ATE port-2 LACP aggregate (ACTIVE, FAST) %s, captures on both ports", atePort1MAC, ateLAGMAC)
 }
 
 // verifySetupState implements README "Verify DUT port-1, port-2 and lag1
@@ -1417,7 +1336,22 @@ func (e *testEnv) configureP4RT(ctx context.Context, t *testing.T) {
 		p4rtutils.RegisterNodeIDCleanup(t, e.dut, ic)
 
 		sctx, cancel := context.WithTimeout(ctx, rpcTimeout)
-		_, err = ygnmi.Update(sctx, e.dutC, nodeID.Config(), deviceID)
+		// The node-id is written as one component entry with config/name,
+		// because some DUTs require the list key when a child leaf is
+		// written. A config/name that was absent at baseline is journaled
+		// (Cleanup Step 6); if the DUT rejects its delete and keeps the
+		// component name, it is logged as retained by the DUT.
+		keepName := retainRule[string](func(got string, rejected bool) (bool, string) {
+			return rejected && got == ic, "list key leaf, delete rejected"
+		})
+		if err := journalLeaf(ctx, e.dutC, e.journal, 6, ic+" component config/name", gnmi.OC().Component(ic).Name().Config(), keepName); err != nil {
+			cancel()
+			t.Fatalf("FAIL (setup): journal %s component config/name: %v", ic, err)
+		}
+		_, err = ygnmi.Update(sctx, e.dutC, gnmi.OC().Component(ic).Config(), &oc.Component{
+			Name:              ygot.String(ic),
+			IntegratedCircuit: &oc.Component_IntegratedCircuit{NodeId: ygot.Uint64(deviceID)},
+		})
 		cancel()
 		if err != nil {
 			t.Fatalf("FAIL (setup): setting node-id %d on %s: %v", deviceID, ic, err)
@@ -1667,6 +1601,12 @@ func (e *testEnv) packetOutStep(t *testing.T, step, egressPort string, egressPor
 	// Start the capture window before the first PacketOut.
 	inFrames := gnmi.OTG().Port(targetATE).Counters().InFrames().State()
 	baseIn := gnmi.Get(t, otg, inFrames)
+	// Diagnosis only (README Verdict rules): DUT egress port out-pkts before
+	// the step; never a pass criterion.
+	dutOut := gnmi.OC().Interface(egressPort).Counters().OutPkts().State()
+	dctx, dcancel := context.WithTimeout(t.Context(), rpcTimeout)
+	dutOutBase, dutOutErr := ygnmi.Get(dctx, e.dutC, dutOut)
+	dcancel()
 	cs := otgutils.StartCapture(t, otg)
 
 	// Send at packetout_pacing; every StreamChannel send is checked.
@@ -1706,6 +1646,18 @@ func (e *testEnv) packetOutStep(t *testing.T, step, egressPort string, egressPor
 	}
 	if err := streamTerminated(sess.client); err != nil {
 		return verdictFail, err.Error()
+	}
+
+	// Diagnosis only: change of the DUT egress port out-pkts and of the
+	// target ATE port receive counter during the step.
+	dctx, dcancel = context.WithTimeout(t.Context(), rpcTimeout)
+	dutOutEnd, dutOutEndErr := ygnmi.Get(dctx, e.dutC, dutOut)
+	dcancel()
+	ateInEnd := gnmi.Get(t, otg, inFrames)
+	if dutOutErr == nil && dutOutEndErr == nil {
+		t.Logf("%s diagnostic (not a pass criterion): DUT %s out-pkts +%d, ATE %s in-frames +%d, %d PacketOut sent", step, egressPort, dutOutEnd-dutOutBase, targetATE, ateInEnd-baseIn, sent)
+	} else {
+		t.Logf("%s diagnostic (not a pass criterion): DUT %s out-pkts not readable (%v, %v), ATE %s in-frames +%d, %d PacketOut sent", step, egressPort, dutOutErr, dutOutEndErr, targetATE, ateInEnd-baseIn, sent)
 	}
 
 	targetTally, err := countLLDPFrames(otg.GetCapture(t, gosnappi.NewCaptureRequest().SetPortName(targetATE)), controllerMAC, step)
@@ -1994,7 +1946,7 @@ func (e *testEnv) cleanupTableEntry(t *testing.T, sess *p4rtSession) {
 	}
 }
 
-// cleanupRevertAndVerify implements Cleanup Steps 4-9: revert every journaled
+// cleanupRevertAndVerify implements Cleanup Steps 4-7: revert every journaled
 // change in reverse order (Step 4 LLDP, Step 5 network-instance bindings, Step
 // 6 IPv4 addresses, Step 7 aggregate, Step 8 port leaves), then verify the
 // post-state and DUT health (Step 9).
@@ -2028,7 +1980,7 @@ func (e *testEnv) cleanupRevertAndVerify(t *testing.T) {
 	// Step 9 - Verify the post-state and DUT health. Every check has its own
 	// timeout (rpc_timeout for a read, fv_state_timeout or oper_state_timeout
 	// for a wait).
-	t.Log("README Cleanup Step 9: verifying post-state and DUT health")
+	t.Log("README Cleanup Step 7: verifying post-state and DUT health")
 	read := func() (context.Context, context.CancelFunc) { return context.WithTimeout(ctx, rpcTimeout) }
 	for _, p := range []string{e.port1, e.port2} {
 		if err := e.awaitFV(ctx, p, true); err != nil {
@@ -2090,11 +2042,11 @@ func (e *testEnv) cleanupRevertAndVerify(t *testing.T) {
 	}
 
 	for _, n := range e.journal.retainedNotes() {
-		t.Logf("README Cleanup Step 9: %s", n)
+		t.Logf("README Cleanup Step 7: %s", n)
 	}
 	if len(failures) > 0 {
 		t.Errorf("FAIL (cleanup not verified):\n  %s", strings.Join(failures, "\n  "))
 		return
 	}
-	t.Log("README Cleanup Step 9: DUT restored to baseline and healthy")
+	t.Log("README Cleanup Step 7: DUT restored to baseline and healthy")
 }
