@@ -61,7 +61,8 @@ waits (about 15 minutes) is below `test_deadline`.
 | `p4rt_port_id` | port-1 = 10, port-2 = 11 | Values of `/interfaces/interface/config/id`, used as P4RT `egress_port` metadata. |
 | `packetout_count` (N) | 50 | Number of LLDP `PacketOut` messages sent per send step. |
 | `packetout_pacing` | 10 messages/s | Controller send rate (each send step takes 5 s). |
-| `packet_rx_wait` | 30 s | Maximum wait, after the last message of a send step, for the matching frames to be seen on the ATE port. |
+| `packet_rx_wait` | 30 s | Maximum wait, after the last message of a send step, for the target ATE port receive counter to show at least as many frames as were sent. |
+| `capture_drain_margin` | 2 s | Time the capture stays open after the target ATE port receive counter shows at least as many frames as were sent, so that frames still in flight are captured. Observed as a bounded ATE counter poll, not a sleep. |
 | `lldp_rx_tolerance` | 0 | Number of LLDP frames allowed to be missing per send step. Default is 0: all N frames must be received. |
 | `lacp_fast_timeout` | 3 s | LACP short timeout (3 x the `FAST` 1 s period). STEP L4 observes the drained member for at least this long. |
 
@@ -70,16 +71,21 @@ waits (about 15 minutes) is below `test_deadline`.
 These rules apply to every step and every subtest.
 
 * Each step is logged as `P4RT-7.3.<x> STEP <id>: PASS|FAIL|NOT RUN - <reason>`.
-* LLDP frames are counted only from ATE port captures, by matching every
-  captured frame on EtherType `0x88cc`, destination MAC `01:80:c2:00:00:0e`,
-  the controller source MAC `00:aa:00:aa:00:aa` and the Port ID TLV tag
-  `p4rt73-<step>-<seq>`. Generic port receive counters are never used,
-  because LACP and other control frames would hide missing frames. Each send
-  step uses its own capture window, and the captures are configured before
-  the ATE configuration is pushed. A capture window is started before the
-  first `PacketOut` of the step and stopped after the matching frames are
-  seen on the target ATE port or `packet_rx_wait` expires; the captured
-  frames are read only after the capture is stopped.
+* LLDP frames are counted for pass/fail only from ATE port captures, by
+  matching every captured frame on EtherType `0x88cc`, destination MAC
+  `01:80:c2:00:00:0e`, the controller source MAC `00:aa:00:aa:00:aa` and the
+  Port ID TLV tag `p4rt73-<step>-<seq>`. Generic port receive counters are
+  never used for pass/fail counting, because LACP and other control frames
+  would hide missing frames. Each send step uses its own capture window, and
+  the captures are configured before the ATE configuration is pushed. A
+  capture window is started before the first `PacketOut` of the step. It is
+  stopped when the target ATE port receive counter has increased by at least
+  the number of messages sent in the step and a further
+  `capture_drain_margin` has elapsed (so that frames still in flight are
+  captured), or when `packet_rx_wait` expires. The port receive counter is
+  used only to trigger `StopCapture`; the captured frames are read
+  (`GetCapture`) only after the capture is stopped, and only the captured
+  frames decide the verdict.
 * Every PacketOut send step captures on both ATE port-1 and ATE port-2. A
   send step passes only if:
   * the target ATE port received all N unique sequence numbers of the step
