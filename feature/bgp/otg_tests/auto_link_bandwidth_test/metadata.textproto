@@ -1,7 +1,62 @@
 # proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
 # proto-message: Metadata
 
-uuid:  "df395a7c-8b43-4b4b-aac8-14dff3097774"
-plan_id:  "RT-7.51"
-description:  "BGP Auto-Generated Link-Bandwidth Community"
-testbed:  TESTBED_DUT_ATE_2LINKS
+uuid: "df395a7c-8b43-4b4b-aac8-14dff3097774"
+plan_id: "RT-7.51"
+description: "BGP Auto-Generated Link-Bandwidth Community"
+testbed: TESTBED_DUT_ATE_4LINKS
+platform_exceptions: {
+  platform: {
+    vendor: ARISTA
+  }
+  deviations: {
+    omit_l2_mtu: true
+    interface_enabled: true
+    default_network_instance: "default"
+    fr_breakout_fix: true
+    missing_value_for_defaults: true
+    skip_afi_safi_path_for_bgp_multiple_as: true
+    bgp_global_extended_next_hop_encoding_unsupported: true
+    bgp_afi_safi_send_community_type_unsupported: true
+    ibgp_multipath_path_unsupported: true
+    rib_wecmp: true
+    load_balance_policy_oc_unsupported: true
+    aggregate_atomic_update: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: NOKIA
+  }
+  deviations: {
+    explicit_interface_in_default_vrf: true
+    aggregate_atomic_update: true
+    bgp_global_extended_next_hop_encoding_unsupported: true
+    bgp_multipath_paths_under_peer_group_unsupported: true
+    interface_enabled: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    ipv4_missing_enabled: true
+    lacp_config_after_aggregate_replace: true
+    auto_link_bandwidth_unsupported: true
+    skip_afi_safi_path_for_bgp_multiple_as: true
+    skip_bgp_send_community_type: true
+    bgp_multipath_paths_under_peer_group_unsupported: true
+    bgp_global_extended_next_hop_encoding_unsupported: true
+    bgp_extended_community_set_unsupported: true
+  }
+}
+platform_exceptions: {
+  platform: {
+    vendor: JUNIPER
+  }
+  deviations: {
+    auto_link_bandwidth_unsupported: true
+  }
+}
+tags: TAGS_AGGREGATION
