@@ -218,8 +218,11 @@ These rules apply to every step and every subtest.
     `192.0.2.5/30`.
 * Disable on-box LLDP: set `/lldp/config/enabled` = `false` and verify
   `/lldp/state/enabled` = `false` within `oper_state_timeout` (on timeout the
-  last value, or its absence, is reported), so that only controller-generated
-  LLDP frames are present on the wire.
+  last value, or its absence, is reported together with the `Get` type
+  `CONFIG` readback of `/lldp/config/enabled` and the change of
+  `/lldp/interfaces/interface/state/counters/frame-out` on DUT port-1 and
+  port-2 during the wait, as a diagnostic only, never a pass criterion), so
+  that only controller-generated LLDP frames are present on the wire.
 * Configure the ATE:
   * ATE port-1: MAC `02:00:01:01:01:01`, IPv4 `192.0.2.2/30`.
   * ATE port-2: one-member LACP aggregate (`ACTIVE`, interval `FAST`), MAC
@@ -444,12 +447,15 @@ runs whether the test passes, fails, or stops part way through
   deleted on revert; it is never written back with a default value. A leaf
   that was present is written back with its baseline value.
 * A leaf that was absent in the baseline but that the DUT still reports after
-  its revert counts as restored only in two cases, each logged as "retained by
-  DUT": `/interfaces/interface/config/type` when the DUT rejects its delete
+  its revert counts as restored only in these cases, each logged as "retained
+  by DUT": `/interfaces/interface/config/type` when the DUT rejects its delete
   as a mandatory leaf and it keeps the value the test wrote
-  (`ethernetCsmacd`), and `/interfaces/interface/config/forwarding-viable`
-  when it only shows its YANG default `true`. Any other mismatch is a
-  cleanup failure.
+  (`ethernetCsmacd`); `/components/component/config/name` when the DUT
+  rejects its delete as the list key and it keeps the component name;
+  `/interfaces/interface/config/forwarding-viable` when it only shows its
+  YANG default `true`; and the `lag1` subinterface `0`
+  `ipv4/config/enabled` when it only shows its YANG default `false` after
+  `lag1` is removed. Any other mismatch is a cleanup failure.
 * Every action runs even if an earlier action failed. All failures are
   collected and reported together.
 * Cleanup reverts only the journaled changes. It never replaces a whole
@@ -494,8 +500,21 @@ because another object still references what it removes.
   interfaces are changed.
 * Step 6 - Remove the IPv4 addresses added by the test on DUT port-1 and
   `lag1`, then delete subinterface `0` of DUT port-1 if it was absent at
-  baseline.
-* Step 7 - Remove the aggregate. Either order is accepted, whichever the DUT
+  baseline. The `lag1` IPv4 leaves are created with `lag1` by the test, so
+  they are deleted (never written back, even if the DUT reported a default
+  for them once `lag1` existed) and are verified absent (or, for
+  `ipv4/config/enabled`, showing only its YANG default `false`), with the
+  same wait as the removal of `lag1` (`Watch`, `oper_state_timeout`, then
+  `Get`).
+* Step 7 - Remove the aggregate. On a DUT with the
+  `aggregate_atomic_update` deviation (which creates `lag1` and its member in
+  one gNMI `Set`), the removal is first sent as one gNMI `Set`: restore DUT
+  port-2 `/interfaces/interface/ethernet/config/aggregate-id` to its baseline
+  (delete it if it was absent), delete DUT port-2
+  `/interfaces/interface/config/forwarding-viable` if it was absent at
+  baseline, and delete the `lag1` LACP configuration and interface `lag1`; if
+  the DUT rejects that `Set`, the two orders below are used. Otherwise, either
+  order is accepted, whichever the DUT
   accepts: remove `/interfaces/interface/ethernet/config/aggregate-id` from
   DUT port-2 and wait (`Watch`, `oper_state_timeout`) until
   `/interfaces/interface/ethernet/state/aggregate-id` is empty, then delete
@@ -506,9 +525,12 @@ because another object still references what it removes.
   that the DUT removed together with `lag1` counts as deleted). In both cases
   verify (`Watch` until `lag1` `/interfaces/interface/config/type` is gone,
   within `oper_state_timeout`, then `Get`) that `lag1` no longer has
-  configuration (`config/type` and `aggregation/config/lag-type` absent;
-  operational state that a DUT still reports for a removed aggregate is not
-  configuration) and that DUT port-2 has its baseline
+  configuration (`config/type` and `aggregation/config/lag-type` absent; if a
+  DUT still reports them, a `Get` type `CONFIG` of
+  `/interfaces/interface[name=lag1]` decides: `lag1` is removed when none of
+  the returned leaves is under a `config` container, and the operational
+  state the DUT still reports for the removed aggregate is logged as
+  "retained by DUT") and that DUT port-2 has its baseline
   `aggregate-id` (none if it was absent at baseline). If `lag1`
   configuration remains, what the DUT still reports for `lag1` is logged with
   the failure. Then, if any DUT
@@ -613,6 +635,7 @@ paths:
   /lacp/interfaces/interface/members/member/state/collecting:
   /lacp/interfaces/interface/members/member/state/distributing:
   /lacp/interfaces/interface/members/member/state/synchronization:
+  /lldp/interfaces/interface/state/counters/frame-out:
   /lldp/state/enabled:
   /system/state/boot-time:
 
