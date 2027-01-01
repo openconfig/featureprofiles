@@ -7,9 +7,18 @@ description: "LLDP: PacketOut on forwarding-viable=false ports"
 testbed: TESTBED_DUT_ATE_2LINKS
 platform_exceptions: {
   platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    ipv4_missing_enabled: true
+  }
+}
+platform_exceptions: {
+  platform: {
     vendor: NOKIA
   }
   deviations: {
+    explicit_interface_in_default_vrf: true
     aggregate_atomic_update: true
     missing_value_for_defaults: true
   }
@@ -20,6 +29,7 @@ platform_exceptions: {
   }
   deviations: {
     aggregate_atomic_update: true
+    default_network_instance: "default"
     missing_value_for_defaults: true
   }
 }
