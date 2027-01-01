@@ -176,6 +176,17 @@ func createSubscriptionList(t *testing.T, telemetryData []ygnmi.PathStruct) *gpb
 	}
 }
 
+// elemName returns a path element name without its YANG module prefix. With the
+// default JSON encoding some targets return module-qualified path elements
+// (e.g. "openconfig-interfaces:interfaces").
+func elemName(e *gpb.PathElem) string {
+	name := e.GetName()
+	if i := strings.LastIndex(name, ":"); i >= 0 {
+		return name[i+1:]
+	}
+	return name
+}
+
 // incrementMAC uses a mac string and increments it by the given i
 func incrementMAC(mac string, i int) (string, error) {
 	macAddr, err := net.ParseMAC(mac)
@@ -499,6 +510,23 @@ func LinecardReboot(t *testing.T, dut *ondatra.DUTDevice) {
 	helpers.ValidateOperStatusUPIntfs(t, dut, intfsOperStatusUPBeforeReboot, 10*time.Minute)
 }
 
+// hardwareComponentStatusMatrix returns the sorted "name:oper-status" of every
+// component with an oper-status, leaving out software components, whose state
+// or slot association can change across a cold chassis reboot.
+func hardwareComponentStatusMatrix(comps []*oc.Component) []string {
+	var matrix []string
+	for _, comp := range comps {
+		if _, isSW := comp.GetType().(oc.E_PlatformTypes_OPENCONFIG_SOFTWARE_COMPONENT); isSW {
+			continue
+		}
+		if comp.GetOperStatus() != oc.PlatformTypes_COMPONENT_OPER_STATUS_UNSET {
+			matrix = append(matrix, comp.GetName()+":"+comp.GetOperStatus().String())
+		}
+	}
+	slices.Sort(matrix)
+	return matrix
+}
+
 // chassisReboot performs a chassis reboot.
 func chassisReboot(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
@@ -507,12 +535,7 @@ func chassisReboot(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Logf("DUT components status pre reboot: %v", preRebootCompStatus)
 
 	preRebootCompDebug := gnmi.GetAll(t, dut, gnmi.OC().ComponentAny().State())
-	var preCompMatrix []string
-	for _, preComp := range preRebootCompDebug {
-		if preComp.GetOperStatus() != oc.PlatformTypes_COMPONENT_OPER_STATUS_UNSET {
-			preCompMatrix = append(preCompMatrix, preComp.GetName()+":"+preComp.GetOperStatus().String())
-		}
-	}
+	preCompMatrix := hardwareComponentStatusMatrix(preRebootCompDebug)
 	gnoiClient := dut.RawAPIs().GNOI(t)
 	rebootRequest := &spb.RebootRequest{
 		Method: spb.RebootMethod_COLD,
@@ -554,14 +577,14 @@ func chassisReboot(t *testing.T, dut *ondatra.DUTDevice) {
 	for {
 		postRebootCompStatus := gnmi.GetAll(t, dut, gnmi.OC().ComponentAny().OperStatus().State())
 		postRebootCompDebug := gnmi.GetAll(t, dut, gnmi.OC().ComponentAny().State())
-		var postCompMatrix []string
-		for _, postComp := range postRebootCompDebug {
-			if postComp.GetOperStatus() != oc.PlatformTypes_COMPONENT_OPER_STATUS_UNSET {
-				postCompMatrix = append(postCompMatrix, postComp.GetName()+":"+postComp.GetOperStatus().String())
-			}
-		}
+		postCompMatrix := hardwareComponentStatusMatrix(postRebootCompDebug)
 
 		if len(preRebootCompStatus) == len(postRebootCompStatus) {
+			t.Logf("Waiting for all components on the DUT to match pre-reboot state")
+		}
+
+		rebootDiff := cmp.Diff(preCompMatrix, postCompMatrix)
+		if rebootDiff == "" {
 			t.Logf("All components on the DUT are in responsive state")
 			time.Sleep(10 * time.Second)
 			break
@@ -569,10 +592,8 @@ func chassisReboot(t *testing.T, dut *ondatra.DUTDevice) {
 
 		if uint64(time.Since(startComp).Seconds()) > maxCompWaitTime {
 			t.Logf("DUT components status post reboot: %v", postRebootCompStatus)
-			if rebootDiff := cmp.Diff(preCompMatrix, postCompMatrix); rebootDiff != "" {
-				t.Logf("[DEBUG] Unexpected diff after reboot (-component missing from pre reboot, +component added from pre reboot): %v ", rebootDiff)
-			}
-			t.Fatalf("There's a difference in components obtained in pre reboot: %v and post reboot: %v.", len(preRebootCompStatus), len(postRebootCompStatus))
+			t.Logf("Difference between components obtained in pre reboot: %v and post reboot: %v.", len(preRebootCompStatus), len(postRebootCompStatus))
+			t.Fatalf("Unexpected diff after reboot (-component missing from pre reboot, +component added from pre reboot): %v ", rebootDiff)
 		}
 		time.Sleep(10 * time.Second)
 	}
@@ -668,15 +689,14 @@ func checkSyncResponse(t *testing.T, stream gpb.GNMI_SubscribeClient) {
 	startTime := time.Now()
 	for {
 		resp, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("[Fail]: While receiving the subscription response %v", err)
+		}
 		if resp.GetSyncResponse() == true {
 			t.Logf("Received sync_response!")
 			break
 		}
-		if err != nil {
-			t.Errorf("[Error]: While receieving the subcription response %v", err)
-		}
-
-		if time.Since(startTime).Seconds() > float64(syncResponseWaitTimeOut) {
+		if time.Since(startTime) > syncResponseWaitTimeOut {
 			t.Fatalf("[Fail]:Didn't receive sync_response. Time limit = %v  exceeded", syncResponseWaitTimeOut)
 		}
 	}
@@ -691,7 +711,7 @@ func verifyNotificationPaths(t *testing.T, notifications []*gpb.Notification, ex
 		prefixPath := ""
 		if notification.GetPrefix() != nil {
 			for _, elem := range notification.GetPrefix().GetElem() {
-				prefixPath += "/" + elem.GetName()
+				prefixPath += "/" + elemName(elem)
 			}
 		}
 
@@ -699,7 +719,7 @@ func verifyNotificationPaths(t *testing.T, notifications []*gpb.Notification, ex
 			fullPath := prefixPath
 			if update.GetPath() != nil {
 				for _, elem := range update.GetPath().GetElem() {
-					fullPath += "/" + elem.GetName()
+					fullPath += "/" + elemName(elem)
 				}
 			}
 			paths = append(paths, fullPath)
@@ -769,10 +789,12 @@ func verifyUpdateValue(t testing.TB, notifications []*gpb.Notification, dut *ond
 				allElems = append(allElems, update.GetPath().GetElem()...)
 			}
 
-			leafName := ""
-			if len(allElems) > 0 {
-				leafName = allElems[len(allElems)-1].GetName()
+			// Only interface status is checked; components such as ports also report
+			// an oper-status (ACTIVE/DISABLED) that is not an interface state.
+			if len(allElems) == 0 || elemName(allElems[0]) != "interfaces" {
+				continue
 			}
+			leafName := elemName(allElems[len(allElems)-1])
 
 			jsonBytes := update.GetVal().GetJsonVal()
 			if jsonBytes == nil {
@@ -996,7 +1018,7 @@ func TestBreakoutSubscription(t *testing.T) {
 	checkSyncResponse(t, stream)
 	notifCh := startStreamReader(t, stream)
 
-	t.Run("PLT-1.2.1 Check response after a triggered interface state change", func(t *testing.T) {
+	t.Run("PLT-1.3.1 Check response after a triggered interface state change", func(t *testing.T) {
 		drainChannel(notifCh)
 
 		portsRestored := false
@@ -1034,7 +1056,7 @@ func TestBreakoutSubscription(t *testing.T) {
 	})
 
 	// Check response after a triggered interface flap
-	t.Run("PLT-1.2.2 Check response after a triggered interface flap", func(t *testing.T) {
+	t.Run("PLT-1.3.2 Check response after a triggered interface flap", func(t *testing.T) {
 		portsRestored := true
 		t.Cleanup(func() {
 			if !portsRestored {
@@ -1077,7 +1099,7 @@ func TestBreakoutSubscription(t *testing.T) {
 	})
 
 	// Check response after a triggered LC reboot
-	t.Run("PLT-1.2.3 Check response after a triggered LC reboot", func(t *testing.T) {
+	t.Run("PLT-1.3.3 Check response after a triggered LC reboot", func(t *testing.T) {
 		LinecardReboot(t, dut)
 		updateTimeout := 300 * time.Second
 		receivedNotifications, err := recieveUpdateWithTimeout(ctx, t, notifCh, updateTimeout)
@@ -1096,7 +1118,7 @@ func TestBreakoutSubscription(t *testing.T) {
 	defer stream.CloseSend()
 
 	// Check response after a triggered chassis reboot
-	t.Run("PLT-1.2.4 Check response after a triggered chassis reboot", func(t *testing.T) {
+	t.Run("PLT-1.3.4 Check response after a triggered chassis reboot", func(t *testing.T) {
 		chassisReboot(t, dut)
 		streamReboot := newSubscribeRequest(ctx, t, dut)
 		checkSyncResponse(t, streamReboot)
@@ -1104,10 +1126,10 @@ func TestBreakoutSubscription(t *testing.T) {
 	})
 
 	// Check response after a triggered breakout module reboot
-	t.Run("PLT-1.2.5 Check response after a triggered breakout module reboot", func(t *testing.T) {
+	t.Run("PLT-1.3.5 Check response after a triggered breakout module reboot", func(t *testing.T) {
 		lcs := components.FindComponentsByType(t, dut, oc.PlatformTypes_OPENCONFIG_HARDWARE_COMPONENT_LINECARD)
 		if len(lcs) == 0 {
-			t.Skipf("Skipping PLT-1.2.5: No LINECARD components found. Device %s is a Fixed Form Factor (FFF) chassis.", dut.Model())
+			t.Skipf("Skipping PLT-1.3.5: No LINECARD components found. Device %s is a Fixed Form Factor (FFF) chassis.", dut.Model())
 		}
 		intfsOperStatusUPBeforeReboot := helpers.FetchOperStatusUPIntfs(t, dut, *args.CheckInterfacesInBinding)
 		t.Logf("intfsOperStatusUPBeforeReboot: %v", intfsOperStatusUPBeforeReboot)
