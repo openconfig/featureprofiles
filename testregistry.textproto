@@ -532,6 +532,12 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/networkinstance/otg_tests/defaults_test/defaults_test.go"
 }
 test: {
+  id: "OC-1.3"
+  description: "Forwarding database MAC learning by VLAN"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/networkinstance/otg_tests/fdb_mac_table_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/networkinstance/otg_tests/fdb_mac_table_test/fdb_mac_table_test.go"
+}
+test: {
   id: "OC-26.1"
   description: "Network Time Protocol (NTP)"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/system/ntp/tests/system_ntp_test/README.md"
