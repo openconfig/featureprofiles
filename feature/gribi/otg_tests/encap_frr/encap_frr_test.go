@@ -349,7 +349,7 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		teVRF222Wants = append(teVRF222Wants, fluent.OperationResult().
 			WithIPv4Operation(ip+"/32").
 			WithOperationType(constants.Add).
-			WithProgrammingResult(fluent.InstalledInFIB).
+			WithProgrammingResult(baseScenario.WantGRIBIProgrammingResult(dut)).
 			AsResult())
 	}
 	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, teVRF222Wants); err != nil {
@@ -409,7 +409,7 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		teVRF111Wants = append(teVRF111Wants, fluent.OperationResult().
 			WithIPv4Operation(ip+"/32").
 			WithOperationType(constants.Add).
-			WithProgrammingResult(fluent.InstalledInFIB).
+			WithProgrammingResult(baseScenario.WantGRIBIProgrammingResult(dut)).
 			AsResult())
 	}
 	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, teVRF111Wants); err != nil {
@@ -441,7 +441,7 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.OperationResult().
 			WithIPv4Operation(gribiIPv4EntryEncapVRF + "/24").
 			WithOperationType(constants.Add).
-			WithProgrammingResult(fluent.InstalledInFIB).
+			WithProgrammingResult(baseScenario.WantGRIBIProgrammingResult(dut)).
 			AsResult(),
 	}
 	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, encapWant); err != nil {
@@ -464,7 +464,7 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.OperationResult().
 			WithIPv4Operation("0.0.0.0/0").
 			WithOperationType(constants.Add).
-			WithProgrammingResult(fluent.InstalledInFIB).
+			WithProgrammingResult(baseScenario.WantGRIBIProgrammingResult(dut)).
 			AsResult(),
 	}
 	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, defaultWant); err != nil {

@@ -80,6 +80,7 @@ type TTLPortCaptureResult struct {
 	Mismatches          []string
 }
 
+// containsUint8 reports whether vals contains target.
 func containsUint8(vals []uint8, target uint8) bool {
 	for _, v := range vals {
 		if v == target {
@@ -186,29 +187,41 @@ func ValidateTTLPortCapture(t testing.TB, spec TTLPortCaptureSpec) *TTLPortCaptu
 			innerV6      *layers.IPv6
 			udp          *layers.UDP
 			extraIPLayer bool
+			lastIPDst    netip.Addr
+			lastIPIsV6   bool
+			hasLastIP    bool
 		)
-		for _, layer := range pkt.Layers() {
-			switch l := layer.(type) {
-			case *layers.IPv4:
-				if outerV4 == nil && singleV6 == nil {
-					outerV4 = l
-				} else if outerV4 != nil && innerV4 == nil && innerV6 == nil {
-					innerV4 = l
-				} else {
-					extraIPLayer = true
+		recordLayers := func(ls []gopacket.Layer) {
+			for _, layer := range ls {
+				switch l := layer.(type) {
+				case *layers.IPv4:
+					if dst, ok := netip.AddrFromSlice(l.DstIP); ok {
+						lastIPDst, lastIPIsV6, hasLastIP = dst, false, true
+					}
+					if outerV4 == nil && singleV6 == nil {
+						outerV4 = l
+					} else if outerV4 != nil && innerV4 == nil && innerV6 == nil {
+						innerV4 = l
+					} else {
+						extraIPLayer = true
+					}
+				case *layers.IPv6:
+					if dst, ok := netip.AddrFromSlice(l.DstIP); ok {
+						lastIPDst, lastIPIsV6, hasLastIP = dst, true, true
+					}
+					if outerV4 == nil && singleV6 == nil {
+						singleV6 = l
+					} else if outerV4 != nil && innerV4 == nil && innerV6 == nil {
+						innerV6 = l
+					} else {
+						extraIPLayer = true
+					}
+				case *layers.UDP:
+					udp = l
 				}
-			case *layers.IPv6:
-				if outerV4 == nil && singleV6 == nil {
-					singleV6 = l
-				} else if outerV4 != nil && innerV4 == nil && innerV6 == nil {
-					innerV6 = l
-				} else {
-					extraIPLayer = true
-				}
-			case *layers.UDP:
-				udp = l
 			}
 		}
+		recordLayers(pkt.Layers())
 
 		if outerV4 != nil && innerV4 == nil && innerV6 == nil &&
 			(outerV4.Protocol == layers.IPProtocolIPv4 || outerV4.Protocol == layers.IPProtocolIPv6) {
@@ -217,15 +230,7 @@ func ValidateTTLPortCapture(t testing.TB, spec TTLPortCaptureSpec) *TTLPortCaptu
 				nextType = layers.LayerTypeIPv6
 			}
 			innerPkt := gopacket.NewPacket(outerV4.Payload, nextType, gopacket.Default)
-			if v4, ok := innerPkt.Layer(layers.LayerTypeIPv4).(*layers.IPv4); ok {
-				innerV4 = v4
-			}
-			if v6, ok := innerPkt.Layer(layers.LayerTypeIPv6).(*layers.IPv6); ok {
-				innerV6 = v6
-			}
-			if u, ok := innerPkt.Layer(layers.LayerTypeUDP).(*layers.UDP); ok {
-				udp = u
-			}
+			recordLayers(innerPkt.Layers())
 		}
 
 		if outerV4 != nil && len(allForbidden) > 0 {
@@ -244,14 +249,18 @@ func ValidateTTLPortCapture(t testing.TB, spec TTLPortCaptureSpec) *TTLPortCaptu
 		udpDst := uint16(udp.DstPort)
 		if extraIPLayer {
 			for _, pe := range parsed {
-				if pe.exp.UDPDstPort == udpDst {
-					res.MatchedByFlow[pe.exp.Name]++
-					res.TotalMatched++
-					if !pe.exp.IgnoreEncap {
-						recordMismatch(fmt.Sprintf("pkt#%d flow %s: unexpected 3rd IP layer", pktIdx, pe.exp.Name))
-					}
-					return
+				if pe.exp.UDPDstPort != udpDst {
+					continue
 				}
+				if hasLastIP && (pe.exp.IsIPv6 != lastIPIsV6 || pe.innerDst != lastIPDst) {
+					continue
+				}
+				res.MatchedByFlow[pe.exp.Name]++
+				res.TotalMatched++
+				if !pe.exp.IgnoreEncap {
+					recordMismatch(fmt.Sprintf("pkt#%d flow %s: unexpected extra/nested IP layer", pktIdx, pe.exp.Name))
+				}
+				return
 			}
 			res.TotalSkipped++
 			return

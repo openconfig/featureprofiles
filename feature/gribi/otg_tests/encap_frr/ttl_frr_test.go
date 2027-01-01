@@ -89,15 +89,20 @@ const (
 	udpDstTransit6A = 50012
 	udpDstTransit6B = 50013
 
-	ttlMaxLossPct       = 2.99
-	ttlMaxLossFrac      = 0.0299
-	ttlShareTol         = 0.05
-	ttlSampleInterval   = 10 * time.Second
-	ttlCounterTimeout   = 90 * time.Second
-	ttlCounterDelayedTO = 2 * time.Minute
-	ttlReadinessTimeout = 2 * time.Minute
-	ttlFlowStartTimeout = 15 * time.Second
-	ttlFlowStopTimeout  = 30 * time.Second
+	ttlMaxLossPct  = 2.99
+	ttlMaxLossFrac = 0.0299
+	ttlShareTol    = 0.05
+	// minPerFlowBucketWeight gates the per-flow ">= 1 packet per bucket" check.
+	// Smaller buckets (such as NH#11 at 1/16 and NH#12 at 3/16 on TE-16.2.8
+	// baseline port-2) are verified in aggregate across all 4 flows via
+	// ValidateTTLBucketShares (matching README) to avoid small-sample hash flake.
+	minPerFlowBucketWeight = 0.20
+	ttlSampleInterval      = 10 * time.Second
+	ttlCounterTimeout      = 90 * time.Second
+	ttlCounterDelayedTO    = 2 * time.Minute
+	ttlReadinessTimeout    = 2 * time.Minute
+	ttlFlowStartTimeout    = 15 * time.Second
+	ttlFlowStopTimeout     = 30 * time.Second
 
 	ttlVRFPolicyName = "vrf_selection_policy_c"
 )
@@ -140,6 +145,8 @@ func addOTGBGPV6Routes(portName string, peer gosnappi.BgpV4Peer) {
 	v6Routes.Addresses().Add().SetAddress(ipv6InnerNet).SetPrefix(64).SetCount(1).SetStep(1)
 }
 
+// lookupDUTPortMAC queries the DUT's operational Ethernet MAC for portID via
+// gNMI, returning an empty string if it is not yet populated.
 func lookupDUTPortMAC(t *testing.T, dut *ondatra.DUTDevice, portID string) string {
 	t.Helper()
 	pName := dut.Port(t, portID).Name()
@@ -151,12 +158,18 @@ func lookupDUTPortMAC(t *testing.T, dut *ondatra.DUTDevice, portID string) strin
 	return ""
 }
 
+// lookupOTGPort1GatewayMAC resolves DUT port-1's MAC from the OTG IPv4 ARP
+// table after an initial protocol-only push when gNMI MAC telemetry was absent.
 func lookupOTGPort1GatewayMAC(t *testing.T, otgDev *otg.OTG) string {
 	t.Helper()
 	if len(otgPortDevices) == 0 {
 		t.Fatal("otgPortDevices is empty when resolving gateway MAC")
 	}
-	ethName := otgPortDevices[0].Ethernets().Items()[0].Name()
+	eths := otgPortDevices[0].Ethernets().Items()
+	if len(eths) == 0 {
+		t.Fatal("otgPortDevices[0] has no Ethernet interfaces when resolving gateway MAC")
+	}
+	ethName := eths[0].Name()
 	for _, v := range gnmi.LookupAll(t, otgDev, gnmi.OTG().Interface(ethName).Ipv4NeighborAny().LinkLayerAddress().State()) {
 		if mac, ok := v.Val(); ok && mac != "" {
 			t.Logf("Resolved DUT port1 MAC via OTG ARP on %s: %s", ethName, mac)
@@ -251,6 +264,8 @@ type dutOutPktsStream struct {
 	container *samplestream.SampleStream[*oc.Interface_Counters]
 }
 
+// newDUTOutPktsStream opens a 10 s gNMI SAMPLE subscription for intfName's
+// physical out-pkts counter, honoring InterfaceCountersFromContainer.
 func newDUTOutPktsStream(t *testing.T, dut *ondatra.DUTDevice, intfName string) *dutOutPktsStream {
 	t.Helper()
 	if deviations.InterfaceCountersFromContainer(dut) {
@@ -263,28 +278,64 @@ func newDUTOutPktsStream(t *testing.T, dut *ondatra.DUTDevice, intfName string) 
 	}
 }
 
-func (s *dutOutPktsStream) latest() (uint64, time.Time, bool) {
+// lookupDUTOutPkts performs a one-shot gNMI lookup of intfName's physical
+// out-pkts counter, honoring InterfaceCountersFromContainer.
+func lookupDUTOutPkts(t *testing.T, dut *ondatra.DUTDevice, intfName string) (uint64, bool) {
+	t.Helper()
+	if deviations.InterfaceCountersFromContainer(dut) {
+		c, ok := gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Counters().State()).Val()
+		if !ok || c == nil || c.OutPkts == nil {
+			return 0, false
+		}
+		return c.GetOutPkts(), true
+	}
+	return gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Counters().OutPkts().State()).Val()
+}
+
+// sampleFreshTS picks the same-clock timestamp used to distinguish successive
+// samples (preferring the DUT's sample timestamp, falling back to host receive
+// time if the DUT leaves Timestamp unset).
+func sampleFreshTS(sampleTS, recvTS time.Time) time.Time {
+	if !sampleTS.IsZero() {
+		return sampleTS
+	}
+	return recvTS
+}
+
+// latest returns the most recent present out-pkts sample along with both the
+// DUT sample timestamp and the host receive timestamp (avoiding DUT-vs-host
+// clock skew when comparing against local time.Now values).
+func (s *dutOutPktsStream) latest() (uint64, time.Time, time.Time, bool) {
 	if s == nil {
-		return 0, time.Time{}, false
+		return 0, time.Time{}, time.Time{}, false
 	}
 	if s.container != nil {
 		all := s.container.All()
 		for i := len(all) - 1; i >= 0; i-- {
 			if c, ok := all[i].Val(); ok && c != nil && c.OutPkts != nil {
-				return c.GetOutPkts(), all[i].Timestamp, true
+				recvTS := all[i].RecvTimestamp
+				if recvTS.IsZero() {
+					recvTS = all[i].Timestamp
+				}
+				return c.GetOutPkts(), all[i].Timestamp, recvTS, true
 			}
 		}
-		return 0, time.Time{}, false
+		return 0, time.Time{}, time.Time{}, false
 	}
 	all := s.leaf.All()
 	for i := len(all) - 1; i >= 0; i-- {
 		if v, ok := all[i].Val(); ok {
-			return v, all[i].Timestamp, true
+			recvTS := all[i].RecvTimestamp
+			if recvTS.IsZero() {
+				recvTS = all[i].Timestamp
+			}
+			return v, all[i].Timestamp, recvTS, true
 		}
 	}
-	return 0, time.Time{}, false
+	return 0, time.Time{}, time.Time{}, false
 }
 
+// close cancels the underlying gNMI SAMPLE subscription.
 func (s *dutOutPktsStream) close() {
 	if s == nil {
 		return
@@ -308,6 +359,8 @@ type ttlSuiteState struct {
 	streams                map[string]*dutOutPktsStream
 }
 
+// runTTLFRRSubtests runs the dual-stack FRR TTL / Hop Limit suite
+// (TE-16.2.8 through TE-16.2.10) after verifying pre-traffic readiness.
 func runTTLFRRSubtests(ctx context.Context, t *testing.T, args *testArgs) {
 	state := &ttlSuiteState{
 		dutCountersDirty: true,
@@ -325,7 +378,11 @@ func runTTLFRRSubtests(ctx context.Context, t *testing.T, args *testArgs) {
 		}
 	}()
 
-	verifyTTLReadiness(t, args)
+	// Use the explicit return value rather than t.Failed() so an earlier failure
+	// in TE-16.2.1-7 on the shared parent t does not suppress TE-16.2.8-10.
+	if !verifyTTLReadiness(t, args) {
+		t.Fatal("TE-16.2.8-10 pre-traffic readiness failed; aborting TTL subtests")
+	}
 
 	t.Run("TE-16.2.8 - TTL and Hop Limit copy during encapsulation FRR re-encapsulation", func(t *testing.T) {
 		runTE1628(ctx, t, args, state)
@@ -338,12 +395,16 @@ func runTTLFRRSubtests(ctx context.Context, t *testing.T, args *testArgs) {
 	})
 }
 
-func verifyTTLReadiness(t *testing.T, args *testArgs) {
+// verifyTTLReadiness validates all TE-16.2.8-10 pre-traffic checks (4 UP ports,
+// DUT IPv4/IPv6 state addresses, port-1-only ATE IPv6 ND, DUT port-1 ARP/ND,
+// and DEFAULT VRF IPv4/IPv6 AFT routes) and reports whether every check passed.
+func verifyTTLReadiness(t *testing.T, args *testArgs) bool {
 	t.Helper()
 	t.Log("Verifying TE-16.2.8-10 pre-traffic readiness (ports, IPv4/IPv6 addresses, ARP/ND, routes)")
 	if !verifyPortStatus(t, args, allTTLPortIDs, true) {
 		t.Fatal("Not all 4 DUT ports are UP before TE-16.2.8-10")
 	}
+	ready := true
 
 	// Verify assigned IPv4 and IPv6 state addresses on all 4 DUT ports concurrently.
 	type addrWatch struct {
@@ -378,17 +439,25 @@ func verifyTTLReadiness(t *testing.T, args *testArgs) {
 	for _, aw := range watches {
 		if _, ok := aw.w.Await(t); !ok {
 			t.Errorf("DUT state address missing for %s within %v", aw.label, ttlReadinessTimeout)
+			ready = false
 		}
 	}
 
 	// ATE-side IPv6 ND ONLY on ATE port-1 (port-2..port-4 carry no IPv6 routing protocol).
-	if len(otgPortDevices) > 0 {
-		ethName := otgPortDevices[0].Ethernets().Items()[0].Name()
+	if len(otgPortDevices) == 0 {
+		t.Error("otgPortDevices is empty; cannot verify ATE port-1 IPv6 ND")
+		ready = false
+	} else if eths := otgPortDevices[0].Ethernets().Items(); len(eths) == 0 {
+		t.Error("otgPortDevices[0] has no Ethernet interfaces; cannot verify ATE port-1 IPv6 ND")
+		ready = false
+	} else {
+		ethName := eths[0].Name()
 		if _, ok := gnmi.WatchAll(t, args.otg, gnmi.OTG().Interface(ethName).Ipv6NeighborAny().LinkLayerAddress().State(), ttlReadinessTimeout, func(v *ygnmi.Value[string]) bool {
 			mac, present := v.Val()
 			return present && mac != ""
 		}).Await(t); !ok {
 			t.Errorf("ATE %s did not resolve an IPv6 ND neighbor within %v", ethName, ttlReadinessTimeout)
+			ready = false
 		}
 	}
 
@@ -405,23 +474,32 @@ func verifyTTLReadiness(t *testing.T, args *testArgs) {
 		})
 		if _, ok := w4.Await(t); !ok {
 			t.Errorf("DUT port1 IPv4 ARP neighbor link-layer-address not resolved within %v", ttlReadinessTimeout)
+			ready = false
 		}
 		if _, ok := w6.Await(t); !ok {
 			t.Errorf("DUT port1 IPv6 ND neighbor link-layer-address not resolved within %v", ttlReadinessTimeout)
+			ready = false
 		}
 	}
 
 	// Confirm DEFAULT VRF AFT contains IPv4 and IPv6 loopback and BGP prefixes.
 	if err := baseScenario.AwaitDefaultVRFIPv4Routes(t, args.dut, []string{otgIsisPort1LoopV4 + "/32", ipv4InnerDst + "/32"}); err != nil {
 		t.Errorf("DEFAULT VRF IPv4 AFT readiness: %v", err)
+		ready = false
 	}
-	awaitDefaultVRFIPv6Routes(t, args.dut, []string{otgIsisPort1LoopV6 + "/128", ipv6InnerPrefix})
+	if !awaitDefaultVRFIPv6Routes(t, args.dut, []string{otgIsisPort1LoopV6 + "/128", ipv6InnerPrefix}) {
+		ready = false
+	}
+	return ready
 }
 
-func awaitDefaultVRFIPv6Routes(t *testing.T, dut *ondatra.DUTDevice, prefixes []string) {
+// awaitDefaultVRFIPv6Routes watches the default network instance IPv6 AFT until
+// each prefix in prefixes has a non-zero next-hop group or the timeout expires.
+func awaitDefaultVRFIPv6Routes(t *testing.T, dut *ondatra.DUTDevice, prefixes []string) bool {
 	t.Helper()
 	defNI := deviations.DefaultNetworkInstance(dut)
 	aft := gnmi.OC().NetworkInstance(defNI).Afts()
+	allOK := true
 	for _, pfxStr := range prefixes {
 		want, err := netip.ParsePrefix(pfxStr)
 		if err != nil {
@@ -437,10 +515,12 @@ func awaitDefaultVRFIPv6Routes(t *testing.T, dut *ondatra.DUTDevice, prefixes []
 		}).Await(t)
 		if !ok {
 			t.Errorf("DEFAULT VRF (%s) IPv6 AFT route %s not installed within %v", defNI, pfxStr, ttlReadinessTimeout)
+			allOK = false
 		} else {
 			t.Logf("Route %s installed in %s IPv6 AFT", pfxStr, defNI)
 		}
 	}
+	return allOK
 }
 
 type gribiSnapshot struct {
@@ -450,11 +530,13 @@ type gribiSnapshot struct {
 	nhg map[uint64]*spb.AFTEntry
 }
 
-func fetchGRIBISnapshot(t *testing.T, client *fluent.GRIBIClient) *gribiSnapshot {
-	t.Helper()
+// getGRIBISnapshot issues gRIBI.Get across all network instances and indexes
+// IPv4, IPv6, next-hop, and next-hop-group entries without calling t.Fatalf,
+// making it safe to invoke from t.Cleanup handlers.
+func getGRIBISnapshot(client *fluent.GRIBIClient) (*gribiSnapshot, error) {
 	resp, err := client.Get().AllNetworkInstances().WithAFT(fluent.AllAFTs).Send()
 	if err != nil {
-		t.Fatalf("gRIBI.Get failed: %v", err)
+		return nil, err
 	}
 	snap := &gribiSnapshot{
 		v4:  make(map[string]map[netip.Prefix]uint64),
@@ -485,9 +567,20 @@ func fetchGRIBISnapshot(t *testing.T, client *fluent.GRIBIClient) *gribiSnapshot
 			snap.nhg[e.GetNextHopGroup().GetId()] = e
 		}
 	}
+	return snap, nil
+}
+
+// fetchGRIBISnapshot returns a gRIBI.Get snapshot, calling t.Fatalf on error.
+func fetchGRIBISnapshot(t *testing.T, client *fluent.GRIBIClient) *gribiSnapshot {
+	t.Helper()
+	snap, err := getGRIBISnapshot(client)
+	if err != nil {
+		t.Fatalf("gRIBI.Get failed: %v", err)
+	}
 	return snap
 }
 
+// nhgPointsOnlyTo reports whether nhgID exists in snap and references solely wantNH.
 func nhgPointsOnlyTo(snap *gribiSnapshot, nhgID, wantNH uint64) bool {
 	e, ok := snap.nhg[nhgID]
 	if !ok {
@@ -497,7 +590,23 @@ func nhgPointsOnlyTo(snap *gribiSnapshot, nhgID, wantNH uint64) bool {
 	return len(nhs) == 1 && nhs[0].GetIndex() == wantNH
 }
 
+// checkBackupNHG asserts that nhgID in snap references wantBackup as its backup NHG.
+func checkBackupNHG(t *testing.T, snap *gribiSnapshot, nhgID, wantBackup uint64) {
+	t.Helper()
+	e, ok := snap.nhg[nhgID]
+	if !ok {
+		t.Errorf("gRIBI.Get NHG#%d missing", nhgID)
+		return
+	}
+	if got := e.GetNextHopGroup().GetNextHopGroup().GetBackupNextHopGroup().GetValue(); got != wantBackup {
+		t.Errorf("gRIBI.Get NHG#%d backup_next_hop_group got %d, want %d", nhgID, got, wantBackup)
+	}
+}
+
+// isLayoutBaselineIntact reports whether snap reflects an unmodified
+// LayoutBaseline programmed by this suite with no leftover override entries.
 func isLayoutBaselineIntact(t *testing.T, dut *ondatra.DUTDevice, snap *gribiSnapshot, state *ttlSuiteState) bool {
+	t.Helper()
 	if !state.layoutBaselineVerified {
 		return false
 	}
@@ -533,6 +642,8 @@ func isLayoutBaselineIntact(t *testing.T, dut *ondatra.DUTDevice, snap *gribiSna
 	return true
 }
 
+// ensureLayoutBaselineForTTL reuses LayoutBaseline when verified intact via
+// gRIBI.Get; otherwise it flushes all network instances and reprograms it.
 func ensureLayoutBaselineForTTL(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuiteState) *gribiSnapshot {
 	t.Helper()
 	snap := fetchGRIBISnapshot(t, args.client)
@@ -550,13 +661,8 @@ func ensureLayoutBaselineForTTL(ctx context.Context, t *testing.T, args *testArg
 	return fetchGRIBISnapshot(t, args.client)
 }
 
-func wantProgResult(dut *ondatra.DUTDevice, unreferenced bool) fluent.ProgrammingResult {
-	if deviations.GRIBIRIBAckOnly(dut) || (unreferenced && deviations.UnreferencedAftFibAckUnsupported(dut)) {
-		return fluent.InstalledInRIB
-	}
-	return fluent.InstalledInFIB
-}
-
+// ensureTTLIPv6Entry idempotently adds 2001:db8:138:11::/64 -> NHG#101 in
+// ENCAP_TE_VRF_A if it is not already present in snap.
 func ensureTTLIPv6Entry(ctx context.Context, t *testing.T, args *testArgs, snap *gribiSnapshot) {
 	t.Helper()
 	wantPfx := netip.MustParsePrefix(ipv6InnerPrefix)
@@ -580,7 +686,7 @@ func ensureTTLIPv6Entry(ctx context.Context, t *testing.T, args *testArgs, snap 
 		fluent.OperationResult().
 			WithIPv6Operation(ipv6InnerPrefix).
 			WithOperationType(constants.Add).
-			WithProgrammingResult(wantProgResult(args.dut, false)).
+			WithProgrammingResult(baseScenario.WantGRIBIProgrammingResult(args.dut)).
 			AsResult(),
 	}
 	if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, want); err != nil {
@@ -588,9 +694,15 @@ func ensureTTLIPv6Entry(ctx context.Context, t *testing.T, args *testArgs, snap 
 	}
 }
 
+// deleteTTLIPv6EntryIfPresent removes 2001:db8:138:11::/64 from ENCAP_TE_VRF_A
+// if present, reporting errors via t.Errorf so t.Cleanup is never aborted.
 func deleteTTLIPv6EntryIfPresent(ctx context.Context, t *testing.T, args *testArgs) {
 	t.Helper()
-	snap := fetchGRIBISnapshot(t, args.client)
+	snap, err := getGRIBISnapshot(args.client)
+	if err != nil {
+		t.Errorf("Cleanup: gRIBI.Get failed before deleting IPv6Entry %s: %v", ipv6InnerPrefix, err)
+		return
+	}
 	wantPfx := netip.MustParsePrefix(ipv6InnerPrefix)
 	if _, ok := snap.v6[niEncapTeVrfA][wantPfx]; !ok {
 		return
@@ -631,22 +743,55 @@ func verifyTTLGRIBIAndAFT(t *testing.T, args *testArgs, requireV6 bool) {
 		}
 	}
 
-	checkBackup := func(nhgID, wantBackup uint64) {
+	checkBackupNHG(t, snap, 1, 1000)
+	checkBackupNHG(t, snap, 3, 1001)
+	checkBackupNHG(t, snap, 2, 2000)
+	checkBackupNHG(t, snap, 4, 2000)
+
+	checkNHGWeights := func(nhgID uint64, want map[uint64]uint64) {
 		e, ok := snap.nhg[nhgID]
 		if !ok {
 			t.Errorf("gRIBI.Get NHG#%d missing", nhgID)
 			return
 		}
-		if got := e.GetNextHopGroup().GetNextHopGroup().GetBackupNextHopGroup().GetValue(); got != wantBackup {
-			t.Errorf("gRIBI.Get NHG#%d backup_next_hop_group got %d, want %d", nhgID, got, wantBackup)
+		nhs := e.GetNextHopGroup().GetNextHopGroup().GetNextHop()
+		got := make(map[uint64]uint64, len(nhs))
+		for _, m := range nhs {
+			got[m.GetIndex()] = m.GetNextHop().GetWeight().GetValue()
+		}
+		if len(got) != len(want) {
+			t.Errorf("gRIBI.Get NHG#%d members got %v, want %v", nhgID, got, want)
+			return
+		}
+		for nhID, wantW := range want {
+			gotW, exists := got[nhID]
+			if !exists {
+				t.Errorf("gRIBI.Get NHG#%d missing member NH#%d (got %v)", nhgID, nhID, got)
+				continue
+			}
+			// Require exact weights on multi-member weighted NHGs and on singleton
+			// NHGs whenever the server populates a non-zero weight.
+			if (len(want) > 1 || gotW != 0) && gotW != wantW {
+				t.Errorf("gRIBI.Get NHG#%d member NH#%d weight got %d, want %d", nhgID, nhID, gotW, wantW)
+			}
 		}
 	}
-	checkBackup(1, 1000)
-	checkBackup(3, 1001)
-	checkBackup(2, 2000)
-	checkBackup(4, 2000)
+	checkNHGWeights(101, map[uint64]uint64{101: 1, 102: 3})
+	checkNHGWeights(1, map[uint64]uint64{1: 1, 2: 3})
+	checkNHGWeights(11, map[uint64]uint64{11: 1, 12: 3})
+	checkNHGWeights(12, map[uint64]uint64{13: 2})
+	checkNHGWeights(13, map[uint64]uint64{14: 1})
+	checkNHGWeights(14, map[uint64]uint64{15: 1})
+	checkNHGWeights(15, map[uint64]uint64{16: 1})
+	checkNHGWeights(2, map[uint64]uint64{3: 1})
+	checkNHGWeights(3, map[uint64]uint64{4: 1})
+	checkNHGWeights(4, map[uint64]uint64{5: 1})
+	checkNHGWeights(1000, map[uint64]uint64{1000: 1})
+	checkNHGWeights(1001, map[uint64]uint64{1001: 1})
+	checkNHGWeights(2000, map[uint64]uint64{2000: 1})
 
-	checkEncapNH := func(nhID uint64, wantDecap bool, wantSrc, wantDst string) {
+	defNI := deviations.DefaultNetworkInstance(args.dut)
+	checkEncapNH := func(nhID uint64, wantDecap bool, wantSrc, wantDst, wantNextNI string) {
 		e, ok := snap.nh[nhID]
 		if !ok {
 			t.Errorf("gRIBI.Get NH#%d missing", nhID)
@@ -659,6 +804,11 @@ func verifyTTLGRIBIAndAFT(t *testing.T, args *testArgs, requireV6 bool) {
 		if wantDecap && nh.GetDecapsulateHeader() != ttlEncapIPv4Enum {
 			t.Errorf("gRIBI.Get NH#%d decapsulate_header got %v, want %v", nhID, nh.GetDecapsulateHeader(), ttlEncapIPv4Enum)
 		}
+		if wantNextNI != "" {
+			if gotNI := nh.GetNetworkInstance().GetValue(); gotNI != wantNextNI {
+				t.Errorf("gRIBI.Get NH#%d next_hop_network_instance got %q, want %q", nhID, gotNI, wantNextNI)
+			}
+		}
 		if wantSrc != "" {
 			gotSrc := strings.Split(nh.GetIpInIp().GetSrcIp().GetValue(), "/")[0]
 			gotDst := strings.Split(nh.GetIpInIp().GetDstIp().GetValue(), "/")[0]
@@ -667,14 +817,13 @@ func verifyTTLGRIBIAndAFT(t *testing.T, args *testArgs, requireV6 bool) {
 			}
 		}
 	}
-	checkEncapNH(101, false, ipv4OuterSrc111Addr, gribiIPv4EntryVRF1111)
-	checkEncapNH(102, false, ipv4OuterSrc111Addr, gribiIPv4EntryVRF1112)
-	checkEncapNH(1000, true, ipv4OuterSrc222Addr, gribiIPv4EntryVRF2221)
-	checkEncapNH(1001, true, ipv4OuterSrc222Addr, gribiIPv4EntryVRF2222)
-	checkEncapNH(2000, true, "", "")
+	checkEncapNH(101, false, ipv4OuterSrc111Addr, gribiIPv4EntryVRF1111, niTEVRF111)
+	checkEncapNH(102, false, ipv4OuterSrc111Addr, gribiIPv4EntryVRF1112, niTEVRF111)
+	checkEncapNH(1000, true, ipv4OuterSrc222Addr, gribiIPv4EntryVRF2221, niTEVRF222)
+	checkEncapNH(1001, true, ipv4OuterSrc222Addr, gribiIPv4EntryVRF2222, niTEVRF222)
+	checkEncapNH(2000, true, "", "", defNI)
 
 	// Supplementary guarded gNMI AFT state check (follows reported NHG pointer).
-	defNI := deviations.DefaultNetworkInstance(args.dut)
 	aft := gnmi.OC().NetworkInstance(defNI).Afts()
 	if !deviations.AFTNextHopGroupBackupNHGUnsupported(args.dut) {
 		if entry, ok := gnmi.Lookup(t, args.dut, gnmi.OC().NetworkInstance(niTEVRF111).Afts().Ipv4Entry(gribiIPv4EntryVRF1111+"/32").State()).Val(); ok && entry != nil {
@@ -715,14 +864,39 @@ func verifyTTLGRIBIAndAFT(t *testing.T, args *testArgs, requireV6 bool) {
 			}
 		}
 	}
-	// Check decapsulate-header via gNMI only when present.
-	if nh2000, ok := gnmi.Lookup(t, args.dut, aft.NextHop(2000).State()).Val(); ok && nh2000 != nil && nh2000.DecapsulateHeader != oc.Aft_EncapsulationHeaderType_UNSET {
-		if nh2000.GetDecapsulateHeader() != oc.Aft_EncapsulationHeaderType_IPV4 {
-			t.Errorf("gNMI AFT NH#2000 decapsulate-header got %v, want IPV4", nh2000.GetDecapsulateHeader())
+	// Check decapsulate-header via gNMI only when present, following the
+	// reported TE_VRF_222 backup NHG pointer in case IDs are remapped internally.
+	checkedDecapNH := false
+	if !deviations.AFTNextHopGroupBackupNHGUnsupported(args.dut) {
+		if entry, ok := gnmi.Lookup(t, args.dut, gnmi.OC().NetworkInstance(niTEVRF222).Afts().Ipv4Entry(gribiIPv4EntryVRF2221+"/32").State()).Val(); ok && entry != nil {
+			if nhgID := entry.GetNextHopGroup(); nhgID != 0 {
+				if nhg, ok := gnmi.Lookup(t, args.dut, aft.NextHopGroup(nhgID).State()).Val(); ok && nhg != nil {
+					if bkpID := nhg.GetBackupNextHopGroup(); bkpID != 0 {
+						if bkpNHG, ok := gnmi.Lookup(t, args.dut, aft.NextHopGroup(bkpID).State()).Val(); ok && bkpNHG != nil {
+							for nhID := range bkpNHG.NextHop {
+								if nh, ok := gnmi.Lookup(t, args.dut, aft.NextHop(nhID).State()).Val(); ok && nh != nil && nh.DecapsulateHeader != oc.Aft_EncapsulationHeaderType_UNSET {
+									checkedDecapNH = true
+									if nh.GetDecapsulateHeader() != oc.Aft_EncapsulationHeaderType_IPV4 {
+										t.Errorf("gNMI AFT backup NH#%d decapsulate-header got %v, want IPV4", nhID, nh.GetDecapsulateHeader())
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if !checkedDecapNH {
+		if nh2000, ok := gnmi.Lookup(t, args.dut, aft.NextHop(2000).State()).Val(); ok && nh2000 != nil && nh2000.DecapsulateHeader != oc.Aft_EncapsulationHeaderType_UNSET {
+			if nh2000.GetDecapsulateHeader() != oc.Aft_EncapsulationHeaderType_IPV4 {
+				t.Errorf("gNMI AFT NH#2000 decapsulate-header got %v, want IPV4", nh2000.GetDecapsulateHeader())
+			}
 		}
 	}
 }
 
+// hasDSCPs reports whether got contains every DSCP value in want.
 func hasDSCPs(got []uint8, want ...uint8) bool {
 	if len(got) == 0 {
 		return false
@@ -739,6 +913,9 @@ func hasDSCPs(got []uint8, want ...uint8) bool {
 	return true
 }
 
+// isIPProto reports whether an OpenConfig IPv4 protocol union equals want
+// (accepting both numeric 4 and PacketMatchTypes_IP_PROTOCOL_IP_IN_IP; OpenConfig
+// defines no separate identity for protocol 41).
 func isIPProto(u oc.NetworkInstance_PolicyForwarding_Policy_Rule_Ipv4_Protocol_Union, want uint8) bool {
 	switch v := u.(type) {
 	case oc.UnionUint8:
@@ -847,9 +1024,10 @@ type nhgOverride struct {
 
 // applyDirectBackupOverride batches ADD of temporary decap-only NHs and REPLACE
 // of NHG#1000/NHG#1001 (weight: 1) while primary links are UP, verifies via
-// gRIBI.Get, and returns a cleanup function that restores ports UP first,
-// replaces NHGs back, and deletes temporary NHs if present (no LIFO hazard).
-func applyDirectBackupOverride(ctx context.Context, t *testing.T, args *testArgs, overrides []nhgOverride, downPorts *[]string) func() {
+// gRIBI.Get, and registers a t.Cleanup closure BEFORE Modify() that restores
+// ports UP first, replaces overridden NHGs back, and deletes temporary NHs if
+// present (avoiding both LIFO hazards and leaks on partial Modify failure).
+func applyDirectBackupOverride(ctx context.Context, t *testing.T, args *testArgs, overrides []nhgOverride, downPorts *[]string) {
 	t.Helper()
 	if !verifyPortStatus(t, args, allTTLPortIDs, true) {
 		t.Fatal("All 4 DUT ports must be UP before overriding backup NHGs")
@@ -868,24 +1046,9 @@ func applyDirectBackupOverride(ctx context.Context, t *testing.T, args *testArgs
 			WithID(ov.nhgID).
 			AddNextHop(ov.tmpNHID, 1))
 	}
-	startIdx := len(args.client.Results(t))
-	args.client.Modify().AddEntry(t, nhEntries...).ReplaceEntry(t, nhgEntries...)
-	if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
-		t.Fatalf("Direct backup override Modify failed: %v", err)
-	}
-	if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, nil); err != nil {
-		t.Fatalf("Direct backup override result error: %v", err)
-	}
-
-	snap := fetchGRIBISnapshot(t, args.client)
-	for _, ov := range overrides {
-		if !nhgPointsOnlyTo(snap, ov.nhgID, ov.tmpNHID) {
-			t.Errorf("gRIBI.Get after override: NHG#%d does not point solely to NH#%d", ov.nhgID, ov.tmpNHID)
-		}
-	}
 
 	cleaned := false
-	return func() {
+	t.Cleanup(func() {
 		if cleaned {
 			return
 		}
@@ -897,23 +1060,36 @@ func applyDirectBackupOverride(ctx context.Context, t *testing.T, args *testArgs
 			portState(t, args, toRestore, true)
 			verifyPortStatus(t, args, toRestore, true)
 		}
-		restoreNHGs := make([]fluent.GRIBIEntry, 0, len(overrides))
+		preSnap, snapErr := getGRIBISnapshot(args.client)
+		if snapErr != nil {
+			t.Errorf("Override cleanup: gRIBI.Get failed before REPLACE: %v", snapErr)
+		}
+		var restoreNHGs []fluent.GRIBIEntry
 		for _, ov := range overrides {
+			if snapErr == nil && nhgPointsOnlyTo(preSnap, ov.nhgID, ov.origNHID) {
+				continue
+			}
 			restoreNHGs = append(restoreNHGs, fluent.NextHopGroupEntry().
 				WithNetworkInstance(defNI).
 				WithID(ov.nhgID).
 				AddNextHop(ov.origNHID, 1))
 		}
-		sIdx := len(args.client.Results(t))
-		args.client.Modify().ReplaceEntry(t, restoreNHGs...)
-		// Decouple cleanup from test ctx; awaitTimeout bounds each call with GRIBIAwaitTimeout.
-		if err := awaitTimeout(context.Background(), t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
-			t.Errorf("Override cleanup: REPLACE NHGs back failed: %v", err)
-		} else if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), sIdx, nil); err != nil {
-			t.Errorf("Override cleanup: REPLACE NHGs back error: %v", err)
+		if len(restoreNHGs) > 0 {
+			sIdx := len(args.client.Results(t))
+			args.client.Modify().ReplaceEntry(t, restoreNHGs...)
+			// Decouple cleanup from test ctx; awaitTimeout bounds each call with GRIBIAwaitTimeout.
+			if err := awaitTimeout(context.Background(), t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+				t.Errorf("Override cleanup: REPLACE NHGs back failed: %v", err)
+			} else if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), sIdx, nil); err != nil {
+				t.Errorf("Override cleanup: REPLACE NHGs back error: %v", err)
+			}
 		}
 
-		curSnap := fetchGRIBISnapshot(t, args.client)
+		curSnap, err := getGRIBISnapshot(args.client)
+		if err != nil {
+			t.Errorf("Override cleanup: gRIBI.Get failed before deleting temp NHs: %v", err)
+			return
+		}
 		var delNHs []fluent.GRIBIEntry
 		for _, ov := range overrides {
 			if _, exists := curSnap.nh[ov.tmpNHID]; exists {
@@ -921,7 +1097,7 @@ func applyDirectBackupOverride(ctx context.Context, t *testing.T, args *testArgs
 			}
 		}
 		if len(delNHs) > 0 {
-			sIdx = len(args.client.Results(t))
+			sIdx := len(args.client.Results(t))
 			args.client.Modify().DeleteEntry(t, delNHs...)
 			if err := awaitTimeout(context.Background(), t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
 				t.Errorf("Override cleanup: DELETE temp NHs failed: %v", err)
@@ -929,6 +1105,26 @@ func applyDirectBackupOverride(ctx context.Context, t *testing.T, args *testArgs
 				t.Errorf("Override cleanup: DELETE temp NHs error: %v", err)
 			}
 		}
+	})
+
+	startIdx := len(args.client.Results(t))
+	args.client.Modify().AddEntry(t, nhEntries...).ReplaceEntry(t, nhgEntries...)
+	if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		t.Fatalf("Direct backup override Modify failed: %v", err)
+	}
+	if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), startIdx, nil); err != nil {
+		t.Fatalf("Direct backup override result error: %v", err)
+	}
+
+	snap := fetchGRIBISnapshot(t, args.client)
+	var mismatches []string
+	for _, ov := range overrides {
+		if !nhgPointsOnlyTo(snap, ov.nhgID, ov.tmpNHID) {
+			mismatches = append(mismatches, fmt.Sprintf("NHG#%d does not point solely to NH#%d", ov.nhgID, ov.tmpNHID))
+		}
+	}
+	if len(mismatches) > 0 {
+		t.Fatalf("gRIBI.Get after override: %s", strings.Join(mismatches, "; "))
 	}
 }
 
@@ -952,26 +1148,50 @@ type flowPair struct {
 	rx uint64
 }
 
-func readMultiFlowCounters(t *testing.T, args *testArgs, flowNames []string) (map[string]flowPair, []uint64) {
-	t.Helper()
-	fcMap := make(map[string]flowPair, len(flowNames))
-	for _, fn := range flowNames {
-		c, err := baseScenario.ReadTrafficCounters(t, args.otg, fn, atePortNamelist, !args.flowStarted[fn], 3)
-		if err != nil {
-			t.Logf("Warning reading pre/post counter for flow %s: %v", fn, err)
-		}
-		fcMap[fn] = flowPair{tx: c.Tx, rx: c.Rx}
-	}
-	ports := make([]uint64, len(atePortNamelist))
-	for i, p := range atePortNamelist {
-		if in, ok := gnmi.Lookup(t, args.otg, gnmi.OTG().Port(p).Counters().InFrames().State()).Val(); ok {
-			ports[i] = in
-		}
-	}
-	return fcMap, ports
+type multiFlowTxTarget struct {
+	before        map[string]flowPair
+	minPkts       uint64
+	resetKnown    bool
+	sawStart      bool
+	observedReset map[string]bool
 }
 
-func waitForMultiFlowSettled(t *testing.T, otgDev *otg.OTG, flowNames []string, timeout, minElapsed time.Duration, startTime time.Time) {
+// readMultiFlowCounters reads TX/RX counters for each flow in flowNames and a
+// single snapshot of per-port InFrames (reusing ReadTrafficCounters' bounded
+// retry and out-pkts presence check). Returns an error instead of synthesizing
+// zero so transient lookup misses cannot trigger false counter-reset detection.
+func readMultiFlowCounters(t *testing.T, args *testArgs, flowNames []string, allowMissingUnstarted bool) (map[string]flowPair, []uint64, error) {
+	t.Helper()
+	fcMap := make(map[string]flowPair, len(flowNames))
+	var ports []uint64
+	for i, fn := range flowNames {
+		var wantPorts []string
+		if i == 0 {
+			wantPorts = atePortNamelist
+		}
+		allowMissing := allowMissingUnstarted && !args.flowStarted[fn]
+		c, err := baseScenario.ReadTrafficCounters(t, args.otg, fn, wantPorts, allowMissing, 3)
+		if err != nil {
+			return nil, nil, fmt.Errorf("flow %s: %w", fn, err)
+		}
+		fcMap[fn] = flowPair{tx: c.Tx, rx: c.Rx}
+		if i == 0 {
+			ports = c.PortInFrames
+		}
+	}
+	if ports == nil {
+		ports = make([]uint64, len(atePortNamelist))
+	}
+	return fcMap, ports, nil
+}
+
+// waitForMultiFlowSettled polls OTG flow and port counters at 1 s intervals
+// until all flows stop changing and port InFrames/port1 OutFrames stay within
+// MaxControlPlaneFramesPerPoll for two consecutive polls. Each flow and port is
+// queried individually to avoid multi-path OTGBatch timeouts on some ATEs.
+// When txTarget is non-nil (Transmit==true was not observed), it also requires
+// each flow to reach txTarget.minPkts transmitted packets for the burst.
+func waitForMultiFlowSettled(t *testing.T, otgDev *otg.OTG, flowNames []string, timeout, minElapsed time.Duration, startTime time.Time, txTarget *multiFlowTxTarget) {
 	t.Helper()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -983,6 +1203,9 @@ func waitForMultiFlowSettled(t *testing.T, otgDev *otg.OTG, flowNames []string, 
 		prevPort1Out uint64
 		havePort1Out bool
 		stable       int
+		lastFlow     map[string]flowPair
+		lastPorts    []uint64
+		lastReason   = "no complete counter read"
 	)
 	for time.Now().Before(deadline) {
 		<-ticker.C
@@ -990,8 +1213,9 @@ func waitForMultiFlowSettled(t *testing.T, otgDev *otg.OTG, flowNames []string, 
 		allOK := true
 		for _, fn := range flowNames {
 			fc, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Flow(fn).Counters().State()).Val()
-			if !ok || fc == nil {
+			if !ok || fc == nil || fc.OutPkts == nil {
 				allOK = false
+				lastReason = fmt.Sprintf("flow %s out-pkts unavailable", fn)
 				continue
 			}
 			curFlow[fn] = flowPair{tx: fc.GetOutPkts(), rx: fc.GetInPkts()}
@@ -1001,6 +1225,7 @@ func waitForMultiFlowSettled(t *testing.T, otgDev *otg.OTG, flowNames []string, 
 			in, ok := gnmi.Lookup(t, otgDev, gnmi.OTG().Port(p).Counters().InFrames().State()).Val()
 			if !ok {
 				allOK = false
+				lastReason = fmt.Sprintf("port %s InFrames unavailable", p)
 				continue
 			}
 			curPorts[i] = in
@@ -1012,30 +1237,79 @@ func waitForMultiFlowSettled(t *testing.T, otgDev *otg.OTG, flowNames []string, 
 			havePort1Out = false
 			continue
 		}
+		lastFlow = curFlow
+		lastPorts = curPorts
+		if txTarget != nil {
+			for _, fn := range flowNames {
+				if txTarget.before[fn].tx > 0 && curFlow[fn].tx < txTarget.before[fn].tx {
+					txTarget.observedReset[fn] = true
+				}
+			}
+		}
 		if prevFlow != nil {
 			settled := true
+			reason := ""
 			for _, fn := range flowNames {
 				if curFlow[fn] != prevFlow[fn] {
 					settled = false
+					reason = fmt.Sprintf("flow %s still moving (%+v -> %+v)", fn, prevFlow[fn], curFlow[fn])
 					break
 				}
 			}
-			for i := range curPorts {
-				if curPorts[i] < prevPorts[i] || curPorts[i]-prevPorts[i] > baseScenario.MaxControlPlaneFramesPerPoll {
+			if settled {
+				for i := range curPorts {
+					if curPorts[i] < prevPorts[i] {
+						settled = false
+						reason = fmt.Sprintf("port %s InFrames reset (%d -> %d)", atePortNamelist[i], prevPorts[i], curPorts[i])
+						break
+					}
+					if d := curPorts[i] - prevPorts[i]; d > baseScenario.MaxControlPlaneFramesPerPoll {
+						settled = false
+						reason = fmt.Sprintf("port %s InFrames grew by %d", atePortNamelist[i], d)
+						break
+					}
+				}
+			}
+			if settled && okP1Out && havePort1Out {
+				if curPort1Out < prevPort1Out || curPort1Out-prevPort1Out > baseScenario.MaxControlPlaneFramesPerPoll {
 					settled = false
-					break
+					reason = fmt.Sprintf("port1 OutFrames still moving (%d -> %d)", prevPort1Out, curPort1Out)
 				}
 			}
-			if okP1Out && havePort1Out && (curPort1Out < prevPort1Out || curPort1Out-prevPort1Out > baseScenario.MaxControlPlaneFramesPerPoll) {
-				settled = false
+			if settled && txTarget != nil {
+				for _, fn := range flowNames {
+					cur := curFlow[fn].tx
+					bef := txTarget.before[fn].tx
+					txDone := false
+					switch {
+					case txTarget.observedReset[fn] || bef == 0:
+						txDone = cur >= txTarget.minPkts
+					case cur >= bef+txTarget.minPkts:
+						txDone = true
+					case txTarget.resetKnown && txTarget.sawStart && cur >= txTarget.minPkts && cur == bef:
+						txDone = true
+					}
+					if !txDone {
+						settled = false
+						reason = fmt.Sprintf("flow %s tx=%d has not reached burst target %d (before=%d)", fn, cur, txTarget.minPkts, bef)
+						break
+					}
+				}
 			}
-			if settled && (minElapsed == 0 || time.Since(startTime) >= minElapsed) {
+			if settled && minElapsed > 0 && time.Since(startTime) < minElapsed {
+				settled = false
+				reason = fmt.Sprintf("elapsed %v < minElapsed %v", time.Since(startTime).Truncate(time.Millisecond), minElapsed)
+			}
+			if settled {
 				stable++
 				if stable >= 2 {
 					return
 				}
 			} else {
 				stable = 0
+				if reason != "" {
+					lastReason = reason
+				}
 			}
 		}
 		prevFlow = curFlow
@@ -1045,9 +1319,12 @@ func waitForMultiFlowSettled(t *testing.T, otgDev *otg.OTG, flowNames []string, 
 			havePort1Out = true
 		}
 	}
-	t.Errorf("Flows %v / port counters did not settle within %v", flowNames, timeout)
+	t.Errorf("Flows %v / port counters did not settle within %v: %s (lastFlows=%v lastPorts=%v)", flowNames, timeout, lastReason, lastFlow, lastPorts)
 }
 
+// runTTLBurstAndVerify executes sequential per-port capture bursts for one
+// TTL sub-case, validating PCAP headers/TTLs/buckets, OTG loss and port ratios,
+// and DUT physical out-pkts deltas on the first burst of the sub-case.
 func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, spec ttlBurstSpec) {
 	t.Helper()
 	t.Logf("=== %s: flows=%v capturePorts=%v wantWeights=%v ===", spec.label, spec.flows, spec.capturePorts, spec.wantWeights)
@@ -1082,20 +1359,25 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 		if checkDUT {
 			now := tBefore
 			for _, pid := range allTTLPortIDs {
-				if v, ts, ok := state.streams[pid].latest(); ok {
+				if v, _, recvTS, ok := state.streams[pid].latest(); ok {
 					cBefore[pid] = v
 					haveBefore[pid] = true
-					if !ts.IsZero() && ts.Before(tBefore) && now.Sub(ts) <= 2*ttlSampleInterval {
-						tBefore = ts
+					if !recvTS.IsZero() && recvTS.Before(tBefore) && now.Sub(recvTS) <= 2*ttlSampleInterval {
+						tBefore = recvTS
 					}
-				} else if v, ok := gnmi.Lookup(t, args.dut, gnmi.OC().Interface(args.dut.Port(t, pid).Name()).Counters().OutPkts().State()).Val(); ok {
+				} else if v, ok := lookupDUTOutPkts(t, args.dut, args.dut.Port(t, pid).Name()); ok {
 					cBefore[pid] = v
 					haveBefore[pid] = true
 				}
 			}
 		}
 
-		beforeFlows, beforePorts := readMultiFlowCounters(t, args, spec.flows)
+		beforeFlows, beforePorts, err := readMultiFlowCounters(t, args, spec.flows, true)
+		if err != nil {
+			stopCap()
+			t.Errorf("%s (%s): failed reading pre-burst counters: %v", spec.label, capturePort, err)
+			continue
+		}
 		beforePort1Out, haveBeforePort1Out := gnmi.Lookup(t, args.otg, gnmi.OTG().Port(atePortNamelist[0]).Counters().OutFrames().State()).Val()
 
 		// Register Transmit == true watches before START so a fast 1.5s burst
@@ -1211,7 +1493,7 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 			}
 			txStopped = true
 			// Issue FlowTransmit STOP after FixedPackets completes to re-arm the
-			// flows on ATEs (such as IxNetwork) without calling PushConfig.
+			// flows on some ATEs without calling PushConfig.
 			args.otg.StopTraffic(t)
 		}
 		t.Cleanup(stopTx)
@@ -1237,7 +1519,15 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 				}
 			}
 		}
-		midFlows, midPorts := readMultiFlowCounters(t, args, spec.flows)
+		midFlows, midPorts, midErr := readMultiFlowCounters(t, args, spec.flows, false)
+		if midErr != nil {
+			t.Logf("%s (%s): mid-burst counter read failed (%v); reusing pre-burst snapshot so missing values do not trigger false reset detection", spec.label, capturePort, midErr)
+			midFlows = make(map[string]flowPair, len(beforeFlows))
+			for k, v := range beforeFlows {
+				midFlows[k] = v
+			}
+			midPorts = append([]uint64(nil), beforePorts...)
+		}
 		stopWatches := make([]*gnmi.Watcher[bool], 0, len(spec.flows))
 		for _, fn := range spec.flows {
 			stopWatches = append(stopWatches, gnmi.Watch(t, args.otg, gnmi.OTG().Flow(fn).Transmit().State(), ttlFlowStopTimeout, func(v *ygnmi.Value[bool]) bool {
@@ -1253,8 +1543,31 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 		if !allSawTransmitTrue {
 			// When Transmit==true was omitted/canceled early on a re-triggered
 			// FixedPackets burst, Transmit==false returns immediately; wait for
-			// TX/RX counters to settle and cover the full burst before STOP.
-			waitForMultiFlowSettled(t, args.otg, spec.flows, metricsSettleTimeout, 3*time.Second, tStart)
+			// per-burst OutPkts >= ttlPktCount and settled counters before STOP.
+			obsReset := make(map[string]bool, len(spec.flows))
+			anyMinReset := false
+			minMu.Lock()
+			for _, fn := range spec.flows {
+				if beforeFlows[fn].tx > 0 && (minTx[fn] < beforeFlows[fn].tx || midFlows[fn].tx < beforeFlows[fn].tx) {
+					obsReset[fn] = true
+					anyMinReset = true
+				}
+			}
+			for i := range beforePorts {
+				if beforePorts[i] > 0 && (minPorts[i] < beforePorts[i] || midPorts[i] < beforePorts[i]) {
+					anyMinReset = true
+				}
+			}
+			byCounter := sawStartByCounter
+			minMu.Unlock()
+			txTarget := &multiFlowTxTarget{
+				before:        beforeFlows,
+				minPkts:       ttlPktCount,
+				resetKnown:    state.ateResetsFlowsOnStart || anyMinReset,
+				sawStart:      anySawTransmitTrue || byCounter || anyMinReset,
+				observedReset: obsReset,
+			}
+			waitForMultiFlowSettled(t, args.otg, spec.flows, metricsSettleTimeout, 3*time.Second, tStart, txTarget)
 		}
 		tStop := time.Now()
 		stopTx()
@@ -1275,7 +1588,7 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 		startedByCounter := sawStartByCounter
 		minMu.Unlock()
 		if allSawTransmitTrue {
-			waitForMultiFlowSettled(t, args.otg, spec.flows, metricsSettleTimeout, 0, tStart)
+			waitForMultiFlowSettled(t, args.otg, spec.flows, metricsSettleTimeout, 0, tStart, nil)
 		}
 		stopCap()
 
@@ -1314,7 +1627,7 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 					}
 				} else {
 					for _, b := range exp.AllowedBuckets {
-						if b.WantWeight >= 0.20 && pcapRes.MatchedByFlowBucket[exp.Name][b.Name] < 1 {
+						if b.WantWeight >= minPerFlowBucketWeight && pcapRes.MatchedByFlowBucket[exp.Name][b.Name] < 1 {
 							t.Errorf("%s (%s): flow %s bucket %s matched 0 packets, want >= 1", spec.label, capturePort, exp.Name, b.Name)
 						}
 					}
@@ -1328,7 +1641,13 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 			}
 		}
 
-		afterFlows, afterPorts := readMultiFlowCounters(t, args, spec.flows)
+		afterFlows, afterPorts, err := readMultiFlowCounters(t, args, spec.flows, false)
+		if err != nil {
+			t.Errorf("%s (%s): failed reading post-burst counters: %v", spec.label, capturePort, err)
+			state.dutCountersDirty = true
+			state.lastBurstStop = tStop
+			continue
+		}
 		if len(spec.flows) > 0 {
 			f0 := spec.flows[0]
 			t.Logf("%s (%s): flow %s counters before=(tx=%d,rx=%d) mid=(tx=%d,rx=%d) after=(tx=%d,rx=%d) portsBefore=%v portsMid=%v portsAfter=%v",
@@ -1394,28 +1713,37 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 		t.Logf("%s (%s): totalTx=%d totalRx=%d portInFrames=%v pcapMatched=%d (flowReset=%v portReset=%v)",
 			spec.label, capturePort, totalTx, totalRx, portDeltas, pcapRes.TotalMatched, flowReset, portReset)
 
+		wantTotalTx := uint64(len(spec.flows) * ttlPktCount)
 		if totalTx == 0 {
 			t.Errorf("%s (%s): totalTx=0", spec.label, capturePort)
-		} else if spec.wantWeights[0] > 0 {
-			if capturePort == atePortNamelist[0] && pcapRes.TotalMismatches == 0 {
-				lossPct, err := baseScenario.ValidateFallbackLoss(totalTx, totalRx, pcapRes.TotalMatched, ttlMaxLossPct, ttlMaxLossPct)
-				t.Logf("%s (%s): fallback lossPct=%.2f%%", spec.label, capturePort, lossPct)
-				if err != nil {
-					t.Errorf("%s (%s): %v", spec.label, capturePort, err)
-				}
-			} else if capturePort != atePortNamelist[0] {
-				if err := baseScenario.ValidateMinInFrames(totalTx, portDeltas, ttlMaxLossPct); err != nil {
-					t.Errorf("%s (%s): %v", spec.label, capturePort, err)
-				}
-			}
 		} else {
-			if totalRx > totalTx {
-				t.Errorf("%s (%s): totalRx=%d > totalTx=%d", spec.label, capturePort, totalRx, totalTx)
+			if totalTx < wantTotalTx {
+				t.Errorf("%s (%s): short burst totalTx=%d, want %d", spec.label, capturePort, totalTx, wantTotalTx)
+			}
+			if spec.wantWeights[0] > 0 {
+				if capturePort == atePortNamelist[0] && pcapRes.TotalMismatches == 0 {
+					lossPct, err := baseScenario.ValidateFallbackLoss(totalTx, totalRx, pcapRes.TotalMatched, ttlMaxLossPct, ttlMaxLossPct)
+					t.Logf("%s (%s): fallback lossPct=%.2f%%", spec.label, capturePort, lossPct)
+					if err != nil {
+						t.Errorf("%s (%s): %v", spec.label, capturePort, err)
+					}
+				} else if capturePort != atePortNamelist[0] {
+					if totalRx > totalTx {
+						t.Errorf("%s (%s): totalRx=%d > totalTx=%d", spec.label, capturePort, totalRx, totalTx)
+					}
+					if err := baseScenario.ValidateMinInFrames(totalTx, portDeltas, ttlMaxLossPct); err != nil {
+						t.Errorf("%s (%s): %v", spec.label, capturePort, err)
+					}
+				}
 			} else {
-				lossPct := float64(totalTx-totalRx) * 100.0 / float64(totalTx)
-				t.Logf("%s (%s): lossPct=%.2f%%", spec.label, capturePort, lossPct)
-				if lossPct > ttlMaxLossPct+0.01 {
-					t.Errorf("%s (%s): lossPct=%.2f%%, want <= %.2f%%", spec.label, capturePort, lossPct, ttlMaxLossPct)
+				if totalRx > totalTx {
+					t.Errorf("%s (%s): totalRx=%d > totalTx=%d", spec.label, capturePort, totalRx, totalTx)
+				} else {
+					lossPct := float64(totalTx-totalRx) * 100.0 / float64(totalTx)
+					t.Logf("%s (%s): lossPct=%.2f%%", spec.label, capturePort, lossPct)
+					if lossPct > ttlMaxLossPct+0.01 {
+						t.Errorf("%s (%s): lossPct=%.2f%%, want <= %.2f%%", spec.label, capturePort, lossPct, ttlMaxLossPct)
+					}
 				}
 			}
 		}
@@ -1428,16 +1756,20 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 
 		if totalTx > 0 {
 			if checkDUT {
-				verifyDUTOutPktsDelta(t, args.dut, state, spec.label, totalTx, spec.wantWeights, cBefore, haveBefore, tBefore, tStop)
-				for _, pid := range allTTLPortIDs {
-					if v, _, ok := state.streams[pid].latest(); ok {
-						if prev, exists := state.lastDUTCounter[pid]; !exists || v > prev {
-							state.lastDUTCounter[pid] = v
+				if verifyDUTOutPktsDelta(t, args.dut, state, spec.label, totalTx, spec.wantWeights, cBefore, haveBefore, tBefore, tStop) {
+					for _, pid := range allTTLPortIDs {
+						if v, _, _, ok := state.streams[pid].latest(); ok {
+							if prev, exists := state.lastDUTCounter[pid]; !exists || v > prev {
+								state.lastDUTCounter[pid] = v
+							}
 						}
+						delete(state.uncheckedMinPkts, pid)
 					}
-					delete(state.uncheckedMinPkts, pid)
+					state.dutCountersDirty = false
+				} else {
+					state.dutCountersDirty = true
+					state.lastBurstStop = tStop
 				}
-				state.dutCountersDirty = false
 			} else {
 				state.dutCountersDirty = true
 				state.lastBurstStop = tStop
@@ -1451,6 +1783,10 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 	}
 }
 
+// waitForDUTOutPktsSettled waits until active-port DUT out-pkts catch up to any
+// prior unchecked sequential bursts and stay within 5 frames/s across two fresh
+// 10 s SAMPLE ticks. Reads from the already-open SampleStream buffers (no RPCs
+// inside the ticker loop, avoiding samplestream.AwaitNext's timeout goroutine leak).
 func waitForDUTOutPktsSettled(t *testing.T, dut *ondatra.DUTDevice, state *ttlSuiteState, label string, wantWeights []float64) {
 	t.Helper()
 	var activePorts []string
@@ -1486,20 +1822,21 @@ func waitForDUTOutPktsSettled(t *testing.T, dut *ondatra.DUTDevice, state *ttlSu
 		same := havePrev
 		var parts []string
 		for _, pid := range activePorts {
-			v, ts, ok := state.streams[pid].latest()
-			if !ok || (!ts.IsZero() && !state.lastBurstStop.IsZero() && ts.Before(state.lastBurstStop)) {
+			v, sampleTS, recvTS, ok := state.streams[pid].latest()
+			if !ok || (!recvTS.IsZero() && !state.lastBurstStop.IsZero() && recvTS.Before(state.lastBurstStop)) {
 				allReady = false
 				continue
 			}
+			freshTS := sampleFreshTS(sampleTS, recvTS)
 			curVal[pid] = v
-			curTS[pid] = ts
+			curTS[pid] = freshTS
 			if base, hasBase := state.lastDUTCounter[pid]; hasBase {
 				if minAdd := state.uncheckedMinPkts[pid]; minAdd > 0 && v < base+minAdd {
 					allCaughtUp = false
 				}
 			}
 			if havePrev {
-				if !ts.IsZero() && !prevTS[pid].IsZero() && ts.Equal(prevTS[pid]) {
+				if !freshTS.IsZero() && !prevTS[pid].IsZero() && freshTS.Equal(prevTS[pid]) {
 					allFresh = false
 				}
 				if v < prevVal[pid] || v-prevVal[pid] > maxCPPerTick {
@@ -1525,7 +1862,11 @@ func waitForDUTOutPktsSettled(t *testing.T, dut *ondatra.DUTDevice, state *ttlSu
 	t.Logf("%s: pre-burst DUT out-pkts did not fully settle within %v (last: %s); proceeding", label, timeout, lastMsg)
 }
 
-func verifyDUTOutPktsDelta(t *testing.T, dut *ondatra.DUTDevice, state *ttlSuiteState, label string, tx uint64, wantWeights []float64, cBefore map[string]uint64, haveBefore map[string]bool, tBefore, tStop time.Time) {
+// verifyDUTOutPktsDelta waits for two consecutive fresh 10 s SAMPLE ticks after
+// tStop where every active port's out-pkts delta (and 2-port sum when applicable)
+// stays within the single-burst bounds and within 5 frames/s of the prior tick.
+// Returns true on verification and false on missing cBefore or timeout.
+func verifyDUTOutPktsDelta(t *testing.T, dut *ondatra.DUTDevice, state *ttlSuiteState, label string, tx uint64, wantWeights []float64, cBefore map[string]uint64, haveBefore map[string]bool, tBefore, tStop time.Time) bool {
 	t.Helper()
 	timeout := ttlCounterTimeout
 	if deviations.InterfaceCountersUpdateDelayed(dut) {
@@ -1538,18 +1879,32 @@ func verifyDUTOutPktsDelta(t *testing.T, dut *ondatra.DUTDevice, state *ttlSuite
 		}
 	}
 	if len(activePorts) == 0 {
-		return
+		return true
+	}
+	missingBefore := false
+	for _, i := range activePorts {
+		pid := allTTLPortIDs[i]
+		if !haveBefore[pid] {
+			t.Errorf("%s: missing pre-burst DUT out-pkts snapshot for %s", label, pid)
+			missingBefore = true
+		}
+	}
+	if missingBefore {
+		return false
 	}
 
-	// Wait across at least one full 10s SAMPLE interval after tStop, polling until
-	// every active port delta is in range and unchanged for 2 consecutive ticks.
+	// Read from the open SampleStream buffers once per 10 s SAMPLE interval
+	// (no RPCs inside the loop) until two consecutive fresh ticks are both in
+	// range and within the control-plane settle limit.
+	maxCPPerTick := baseScenario.MaxControlPlaneFramesPerPoll * uint64(ttlSampleInterval/time.Second)
 	ticker := time.NewTicker(ttlSampleInterval)
 	defer ticker.Stop()
 	deadline := time.Now().Add(timeout)
 
 	prevDelta := make(map[string]uint64, len(activePorts))
+	prevTS := make(map[string]time.Time, len(activePorts))
 	havePrev := false
-	stable := 0
+	prevInRange := false
 	var lastMsg string
 
 	for time.Now().Before(deadline) {
@@ -1559,23 +1914,29 @@ func verifyDUTOutPktsDelta(t *testing.T, dut *ondatra.DUTDevice, state *ttlSuite
 		cp := uint64(math.Max(100, 5*elapsed))
 
 		curDelta := make(map[string]uint64, len(activePorts))
+		curTS := make(map[string]time.Time, len(activePorts))
 		allReady := true
+		allFresh := true
 		allInRange := true
 		var sumDelta uint64
 		var parts []string
 		for _, i := range activePorts {
 			pid := allTTLPortIDs[i]
-			if !haveBefore[pid] {
-				continue
-			}
-			v, ts, ok := state.streams[pid].latest()
-			if !ok || (!ts.IsZero() && ts.Before(tStop)) {
+			v, sampleTS, recvTS, ok := state.streams[pid].latest()
+			if !ok || (!recvTS.IsZero() && recvTS.Before(tStop)) {
 				allReady = false
 				continue
+			}
+			freshTS := sampleFreshTS(sampleTS, recvTS)
+			curTS[pid] = freshTS
+			if havePrev && !freshTS.IsZero() && !prevTS[pid].IsZero() && freshTS.Equal(prevTS[pid]) {
+				allFresh = false
 			}
 			var d uint64
 			if v >= cBefore[pid] {
 				d = v - cBefore[pid]
+			} else {
+				t.Logf("%s: DUT %s out-pkts decreased (%d < cBefore %d); clamping delta to 0", label, pid, v, cBefore[pid])
 			}
 			curDelta[pid] = d
 			sumDelta += d
@@ -1603,12 +1964,11 @@ func verifyDUTOutPktsDelta(t *testing.T, dut *ondatra.DUTDevice, state *ttlSuite
 		}
 		lastMsg = strings.Join(parts, " ")
 		if !allReady {
-			stable = 0
 			havePrev = false
+			prevInRange = false
 			continue
 		}
 		same := havePrev
-		maxCPPerTick := baseScenario.MaxControlPlaneFramesPerPoll * uint64(ttlSampleInterval/time.Second)
 		if havePrev {
 			for _, i := range activePorts {
 				pid := allTTLPortIDs[i]
@@ -1618,22 +1978,23 @@ func verifyDUTOutPktsDelta(t *testing.T, dut *ondatra.DUTDevice, state *ttlSuite
 				}
 			}
 		}
-		if allInRange && same {
-			// Two consecutive samples within [lo, hi] and within the control-plane settle limit.
-			stable++
-			if stable >= 1 {
-				t.Logf("%s DUT out-pkts verified (cp=%d): %s", label, cp, lastMsg)
-				return
-			}
-		} else {
-			stable = 0
+		if allInRange && havePrev && prevInRange && allFresh && same {
+			t.Logf("%s DUT out-pkts verified (cp=%d): %s", label, cp, lastMsg)
+			return true
 		}
-		prevDelta = curDelta
-		havePrev = true
+		if !havePrev || allFresh {
+			prevDelta = curDelta
+			prevTS = curTS
+			prevInRange = allInRange
+			havePrev = true
+		}
 	}
 	t.Errorf("%s DUT out-pkts did not stabilize in range within %v (last: %s)", label, timeout, lastMsg)
+	return false
 }
 
+// nativeEncapExps builds IP-in-IP encapsulated expectations for the 4 native
+// flows (strict outer TTL T-1; inner TTL/HL may be T-1 or T).
 func nativeEncapExps(outerSrc string, buckets []baseScenario.TTLBucket) []baseScenario.TTLFlowExpectation {
 	return []baseScenario.TTLFlowExpectation{
 		{Name: flowV4TTL50, InnerDstIP: ipv4InnerDst, UDPDstPort: udpDstV4TTL50, ExpectEncap: true, OuterSrcIP: outerSrc, OuterProtocol: layers.IPProtocolIPv4, AllowedBuckets: buckets, CheckOuterTTL: true, AllowedOuterTTLs: []uint8{ttlLowEgress}, CheckInnerTTL: true, AllowedInnerTTLs: []uint8{ttlLowEgress, ttlLow}},
@@ -1643,6 +2004,8 @@ func nativeEncapExps(outerSrc string, buckets []baseScenario.TTLBucket) []baseSc
 	}
 }
 
+// nativeDecapExps builds decapsulated port-1 expectations for the 4 native
+// flows (strict egress TTL/HL == T-1 and zero residual tunnel outer DSTs).
 func nativeDecapExps() []baseScenario.TTLFlowExpectation {
 	return []baseScenario.TTLFlowExpectation{
 		{Name: flowV4TTL50, InnerDstIP: ipv4InnerDst, UDPDstPort: udpDstV4TTL50, ExpectEncap: false, CheckInnerTTL: true, AllowedInnerTTLs: []uint8{ttlLowEgress}, ForbiddenOuterDstIPs: allTunnelDstIPs},
@@ -1652,6 +2015,8 @@ func nativeDecapExps() []baseScenario.TTLFlowExpectation {
 	}
 }
 
+// nativeLeakExps builds encapsulation-agnostic zero-leak expectations for the
+// 4 native flows on ports expected to receive 0 test packets.
 func nativeLeakExps() []baseScenario.TTLFlowExpectation {
 	return []baseScenario.TTLFlowExpectation{
 		{Name: flowV4TTL50, InnerDstIP: ipv4InnerDst, UDPDstPort: udpDstV4TTL50, IgnoreEncap: true},
@@ -1661,6 +2026,8 @@ func nativeLeakExps() []baseScenario.TTLFlowExpectation {
 	}
 }
 
+// transitEncapExps builds IP-in-IP encapsulated expectations for the 4 transit
+// flows (strict outer TTL T_out-1; allowed inner TTL/HL supplied by caller).
 func transitEncapExps(outerSrc string, buckets []baseScenario.TTLBucket, innerLow, innerHigh []uint8) []baseScenario.TTLFlowExpectation {
 	return []baseScenario.TTLFlowExpectation{
 		{Name: flowTransit44A, InnerDstIP: ipv4InnerDst, UDPDstPort: udpDstTransit4A, ExpectEncap: true, OuterSrcIP: outerSrc, OuterProtocol: layers.IPProtocolIPv4, AllowedBuckets: buckets, CheckOuterTTL: true, AllowedOuterTTLs: []uint8{ttlLowEgress}, CheckInnerTTL: true, AllowedInnerTTLs: innerLow},
@@ -1670,6 +2037,8 @@ func transitEncapExps(outerSrc string, buckets []baseScenario.TTLBucket, innerLo
 	}
 }
 
+// transitDecapExps builds decapsulated port-1 expectations for the 4 transit
+// flows (strict egress TTL/HL == T_out-1 and zero residual tunnel outer DSTs).
 func transitDecapExps() []baseScenario.TTLFlowExpectation {
 	return []baseScenario.TTLFlowExpectation{
 		{Name: flowTransit44A, InnerDstIP: ipv4InnerDst, UDPDstPort: udpDstTransit4A, ExpectEncap: false, CheckInnerTTL: true, AllowedInnerTTLs: []uint8{ttlLowEgress}, ForbiddenOuterDstIPs: allTunnelDstIPs},
@@ -1679,6 +2048,8 @@ func transitDecapExps() []baseScenario.TTLFlowExpectation {
 	}
 }
 
+// transitLeakExps builds encapsulation-agnostic zero-leak expectations for the
+// 4 transit flows on ports expected to receive 0 test packets.
 func transitLeakExps() []baseScenario.TTLFlowExpectation {
 	return []baseScenario.TTLFlowExpectation{
 		{Name: flowTransit44A, InnerDstIP: ipv4InnerDst, UDPDstPort: udpDstTransit4A, IgnoreEncap: true},
@@ -1690,6 +2061,8 @@ func transitLeakExps() []baseScenario.TTLFlowExpectation {
 
 // runTE1628 implements README TE-16.2.8 (Baseline, 8a, 8b).
 func runTE1628(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuiteState) {
+	// Prerequisites: confirm LayoutBaseline, add shared IPv6 encap entry, and
+	// verify gRIBI/AFT and native encap policy-forwarding rules.
 	snap := ensureLayoutBaselineForTTL(ctx, t, args, state)
 	ensureTTLIPv6Entry(ctx, t, args, snap)
 	verifyTTLGRIBIAndAFT(t, args, true)
@@ -1719,8 +2092,9 @@ func runTE1628(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuit
 		{Name: "NH#16", OuterDstIP: gribiIPv4EntryVRF2222, DstMAC: baseScenario.MagicMAC2, WantWeight: 0.75},
 	}
 
-	// TE-16.2.8 Baseline (all 4 ports UP).
+	// Step 1: TE-16.2.8 Baseline (all 4 ports UP).
 	t.Run("Baseline", func(t *testing.T) {
+		t.Log("Description: All 4 ports UP; verify 25%/75% native encap TTL/HL across port-2 and port-3.")
 		runTTLBurstAndVerify(t, args, state, ttlBurstSpec{
 			label:        "TE-16.2.8 Baseline",
 			flows:        nativeTTLFlows,
@@ -1736,14 +2110,17 @@ func runTE1628(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuit
 	})
 
 	zeroBackup := deviations.EncapTunnelShutBackupNhgZeroTraffic(args.dut)
+	step8aLinkDown := false
 
-	// TE-16.2.8 Sub-case 8a — Single-tunnel FRR re-encapsulation.
+	// Step 2: TE-16.2.8 Sub-case 8a — Single-tunnel FRR re-encapsulation.
 	t.Run("8a Single-tunnel FRR re-encapsulation", func(t *testing.T) {
+		t.Log("Description: Shut down port-2; verify T1 fails over to backup NH#14 on port-4 with uniform-mode TTL/HL.")
 		downPorts = append(downPorts, "port2")
 		portState(t, args, []string{"port2"}, false)
 		if !verifyPortStatus(t, args, []string{"port2"}, false) {
 			t.Fatal("port2 failed to go DOWN")
 		}
+		step8aLinkDown = true
 		if zeroBackup {
 			runTTLBurstAndVerify(t, args, state, ttlBurstSpec{
 				label:        "TE-16.2.8 8a (zero-backup deviation)",
@@ -1771,11 +2148,15 @@ func runTE1628(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuit
 		})
 	})
 
-	// TE-16.2.8 Sub-case 8b — All-tunnels FRR re-encapsulation.
+	// Step 3: TE-16.2.8 Sub-case 8b — All-tunnels FRR re-encapsulation.
 	t.Run("8b All-tunnels FRR re-encapsulation", func(t *testing.T) {
 		if zeroBackup {
 			t.Skip("Skipping 8b backup-NHG TTL assertions under encap_tunnel_shut_backup_nhg_zero_traffic")
 		}
+		if !step8aLinkDown {
+			t.Skip("Skipping 8b because prerequisite port-2 shutdown in 8a did not complete")
+		}
+		t.Log("Description: Keeping port-2 DOWN, shut down port-3; verify 25%/75% NH#14/NH#16 split on port-4 with uniform-mode TTL/HL.")
 		downPorts = append(downPorts, "port3")
 		portState(t, args, []string{"port3"}, false)
 		if !verifyPortStatus(t, args, []string{"port3"}, false) {
@@ -1796,8 +2177,12 @@ func runTE1628(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuit
 
 // runTE1629 implements README TE-16.2.9 (9a, 9b, 9c).
 func runTE1629(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuiteState) {
+	// Prerequisites: confirm LayoutBaseline (including NHG#2/NHG#4 -> 2000) and
+	// idempotently add the shared IPv6 encap entry.
 	snap := ensureLayoutBaselineForTTL(ctx, t, args, state)
 	ensureTTLIPv6Entry(ctx, t, args, snap)
+	checkBackupNHG(t, snap, 2, 2000)
+	checkBackupNHG(t, snap, 4, 2000)
 
 	var downPorts []string
 	t.Cleanup(func() {
@@ -1815,14 +2200,17 @@ func runTE1629(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuit
 	}
 	reducedECMP := deviations.ReducedEcmpSetOnMixedEncapDecapNh(args.dut)
 	zeroBackup := deviations.EncapTunnelShutBackupNhgZeroTraffic(args.dut)
+	step9aLinkDown := false
 
-	// TE-16.2.9 Sub-case 9a — Single-tunnel double failure (NHG#2000).
+	// Step 1: TE-16.2.9 Sub-case 9a — Single-tunnel double failure (NHG#2000).
 	t.Run("9a Single-tunnel double failure", func(t *testing.T) {
+		t.Log("Description: Shut down port-2 and port-4; verify T1 decapsulates via NHG#2000 to port-1 (T-1) while T2 stays on port-3.")
 		downPorts = append(downPorts, "port2", "port4")
 		portState(t, args, []string{"port2", "port4"}, false)
 		if !verifyPortStatus(t, args, []string{"port2", "port4"}, false) {
 			t.Fatal("port2/port4 failed to go DOWN")
 		}
+		step9aLinkDown = true
 		if reducedECMP || zeroBackup {
 			runTTLBurstAndVerify(t, args, state, ttlBurstSpec{
 				label:        "TE-16.2.9 9a (reduced-ecmp/zero-backup)",
@@ -1848,11 +2236,15 @@ func runTE1629(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuit
 		})
 	})
 
-	// TE-16.2.9 Sub-case 9b — All-tunnels double failure (NHG#2000).
+	// Step 2: TE-16.2.9 Sub-case 9b — All-tunnels double failure (NHG#2000).
 	t.Run("9b All-tunnels double failure", func(t *testing.T) {
 		if zeroBackup {
 			t.Skip("Skipping 9b backup-NHG TTL assertions under encap_tunnel_shut_backup_nhg_zero_traffic")
 		}
+		if !step9aLinkDown {
+			t.Skip("Skipping 9b because prerequisite port-2/port-4 shutdown in 9a did not complete")
+		}
+		t.Log("Description: Keeping port-2 and port-4 DOWN, shut down port-3; verify 100% decapsulated port-1 egress with strict TTL/HL == T-1.")
 		downPorts = append(downPorts, "port3")
 		portState(t, args, []string{"port3"}, false)
 		if !verifyPortStatus(t, args, []string{"port3"}, false) {
@@ -1869,21 +2261,21 @@ func runTE1629(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuit
 		})
 	})
 
-	// TE-16.2.9 Sub-case 9c — All-tunnels direct backup-to-routing (NHG#1000/NHG#1001).
+	// Step 3: TE-16.2.9 Sub-case 9c — All-tunnels direct backup-to-routing (NHG#1000/NHG#1001).
 	t.Run("9c All-tunnels direct backup-to-routing", func(t *testing.T) {
 		if zeroBackup {
 			t.Skip("Skipping 9c backup-NHG TTL assertions under encap_tunnel_shut_backup_nhg_zero_traffic")
 		}
+		t.Log("Description: Restore port-2..4 UP, override NHG#1000/1001 to NH#1200/1201, shut down port-2 and port-3; verify 100% decapsulated port-1 egress (T-1) and 0 leak on port-4.")
 		portState(t, args, []string{"port2", "port3", "port4"}, true)
-		downPorts = nil
 		if !verifyPortStatus(t, args, []string{"port2", "port3", "port4"}, true) {
 			t.Fatal("port2-port4 failed to return UP before 9c")
 		}
-		cleanupOverride := applyDirectBackupOverride(ctx, t, args, []nhgOverride{
+		downPorts = nil
+		applyDirectBackupOverride(ctx, t, args, []nhgOverride{
 			{nhgID: 1000, tmpNHID: 1200, origNHID: 1000},
 			{nhgID: 1001, tmpNHID: 1201, origNHID: 1001},
 		}, &downPorts)
-		t.Cleanup(cleanupOverride)
 
 		downPorts = append(downPorts, "port2", "port3")
 		portState(t, args, []string{"port2", "port3"}, false)
@@ -1901,13 +2293,15 @@ func runTE1629(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuit
 			},
 		})
 	})
-	if zeroBackup {
+	if zeroBackup && !t.Failed() {
 		t.Skip("Skipping TE-16.2.9 under encap_tunnel_shut_backup_nhg_zero_traffic (zero FRR/decap TTL checks ran)")
 	}
 }
 
 // runTE16210 implements README TE-16.2.10 (Baseline, 10a, 10b).
 func runTE16210(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuiteState) {
+	// Prerequisites: confirm LayoutBaseline, transit decap-fallback policy rules,
+	// and absence of 203.0.113.1/32 from DECAP_TE_VRF.
 	snap := ensureLayoutBaselineForTTL(ctx, t, args, state)
 	verifyVRFSelectionPolicyRules(t, args.dut, true)
 	if _, present := snap.v4[niDecapTeVrf][netip.MustParsePrefix(gribiIPv4EntryVRF1111+"/32")]; present {
@@ -1931,8 +2325,9 @@ func runTE16210(ctx context.Context, t *testing.T, args *testArgs, state *ttlSui
 		{Name: "NH#14", OuterDstIP: gribiIPv4EntryVRF2221, DstMAC: baseScenario.MagicMAC1, WantWeight: 1.0},
 	}
 
-	// TE-16.2.10 Baseline — Pure transit sanity check (all 4 ports UP).
+	// Step 1: TE-16.2.10 Baseline — Pure transit sanity check (all 4 ports UP).
 	t.Run("Baseline pure transit", func(t *testing.T) {
+		t.Log("Description: All 4 ports UP; verify 100% transit forwarding on port-2 ({M1,M2,M3} union) with outer T_out-1 and strict inner T_in.")
 		runTTLBurstAndVerify(t, args, state, ttlBurstSpec{
 			label:        "TE-16.2.10 Baseline",
 			flows:        transitTTLFlows,
@@ -1947,17 +2342,21 @@ func runTE16210(ctx context.Context, t *testing.T, args *testArgs, state *ttlSui
 		})
 	})
 
-	if deviations.EncapTunnelShutBackupNhgZeroTraffic(args.dut) {
-		t.Skip("Skipping 10a and 10b backup-NHG TTL assertions under encap_tunnel_shut_backup_nhg_zero_traffic")
-	}
+	zeroBackup := deviations.EncapTunnelShutBackupNhgZeroTraffic(args.dut)
+	step10aLinkDown := false
 
-	// TE-16.2.10 Sub-case 10a — Transit FRR decap-and-re-encapsulation.
+	// Step 2: TE-16.2.10 Sub-case 10a — Transit FRR decap-and-re-encapsulation.
 	t.Run("10a Transit FRR re-encapsulation", func(t *testing.T) {
+		if zeroBackup {
+			t.Skip("Skipping 10a backup-NHG TTL assertions under encap_tunnel_shut_backup_nhg_zero_traffic")
+		}
+		t.Log("Description: Shut down port-2; verify 100% transit re-encap onto port-4 NH#14 with outer T_out-1 and inner T_out-1 or T_in.")
 		downPorts = append(downPorts, "port2")
 		portState(t, args, []string{"port2"}, false)
 		if !verifyPortStatus(t, args, []string{"port2"}, false) {
 			t.Fatal("port2 failed to go DOWN")
 		}
+		step10aLinkDown = true
 		runTTLBurstAndVerify(t, args, state, ttlBurstSpec{
 			label:        "TE-16.2.10 10a",
 			flows:        transitTTLFlows,
@@ -1971,8 +2370,15 @@ func runTE16210(ctx context.Context, t *testing.T, args *testArgs, state *ttlSui
 		})
 	})
 
-	// TE-16.2.10 Sub-case 10b — Double failure (NHG#2000).
+	// Step 3: TE-16.2.10 Sub-case 10b — Double failure (NHG#2000).
 	t.Run("10b Transit FRR decap double failure", func(t *testing.T) {
+		if zeroBackup {
+			t.Skip("Skipping 10b (double) backup-NHG TTL assertions under encap_tunnel_shut_backup_nhg_zero_traffic")
+		}
+		if !step10aLinkDown {
+			t.Skip("Skipping 10b (double) because prerequisite port-2 shutdown in 10a did not complete")
+		}
+		t.Log("Description: Keeping port-2 DOWN, shut down port-4; verify 100% decapsulated port-1 egress with strict TTL/HL == T_out-1.")
 		downPorts = append(downPorts, "port4")
 		portState(t, args, []string{"port4"}, false)
 		if !verifyPortStatus(t, args, []string{"port4"}, false) {
@@ -1990,17 +2396,20 @@ func runTE16210(ctx context.Context, t *testing.T, args *testArgs, state *ttlSui
 		})
 	})
 
-	// TE-16.2.10 Sub-case 10b — Direct backup-to-routing (NHG#1000 -> NH#1100).
+	// Step 4: TE-16.2.10 Sub-case 10b — Direct backup-to-routing (NHG#1000 -> NH#1100).
 	t.Run("10b Transit FRR decap direct backup-to-routing", func(t *testing.T) {
+		if zeroBackup {
+			t.Skip("Skipping 10b (direct) backup-NHG TTL assertions under encap_tunnel_shut_backup_nhg_zero_traffic")
+		}
+		t.Log("Description: Restore port-2 and port-4 UP, override NHG#1000 to NH#1100, shut down port-2; verify 100% decapsulated port-1 egress (T_out-1) and 0 leak on port-3/port-4.")
 		portState(t, args, []string{"port2", "port4"}, true)
-		downPorts = nil
 		if !verifyPortStatus(t, args, []string{"port2", "port4"}, true) {
 			t.Fatal("port2/port4 failed to return UP before 10b direct")
 		}
-		cleanupOverride := applyDirectBackupOverride(ctx, t, args, []nhgOverride{
+		downPorts = nil
+		applyDirectBackupOverride(ctx, t, args, []nhgOverride{
 			{nhgID: 1000, tmpNHID: 1100, origNHID: 1000},
 		}, &downPorts)
-		t.Cleanup(cleanupOverride)
 
 		downPorts = append(downPorts, "port2")
 		portState(t, args, []string{"port2"}, false)
