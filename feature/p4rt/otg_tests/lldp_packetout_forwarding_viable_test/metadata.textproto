@@ -1,0 +1,7 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "3dec93af-473b-49f9-afbc-3689bd7bff4c"
+plan_id: "P4RT-7.3"
+description: "LLDP: PacketOut on forwarding-viable=false ports"
+testbed: TESTBED_DUT_ATE_2LINKS
