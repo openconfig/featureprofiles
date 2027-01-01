@@ -58,11 +58,11 @@ waits (about 15 minutes) is below `test_deadline`.
 | `oper_state_timeout` | 120 s | Maximum wait for interface/aggregate `oper-status` and LACP member state. |
 | `p4rt_device_id` | 1 | P4RT device ID configured on the integrated circuit(s) hosting DUT port-1 and port-2. |
 | `p4rt_election_id` | high 0, low chosen at run time | Election ID of the primary P4RT controller. The low value is chosen at run time (for example, derived from the current time) so that it is higher than any election ID left on the DUT by an earlier session. |
-| `p4rt_port_id` | port-1 = 10, port-2 = 11 | Values of `/interfaces/interface/config/id`, used as P4RT `egress_port` metadata. |
+| `p4rt_port_id` | port-1 = 1001, port-2 = 1002 | Values of `/interfaces/interface/config/id`, used as P4RT `egress_port` metadata. The values are outside the range of aggregate interface numbers, so an ID that a DUT assigns automatically to `lag1` (for example its aggregate number) cannot be equal to them. |
 | `packetout_count` (N) | 50 | Number of LLDP `PacketOut` messages sent per send step. |
 | `packetout_pacing` | 10 messages/s | Controller send rate (each send step takes 5 s). |
 | `packet_rx_wait` | 30 s | Maximum wait, after the last message of a send step, for the target ATE port receive counter to show at least as many frames as were sent. |
-| `capture_drain_margin` | 2 s | Time the capture stays open after the target ATE port receive counter shows at least as many frames as were sent, so that frames still in flight are captured. Observed as a bounded ATE counter poll, not a sleep. |
+| `capture_drain_margin` | 5 s | Time the capture stays open after the target ATE port receive counter shows at least as many frames as were sent, so that frames still in flight are captured. Observed as a bounded ATE counter poll, not a sleep. |
 | `lldp_rx_tolerance` | 0 | Number of LLDP frames allowed to be missing per send step. Default is 0: all N frames must be received. |
 | `lacp_fast_timeout` | 3 s | LACP short timeout (3 x the `FAST` 1 s period). STEP L4 observes the drained member for at least this long. |
 
@@ -168,7 +168,7 @@ These rules apply to every step and every subtest.
 * Configure DUT port-1 (singleton):
   * `/interfaces/interface/config/type` = `ethernetCsmacd`,
     `/interfaces/interface/config/enabled` = `true`,
-    `/interfaces/interface/config/id` = `10`,
+    `/interfaces/interface/config/id` = `1001`,
     `/interfaces/interface/config/forwarding-viable` = `true`.
   * Subinterface `0` in network instance `DEFAULT`, with
     `/interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled` =
@@ -183,7 +183,7 @@ These rules apply to every step and every subtest.
     `/lacp/interfaces/interface/config/interval` = `FAST`.
   * DUT port-2: `/interfaces/interface/ethernet/config/aggregate-id` = `lag1`,
     `/interfaces/interface/config/enabled` = `true`,
-    `/interfaces/interface/config/id` = `11`,
+    `/interfaces/interface/config/id` = `1002`,
     `/interfaces/interface/config/forwarding-viable` = `true`.
   * `lag1` (`/interfaces/interface/config/enabled` = `true`) subinterface `0`
     in network instance `DEFAULT`, with IPv4 `enabled` = `true`: IPv4
@@ -211,7 +211,10 @@ These rules apply to every step and every subtest.
   * Set `/components/component/integrated-circuit/config/node-id` =
     `p4rt_device_id` on the integrated circuit hosting DUT port-1 and port-2,
     and verify `/components/component/integrated-circuit/state/node-id` and
-    `/interfaces/interface/state/id` (`10` and `11`).
+    `/interfaces/interface/state/id` (`1001` and `1002`). No P4RT interface
+    ID is configured on `lag1`; if the DUT reports one in
+    `/interfaces/interface/state/id` for `lag1`, it must differ from `1001`
+    and `1002`, otherwise the test stops with `FAIL (setup)`.
     If these ports are hosted on more than one integrated circuit, assign
     device IDs `1`, `2`, ... in ascending integrated-circuit name order, and
     open one primary controller connection per device ID, each with
@@ -253,15 +256,15 @@ before the drain, while the port is drained (Rule 2), and after the port is
 undrained.
 
 * STEP S1 - Baseline PacketOut. Send N LLDP `PacketOut` messages with
-  `egress_port` = `10` (port-1). Pass if N matching frames are captured on ATE
-  port-1 and none on ATE port-2. On failure, STEP S2 to S5 are `NOT RUN`.
+  `egress_port` = `1001` (port-1). Pass if N matching frames are captured on
+  ATE port-1 and none on ATE port-2. On failure, STEP S2 to S5 are `NOT RUN`.
 * STEP S2 - Drain port-1. Set `forwarding-viable` = `false` on DUT port-1 and
   verify the state is `false` on DUT port-1, and still `true` on DUT port-2,
   within `fv_state_timeout`.
 * STEP S3 - PacketOut on the drained port (Rule 2). Send N LLDP `PacketOut`
-  messages with `egress_port` = `10`. Pass if N matching frames are captured
-  on ATE port-1 and none on ATE port-2. Fail if fewer are received; zero
-  frames received is the expected signature of a DUT that suppresses
+  messages with `egress_port` = `1001`. Pass if N matching frames are
+  captured on ATE port-1 and none on ATE port-2. Fail if fewer are received;
+  zero frames received is the expected signature of a DUT that suppresses
   controller LLDP on drained ports.
 * STEP S4 - Undrain port-1. Set `forwarding-viable` = `true` and verify the
   state is `true` within `fv_state_timeout`.
@@ -278,7 +281,7 @@ undrained.
         "config": {
           "name": "port1",
           "type": "iana-if-type:ethernetCsmacd",
-          "id": 10,
+          "id": 1001,
           "forwarding-viable": false
         }
       }
@@ -300,7 +303,7 @@ the member is undrained, and that the aggregate stays `UP` while its member
 is drained (Rule 1).
 
 * STEP L1 - Baseline. Verify `lag1` `oper-status` = `UP` and DUT port-2
-  `IN_SYNC`. Send N LLDP `PacketOut` messages with `egress_port` = `11`
+  `IN_SYNC`. Send N LLDP `PacketOut` messages with `egress_port` = `1002`
   (port-2). Pass if N matching frames are captured on ATE port-2 and none on
   ATE port-1. On failure, STEP L2 to L6 are `NOT RUN`.
 * STEP L2 - Drain the member. Set `forwarding-viable` = `false` on DUT port-2
@@ -310,13 +313,13 @@ is drained (Rule 1).
   `oper-status` remains `UP`, and DUT port-2 `oper-status` remains `UP` with
   LACP `synchronization` = `IN_SYNC`.
 * STEP L4 - PacketOut on the drained member (Rule 2). Send N LLDP `PacketOut`
-  messages with `egress_port` = `11`. Pass if N matching frames are captured
-  on ATE port-2 and none on ATE port-1, and if, after the send, DUT port-2
-  LACP `synchronization` stays `IN_SYNC` and `lag1` `oper-status` stays `UP`
-  for at least `lacp_fast_timeout` (observed with `Subscribe` `ON_CHANGE`, no
-  transition allowed). Fail if fewer frames are received; zero frames
-  received is the expected signature of a DUT that suppresses controller
-  LLDP on drained ports.
+  messages with `egress_port` = `1002`. Pass if N matching frames are
+  captured on ATE port-2 and none on ATE port-1, and if, after the send, DUT
+  port-2 LACP `synchronization` stays `IN_SYNC` and `lag1` `oper-status` stays
+  `UP` for at least `lacp_fast_timeout` (observed with `Subscribe`
+  `ON_CHANGE`, no transition allowed). Fail if fewer frames are received;
+  zero frames received is the expected signature of a DUT that suppresses
+  controller LLDP on drained ports.
 * STEP L5 - Undrain the member. Set `forwarding-viable` = `true` on DUT port-2
   and verify the state is `true` within `fv_state_timeout`.
 * STEP L6 - PacketOut after undrain. Same as STEP L4 with the member
@@ -346,7 +349,7 @@ is drained (Rule 1).
         "config": {
           "name": "port2",
           "type": "iana-if-type:ethernetCsmacd",
-          "id": 11,
+          "id": 1002,
           "forwarding-viable": false
         },
         "ethernet": {
