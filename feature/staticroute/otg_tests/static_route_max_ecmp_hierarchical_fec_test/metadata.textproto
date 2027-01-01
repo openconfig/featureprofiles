@@ -1,0 +1,7 @@
+# proto-file: github.com/openconfig/featureprofiles/proto/metadata.proto
+# proto-message: Metadata
+
+uuid: "cf0fa1e1-031e-41b8-a338-f01e9430e67e"
+plan_id: "RT-1.112"
+description: "Static Route Maximum ECMP with Hierarchical FEC Resolution"
+testbed: TESTBED_DUT_ATE_4LINKS
