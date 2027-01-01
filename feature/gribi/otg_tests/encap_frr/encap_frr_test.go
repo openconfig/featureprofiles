@@ -349,7 +349,7 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		teVRF222Wants = append(teVRF222Wants, fluent.OperationResult().
 			WithIPv4Operation(ip+"/32").
 			WithOperationType(constants.Add).
-			WithProgrammingResult(fluent.InstalledInFIB).
+			WithProgrammingResult(baseScenario.WantGRIBIProgrammingResult(dut)).
 			AsResult())
 	}
 	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, teVRF222Wants); err != nil {
@@ -409,7 +409,7 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		teVRF111Wants = append(teVRF111Wants, fluent.OperationResult().
 			WithIPv4Operation(ip+"/32").
 			WithOperationType(constants.Add).
-			WithProgrammingResult(fluent.InstalledInFIB).
+			WithProgrammingResult(baseScenario.WantGRIBIProgrammingResult(dut)).
 			AsResult())
 	}
 	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, teVRF111Wants); err != nil {
@@ -441,7 +441,7 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.OperationResult().
 			WithIPv4Operation(gribiIPv4EntryEncapVRF + "/24").
 			WithOperationType(constants.Add).
-			WithProgrammingResult(fluent.InstalledInFIB).
+			WithProgrammingResult(baseScenario.WantGRIBIProgrammingResult(dut)).
 			AsResult(),
 	}
 	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, encapWant); err != nil {
@@ -464,7 +464,7 @@ func configureGribiRoute(ctx context.Context, t *testing.T, dut *ondatra.DUTDevi
 		fluent.OperationResult().
 			WithIPv4Operation("0.0.0.0/0").
 			WithOperationType(constants.Add).
-			WithProgrammingResult(fluent.InstalledInFIB).
+			WithProgrammingResult(baseScenario.WantGRIBIProgrammingResult(dut)).
 			AsResult(),
 	}
 	if err := baseScenario.CheckNewGRIBIResults(client.Results(t), startIdx, defaultWant); err != nil {
@@ -511,6 +511,7 @@ func configureISIS(t *testing.T, dut *ondatra.DUTDevice, intfName, dutAreaAddres
 	if deviations.MissingIsisInterfaceAfiSafiEnable(dut) {
 		isisIntfLevelAfi.Enabled = nil
 	}
+	configureISISIPv6(dut, globalISIS, isisIntfLevel)
 
 	gnmi.Replace(t, dut, dutConfIsisPath.Config(), prot)
 }
@@ -672,6 +673,7 @@ func configureOTG(t *testing.T, dut *ondatra.DUTDevice, dutPorts []*ondatra.Port
 				SetCount(1).SetStep(1)
 			bgpNeti1Bgp4PeerRoutes.Addresses().Add().SetAddress(noMatchEncapDest).SetPrefix(32).
 				SetCount(1).SetStep(1)
+			addOTGBGPV6Routes(port.Name(), iDutBgp4Peer)
 		}
 	}
 	config.Captures().Add().SetName("packetCapture").
@@ -687,6 +689,11 @@ func configureOTG(t *testing.T, dut *ondatra.DUTDevice, dutPorts []*ondatra.Port
 	}
 
 	setEncapFlows(config)
+	ttlFlowsAdded := false
+	if dutPort1MAC := lookupDUTPortMAC(t, dut, "port1"); dutPort1MAC != "" {
+		addTTLFlows(config, dutPort1MAC)
+		ttlFlowsAdded = true
+	}
 
 	otg.PushConfig(t, config)
 	otg.StartProtocols(t)
@@ -701,6 +708,18 @@ func configureOTG(t *testing.T, dut *ondatra.DUTDevice, dutPorts []*ondatra.Port
 		t.Fatalf("DUT ports failed to reach OperStatus UP before WaitForARP")
 	}
 	otgutils.WaitForARP(t, otg, config, "IPv4")
+	if !ttlFlowsAdded {
+		dutPort1MAC := lookupOTGPort1GatewayMAC(t, otg)
+		addTTLFlows(config, dutPort1MAC)
+		otg.PushConfig(t, config)
+		otg.StartProtocols(t)
+		for _, dp := range dutPorts {
+			if got, ok := baseScenario.AwaitPortOperStatus(t, dut, dp.ID(), dp.Name(), oc.Interface_OperStatus_UP); !ok {
+				t.Fatalf("Get(DUT %v oper status after TTL flow push): got %v, want %v", dp.ID(), got, oc.Interface_OperStatus_UP)
+			}
+		}
+		otgutils.WaitForARP(t, otg, config, "IPv4")
+	}
 	pb, _ := config.Marshal().ToProto()
 	t.Log(pb.GetCaptures())
 	return config
@@ -1232,8 +1251,11 @@ func TestEncapFrr(t *testing.T) {
 	// Connect gRIBI client to DUT referred to as gRIBI - using PRESERVE persistence and
 	// SINGLE_PRIMARY mode, with FIB ACK requested. Specify gRIBI as the leader.
 	client := fluent.NewClient()
-	client.Connection().WithStub(gribic).WithPersistence().WithInitialElectionID(1, 0).
-		WithFIBACK().WithRedundancyMode(fluent.ElectedPrimaryClient)
+	conn := client.Connection().WithStub(gribic).WithPersistence().WithInitialElectionID(1, 0).
+		WithRedundancyMode(fluent.ElectedPrimaryClient)
+	if !deviations.GRIBIRIBAckOnly(dut) {
+		conn.WithFIBACK()
+	}
 	client.Start(ctx, t)
 	defer client.Stop(t)
 
@@ -1275,6 +1297,7 @@ func TestEncapFrr(t *testing.T) {
 			runEncapFrrSubtest(ctx, t, args, tc)
 		})
 	}
+	runTTLFRRSubtests(ctx, t, args)
 }
 
 func runEncapFrrSubtest(ctx context.Context, t *testing.T, args *testArgs, tc *baseScenario.TestCase) {

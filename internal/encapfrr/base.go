@@ -330,6 +330,15 @@ func formatOpResult(r *gribiclient.OpResult) string {
 	return r.String()
 }
 
+// WantGRIBIProgrammingResult returns the expected gRIBI programming result for
+// dut, accepting InstalledInRIB when gribi_riback_only is enabled.
+func WantGRIBIProgrammingResult(dut *ondatra.DUTDevice) fluent.ProgrammingResult {
+	if deviations.GRIBIRIBAckOnly(dut) {
+		return fluent.InstalledInRIB
+	}
+	return fluent.InstalledInFIB
+}
+
 // CheckNewGRIBIResults verifies that no operation result in results[startIdx:]
 // failed (FAILED, FIB_FAILED, ClientError, or ServerError) and that every
 // expected operation in wants appears in results[startIdx:].
@@ -505,7 +514,7 @@ func programBaseGRIBIBatch(ctx context.Context, t *testing.T, dut *ondatra.DUTDe
 		wants = append(wants, fluent.OperationResult().
 			WithIPv4Operation(ip+"/"+maskLen32).
 			WithOperationType(constants.Add).
-			WithProgrammingResult(fluent.InstalledInFIB).
+			WithProgrammingResult(WantGRIBIProgrammingResult(dut)).
 			AsResult())
 	}
 	results = client.Results(t)
