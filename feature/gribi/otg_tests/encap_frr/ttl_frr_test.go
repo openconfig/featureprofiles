@@ -278,18 +278,36 @@ func newDUTOutPktsStream(t *testing.T, dut *ondatra.DUTDevice, intfName string) 
 	}
 }
 
-// lookupDUTOutPkts performs a one-shot gNMI lookup of intfName's physical
-// out-pkts counter, honoring InterfaceCountersFromContainer.
-func lookupDUTOutPkts(t *testing.T, dut *ondatra.DUTDevice, intfName string) (uint64, bool) {
+// lookupDUTOutPktsBatch fetches physical out-pkts counters for portIDs in a
+// single gnmi.OCBatch() lookup, honoring InterfaceCountersFromContainer.
+func lookupDUTOutPktsBatch(t *testing.T, dut *ondatra.DUTDevice, portIDs []string) map[string]uint64 {
 	t.Helper()
-	if deviations.InterfaceCountersFromContainer(dut) {
-		c, ok := gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Counters().State()).Val()
-		if !ok || c == nil || c.OutPkts == nil {
-			return 0, false
-		}
-		return c.GetOutPkts(), true
+	out := make(map[string]uint64, len(portIDs))
+	if len(portIDs) == 0 {
+		return out
 	}
-	return gnmi.Lookup(t, dut, gnmi.OC().Interface(intfName).Counters().OutPkts().State()).Val()
+	fromContainer := deviations.InterfaceCountersFromContainer(dut)
+	batch := gnmi.OCBatch()
+	intfByPID := make(map[string]string, len(portIDs))
+	for _, pid := range portIDs {
+		intfName := dut.Port(t, pid).Name()
+		intfByPID[pid] = intfName
+		if fromContainer {
+			batch.AddPaths(gnmi.OC().Interface(intfName).Counters())
+		} else {
+			batch.AddPaths(gnmi.OC().Interface(intfName).Counters().OutPkts())
+		}
+	}
+	root, ok := gnmi.Lookup(t, dut, batch.State()).Val()
+	if !ok || root == nil {
+		return out
+	}
+	for pid, intfName := range intfByPID {
+		if intf := root.GetInterface(intfName); intf != nil && intf.Counters != nil && intf.Counters.OutPkts != nil {
+			out[pid] = intf.Counters.GetOutPkts()
+		}
+	}
+	return out
 }
 
 // sampleFreshTS picks the same-clock timestamp used to distinguish successive
@@ -1358,6 +1376,7 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 		tBefore := time.Now()
 		if checkDUT {
 			now := tBefore
+			var missingPIDs []string
 			for _, pid := range allTTLPortIDs {
 				if v, _, recvTS, ok := state.streams[pid].latest(); ok {
 					cBefore[pid] = v
@@ -1365,10 +1384,13 @@ func runTTLBurstAndVerify(t *testing.T, args *testArgs, state *ttlSuiteState, sp
 					if !recvTS.IsZero() && recvTS.Before(tBefore) && now.Sub(recvTS) <= 2*ttlSampleInterval {
 						tBefore = recvTS
 					}
-				} else if v, ok := lookupDUTOutPkts(t, args.dut, args.dut.Port(t, pid).Name()); ok {
-					cBefore[pid] = v
-					haveBefore[pid] = true
+				} else {
+					missingPIDs = append(missingPIDs, pid)
 				}
+			}
+			for pid, v := range lookupDUTOutPktsBatch(t, args.dut, missingPIDs) {
+				cBefore[pid] = v
+				haveBefore[pid] = true
 			}
 		}
 
