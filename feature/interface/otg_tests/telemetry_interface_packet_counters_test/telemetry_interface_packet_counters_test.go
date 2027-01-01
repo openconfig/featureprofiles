@@ -377,18 +377,45 @@ func verifyCounters(t *testing.T, dut *ondatra.DUTDevice, inPkts, outPkts []*ygn
 	return counterOK
 }
 
+func collectSamples(t *testing.T, dut *ondatra.DUTDevice, q ygnmi.SingletonQuery[uint64]) *gnmi.Collector[uint64] {
+	t.Helper()
+	return gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), q, 300*time.Second)
+}
+
 func validateInAndOutPktsPerSecond(t *testing.T, dut *ondatra.DUTDevice, i1, i2 *interfaces.InterfacePath) bool {
 	if deviations.InterfaceCountersFromContainer(dut) {
 		time.Sleep(10 * time.Second)
 		return true
 	}
-	// Subscribe to input/output interface counters
-	pktCounterOK := true
-	inInterfaceCountersSamples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i1.Counters().InPkts().State(), 300*time.Second)
-	outInterfaceCountersSamples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i2.Counters().OutPkts().State(), 300*time.Second)
+	checkSubif := !deviations.SubinterfacePacketCountersMissing(dut) && !deviations.DefaultSubinterfaceIPCountersUnsupported(dut)
+
+	// Start all applicable SAMPLE streams concurrently because IPv4 and IPv6
+	// dual-stack flows already run together across the same 300s traffic window.
+	inInterfaceCountersSamples := collectSamples(t, dut, i1.Counters().InPkts().State())
+	outInterfaceCountersSamples := collectSamples(t, dut, i2.Counters().OutPkts().State())
+	var inSubInterfaceSamples, outSubInterfaceSamples *gnmi.Collector[uint64]
+	var inSubInterfaceIpv6Samples, outSubInterfaceIpv6Samples *gnmi.Collector[uint64]
+	if checkSubif {
+		inSubInterfaceSamples = collectSamples(t, dut, i1.Subinterface(0).Ipv4().Counters().InPkts().State())
+		outSubInterfaceSamples = collectSamples(t, dut, i2.Subinterface(0).Ipv4().Counters().OutPkts().State())
+		inSubInterfaceIpv6Samples = collectSamples(t, dut, i1.Subinterface(0).Ipv6().Counters().InPkts().State())
+		outSubInterfaceIpv6Samples = collectSamples(t, dut, i2.Subinterface(0).Ipv6().Counters().OutPkts().State())
+	}
+
+	// Await all active collectors before asserting so none remain running on failure.
 	inInterfaceCountersPkts := inInterfaceCountersSamples.Await(t)
 	outInterfaceCountersPkts := outInterfaceCountersSamples.Await(t)
-	if got := verifyCounters(t, dut, inInterfaceCountersPkts, outInterfaceCountersPkts); got == false {
+	var inSubInterfacePkts, outSubInterfacePkts []*ygnmi.Value[uint64]
+	var inSubInterfaceIpv6Pkts, outSubInterfaceIpv6Pkts []*ygnmi.Value[uint64]
+	if checkSubif {
+		inSubInterfacePkts = inSubInterfaceSamples.Await(t)
+		outSubInterfacePkts = outSubInterfaceSamples.Await(t)
+		inSubInterfaceIpv6Pkts = inSubInterfaceIpv6Samples.Await(t)
+		outSubInterfaceIpv6Pkts = outSubInterfaceIpv6Samples.Await(t)
+	}
+
+	pktCounterOK := true
+	if !verifyCounters(t, dut, inInterfaceCountersPkts, outInterfaceCountersPkts) {
 		pktCounterOK = false
 		t.Fatalf("Interface Packet Counters are not updated every 30 second")
 	}
@@ -397,27 +424,17 @@ func validateInAndOutPktsPerSecond(t *testing.T, dut *ondatra.DUTDevice, i1, i2 
 		t.Log("Skipping IPv4/IPv6 subinterface SAMPLE: SubinterfacePacketCountersMissing")
 		return pktCounterOK
 	}
+	if !checkSubif {
+		return pktCounterOK
+	}
 
-	if !deviations.DefaultSubinterfaceIPCountersUnsupported(dut) {
-		// Subscribe to sub-interface ipv4 counters
-		inSubInterfaceSamples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i1.Subinterface(0).Ipv4().Counters().InPkts().State(), 300*time.Second)
-		outSubInterfaceSamples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i2.Subinterface(0).Ipv4().Counters().OutPkts().State(), 300*time.Second)
-		inSubInterfacePkts := inSubInterfaceSamples.Await(t)
-		outSubInterfacePkts := outSubInterfaceSamples.Await(t)
-		if got := verifyCounters(t, dut, inSubInterfacePkts, outSubInterfacePkts); got == false {
-			pktCounterOK = false
-			t.Fatalf("Sub-interface IPv4 Packet Counters are not updated every 30 second")
-		}
-
-		// Subscribe to sub-interface ipv6 counters
-		inSubInterfaceIpv6Samples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i1.Subinterface(0).Ipv6().Counters().InPkts().State(), 300*time.Second)
-		outSubInterfaceIpv6Samples := gnmi.Collect(t, dut.GNMIOpts().WithYGNMIOpts(ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE), ygnmi.WithSampleInterval(30*time.Second)), i2.Subinterface(0).Ipv6().Counters().OutPkts().State(), 300*time.Second)
-		inSubInterfaceIpv6Pkts := inSubInterfaceIpv6Samples.Await(t)
-		outSubInterfaceIpv6Pkts := outSubInterfaceIpv6Samples.Await(t)
-		if got := verifyCounters(t, dut, inSubInterfaceIpv6Pkts, outSubInterfaceIpv6Pkts); got == false {
-			pktCounterOK = false
-			t.Fatalf("Sub-interface IPv6 Packet Counters are not updated every 30 second")
-		}
+	if !verifyCounters(t, dut, inSubInterfacePkts, outSubInterfacePkts) {
+		pktCounterOK = false
+		t.Fatalf("Sub-interface IPv4 Packet Counters are not updated every 30 second")
+	}
+	if !verifyCounters(t, dut, inSubInterfaceIpv6Pkts, outSubInterfaceIpv6Pkts) {
+		pktCounterOK = false
+		t.Fatalf("Sub-interface IPv6 Packet Counters are not updated every 30 second")
 	}
 
 	return pktCounterOK
