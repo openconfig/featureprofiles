@@ -403,6 +403,16 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/ingress_policer/otg_tests/ingress_police_two_rate_three_color_with_classifier/ingress_police_two_rate_three_color_with_classifier_test.go"
 }
 test: {
+  id: "DP-2.8"
+  description: "Next-hop policy-tag 1r2c ingress policing and counter telemetry"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/nh_indexed_policer/otg_tests/nh_indexed_policer_test/README.md"
+}
+test: {
+  id: "DP-2.9"
+  description: "Next-hop policy-tag 1r2c ingress policing scale and cross-core LAG"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/qos/nh_indexed_policer/otg_tests/nh_indexed_policer_scale_test/README.md"
+}
+test: {
   id: "FP-1.1"
   description: "Power admin DOWN/UP Test"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/platform/tests/power_admin_down_up_test/README.md"
