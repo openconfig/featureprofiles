@@ -818,6 +818,7 @@ test: {
   id: "PLT-1.4"
   description: "Fan Tray Controller Inventory Consistency"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/platform/tests/fan_tray_controller_inventory_test/README.md"
+  exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/platform/tests/fan_tray_controller_inventory_test/fan_tray_controller_inventory_test.go"
 }
 test: {
   id: "Pathz-1"
