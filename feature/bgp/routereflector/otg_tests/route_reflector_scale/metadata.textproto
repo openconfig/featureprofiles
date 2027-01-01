@@ -29,6 +29,7 @@ platform_exceptions: {
     isis_level_enabled: true
     interface_ref_interface_id_format: true
     default_bgp_instance_name: "BGP"
+    bgp_route_reflector_client_via_cluster_id: true
   }
 }
 platform_exceptions: {
@@ -47,5 +48,8 @@ platform_exceptions: {
   }
   deviations: {
     default_bgp_instance_name: "BGP"
+    bgp_explicit_prefix_limit_received: true
+    explicit_interface_in_default_vrf: true
+    interface_enabled: true
   }
 }

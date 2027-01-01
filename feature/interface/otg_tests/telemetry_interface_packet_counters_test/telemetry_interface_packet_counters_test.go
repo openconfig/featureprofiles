@@ -52,8 +52,8 @@ func clearInterfaceCounters(t *testing.T, dut *ondatra.DUTDevice, intfName strin
 		cmd = fmt.Sprintf("clear interfaces statistics %s", intfName)
 	case ondatra.NOKIA:
 		cmd = fmt.Sprintf("tools interface %s statistics clear", intfName)
-		helpers.ExecuteShowCLI(t, dut, cmd)
-		t.Logf("Cleared interface counters with gNMI CLI origin %q", cmd)
+		helpers.GnmiCLIConfig(t, dut, cmd)
+		t.Logf("Cleared interface counters with gNMI Set origin cli %q", cmd)
 		return
 	default:
 		t.Logf("No CLI counter clear command defined for vendor %v", dut.Vendor())

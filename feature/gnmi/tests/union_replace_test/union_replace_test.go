@@ -1749,9 +1749,10 @@ func TestUnionReplace(t *testing.T) {
 				}
 				// get the cli config from DUT and add it to the SetBatch.
 				clicfg1 := cliConfig(t, dut)
-				if dut.Vendor() == ondatra.JUNIPER {
+				if dut.Vendor() == ondatra.JUNIPER || dut.Vendor() == ondatra.NOKIA {
 					// This subtest sets port1's speed itself, so port1's baseline speed is left out of
-					// the CLI part (Juniper rejects CLI and OC that set the same leaf).
+					// the CLI part (Juniper rejects CLI and OC that set the same leaf, and Nokia
+					// applies the CLI value over the OC one).
 					clicfg1 = withoutPortSpeed(t, dut, clicfg1, dp1.Name())
 				}
 				gnmi.BatchUnionReplaceCLI(sb, cliOrigin, clicfg1)

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,8 @@ import (
 	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // PortCount of topology
@@ -670,18 +673,77 @@ func VerifyPortsUp(t *testing.T, dev *ondatra.Device) {
 	}
 }
 
-// DeviationAristaBGPNeighborMaxPrefixes updates the max-prefixes of a specific BGP neighbor.
-// This is an Arista specific augmented model which sets the following path:
-// /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/prefix-limit/config/max-prefixes
-// Set max-prefixes to 0 will mean no limit will be set.
-// Tracking the removal of this deviation in b/438620249
-func DeviationAristaBGPNeighborMaxPrefixes(t *testing.T, dut *ondatra.DUTDevice, neighborIP string, maxPrefixes uint32) {
+var eosMajorMinorRe = regexp.MustCompile(`^(?i:EOS-)?(\d+)\.(\d+)`)
+
+// eosSupportsGlobalPrefixLimitReceived reports whether an EOS software-version
+// string is 4.37 or later (where global prefix-limit-received replaces the
+// legacy per-neighbor prefix-limit augment). ok is false when version cannot
+// be parsed as major.minor (for example, "eos" or empty).
+func eosSupportsGlobalPrefixLimitReceived(version string) (supported bool, ok bool) {
+	m := eosMajorMinorRe.FindStringSubmatch(strings.TrimSpace(version))
+	if m == nil {
+		return false, false
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return false, false
+	}
+	minor, err := strconv.Atoi(m[2])
+	if err != nil {
+		return false, false
+	}
+	return major > 4 || (major == 4 && minor >= 37), true
+}
+
+func setAristaGlobalPrefixLimitReceived(t *testing.T, dut *ondatra.DUTDevice, networkInstance string) error {
+	t.Helper()
 	gpbSetRequest := &gnmipb.SetRequest{
 		Update: []*gnmipb.Update{{
 			Path: &gnmipb.Path{
 				Elem: []*gnmipb.PathElem{
 					{Name: "network-instances"},
-					{Name: "network-instance", Key: map[string]string{"name": deviations.DefaultNetworkInstance(dut)}},
+					{Name: "network-instance", Key: map[string]string{"name": networkInstance}},
+					{Name: "protocols"},
+					{Name: "protocol", Key: map[string]string{"name": "BGP", "identifier": "BGP"}},
+					{Name: "bgp"},
+					{Name: "global"},
+					{Name: "prefix-limit-received"},
+					{Name: "config"},
+					{Name: "max-prefixes"},
+				},
+			},
+			Val: &gnmipb.TypedValue{
+				Value: &gnmipb.TypedValue_UintVal{
+					UintVal: 0,
+				},
+			},
+		}},
+	}
+	_, err := dut.RawAPIs().GNMI(t).Set(t.Context(), gpbSetRequest)
+	return err
+}
+
+func setAristaLegacyNeighborMaxPrefixes(t *testing.T, dut *ondatra.DUTDevice, networkInstance string, maxPrefixes uint32) {
+	t.Helper()
+	nbrVals := gnmi.LookupAll(t, dut, gnmi.OC().NetworkInstance(networkInstance).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Bgp().NeighborAny().NeighborAddress().Config())
+	var nbrs []string
+	for _, v := range nbrVals {
+		if addr, ok := v.Val(); ok && addr != "" {
+			nbrs = append(nbrs, addr)
+		}
+	}
+	sort.Strings(nbrs)
+	if len(nbrs) == 0 {
+		t.Logf("No configured BGP neighbors found in network-instance %q for legacy prefix-limit fallback", networkInstance)
+		return
+	}
+	updates := make([]*gnmipb.Update, 0, len(nbrs))
+	for _, neighborIP := range nbrs {
+		updates = append(updates, &gnmipb.Update{
+			Path: &gnmipb.Path{
+				Elem: []*gnmipb.PathElem{
+					{Name: "network-instances"},
+					{Name: "network-instance", Key: map[string]string{"name": networkInstance}},
 					{Name: "protocols"},
 					{Name: "protocol", Key: map[string]string{"name": "BGP", "identifier": "BGP"}},
 					{Name: "bgp"},
@@ -697,30 +759,66 @@ func DeviationAristaBGPNeighborMaxPrefixes(t *testing.T, dut *ondatra.DUTDevice,
 					UintVal: uint64(maxPrefixes),
 				},
 			},
-		}},
+		})
 	}
-	gnmiClient := dut.RawAPIs().GNMI(t)
-	if _, err := gnmiClient.Set(t.Context(), gpbSetRequest); err != nil {
-		t.Errorf("Unexpected error max-prefix: %v", err)
+	if _, err := dut.RawAPIs().GNMI(t).Set(t.Context(), &gnmipb.SetRequest{Update: updates}); err != nil {
+		t.Errorf("Unexpected error setting legacy per-neighbor prefix-limit on %v in %q: %v", nbrs, networkInstance, err)
 	}
 }
 
-// handleMaxPrefixesDeviation updates neighbor max prefixes only if deviation BGPMissingOCMaxPrefixesConfiguration
-// is set. TODO: Add config created in DeviationAristaBGPNeighborMaxPrefixes to the SetBatch.
-func handleMaxPrefixesDeviation(t *testing.T, dut *ondatra.DUTDevice, _ *gnmi.SetBatch, cfg BGPNeighborsConfig) error {
+// DeviationAristaBGPGlobalMaxPrefixes sets unlimited received BGP routes on
+// Arista when BGPMissingOCMaxPrefixesConfiguration is set.
+//
+// On EOS 4.37.0F and later, it sets the Arista-augmented global path:
+// /network-instances/network-instance/protocols/protocol/bgp/global/prefix-limit-received/config/max-prefixes
+// (mapped to "neighbor default maximum-routes 0").
+// On EOS 4.36.x and earlier, it falls back to the legacy per-neighbor path:
+// /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/prefix-limit/config/max-prefixes
+// for every configured BGP neighbor in networkInstance.
+//
+// The version is read from live /system/state/software-version. When the
+// version is absent or unparseable, it tries the global path first and falls
+// back to the legacy per-neighbor path only on InvalidArgument or Unimplemented.
+//
+// networkInstance is the OC network-instance / VRF name; empty uses the
+// default network-instance. Apply this after the BGP process and neighbors are
+// configured.
+func DeviationAristaBGPGlobalMaxPrefixes(t *testing.T, dut *ondatra.DUTDevice, networkInstance string) {
 	t.Helper()
 	if !deviations.BGPMissingOCMaxPrefixesConfiguration(dut) {
-		return nil
+		return
+	}
+	if networkInstance == "" {
+		networkInstance = deviations.DefaultNetworkInstance(dut)
 	}
 	switch dut.Vendor() {
 	case ondatra.ARISTA:
-		for _, nbr := range cfg.Nbrs {
-			DeviationAristaBGPNeighborMaxPrefixes(t, dut, nbr.Neighborip, 0)
+		var (
+			ver            string
+			knownSupported bool
+			parsed         bool
+		)
+		if v, ok := gnmi.Lookup(t, dut, gnmi.OC().System().SoftwareVersion().State()).Val(); ok {
+			ver = v
+			knownSupported, parsed = eosSupportsGlobalPrefixLimitReceived(ver)
+		}
+		if parsed && !knownSupported {
+			t.Logf("EOS version %q is < 4.37; using legacy per-neighbor prefix-limit path in network-instance %q", ver, networkInstance)
+			setAristaLegacyNeighborMaxPrefixes(t, dut, networkInstance, 0)
+			return
+		}
+		if err := setAristaGlobalPrefixLimitReceived(t, dut, networkInstance); err != nil {
+			code := status.Code(err)
+			if !parsed && (code == codes.InvalidArgument || code == codes.Unimplemented) {
+				t.Logf("Global prefix-limit-received rejected on EOS version %q (%v); falling back to legacy per-neighbor prefix-limit path in %q", ver, err, networkInstance)
+				setAristaLegacyNeighborMaxPrefixes(t, dut, networkInstance, 0)
+				return
+			}
+			t.Errorf("Unexpected error setting global prefix-limit-received (EOS %q): %v", ver, err)
 		}
 	default:
-		return fmt.Errorf("deviation not expected for vendor %v", dut.Vendor())
+		t.Fatalf("deviation BGPMissingOCMaxPrefixesConfiguration not expected for vendor %v", dut.Vendor())
 	}
-	return nil
 }
 
 // DeviationBgpRibStreamingConfigRequired updates required config for BGP RIB streaming
@@ -881,9 +979,6 @@ func CreateBGPNeighbors(t *testing.T, dut *ondatra.DUTDevice, sb *gnmi.SetBatch,
 			neighbor.GetOrCreateAfiSafi(oc.BgpTypes_AFI_SAFI_TYPE_IPV6_UNICAST).
 				SetEnabled(true)
 		}
-	}
-	if err := handleMaxPrefixesDeviation(t, dut, sb, cfg); err != nil {
-		return err
 	}
 	gnmi.BatchUpdate(sb, gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP").Config(), root.GetNetworkInstance(deviations.DefaultNetworkInstance(dut)).GetProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP"))
 	return nil
