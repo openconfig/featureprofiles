@@ -76,12 +76,12 @@ const (
 	operStateTimeout       = 120 * time.Second      // oper_state_timeout
 	p4rtDeviceIDBase       = uint64(1)              // p4rt_device_id
 	p4rtElectionIDHigh     = uint64(0)              // p4rt_election_id (high)
-	port1P4RTID            = uint32(10)             // p4rt_port_id port-1
-	port2P4RTID            = uint32(11)             // p4rt_port_id port-2
+	port1P4RTID            = uint32(1001)           // p4rt_port_id port-1
+	port2P4RTID            = uint32(1002)           // p4rt_port_id port-2
 	packetOutCount         = 50                     // packetout_count (N)
 	packetOutInterval      = 100 * time.Millisecond // packetout_pacing: 10 messages/s
 	packetRxWait           = 30 * time.Second       // packet_rx_wait
-	captureDrainMargin     = 2 * time.Second        // capture_drain_margin
+	captureDrainMargin     = 5 * time.Second        // capture_drain_margin
 	lldpRxTolerance        = 0                      // lldp_rx_tolerance
 	lacpFastTimeout        = 3 * time.Second        // lacp_fast_timeout
 
@@ -859,7 +859,7 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 	}
 
 	// README: Configure DUT port-1 (singleton): type ethernetCsmacd,
-	// enabled true, id 10, forwarding-viable true.
+	// enabled true, id 1001, forwarding-viable true.
 	p1 := &oc.Interface{
 		Name:             ygot.String(e.port1),
 		Type:             oc.IETFInterfaces_InterfaceType_ethernetCsmacd,
@@ -957,10 +957,20 @@ func (e *testEnv) journalAggregate(ctx context.Context) error {
 		return deleteIfPresent(ctx, c, memberAgg.Config())
 	}
 	deleteLAG := func(ctx context.Context) error {
-		if err := deleteIfPresent(ctx, c, gnmi.OC().Lacp().Interface(e.lagName).Config()); err != nil {
-			return err
+		lacpPath := gnmi.OC().Lacp().Interface(e.lagName).Config()
+		lagPath := gnmi.OC().Interface(e.lagName).Config()
+		// The LACP entry references lag1, so it is deleted first. Some DUTs
+		// accept deleting the LACP entry only after the aggregate interface is
+		// deleted (or remove it together with the aggregate); in that case lag1
+		// is deleted first and the LACP delete is retried, which succeeds if
+		// Get then shows the LACP entry absent.
+		if lacpErr := deleteIfPresent(ctx, c, lacpPath); lacpErr != nil {
+			if err := deleteIfPresent(ctx, c, lagPath); err != nil {
+				return fmt.Errorf("LACP entry first: %v; %s first: %v", lacpErr, e.lagName, err)
+			}
+			return deleteIfPresent(ctx, c, lacpPath)
 		}
-		return deleteIfPresent(ctx, c, gnmi.OC().Interface(e.lagName).Config())
+		return deleteIfPresent(ctx, c, lagPath)
 	}
 	awaitMemberReleased := func(ctx context.Context) error {
 		wctx, cancel := context.WithTimeout(ctx, operStateTimeout)
@@ -1039,7 +1049,7 @@ func (e *testEnv) configureAggregate(ctx context.Context, t *testing.T) {
 		Interval: oc.Lacp_LacpPeriodType_FAST,
 	}
 
-	// DUT port-2: aggregate-id lag1, enabled true, id 11,
+	// DUT port-2: aggregate-id lag1, enabled true, id 1002,
 	// forwarding-viable true.
 	member := &oc.Interface{
 		Name:             ygot.String(e.port2),
@@ -1196,7 +1206,7 @@ func (e *testEnv) configureP4RT(ctx context.Context, t *testing.T) {
 		e.sessions[port] = sessionByIC[ic]
 	}
 
-	// Verify /interfaces/interface/state/id (10 and 11).
+	// Verify /interfaces/interface/state/id (1001 and 1002).
 	for port, want := range map[string]uint32{e.port1: port1P4RTID, e.port2: port2P4RTID} {
 		wctx, cancel := context.WithTimeout(ctx, operStateTimeout)
 		_, err := ygnmi.Watch(wctx, e.dutC, gnmi.OC().Interface(port).Id().State(), func(v *ygnmi.Value[uint32]) error {
@@ -1209,6 +1219,20 @@ func (e *testEnv) configureP4RT(ctx context.Context, t *testing.T) {
 		if err != nil {
 			t.Fatalf("FAIL (setup): %s state/id is not %d: %v", port, want, err)
 		}
+	}
+	// No P4RT interface ID is configured on lag1; if the DUT reports one, it
+	// must differ from the port-1 and port-2 IDs.
+	rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	lagID, err := ygnmi.Lookup(rctx, e.dutC, gnmi.OC().Interface(e.lagName).Id().State())
+	cancel()
+	if err != nil {
+		t.Fatalf("FAIL (setup): reading %s state/id: %v", e.lagName, err)
+	}
+	if id, ok := lagID.Val(); ok {
+		if id == port1P4RTID || id == port2P4RTID {
+			t.Fatalf("FAIL (setup): %s reports P4RT interface ID %d, equal to a DUT port ID (%d, %d)", e.lagName, id, port1P4RTID, port2P4RTID)
+		}
+		t.Logf("README Setup: %s reports P4RT interface ID %d (assigned by the DUT, differs from %d and %d)", e.lagName, id, port1P4RTID, port2P4RTID)
 	}
 	t.Logf("README Setup: node-id state verified on %v; %s state/id %d, %s state/id %d", e.ics, e.port1, port1P4RTID, e.port2, port2P4RTID)
 }
@@ -1513,7 +1537,7 @@ func (e *testEnv) testSingletonDrain(t *testing.T) {
 		return
 	}
 
-	// STEP S1 - Baseline PacketOut: egress_port 10, N frames on ATE port-1,
+	// STEP S1 - Baseline PacketOut: egress_port 1001, N frames on ATE port-1,
 	// none on ATE port-2. On failure, STEP S2 to S5 are NOT RUN.
 	v, reason := e.packetOutStep(t, "S1", e.port1, port1P4RTID, e.atePort1ID, e.atePort2ID)
 	log.record(t, "S1", v, "%s", reason)
@@ -1564,7 +1588,7 @@ func (e *testEnv) testAggregateMemberDrain(t *testing.T) {
 	}
 
 	// STEP L1 - Baseline: lag1 UP, port-2 IN_SYNC, then N frames with
-	// egress_port 11 on ATE port-2, none on ATE port-1. On failure, STEP L2
+	// egress_port 1002 on ATE port-2, none on ATE port-1. On failure, STEP L2
 	// to L6 are NOT RUN.
 	v, reason := verdictPass, ""
 	if err := e.awaitOperUp(ctx, e.lagName); err != nil {
@@ -1621,7 +1645,7 @@ func (e *testEnv) testAggregateMemberDrain(t *testing.T) {
 }
 
 // memberPacketOutStep implements STEP L4 (and STEP L6, "same as STEP L4"):
-// send N controller LLDP frames with egress_port 11 and require N frames on
+// send N controller LLDP frames with egress_port 1002 and require N frames on
 // ATE port-2 and none on ATE port-1; then require DUT port-2 LACP
 // synchronization to stay IN_SYNC and lag1 oper-status to stay UP for at least
 // lacp_fast_timeout after the send (Subscribe ON_CHANGE, no transition).
