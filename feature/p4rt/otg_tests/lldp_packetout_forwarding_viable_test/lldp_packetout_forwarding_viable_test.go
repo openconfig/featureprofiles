@@ -358,6 +358,17 @@ type journalEntry struct {
 	desc   string
 	revert func(ctx context.Context) error
 	verify func(ctx context.Context) error
+	// timeout bounds one revert or verify attempt; zero means a few RPCs
+	// (3 x rpc_timeout). Entries that wait for state set a longer bound.
+	timeout time.Duration
+}
+
+// attemptTimeout returns the bound of one revert or verify attempt.
+func (je journalEntry) attemptTimeout() time.Duration {
+	if je.timeout > 0 {
+		return je.timeout
+	}
+	return 3 * rpcTimeout
 }
 
 // changeJournal records every DUT change before it is applied. Cleanup reverts
@@ -462,13 +473,15 @@ func callWithTimeout(timeout time.Duration, desc string, fn func() error) error 
 	}
 }
 
-// retryCleanup runs one cleanup action up to cleanupRetries times, each bounded
-// by rpcTimeout, with the README backoff, waiting for the DUT to answer before
-// each retry.
-func retryCleanup(ctx context.Context, c *ygnmi.Client, desc string, fn func(ctx context.Context) error) error {
+// retryCleanup runs one cleanup action up to cleanupRetries times, each attempt
+// bounded by attemptTimeout (rpc_timeout for a single RPC, plus the README
+// wait bound, such as fv_state_timeout or oper_state_timeout, when the action
+// waits for state), with the README backoff, waiting for the DUT to answer
+// before each retry.
+func retryCleanup(ctx context.Context, c *ygnmi.Client, desc string, attemptTimeout time.Duration, fn func(ctx context.Context) error) error {
 	var err error
 	for attempt := 0; attempt < cleanupRetries; attempt++ {
-		actx, cancel := context.WithTimeout(ctx, rpcTimeout)
+		actx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		err = fn(actx)
 		cancel()
 		if err == nil {
@@ -768,24 +781,32 @@ func TestLLDPPacketOutForwardingViable(t *testing.T) {
 // recordBaseline implements README "Record the DUT baseline".
 func (e *testEnv) recordBaseline(ctx context.Context, t *testing.T) {
 	t.Helper()
-	rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
-	defer cancel()
+	// Every read has its own rpc_timeout context, so a slow read (for
+	// example the integrated-circuit discovery below) never consumes the
+	// budget of the next one.
+	rctx := func() (context.Context, context.CancelFunc) { return context.WithTimeout(ctx, rpcTimeout) }
 
-	bt, err := ygnmi.Get(rctx, e.dutC, gnmi.OC().System().BootTime().State())
+	c1, cancel1 := rctx()
+	bt, err := ygnmi.Get(c1, e.dutC, gnmi.OC().System().BootTime().State())
+	cancel1()
 	if err != nil {
 		t.Fatalf("FAIL (setup): reading /system/state/boot-time: %v", err)
 	}
 	e.baseBootTime = bt
 
 	for _, p := range []string{e.port1, e.port2} {
-		s, err := ygnmi.Get(rctx, e.dutC, gnmi.OC().Interface(p).OperStatus().State())
+		c2, cancel2 := rctx()
+		s, err := ygnmi.Get(c2, e.dutC, gnmi.OC().Interface(p).OperStatus().State())
+		cancel2()
 		if err != nil {
 			t.Fatalf("FAIL (setup): reading oper-status of %s: %v", p, err)
 		}
 		e.baseOperStatus[p] = s
 	}
 
-	lv, err := ygnmi.Lookup(rctx, e.dutC, gnmi.OC().Lldp().Enabled().State())
+	c3, cancel3 := rctx()
+	lv, err := ygnmi.Lookup(c3, e.dutC, gnmi.OC().Lldp().Enabled().State())
+	cancel3()
 	if err != nil {
 		t.Fatalf("FAIL (setup): reading /lldp/state/enabled: %v", err)
 	}
@@ -816,7 +837,9 @@ func (e *testEnv) recordBaseline(ctx context.Context, t *testing.T) {
 	}
 	sort.Strings(e.ics)
 	for _, ic := range e.ics {
-		base, err := readConfig(rctx, e.dutC, gnmi.OC().Component(ic).IntegratedCircuit().NodeId().Config())
+		c4, cancel4 := rctx()
+		base, err := readConfig(c4, e.dutC, gnmi.OC().Component(ic).IntegratedCircuit().NodeId().Config())
+		cancel4()
 		if err != nil {
 			t.Fatalf("FAIL (setup): reading baseline node-id of %s: %v", ic, err)
 		}
@@ -859,13 +882,14 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 	}
 
 	// README: Configure DUT port-1 (singleton): type ethernetCsmacd,
-	// enabled true, id 1001, forwarding-viable true.
+	// enabled true, id 1001. forwarding-viable is not written in setup (its
+	// state must already be true, checked by the subtest entry conditions);
+	// some DUTs accept the leaf only when it is changed by a step.
 	p1 := &oc.Interface{
-		Name:             ygot.String(e.port1),
-		Type:             oc.IETFInterfaces_InterfaceType_ethernetCsmacd,
-		Enabled:          ygot.Bool(true),
-		Id:               ygot.Uint32(port1P4RTID),
-		ForwardingViable: ygot.Bool(true),
+		Name:    ygot.String(e.port1),
+		Type:    oc.IETFInterfaces_InterfaceType_ethernetCsmacd,
+		Enabled: ygot.Bool(true),
+		Id:      ygot.Uint32(port1P4RTID),
 	}
 	if deviations.ExplicitPortSpeed(e.dut) {
 		p1.GetOrCreateEthernet().PortSpeed = fptest.GetIfSpeed(t, e.dut.Port(t, "port1"))
@@ -874,7 +898,7 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 		_, err := ygnmi.Update(ctx, c, gnmi.OC().Interface(e.port1).Config(), p1)
 		return err
 	})
-	t.Logf("README Setup: DUT port-1 %s type ethernetCsmacd, enabled true, id %d, forwarding-viable true", e.port1, port1P4RTID)
+	t.Logf("README Setup: DUT port-1 %s type ethernetCsmacd, enabled true, id %d (forwarding-viable not written)", e.port1, port1P4RTID)
 
 	// README: Configure aggregate lag1 with DUT port-2 as its member. The
 	// aggregate is journaled as one entry because it is created by the test
@@ -885,7 +909,7 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 	must(e.journalMemberSubinterfaces(ctx), "record port-2 subinterfaces")
 	must(e.journalAggregate(ctx), "journal aggregate")
 	e.configureAggregate(ctx, t)
-	t.Logf("README Setup: %s ieee8023adLag, lag-type LACP, min-links 1, LACP ACTIVE/FAST, enabled true; member %s id %d, forwarding-viable true", e.lagName, e.port2, port2P4RTID)
+	t.Logf("README Setup: %s ieee8023adLag, lag-type LACP, min-links 1, LACP ACTIVE/FAST, enabled true; member %s id %d (forwarding-viable not written)", e.lagName, e.port2, port2P4RTID)
 
 	// README: subinterface 0 IPv4 (enabled true) on DUT port-1 and lag1
 	// (Cleanup Step 6 removes them). Whether subinterface 0 exists on DUT
@@ -1009,6 +1033,8 @@ func (e *testEnv) journalMemberSubinterfaces(ctx context.Context) error {
 	e.journal.add(journalEntry{
 		step: 7,
 		desc: fmt.Sprintf("%s subinterfaces recorded at baseline (%d)", port, len(baseVal)),
+		// One read plus one Update per recorded subinterface.
+		timeout: time.Duration(len(baseVal)+2) * rpcTimeout,
 		revert: func(ctx context.Context) error {
 			missing, err := diff(ctx)
 			if err != nil || len(missing) == 0 {
@@ -1140,7 +1166,10 @@ func (e *testEnv) journalAggregate(ctx context.Context) error {
 
 	e.journal.add(journalEntry{
 		step: 7,
-		desc: "aggregate " + e.lagName + " with member " + e.port2,
+		// Member release wait (oper_state_timeout) plus up to six RPCs
+		// (member, LACP and lag1 in either order).
+		timeout: operStateTimeout + 6*rpcTimeout,
+		desc:    "aggregate " + e.lagName + " with member " + e.port2,
 		revert: func(ctx context.Context) error {
 			// Order A: member aggregate-id first, wait until released, then
 			// the LACP entry and lag1.
@@ -1203,13 +1232,12 @@ func (e *testEnv) configureAggregate(ctx context.Context, t *testing.T) {
 		Interval: oc.Lacp_LacpPeriodType_FAST,
 	}
 
-	// DUT port-2: aggregate-id lag1, enabled true, id 1002,
-	// forwarding-viable true.
+	// DUT port-2: aggregate-id lag1, enabled true, id 1002 (forwarding-viable
+	// is not written in setup).
 	member := &oc.Interface{
-		Name:             ygot.String(e.port2),
-		Enabled:          ygot.Bool(true),
-		Id:               ygot.Uint32(port2P4RTID),
-		ForwardingViable: ygot.Bool(true),
+		Name:    ygot.String(e.port2),
+		Enabled: ygot.Bool(true),
+		Id:      ygot.Uint32(port2P4RTID),
 	}
 	member.GetOrCreateEthernet().AggregateId = ygot.String(e.lagName)
 	if deviations.ExplicitPortSpeed(e.dut) {
@@ -1537,9 +1565,10 @@ func (e *testEnv) checkEntryConditions(ctx context.Context) error {
 	if err := check(); err == nil {
 		return nil
 	}
-	// Re-apply once: forwarding-viable true and on-box LLDP disabled.
+	// Re-apply once: forwarding-viable true where the state is not true, and
+	// on-box LLDP disabled.
 	for _, p := range []string{e.port1, e.port2} {
-		if err := e.setFV(ctx, p, true); err != nil {
+		if err := e.undrainIfNeeded(ctx, p); err != nil {
 			return err
 		}
 	}
@@ -1660,16 +1689,31 @@ func (e *testEnv) drainStep(ctx context.Context, port, otherPort string, v bool)
 func (e *testEnv) registerSubtestRestore(t *testing.T, port string) {
 	t.Helper()
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*fvStateTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout+fvStateTimeout)
 		defer cancel()
-		if err := e.setFV(ctx, port, true); err != nil {
-			t.Errorf("subtest restore: %v", err)
-			return
-		}
-		if err := e.awaitFV(ctx, port, true); err != nil {
+		if err := e.undrainIfNeeded(ctx, port); err != nil {
 			t.Errorf("subtest restore: %v", err)
 		}
 	})
+}
+
+// undrainIfNeeded sets forwarding-viable true on port only if its state is not
+// already true (README forwarding-viable state rule), then verifies the state.
+// A port the test never drained is not written.
+func (e *testEnv) undrainIfNeeded(ctx context.Context, port string) error {
+	rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	cur, err := ygnmi.Lookup(rctx, e.dutC, gnmi.OC().Interface(port).ForwardingViable().State())
+	cancel()
+	if err != nil {
+		return fmt.Errorf("reading %s forwarding-viable state: %v", port, err)
+	}
+	if got, present := cur.Val(); fvStateMatches(got, present, true, e.missingDefaultOK) {
+		return nil
+	}
+	if err := e.setFV(ctx, port, true); err != nil {
+		return err
+	}
+	return e.awaitFV(ctx, port, true)
 }
 
 // -----------------------------------------------------------------------------
@@ -1858,13 +1902,10 @@ func (e *testEnv) cleanupStopATE(t *testing.T) {
 func (e *testEnv) cleanupUndrain(t *testing.T) {
 	ctx, cancel := e.cleanupContext()
 	defer cancel()
-	t.Log("README Cleanup Step 2: undrain DUT port-1 and port-2")
+	t.Log("README Cleanup Step 2: undrain DUT port-1 and port-2 where the state is not true")
 	for _, p := range []string{e.port1, e.port2} {
-		if err := retryCleanup(ctx, e.dutC, "Cleanup Step 2: undrain "+p, func(ctx context.Context) error {
-			if err := e.setFV(ctx, p, true); err != nil {
-				return err
-			}
-			return e.awaitFV(ctx, p, true)
+		if err := retryCleanup(ctx, e.dutC, "Cleanup Step 2: undrain "+p, 2*rpcTimeout+fvStateTimeout, func(ctx context.Context) error {
+			return e.undrainIfNeeded(ctx, p)
 		}); err != nil {
 			t.Errorf("README Cleanup Step 2: %v", err)
 		}
@@ -1877,7 +1918,7 @@ func (e *testEnv) cleanupTableEntry(t *testing.T, sess *p4rtSession) {
 	ctx, cancel := e.cleanupContext()
 	defer cancel()
 	t.Logf("README Cleanup Step 3: delete LLDP table entry on device %d and verify with Read", sess.deviceID)
-	if err := retryCleanup(ctx, e.dutC, "Cleanup Step 3: delete LLDP table entry", func(context.Context) error {
+	if err := retryCleanup(ctx, e.dutC, "Cleanup Step 3: delete LLDP table entry", 3*rpcTimeout, func(context.Context) error {
 		if err := e.writeTableEntry(sess, lldpTableEntry(p4pb.Update_DELETE)); err != nil {
 			if n, rerr := readTableEntries(sess); rerr == nil && n == 0 {
 				return nil // Already absent: idempotent success.
@@ -1914,7 +1955,7 @@ func (e *testEnv) cleanupRevertAndVerify(t *testing.T) {
 	// earlier action failed.
 	for _, entry := range e.journal.reversed() {
 		t.Logf("README Cleanup Step %d: revert %s", entry.step, entry.desc)
-		if err := retryCleanup(ctx, e.dutC, "revert "+entry.desc, func(ctx context.Context) error {
+		if err := retryCleanup(ctx, e.dutC, "revert "+entry.desc, entry.attemptTimeout(), func(ctx context.Context) error {
 			revertErr := entry.revert(ctx)
 			if verr := entry.verify(ctx); verr != nil {
 				if revertErr != nil {
@@ -1928,17 +1969,21 @@ func (e *testEnv) cleanupRevertAndVerify(t *testing.T) {
 		}
 	}
 
-	// Step 9 - Verify the post-state and DUT health.
+	// Step 9 - Verify the post-state and DUT health. Every check has its own
+	// timeout (rpc_timeout for a read, fv_state_timeout or oper_state_timeout
+	// for a wait).
 	t.Log("README Cleanup Step 9: verifying post-state and DUT health")
-	vctx, vcancel := context.WithTimeout(ctx, operStateTimeout)
-	defer vcancel()
+	read := func() (context.Context, context.CancelFunc) { return context.WithTimeout(ctx, rpcTimeout) }
 	for _, p := range []string{e.port1, e.port2} {
-		if err := e.awaitFV(vctx, p, true); err != nil {
+		if err := e.awaitFV(ctx, p, true); err != nil {
 			failures = append(failures, err.Error())
 		}
 	}
 	for _, entry := range e.journal.reversed() {
-		if err := entry.verify(vctx); err != nil {
+		vctx, vcancel := context.WithTimeout(ctx, entry.attemptTimeout())
+		err := entry.verify(vctx)
+		vcancel()
+		if err != nil {
 			failures = append(failures, err.Error())
 		}
 	}
@@ -1955,7 +2000,9 @@ func (e *testEnv) cleanupRevertAndVerify(t *testing.T) {
 			failures = append(failures, fmt.Sprintf("%s oper-status did not return to baseline %v: %v", p, want, err))
 		}
 	}
-	lv, err := ygnmi.Lookup(vctx, e.dutC, gnmi.OC().Lldp().Enabled().State())
+	lctx, lcancel := read()
+	lv, err := ygnmi.Lookup(lctx, e.dutC, gnmi.OC().Lldp().Enabled().State())
+	lcancel()
 	if err != nil {
 		failures = append(failures, fmt.Sprintf("reading /lldp/state/enabled: %v", err))
 	} else if got, present := lv.Val(); present != e.baseLLDPPresent || got != e.baseLLDPState {
@@ -1964,7 +2011,9 @@ func (e *testEnv) cleanupRevertAndVerify(t *testing.T) {
 		}
 	}
 	for ic, base := range e.baseNodeIDs {
-		cur, err := readConfig(vctx, e.dutC, gnmi.OC().Component(ic).IntegratedCircuit().NodeId().Config())
+		nctx, ncancel := read()
+		cur, err := readConfig(nctx, e.dutC, gnmi.OC().Component(ic).IntegratedCircuit().NodeId().Config())
+		ncancel()
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("reading node-id of %s: %v", ic, err))
 			continue
@@ -1975,7 +2024,10 @@ func (e *testEnv) cleanupRevertAndVerify(t *testing.T) {
 			failures = append(failures, fmt.Sprintf("%s node-id = %d (present %t), baseline %d (present %t)", ic, got, ok, want, wantOK))
 		}
 	}
-	if bt, err := ygnmi.Get(vctx, e.dutC, gnmi.OC().System().BootTime().State()); err != nil {
+	bctx, bcancel := read()
+	bt, err := ygnmi.Get(bctx, e.dutC, gnmi.OC().System().BootTime().State())
+	bcancel()
+	if err != nil {
 		failures = append(failures, fmt.Sprintf("reading /system/state/boot-time: %v", err))
 	} else if bt != e.baseBootTime {
 		failures = append(failures, fmt.Sprintf("/system/state/boot-time = %d, baseline %d (DUT rebooted or crashed)", bt, e.baseBootTime))
