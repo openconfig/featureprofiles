@@ -32,17 +32,13 @@ port, and DUT port-2 is the member of a one-member LACP aggregate.
 
 ```text
                      +---------------------------+
- ATE port-1 ---------| DUT port-1 (singleton)    |
+ ATE port-1 ---------| DUT port-1 (singleton)    |  IPv4 192.0.2.1/30
                      |                           |
- ATE port-2 ---------| DUT port-2 -- lag1 (LACP) |
+ ATE port-2 ---------| DUT port-2 -- lag1 (LACP) |  IPv4 192.0.2.5/30
                      +---------------------------+
                                  |
                        P4RT controller (test)
 ```
-
-No IP addressing is configured: controller-generated LLDP frames are sent
-with P4RT `PacketOut` and received by the ATE at layer 2, and L3 forwarding
-is out of scope.
 
 ## Parameters
 
@@ -59,13 +55,13 @@ waits (about 15 minutes) is below `test_deadline`.
 | `dut_reachability_timeout` | 120 s | Maximum wait for the DUT gNMI and P4RT services to answer before a cleanup action is retried. |
 | `rpc_timeout` | 30 s | Context timeout for every gNMI `Get`/`Set`, every P4RT unary RPC (`Write`, `SetForwardingPipelineConfig`) and every P4RT server-streaming `Read` (the stream must reach its end within the timeout). |
 | `fv_state_timeout` | 60 s | Maximum wait for `/interfaces/interface/state/forwarding-viable` to match the configured value. |
-| `oper_state_timeout` | 120 s | Maximum wait for interface/aggregate `oper-status` and LACP member state. |
+| `oper_state_timeout` | 120 s | Maximum wait for interface/aggregate `oper-status`, LACP member state, `/lldp/state/enabled` and the removal of `lag1` in Cleanup. |
 | `p4rt_device_id` | 1 | P4RT device ID configured on the integrated circuit(s) hosting DUT port-1 and port-2. |
 | `p4rt_election_id` | high 0, low chosen at run time | Election ID of the primary P4RT controller. The low value is chosen at run time (for example, derived from the current time) so that it is higher than any election ID left on the DUT by an earlier session. |
 | `p4rt_port_id` | port-1 = 1001, port-2 = 1002 | Values of `/interfaces/interface/config/id`, used as P4RT `egress_port` metadata. The values are outside the range of aggregate interface numbers, so an ID that a DUT assigns automatically to `lag1` (for example its aggregate number) cannot be equal to them. |
 | `packetout_count` (N) | 50 | Number of LLDP `PacketOut` messages sent per send step. |
 | `packetout_pacing` | 10 messages/s | Controller send rate (each send step takes 5 s). |
-| `packet_rx_wait` | 30 s | Maximum wait, after the last message of a send step, for the target ATE port receive counter to show at least as many frames as were sent. |
+| `packet_rx_wait` | 30 s | Maximum wait, after the last message of a send step, for the target ATE port receive counter to show at least as many frames as were sent. The same bound applies to the capture arming frame. |
 | `capture_drain_margin` | 5 s | Time the capture stays open after the target ATE port receive counter shows at least as many frames as were sent, so that frames still in flight are captured. Observed as a bounded ATE counter poll, not a sleep. |
 | `lldp_rx_tolerance` | 0 | Number of LLDP frames allowed to be missing per send step. Default is 0: all N frames must be received. |
 | `lacp_fast_timeout` | 3 s | LACP short timeout (3 x the `FAST` 1 s period). STEP L4 observes the drained member for at least this long. |
@@ -90,6 +86,15 @@ These rules apply to every step and every subtest.
   used only to trigger `StopCapture`; the captured frames are read
   (`GetCapture`) only after the capture is stopped, and only the captured
   frames decide the verdict.
+* Capture arming: after the capture window is started, the controller sends
+  one arming LLDP `PacketOut` (Port ID `p4rt73arm-<step>`, never counted) and
+  waits, bounded by `packet_rx_wait`, until the target ATE port receive
+  counter shows it; then the N frames of the step are sent.
+* If the target ATE port capture holds no frame of any kind while the target
+  ATE port receive counter rose by at least the number of messages sent, the
+  step is `FAIL (ATE capture empty)`, with the counter values, so that an ATE
+  capture problem is not reported as frames missing on the wire. It is never
+  reported as `PASS`.
 * Every PacketOut send step captures on both ATE port-1 and ATE port-2. A
   send step passes only if:
   * the target ATE port received all N unique sequence numbers of the step
@@ -145,19 +150,24 @@ These rules apply to every step and every subtest.
   | DUT port-1, DUT port-2 | DUT `port1`, `port2` |
   | ATE port-1, ATE port-2 | ATE `port1`, `port2` |
   | `lag1` | First aggregate interface name not present in the DUT baseline |
+  | Network instance | `DEFAULT` (name given by the existing `default_network_instance` deviation) |
+  | Subinterface | index `0` on DUT port-1 and `lag1` |
 
 * Record the DUT baseline with gNMI `Get` before any change. Configuration
   leaves are read with `Get` type `CONFIG`, so "absent" means "not configured
   through OpenConfig". Cleanup restores and verifies against this baseline:
   * The baseline value, or the absence, of every configuration leaf the test
-    writes on DUT port-1, port-2 and `lag1` (the change journal described
-    below).
+    writes on DUT port-1, port-2, `lag1` and the network-instance bindings
+    (the change journal described below).
   * `/lldp/config/enabled`.
   * `/components/component/integrated-circuit/config/node-id` on each
     integrated circuit hosting DUT port-1 and port-2 (value or absent).
   * `/interfaces/interface/state/oper-status` of DUT port-1 and port-2.
   * `/system/state/boot-time`, used to detect a DUT reboot or crash during the
     test.
+  * Whether subinterface `0` exists on DUT port-1
+    (`/interfaces/interface/subinterfaces/subinterface/config/index`), because
+    writing its IPv4 leaves creates it when it is absent.
   * The subinterface configuration of DUT port-2
     (`/interfaces/interface/subinterfaces/subinterface`), read only. The test
     does not write it, but adding a port to an aggregate can make some DUTs
@@ -184,9 +194,15 @@ These rules apply to every step and every subtest.
     conditions); it is written only by the drain and undrain steps, so that a
     DUT that rejects the leaf on a port fails at the step that needs it (STEP
     S2 or L2, `FAIL` with the DUT error), not in setup.
+  * Subinterface `0` in network instance `DEFAULT`, written as one entry with
+    `/interfaces/interface/subinterfaces/subinterface/config/index` = `0`,
+    `/interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled` =
+    `true` (not written on a DUT that uses the existing `ipv4_missing_enabled`
+    deviation, which enables IPv4 with the address) and IPv4 `192.0.2.1/30`
+    (`/interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/ip`,
+    `.../config/prefix-length` = `30`).
 * Configure aggregate `lag1` with DUT port-2 as its member:
   * `lag1`: `/interfaces/interface/config/type` = `ieee8023adLag`,
-    `/interfaces/interface/config/enabled` = `true`,
     `/interfaces/interface/aggregation/config/lag-type` = `LACP`,
     `/interfaces/interface/aggregation/config/min-links` = `1`.
   * `/lacp/interfaces/interface/config/lacp-mode` = `ACTIVE`,
@@ -196,13 +212,18 @@ These rules apply to every step and every subtest.
     `/interfaces/interface/config/enabled` = `true`,
     `/interfaces/interface/config/id` = `1002`, in the same request (some DUTs
     require `type` whenever an interface is configured).
+  * `lag1` (`/interfaces/interface/config/enabled` = `true`) subinterface `0`
+    (`config/index` = `0`, one entry as for DUT port-1) in network instance
+    `DEFAULT`, with IPv4 `enabled` = `true` (as for DUT port-1): IPv4
+    `192.0.2.5/30`.
 * Disable on-box LLDP: set `/lldp/config/enabled` = `false` and verify
-  `/lldp/state/enabled` = `false`, so that only controller-generated LLDP
-  frames are present on the wire.
+  `/lldp/state/enabled` = `false` within `oper_state_timeout` (on timeout the
+  last value, or its absence, is reported), so that only controller-generated
+  LLDP frames are present on the wire.
 * Configure the ATE:
-  * ATE port-1: MAC `02:00:01:01:01:01`.
+  * ATE port-1: MAC `02:00:01:01:01:01`, IPv4 `192.0.2.2/30`.
   * ATE port-2: one-member LACP aggregate (`ACTIVE`, interval `FAST`), MAC
-    `02:00:02:01:01:01`.
+    `02:00:02:01:01:01`, IPv4 `192.0.2.6/30`.
   * Packet captures on ATE port-1 and port-2, added before the configuration
     is pushed. Where the ATE supports a capture filter, filter on EtherType
     `0x88cc`; otherwise filter in software.
@@ -451,7 +472,7 @@ because another object still references what it removes.
   `/interfaces/interface/config/forwarding-viable` = `true` and verify the
   state within `fv_state_timeout`; a port whose state is already `true` is not
   written. This comes first so that no port is left drained even if
-  a later step fails. It is a safety step only: Step 6 then reverts the
+  a later step fails. It is a safety step only: Step 8 then reverts the
   journaled `forwarding-viable` leaf to its baseline, which means deleting it
   when it was absent at baseline.
 * Step 3 - Remove P4RT runtime state, in this order:
@@ -464,10 +485,17 @@ because another object still references what it removes.
     `/components/component/integrated-circuit/config/node-id` to its baseline
     value, or delete it if it was absent at baseline, and reset P4RT runtime
     state with the standard P4RT cleanup used by existing P4RT tests. This is
-    done before the port `id` leaves are reverted in Step 6.
+    done before the port `id` leaves are reverted in Step 8.
 * Step 4 - Restore LLDP: set `/lldp/config/enabled` to its baseline value (or
   delete it if it was absent at baseline).
-* Step 5 - Remove the aggregate. Either order is accepted, whichever the DUT
+* Step 5 - Remove network-instance bindings added by the test for DUT port-1
+  and `lag1` (`/network-instances/network-instance/interfaces/interface`), and
+  verify with `Get` that each binding is gone before their subinterfaces or
+  interfaces are changed.
+* Step 6 - Remove the IPv4 addresses added by the test on DUT port-1 and
+  `lag1`, then delete subinterface `0` of DUT port-1 if it was absent at
+  baseline.
+* Step 7 - Remove the aggregate. Either order is accepted, whichever the DUT
   accepts: remove `/interfaces/interface/ethernet/config/aggregate-id` from
   DUT port-2 and wait (`Watch`, `oper_state_timeout`) until
   `/interfaces/interface/ethernet/state/aggregate-id` is empty, then delete
@@ -476,20 +504,24 @@ because another object still references what it removes.
   `aggregate-id`. The `lag1` LACP configuration is deleted before interface
   `lag1`, or after it if the DUT rejects that order (a LACP configuration
   that the DUT removed together with `lag1` counts as deleted). In both cases
-  verify (`Watch` until it is gone, within `oper_state_timeout`, then `Get`)
-  that `lag1` no longer exists and that DUT port-2 has its baseline
-  `aggregate-id` (none if it was absent at baseline); if `lag1` is still
-  reported, the configuration the DUT still reports for it is logged with
+  verify (`Watch` until `lag1` `/interfaces/interface/config/type` is gone,
+  within `oper_state_timeout`, then `Get`) that `lag1` no longer has
+  configuration (`config/type` and `aggregation/config/lag-type` absent;
+  operational state that a DUT still reports for a removed aggregate is not
+  configuration) and that DUT port-2 has its baseline
+  `aggregate-id` (none if it was absent at baseline). If `lag1`
+  configuration remains, what the DUT still reports for `lag1` is logged with
   the failure. Then, if any DUT
   port-2 subinterface leaf recorded at baseline is missing or different (for
   example removed by the DUT when port-2 joined `lag1`), write the baseline
   subinterfaces back with a merge (`Update`) and verify them. Nothing is
   deleted from DUT port-2 in this step.
-* Step 6 - Restore the remaining journaled port leaves on DUT port-1 and
+* Step 8 - Restore the remaining journaled port leaves on DUT port-1 and
   port-2 (`/interfaces/interface/config/forwarding-viable`, `id`, type,
-  enabled and port speed) to their baseline values, or delete them if they
+  enabled and port speed) and the component `config/name` written with the
+  `node-id` to their baseline values, or delete them if they
   were absent at baseline.
-* Step 7 - Verify the post-state and DUT health:
+* Step 9 - Verify the post-state and DUT health:
   * `/interfaces/interface/state/forwarding-viable` is `true` on DUT port-1
     and port-2 (a missing value is accepted only under
     `missing_value_for_defaults`).
@@ -498,7 +530,8 @@ because another object still references what it removes.
     described in Cleanup rules, which are logged), and `lag1` no longer
     exists. Only journaled leaves and the recorded DUT port-2 subinterface
     configuration (below) are compared; no other configuration is checked.
-  * Every DUT port-2 subinterface leaf recorded at baseline is present with
+  * Subinterface `0` of DUT port-1 exists only if it existed at baseline, and
+    every DUT port-2 subinterface leaf recorded at baseline is present with
     its baseline value.
   * `/interfaces/interface/state/oper-status` of DUT port-1 and port-2
     returns to its baseline value within `oper_state_timeout`.
@@ -518,10 +551,10 @@ because another object still references what it removes.
 * A drain of one port never changes `forwarding-viable` state on the other
   port (checked in STEP S2 and STEP L2).
 * `/system/state/boot-time` is unchanged at the end of the test (checked in
-  Cleanup Step 7).
+  Cleanup Step 9).
 * The test changes configuration only on DUT port-1 and port-2, the new
-  `lag1` aggregate and its LACP entry, the global LLDP enable leaf, and the
-  P4RT `node-id`, and
+  `lag1` aggregate and its LACP entry, the network-instance bindings of the
+  test interfaces, the global LLDP enable leaf, and the P4RT `node-id`, and
   every one of these changes is journaled and reverted. No other
   configuration (for example hostname, management interfaces, LLDP timers or
   other aggregates) is modified.
@@ -553,10 +586,16 @@ paths:
   /interfaces/interface/aggregation/config/min-links:
   /interfaces/interface/ethernet/config/aggregate-id:
   /interfaces/interface/subinterfaces/subinterface/config/index:
+  /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/ip:
+  /interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/prefix-length:
+  /interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled:
   /lacp/interfaces/interface/config/interval:
   /lacp/interfaces/interface/config/lacp-mode:
   /lacp/interfaces/interface/config/name:
   /lldp/config/enabled:
+  /network-instances/network-instance/interfaces/interface/config/id:
+  /network-instances/network-instance/interfaces/interface/config/interface:
+  /network-instances/network-instance/interfaces/interface/config/subinterface:
 
   ## State paths
   /components/component/integrated-circuit/state/node-id:
