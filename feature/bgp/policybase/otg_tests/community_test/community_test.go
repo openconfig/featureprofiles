@@ -29,6 +29,7 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
 )
 
 const (
@@ -278,8 +279,7 @@ func TestCommunitySet(t *testing.T) {
 			otgutils.WaitForARP(t, bs.ATE.OTG(), bs.ATETop, "IPv4")
 			otgutils.WaitForARP(t, bs.ATE.OTG(), bs.ATETop, "IPv6")
 
-			// Verify BGP session after its reset with OTG push config & start
-			cfgplugins.VerifyDUTBGPEstablished(t, bs.DUT)
+			awaitBGPEstablished(t, bs)
 
 			t.Logf("Starting traffic for IPv4 and v6")
 			defer otgutils.LogFlowMetrics(t, bs.ATE.OTG(), bs.ATETop)
@@ -321,13 +321,22 @@ func testSetup(t *testing.T) *cfgplugins.BGPSession {
 
 	configureOTG(t, bs, prefixesV4, prefixesV6, communityMembers)
 	bs.PushAndStart(t)
-
-	t.Log("Verify DUT BGP sessions up")
-	cfgplugins.VerifyDUTBGPEstablished(t, bs.DUT)
-	t.Log("Verify OTG BGP sessions up")
-	cfgplugins.VerifyOTGBGPEstablished(t, bs.ATE)
+	awaitBGPEstablished(t, bs)
 
 	return bs
+}
+
+func awaitBGPEstablished(t *testing.T, bs *cfgplugins.BGPSession) {
+	t.Helper()
+
+	port := bs.ATEPorts[1]
+	bgp := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(bs.DUT)).Protocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, bgpName).Bgp()
+	for _, neighbor := range []string{port.IPv4, port.IPv6} {
+		gnmi.Await(t, bs.DUT, bgp.Neighbor(neighbor).SessionState().State(), 2*time.Minute, oc.Bgp_Neighbor_SessionState_ESTABLISHED)
+	}
+	for _, peer := range []string{port.Name + ".BGP4.peer", port.Name + ".BGP6.peer"} {
+		gnmi.Await(t, bs.ATE.OTG(), gnmi.OTG().BgpPeer(peer).SessionState().State(), 2*time.Minute, otgtelemetry.BgpPeer_SessionState_ESTABLISHED)
+	}
 }
 
 func TestCommunitySetUpdate(t *testing.T) {
@@ -356,8 +365,7 @@ func validateCommunitySetUpdateTraffic(t *testing.T, bs *cfgplugins.BGPSession) 
 	}
 	bs.PushAndStartATE(t)
 
-	// Verify BGP session after its reset with OTG push config & start
-	cfgplugins.VerifyDUTBGPEstablished(t, bs.DUT)
+	awaitBGPEstablished(t, bs)
 
 	t.Logf("Starting traffic for IPv4 and v6")
 	defer otgutils.LogFlowMetrics(t, bs.ATE.OTG(), bs.ATETop)
