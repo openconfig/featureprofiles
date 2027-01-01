@@ -165,7 +165,7 @@ This test verifies the `gNSI.Pathz.Probe` RPC functionality.
     *   Start a rotation and push a new policy that denies all access to `/system` for `spiffe://test-realm.foo.bar/role/reader`.
     *   Before finalization, call `gNSI.Pathz.Probe` specifying `policy_instance: POLICY_INSTANCE_SANDBOX`.
         *   Expect: `action: ACTION_DENY` for `MODE_READ` on `/system`.
-    *   Call `gNSI.Pathz.Probe` specifying `polcy_instance: POLICY_INSTANCE_ACTIVE`.
+    *   Call `gNSI.Pathz.Probe` specifying `policy_instance: POLICY_INSTANCE_ACTIVE`.
         *   Expect: `action: ACTION_PERMIT` (still using active `v1` policy).
     *   Abort the rotation.
 
@@ -184,6 +184,130 @@ This test verifies that a Pathz policy can be removed from the device using vend
     *   Execute the vendor-specific command to remove the Pathz policy.
 4.  **Verify Policy Cleared**:
     *   Call `gNSI.Pathz.Get` and verify that no policy is returned (or an empty policy is returned, or the RPC returns an error indicating no policy is configured).
+
+### Pathz-1.5: Pathz Probe Input Validation
+
+This test verifies that the `gnsi.pathz.v1.Pathz.Probe` RPC strictly validates
+mandatory request fields and enum values, failing closed with an
+`INVALID_ARGUMENT (3)` gRPC error rather than returning `OK (0)` with
+`ACTION_DENY`. Silently returning `OK` (`ACTION_DENY`) for malformed probe
+requests masks client request construction errors as legitimate policy denials
+during security auditing and pre-deployment policy verification.
+
+#### Procedure:
+
+1.  **Baseline Active Policy Setup and gNMI Subscription Verification**:
+    *   Record the DUT's pre-test active Pathz policy via `gNSI.Pathz.Get`
+        (`POLICY_INSTANCE_ACTIVE`, if set), then use `gNSI.Pathz.Rotate` to
+        push and finalize the baseline Pathz policy defined in `Baseline Setup`
+        using a unique version string (`version = "v1-probe-validation"`,
+        `created_on = 1700000000` Unix seconds, or `force_overwrite = true`)
+        over the DUT management gRPC endpoint (applicable over both IPv4 and
+        IPv6 management transport).
+    *   Use `gNMI.Subscribe` (`ON_CHANGE` / `SAMPLE` with bounded timeout; no
+        static sleep) to verify that:
+        *   `/system/gnmi-pathz-policies/policies/policy[instance=ACTIVE]/state/instance`
+            equals `ACTIVE`.
+        *   `/system/gnmi-pathz-policies/policies/policy[instance=ACTIVE]/state/version`
+            equals `"v1-probe-validation"`.
+        *   `/system/gnmi-pathz-policies/policies/policy[instance=ACTIVE]/state/created-on`
+            matches `UploadRequest.created_on` in represented time
+            (`oc-types:timeticks64` nanoseconds since Unix epoch, i.e.,
+            `1700000000000000000`).
+    *   Confirm positive baseline behavior with both an unkeyed and a keyed
+        `gnmi.Path`:
+        *   Call `gNSI.Pathz.Probe` with
+            `user = "spiffe://test-realm.foo.bar/role/reader"`,
+            `path = /system/state/hostname`
+            (`elem: [{name: "system"}, {name: "state"}, {name: "hostname"}]`),
+            `mode = MODE_READ (1)`, and
+            `policy_instance = POLICY_INSTANCE_ACTIVE (1)`.
+            *   Expect: gRPC status `OK (0)` with `action = ACTION_PERMIT` and
+                `version = "v1-probe-validation"`.
+        *   Call `gNSI.Pathz.Probe` with
+            `user = "spiffe://test-realm.foo.bar/role/admin"`,
+            `path = /interfaces/interface[name=<DUT_PORT1>]/config/description`
+            (where `<DUT_PORT1>` is a literal placeholder interface name
+            matching the `deny-admin-write-port1` rule in `Baseline Setup`, not
+            a physical port acquired via `dut.Port(...)` on `dut.testbed`),
+            `mode = MODE_WRITE (2)`, and
+            `policy_instance = POLICY_INSTANCE_ACTIVE (1)`.
+            *   Expect: gRPC status `OK (0)` with `action = ACTION_DENY` and
+                `version = "v1-probe-validation"`.
+    *   Record baseline counter values under
+        `/system/grpc-servers/grpc-server/gnmi-pathz-policy-counters/paths/path/state/reads/access-accepts`,
+        `/system/grpc-servers/grpc-server/gnmi-pathz-policy-counters/paths/path/state/reads/access-rejects`,
+        `/system/grpc-servers/grpc-server/gnmi-pathz-policy-counters/paths/path/state/writes/access-accepts`,
+        and
+        `/system/grpc-servers/grpc-server/gnmi-pathz-policy-counters/paths/path/state/writes/access-rejects`.
+2.  **Unspecified and Undefined `Mode` Validation**:
+    *   Call `gNSI.Pathz.Probe` with
+        `user = "spiffe://test-realm.foo.bar/role/reader"`,
+        `path = /system/state/hostname`, `mode = MODE_UNSPECIFIED (0)`, and
+        `policy_instance = POLICY_INSTANCE_ACTIVE (1)`.
+        *   Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)`
+            (including `ACTION_DENY`) is a test failure.
+    *   Call `gNSI.Pathz.Probe` with
+        `user = "spiffe://test-realm.foo.bar/role/reader"`,
+        `path = /system/state/hostname`, an undefined enum value `mode = 99`
+        (outside `{MODE_READ (1), MODE_WRITE (2)}`), and
+        `policy_instance = POLICY_INSTANCE_ACTIVE (1)`.
+        *   Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)`
+            (including `ACTION_DENY`) is a test failure.
+3.  **Unspecified, Undefined, and Inactive Sandbox `PolicyInstance` Validation**:
+    *   Call `gNSI.Pathz.Probe` with
+        `user = "spiffe://test-realm.foo.bar/role/reader"`,
+        `path = /system/state/hostname`, `mode = MODE_READ (1)`, and
+        `policy_instance = POLICY_INSTANCE_UNSPECIFIED (0)`.
+        *   Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)` is a
+            test failure.
+    *   Call `gNSI.Pathz.Probe` with
+        `user = "spiffe://test-realm.foo.bar/role/reader"`,
+        `path = /system/state/hostname`, `mode = MODE_READ (1)`, and an
+        undefined enum value `policy_instance = 99`.
+        *   Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)` is a
+            test failure.
+    *   With no active `gNSI.Pathz.Rotate` stream open, call `gNSI.Pathz.Probe`
+        with `user = "spiffe://test-realm.foo.bar/role/reader"`,
+        `path = /system/state/hostname`, `mode = MODE_READ (1)`, and
+        `policy_instance = POLICY_INSTANCE_SANDBOX (2)`.
+        *   Expect: gRPC status `FAILED_PRECONDITION (9)`, `NOT_FOUND (5)`, or
+            `INVALID_ARGUMENT (3)`. Returning `OK (0)` is a test failure.
+4.  **Empty `user` Validation**:
+    *   Call `gNSI.Pathz.Probe` with `user = ""`,
+        `path = /system/state/hostname`, `mode = MODE_READ (1)`, and
+        `policy_instance = POLICY_INSTANCE_ACTIVE (1)`.
+        *   Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)` is a
+            test failure.
+5.  **Missing and Empty `gnmi.Path` Validation**:
+    *   Call `gNSI.Pathz.Probe` with
+        `user = "spiffe://test-realm.foo.bar/role/reader"`, an omitted `path`
+        field (`nil`), `mode = MODE_READ (1)`, and
+        `policy_instance = POLICY_INSTANCE_ACTIVE (1)`.
+        *   Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)`
+            (including `ACTION_DENY`) is a test failure.
+    *   Call `gNSI.Pathz.Probe` with
+        `user = "spiffe://test-realm.foo.bar/role/reader"`, an empty
+        `gnmi.Path{}` (`elem` length `0`), `mode = MODE_READ (1)`, and
+        `policy_instance = POLICY_INSTANCE_ACTIVE (1)`.
+        *   Expect: gRPC status `INVALID_ARGUMENT (3)`. Returning `OK (0)`
+            (including `ACTION_DENY`) is a test failure.
+6.  **Sequential Burst Resilience, Post-Validation Integrity, and Cleanup**:
+    *   Send a burst of `25` sequential malformed `gNSI.Pathz.Probe` requests
+        cycling through `mode = 99`, omitted `path`, `user = ""`, and
+        `policy_instance = 0`. Verify every request returns
+        `INVALID_ARGUMENT (3)` without AAA session exhaustion or gRPC server
+        degradation.
+    *   Re-invoke the baseline positive `gNSI.Pathz.Probe` calls from Step 1
+        and verify they still return `OK (0)` with the expected `action` and
+        `version = "v1-probe-validation"`.
+    *   Verify via `gNMI.Get` that
+        `/system/gnmi-pathz-policies/policies/policy[instance=ACTIVE]/state/version`
+        remains `"v1-probe-validation"` and that the rejected malformed `Probe`
+        requests did not increment the recorded `gnmi-pathz-policy-counters`
+        leaves.
+    *   Restore the DUT's pre-test Pathz policy state upon test completion so
+        the DUT returns to its baseline operational state.
 
 ## Canonical OC
 
@@ -204,9 +328,12 @@ The below yaml defines the OC paths and RPCs intended to be covered by this test
 
 ```yaml
 paths:
+  /system/gnmi-pathz-policies/policies/policy/state/instance:
   /system/gnmi-pathz-policies/policies/policy/state/version:
   /system/gnmi-pathz-policies/policies/policy/state/created-on:
   /system/grpc-servers/grpc-server/gnmi-pathz-policy-counters/paths/path/state/reads/access-accepts:
+  /system/grpc-servers/grpc-server/gnmi-pathz-policy-counters/paths/path/state/reads/access-rejects:
+  /system/grpc-servers/grpc-server/gnmi-pathz-policy-counters/paths/path/state/writes/access-accepts:
   /system/grpc-servers/grpc-server/gnmi-pathz-policy-counters/paths/path/state/writes/access-rejects:
 
 rpcs:
@@ -217,6 +344,8 @@ rpcs:
   gnmi:
     gNMI.Get:
     gNMI.Set:
+    gNMI.Subscribe:
+      on_change: true
 ```
 
 ## Required DUT platform
