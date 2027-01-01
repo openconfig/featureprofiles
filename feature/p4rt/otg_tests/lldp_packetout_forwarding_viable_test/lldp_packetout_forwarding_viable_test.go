@@ -878,13 +878,20 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 
 	// README: Configure aggregate lag1 with DUT port-2 as its member. The
 	// aggregate is journaled as one entry because it is created by the test
-	// (absent at baseline); Cleanup Step 7 removes it in either order.
+	// (absent at baseline); Cleanup Step 7 removes it in either order. The
+	// DUT port-2 subinterface configuration is recorded first (read only), so
+	// that Cleanup Step 7 restores it after the aggregate is removed if the DUT
+	// removed it when port-2 joined lag1.
+	must(e.journalMemberSubinterfaces(ctx), "record port-2 subinterfaces")
 	must(e.journalAggregate(ctx), "journal aggregate")
 	e.configureAggregate(ctx, t)
 	t.Logf("README Setup: %s ieee8023adLag, lag-type LACP, min-links 1, LACP ACTIVE/FAST, enabled true; member %s id %d, forwarding-viable true", e.lagName, e.port2, port2P4RTID)
 
 	// README: subinterface 0 IPv4 (enabled true) on DUT port-1 and lag1
-	// (Cleanup Step 6 removes them).
+	// (Cleanup Step 6 removes them). Whether subinterface 0 exists on DUT
+	// port-1 is journaled first, so Cleanup Step 6 deletes it after its IPv4
+	// leaves if the test created it.
+	must(e.journalSubinterfaceCreation(ctx, e.port1), "journal port-1 subinterface 0")
 	for _, a := range []struct {
 		intf string
 		at   attrs.Attributes
@@ -933,6 +940,153 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 	})
 	must(e.awaitLLDPState(ctx, false), "verifying /lldp/state/enabled = false")
 	t.Log("README Setup: on-box LLDP disabled, /lldp/state/enabled = false")
+}
+
+// journalSubinterfaceCreation records whether subinterface 0 exists on intf
+// (gNMI Get type CONFIG) before the test writes its IPv4 leaves, which create
+// it when it is absent. Cleanup Step 6 deletes it if it was absent at baseline
+// (after the IPv4 leaves are reverted), and Step 9 verifies it exists only if
+// it existed at baseline.
+func (e *testEnv) journalSubinterfaceCreation(ctx context.Context, intf string) error {
+	c := e.dutC
+	q := gnmi.OC().Interface(intf).Subinterface(subinterfaceIdx).Config()
+	rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	base, err := readConfig(rctx, c, q)
+	if err != nil {
+		return fmt.Errorf("reading baseline subinterface %d of %s: %v", subinterfaceIdx, intf, err)
+	}
+	present := base.IsPresent()
+	desc := fmt.Sprintf("%s subinterface %d (present at baseline: %t)", intf, subinterfaceIdx, present)
+	e.journal.add(journalEntry{
+		step: 6,
+		desc: desc,
+		revert: func(ctx context.Context) error {
+			if present {
+				return nil
+			}
+			return deleteIfPresent(ctx, c, q)
+		},
+		verify: func(ctx context.Context) error {
+			cur, err := readConfig(ctx, c, q)
+			if err != nil {
+				return err
+			}
+			if cur.IsPresent() != present {
+				return fmt.Errorf("%s: present = %t", desc, cur.IsPresent())
+			}
+			return nil
+		},
+	})
+	return nil
+}
+
+// journalMemberSubinterfaces records the DUT port-2 subinterface configuration
+// (gNMI Get type CONFIG, read only). The test never writes it, but adding a
+// port to an aggregate can make some DUTs remove configuration from that port.
+// After the aggregate is removed (Cleanup Step 7), any recorded leaf that is
+// missing or different is written back with a merge (Update) and verified;
+// nothing is deleted from DUT port-2.
+func (e *testEnv) journalMemberSubinterfaces(ctx context.Context) error {
+	c := e.dutC
+	port := e.port2
+	q := gnmi.OC().Interface(port).SubinterfaceMap().Config()
+	rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	base, err := readConfig(rctx, c, q)
+	if err != nil {
+		return fmt.Errorf("reading baseline subinterfaces of %s: %v", port, err)
+	}
+	baseVal, _ := base.Val()
+	diff := func(ctx context.Context) ([]string, error) {
+		cur, err := readConfig(ctx, c, q)
+		if err != nil {
+			return nil, err
+		}
+		curVal, _ := cur.Val()
+		return missingSubinterfaceLeaves(baseVal, curVal)
+	}
+	e.journal.add(journalEntry{
+		step: 7,
+		desc: fmt.Sprintf("%s subinterfaces recorded at baseline (%d)", port, len(baseVal)),
+		revert: func(ctx context.Context) error {
+			missing, err := diff(ctx)
+			if err != nil || len(missing) == 0 {
+				return err
+			}
+			for idx, si := range baseVal {
+				if _, err := ygnmi.Update(ctx, c, gnmi.OC().Interface(port).Subinterface(idx).Config(), si); err != nil {
+					return fmt.Errorf("restoring %s subinterface %d: %v", port, idx, err)
+				}
+			}
+			return nil
+		},
+		verify: func(ctx context.Context) error {
+			missing, err := diff(ctx)
+			if err != nil {
+				return err
+			}
+			if len(missing) > 0 {
+				return fmt.Errorf("%s subinterface leaves missing or changed from baseline: %s", port, strings.Join(missing, "; "))
+			}
+			return nil
+		},
+	})
+	return nil
+}
+
+// missingSubinterfaceLeaves returns every leaf of base ("<index> <path> = <value>")
+// that is missing from cur or has a different value in cur. Leaves present only
+// in cur are ignored.
+func missingSubinterfaceLeaves(base, cur map[uint32]*oc.Interface_Subinterface) ([]string, error) {
+	var missing []string
+	for idx, bsi := range base {
+		bLeaves, err := leafValues(bsi)
+		if err != nil {
+			return nil, err
+		}
+		cLeaves := map[string]string{}
+		if csi, ok := cur[idx]; ok {
+			if cLeaves, err = leafValues(csi); err != nil {
+				return nil, err
+			}
+		}
+		for p, v := range bLeaves {
+			if cLeaves[p] != v {
+				missing = append(missing, fmt.Sprintf("%d %s = %s", idx, p, v))
+			}
+		}
+	}
+	sort.Strings(missing)
+	return missing, nil
+}
+
+// leafValues returns the leaves of s as a map from leaf path to value string.
+func leafValues(s ygot.GoStruct) (map[string]string, error) {
+	ns, err := ygot.TogNMINotifications(s, 0, ygot.GNMINotificationsConfig{UsePathElem: true})
+	if err != nil {
+		return nil, fmt.Errorf("rendering leaves: %v", err)
+	}
+	out := map[string]string{}
+	for _, n := range ns {
+		for _, u := range n.GetUpdate() {
+			var parts []string
+			for _, el := range append(append(n.GetPrefix().GetElem()[:0:0], n.GetPrefix().GetElem()...), u.GetPath().GetElem()...) {
+				part := el.GetName()
+				keys := make([]string, 0, len(el.GetKey()))
+				for k, v := range el.GetKey() {
+					keys = append(keys, k+"="+v)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					part += "[" + k + "]"
+				}
+				parts = append(parts, part)
+			}
+			out["/"+strings.Join(parts, "/")] = fmt.Sprintf("%v", u.GetVal().GetValue())
+		}
+	}
+	return out, nil
 }
 
 // journalAggregate journals lag1, its LACP entry and the member aggregate-id
