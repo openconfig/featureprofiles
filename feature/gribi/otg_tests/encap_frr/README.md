@@ -776,11 +776,15 @@ inflation, ECN/DSCP, and negative tests.
         (`0.87 MiB` raw 8-byte-aligned RX-only).
     *   Where supported, also set `Capture.SetPacketSize(128)` (per-packet byte
         snaplen `>= 86` B — do **not** use `CaptureRequest` packet-count
-        `CaptureSlice`) and an Ethernet `eth.src != ATE port-1 MAC` filter (with
-        mask `ffffffffffff`) on `port-1`. On ATE capture cards with a `1 MiB`
-        default per-port buffer, `port-1` still requires RX-only capture or that
-        `eth.src !=` filter (mask `ffffffffffff`) to fit `1 MiB` (`12,000`
-        TX + RX frames at `128` B = `1.46 MiB` overflows).
+        `CaptureSlice`) and an Ethernet `eth.src != ATE port-1 MAC` filter on
+        `port-1` (note: OTG `Capture.Field.mask` polarity is unspecified in the
+        model schema, default `"00"`, and some ATE backends use wildcard
+        polarity where `0` = compare and `1` = ignore, i.e., `000000000000` for
+        an exact 48-bit MAC match while `ffffffffffff` ignores all bits; verify
+        mask polarity against the target ATE backend before enabling a hardware
+        filter). On ATE capture cards with a `1 MiB` default per-port buffer,
+        `port-1` still requires RX-only capture or that `eth.src !=` filter to
+        fit `1 MiB` (`12,000` TX + RX frames at `128` B = `1.46 MiB` overflows).
 *   **Entropy:** Cycle UDP source ports across `49152`–`50651` (`1,500`
     distinct 5-tuples/flow) and **inner** source IPs across
     `198.51.100.1`–`198.51.100.100` (IPv4, avoiding `.111`/`.222`) or
@@ -958,7 +962,9 @@ is encapsulated and re-encapsulated onto backup tunnels (`50 -> 49`,
     Idempotently `ADD` the shared IPv6 encap entry (`2001:db8:138:11::/64 ->
     NHG#101`) if absent. Verify via `gRIBI.Get` (plus guarded gNMI AFT `state`)
     and `gNMI.Get` on `vrf_selection_policy_c` native IPv4/IPv6 encap rules
-    (`dscp-set = [10, 18]` → `ENCAP_TE_VRF_A`, no `protocol`/`source-address`).
+    (`dscp-set = [10, 18]` → `ENCAP_TE_VRF_A`, no `protocol`/`source-address`);
+    if `policy-forwarding` `state` is absent or incomplete, log the gap and fall
+    back to `config` lookup (`LookupConfig`) plus data-plane forwarding checks.
 *   **Steps:**
     1.  **Baseline:** All 4 ports `UP`; capture `port-1`–`port-4`; send flows.
     2.  **Sub-case 8a (single-tunnel FRR):** Shut down `port-2`; capture
@@ -1033,7 +1039,9 @@ trigger FRR. Uses the **Transit** flow set (`50/100` → `*-A`, `200/220` →
     source-address = 198.51.100.111/32, no dscp-set)` (canonically `11`, `12`)
     set `decap-network-instance = DECAP_TE_VRF`,
     `post-decap-network-instance = DEFAULT`, and
-    `decap-fallback-network-instance = TE_VRF_111`. Confirm via `gRIBI.Get`
+    `decap-fallback-network-instance = TE_VRF_111` (if `policy-forwarding`
+    `state` is absent or incomplete, log the gap and fall back to `config`
+    lookup plus data-plane forwarding checks). Confirm via `gRIBI.Get`
     that `203.0.113.1/32` is **absent** from `DECAP_TE_VRF`.
 *   **Steps:**
     1.  **Baseline (pure transit):** All 4 ports `UP`; capture
