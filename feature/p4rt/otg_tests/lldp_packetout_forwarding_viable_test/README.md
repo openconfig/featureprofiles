@@ -181,9 +181,10 @@ These rules apply to every step and every subtest.
     conditions); it is written only by the drain and undrain steps, so that a
     DUT that rejects the leaf on a port fails at the step that needs it (STEP
     S2 or L2, `FAIL` with the DUT error), not in setup.
-  * Subinterface `0` in network instance `DEFAULT`, with
+  * Subinterface `0` in network instance `DEFAULT`, written as one entry with
+    `/interfaces/interface/subinterfaces/subinterface/config/index` = `0`,
     `/interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled` =
-    `true`: IPv4 `192.0.2.1/30`
+    `true` and IPv4 `192.0.2.1/30`
     (`/interfaces/interface/subinterfaces/subinterface/ipv4/addresses/address/config/ip`,
     `.../config/prefix-length` = `30`).
 * Configure aggregate `lag1` with DUT port-2 as its member:
@@ -192,11 +193,14 @@ These rules apply to every step and every subtest.
     `/interfaces/interface/aggregation/config/min-links` = `1`.
   * `/lacp/interfaces/interface/config/lacp-mode` = `ACTIVE`,
     `/lacp/interfaces/interface/config/interval` = `FAST`.
-  * DUT port-2: `/interfaces/interface/ethernet/config/aggregate-id` = `lag1`,
+  * DUT port-2: `/interfaces/interface/config/type` = `ethernetCsmacd`,
+    `/interfaces/interface/ethernet/config/aggregate-id` = `lag1`,
     `/interfaces/interface/config/enabled` = `true`,
-    `/interfaces/interface/config/id` = `1002`.
+    `/interfaces/interface/config/id` = `1002`, in the same request (some DUTs
+    require `type` whenever an interface is configured).
   * `lag1` (`/interfaces/interface/config/enabled` = `true`) subinterface `0`
-    in network instance `DEFAULT`, with IPv4 `enabled` = `true`: IPv4
+    (`config/index` = `0`, one entry as for DUT port-1) in network instance
+    `DEFAULT`, with IPv4 `enabled` = `true`: IPv4
     `192.0.2.5/30`.
 * Disable on-box LLDP: set `/lldp/config/enabled` = `false` and verify
   `/lldp/state/enabled` = `false`, so that only controller-generated LLDP
@@ -256,7 +260,9 @@ re-applies it once; if it is still not met, the subtest fails with
 * `lag1` `oper-status` = `UP`, and DUT port-2 is a LACP member with
   `synchronization` = `IN_SYNC`.
 * `/lldp/state/enabled` = `false`.
-* The P4RT controller is primary on every device ID, and the LLDP table entry
+* The P4RT controller is primary on every device ID (its `StreamChannel` is
+  open and every arbitration update the DUT sent since setup, read without
+  sending any message, reports status `OK`), and the LLDP table entry
   is present (`Read`).
 
 ### P4RT-7.3.1 - Singleton port drain/undrain
@@ -420,6 +426,13 @@ runs whether the test passes, fails, or stops part way through
 * A journaled leaf that was absent in the baseline (`Get` type `CONFIG`) is
   deleted on revert; it is never written back with a default value. A leaf
   that was present is written back with its baseline value.
+* A leaf that was absent in the baseline but that the DUT still reports after
+  its revert counts as restored only in two cases, each logged as "retained by
+  DUT": `/interfaces/interface/config/type` when the DUT rejects its delete
+  as a mandatory leaf and it keeps the value the test wrote
+  (`ethernetCsmacd`), and `/interfaces/interface/config/forwarding-viable`
+  when it only shows its YANG default `true`. Any other mismatch is a
+  cleanup failure.
 * Every action runs even if an earlier action failed. All failures are
   collected and reported together.
 * Cleanup reverts only the journaled changes. It never replaces a whole
@@ -474,7 +487,8 @@ because another object still references what it removes.
   `aggregate-id`. The `lag1` LACP configuration is deleted before interface
   `lag1`, or after it if the DUT rejects that order (a LACP configuration
   that the DUT removed together with `lag1` counts as deleted). In both cases
-  verify that `lag1` no longer exists and that DUT port-2 has its baseline
+  verify (`Watch` until it is gone, within `oper_state_timeout`, then `Get`)
+  that `lag1` no longer exists and that DUT port-2 has its baseline
   `aggregate-id` (none if it was absent at baseline). Then, if any DUT
   port-2 subinterface leaf recorded at baseline is missing or different (for
   example removed by the DUT when port-2 joined `lag1`), write the baseline
@@ -482,16 +496,17 @@ because another object still references what it removes.
   deleted from DUT port-2 in this step.
 * Step 8 - Restore the remaining journaled port leaves on DUT port-1 and
   port-2 (`/interfaces/interface/config/forwarding-viable`, `id`, type,
-  description, enabled and port speed) to their baseline values, or delete
-  them if they were absent at baseline.
+  enabled and port speed) to their baseline values, or delete them if they
+  were absent at baseline.
 * Step 9 - Verify the post-state and DUT health:
   * `/interfaces/interface/state/forwarding-viable` is `true` on DUT port-1
     and port-2 (a missing value is accepted only under
     `missing_value_for_defaults`).
   * Every journaled leaf read with gNMI `Get` equals its baseline value (or is
-    absent if it was absent), and `lag1` no longer exists. Only journaled
-    leaves and the recorded DUT port-2 subinterface configuration (below) are
-    compared; no other configuration is checked.
+    absent if it was absent, except the leaves retained by the DUT as
+    described in Cleanup rules, which are logged), and `lag1` no longer
+    exists. Only journaled leaves and the recorded DUT port-2 subinterface
+    configuration (below) are compared; no other configuration is checked.
   * Subinterface `0` of DUT port-1 exists only if it existed at baseline, and
     every DUT port-2 subinterface leaf recorded at baseline is present with
     its baseline value.
