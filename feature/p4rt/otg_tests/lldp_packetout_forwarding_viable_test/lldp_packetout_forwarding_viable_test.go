@@ -81,6 +81,7 @@ const (
 	packetOutCount         = 50                     // packetout_count (N)
 	packetOutInterval      = 100 * time.Millisecond // packetout_pacing: 10 messages/s
 	packetRxWait           = 30 * time.Second       // packet_rx_wait
+	captureDrainMargin     = 2 * time.Second        // capture_drain_margin
 	lldpRxTolerance        = 0                      // lldp_rx_tolerance
 	lacpFastTimeout        = 3 * time.Second        // lacp_fast_timeout
 
@@ -409,8 +410,10 @@ func journalLeaf[T any](ctx context.Context, c *ygnmi.Client, j *changeJournal, 
 				_, err := ygnmi.Replace(ctx, c, q, baseVal)
 				return err
 			}
-			_, err := ygnmi.Delete(ctx, c, q)
-			return err
+			// Absent at baseline: delete only if it is present now, so a
+			// test that stopped before applying the change does not issue a
+			// delete for something that was never written.
+			return deleteIfPresent(ctx, c, q)
 		},
 		verify: func(ctx context.Context) error {
 			cur, err := readConfig(ctx, c, q)
@@ -428,6 +431,20 @@ func journalLeaf[T any](ctx context.Context, c *ygnmi.Client, j *changeJournal, 
 		},
 	})
 	return nil
+}
+
+// deleteIfPresent deletes a configuration path only if gNMI Get type CONFIG
+// reports it present (README Cleanup rules: every action is idempotent).
+func deleteIfPresent[T any](ctx context.Context, c *ygnmi.Client, q ygnmi.ConfigQuery[T]) error {
+	cur, err := readConfig(ctx, c, q)
+	if err != nil {
+		return err
+	}
+	if !cur.IsPresent() {
+		return nil
+	}
+	_, err = ygnmi.Delete(ctx, c, q)
+	return err
 }
 
 // callWithTimeout runs fn and returns its error, or a timeout error after
@@ -937,15 +954,13 @@ func (e *testEnv) journalAggregate(ctx context.Context) error {
 			_, err := ygnmi.Replace(ctx, c, memberAgg.Config(), baseAgg)
 			return err
 		}
-		_, err := ygnmi.Delete(ctx, c, memberAgg.Config())
-		return err
+		return deleteIfPresent(ctx, c, memberAgg.Config())
 	}
 	deleteLAG := func(ctx context.Context) error {
-		if _, err := ygnmi.Delete(ctx, c, gnmi.OC().Lacp().Interface(e.lagName).Config()); err != nil {
+		if err := deleteIfPresent(ctx, c, gnmi.OC().Lacp().Interface(e.lagName).Config()); err != nil {
 			return err
 		}
-		_, err := ygnmi.Delete(ctx, c, gnmi.OC().Interface(e.lagName).Config())
-		return err
+		return deleteIfPresent(ctx, c, gnmi.OC().Interface(e.lagName).Config())
 	}
 	awaitMemberReleased := func(ctx context.Context) error {
 		wctx, cancel := context.WithTimeout(ctx, operStateTimeout)
@@ -1364,7 +1379,7 @@ func (e *testEnv) checkEntryConditions(ctx context.Context) error {
 // -----------------------------------------------------------------------------
 
 // sendStepBudget is the worst-case duration of one send step.
-const sendStepBudget = packetOutCount*packetOutInterval + packetRxWait + 2*rpcTimeout
+const sendStepBudget = packetOutCount*packetOutInterval + packetRxWait + captureDrainMargin + 2*rpcTimeout
 
 // packetOutStep sends N controller LLDP frames to egressPortID and evaluates
 // the ATE captures on the target and the other ATE port.
@@ -1406,15 +1421,21 @@ func (e *testEnv) packetOutStep(t *testing.T, step, egressPort string, egressPor
 	}
 	ticker.Stop()
 
-	// Stop the capture after the matching frames are seen on the target
-	// ATE port or packet_rx_wait expires; read it only after it stops. The
-	// port receive counter only ends the capture window early once at least
-	// as many frames as were sent have arrived; it is never used for the
-	// verdict, which comes only from the capture contents below.
-	gnmi.Watch(t, otg, inFrames, packetRxWait, func(v *ygnmi.Value[uint64]) bool {
+	// Stop the capture when the target ATE port receive counter has
+	// increased by at least the number of messages sent and a further
+	// capture_drain_margin has elapsed (frames still in flight are captured),
+	// or when packet_rx_wait expires. The counter only triggers StopCapture;
+	// it is never used for pass/fail counting, which comes only from the
+	// capture contents read after the capture is stopped.
+	_, reached := gnmi.Watch(t, otg, inFrames, packetRxWait, func(v *ygnmi.Value[uint64]) bool {
 		got, ok := v.Val()
 		return ok && got >= baseIn+uint64(sent)
 	}).Await(t)
+	if reached {
+		// capture_drain_margin: a bounded ATE counter poll that never
+		// matches, so it returns when the margin expires.
+		gnmi.Watch(t, otg, inFrames, captureDrainMargin, func(*ygnmi.Value[uint64]) bool { return false }).Await(t)
+	}
 	otgutils.StopCapture(t, otg, cs)
 
 	if sendErr != nil {
