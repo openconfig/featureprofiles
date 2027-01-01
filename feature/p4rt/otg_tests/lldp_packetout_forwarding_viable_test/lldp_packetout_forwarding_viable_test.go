@@ -376,6 +376,26 @@ func (je journalEntry) attemptTimeout() time.Duration {
 type changeJournal struct {
 	mu      sync.Mutex
 	entries []journalEntry
+	// notes lists leaves retained by the DUT after their revert (README
+	// Cleanup rules), logged by Cleanup Step 9.
+	notes []string
+}
+
+func (j *changeJournal) note(s string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, n := range j.notes {
+		if n == s {
+			return
+		}
+	}
+	j.notes = append(j.notes, s)
+}
+
+func (j *changeJournal) retainedNotes() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return append([]string(nil), j.notes...)
 }
 
 func (j *changeJournal) add(e journalEntry) {
@@ -405,7 +425,18 @@ func readConfig[T any](ctx context.Context, c *ygnmi.Client, q ygnmi.ConfigQuery
 // journalLeaf records the baseline of a config leaf (value or absence, read
 // with Get type CONFIG) before the test writes it. On revert, a leaf that was
 // absent is deleted and a leaf that was present is written back.
-func journalLeaf[T any](ctx context.Context, c *ygnmi.Client, j *changeJournal, step int, desc string, q ygnmi.ConfigQuery[T]) error {
+// retainRule reports whether a leaf that was absent at baseline, but is still
+// reported by the DUT after its revert, counts as restored (README Cleanup
+// rules): a mandatory leaf whose delete the DUT rejects and that keeps the
+// value the test wrote, or a leaf that only shows its YANG default. The string
+// explains why it was retained.
+type retainRule[T any] func(got T, deleteRejected bool) (bool, string)
+
+// journalLeaf records the baseline of a config leaf (value or absence, read
+// with Get type CONFIG) before the test writes it. On revert, a leaf that was
+// absent is deleted and a leaf that was present is written back. An optional
+// retainRule accepts a leaf the DUT keeps after the delete (see retainRule).
+func journalLeaf[T any](ctx context.Context, c *ygnmi.Client, j *changeJournal, step int, desc string, q ygnmi.ConfigQuery[T], retain ...retainRule[T]) error {
 	rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
 	base, err := readConfig(rctx, c, q)
@@ -413,6 +444,8 @@ func journalLeaf[T any](ctx context.Context, c *ygnmi.Client, j *changeJournal, 
 		return fmt.Errorf("reading baseline of %s: %w", desc, err)
 	}
 	baseVal, present := base.Val()
+	var mu sync.Mutex
+	deleteRejected := false
 	j.add(journalEntry{
 		step: step,
 		desc: desc,
@@ -424,7 +457,11 @@ func journalLeaf[T any](ctx context.Context, c *ygnmi.Client, j *changeJournal, 
 			// Absent at baseline: delete only if it is present now, so a
 			// test that stopped before applying the change does not issue a
 			// delete for something that was never written.
-			return deleteIfPresent(ctx, c, q)
+			err := deleteIfPresent(ctx, c, q)
+			mu.Lock()
+			deleteRejected = err != nil
+			mu.Unlock()
+			return err
 		},
 		verify: func(ctx context.Context) error {
 			cur, err := readConfig(ctx, c, q)
@@ -432,6 +469,17 @@ func journalLeaf[T any](ctx context.Context, c *ygnmi.Client, j *changeJournal, 
 				return err
 			}
 			got, ok := cur.Val()
+			if ok && !present {
+				mu.Lock()
+				rejected := deleteRejected
+				mu.Unlock()
+				for _, r := range retain {
+					if keep, why := r(got, rejected); keep {
+						j.note(fmt.Sprintf("%s: retained by DUT (%s), value %v", desc, why, got))
+						return nil
+					}
+				}
+			}
 			if ok != present {
 				return fmt.Errorf("%s: present = %t, baseline present = %t", desc, ok, present)
 			}
@@ -518,45 +566,30 @@ type p4rtSession struct {
 	deviceID   uint64
 	electionID *p4pb.Uint128
 	tableID    uint32
-	// arbSeq is the sequence number of the last arbitration response read.
-	arbSeq uint64
 }
 
 // verifyPrimary implements the README entry condition "The P4RT controller
-// is primary on every device ID": it re-sends MasterArbitrationUpdate with the
-// session election ID on the open StreamChannel and requires the next
-// arbitration response to report status OK, within rpc_timeout. Any
-// unsolicited arbitration update (for example a preemption) is read first and
-// fails the check.
+// is primary on every device ID" without sending anything to the DUT: the
+// stream must be open (checked by the caller) and any arbitration update the
+// DUT sent since setup (for example a preemption by another controller) must
+// report status OK. The queued updates are read without blocking.
 func verifyPrimary(sess *p4rtSession) error {
 	name := streamName
-	if err := sess.client.StreamChannelSendMsg(&name, &p4pb.StreamMessageRequest{
-		Update: &p4pb.StreamMessageRequest_Arbitration{
-			Arbitration: &p4pb.MasterArbitrationUpdate{
-				DeviceId:   sess.deviceID,
-				ElectionId: sess.electionID,
-			},
-		},
-	}); err != nil {
-		return fmt.Errorf("sending MasterArbitrationUpdate on device %d: %v", sess.deviceID, err)
+	for {
+		_, arb, err := sess.client.StreamChannelGetArbitrationResp(&name, 0)
+		if err != nil {
+			return fmt.Errorf("device %d: reading arbitration updates: %v", sess.deviceID, err)
+		}
+		if arb == nil {
+			return nil
+		}
+		if arb.Arb == nil {
+			continue
+		}
+		if s := arb.Arb.GetStatus(); s.GetCode() != 0 {
+			return fmt.Errorf("device %d: controller is not primary (arbitration update status code %d: %s)", sess.deviceID, s.GetCode(), s.GetMessage())
+		}
 	}
-	var seq uint64
-	var arb *p4rt_client.P4RTArbInfo
-	if err := callWithTimeout(rpcTimeout, "arbitration response", func() error {
-		var err error
-		seq, arb, err = sess.client.StreamChannelGetArbitrationResp(&name, sess.arbSeq+1)
-		return err
-	}); err != nil {
-		return fmt.Errorf("device %d: %v", sess.deviceID, err)
-	}
-	sess.arbSeq = seq
-	if arb == nil || arb.Arb == nil {
-		return fmt.Errorf("device %d: missing MasterArbitrationUpdate response", sess.deviceID)
-	}
-	if s := arb.Arb.GetStatus(); s.GetCode() != 0 {
-		return fmt.Errorf("device %d: controller is not primary (status code %d: %s)", sess.deviceID, s.GetCode(), s.GetMessage())
-	}
-	return nil
 }
 
 // testEnv holds the state shared by setup, subtests and cleanup.
@@ -868,14 +901,25 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 	}
 
 	// Journal the port leaves written below (Cleanup Step 8 reverts them):
-	// type on DUT port-1; enabled, id and forwarding-viable on DUT port-1
-	// and port-2; port speed only under the explicit_port_speed deviation.
-	must(journalLeaf(ctx, c, j, 8, e.port1+" config/type", gnmi.OC().Interface(e.port1).Type().Config()), "journal type")
+	// type, enabled and id on DUT port-1 and port-2, forwarding-viable on
+	// DUT port-1 and port-2 (written by the drain/undrain steps), and port
+	// speed only under the explicit_port_speed deviation. type is mandatory
+	// on some DUTs once an interface is configured: if it was absent at
+	// baseline and the DUT rejects its delete while keeping ethernetCsmacd,
+	// it counts as restored (README Cleanup rules). forwarding-viable that
+	// only shows its YANG default true also counts as restored.
+	keepType := retainRule[oc.E_IETFInterfaces_InterfaceType](func(got oc.E_IETFInterfaces_InterfaceType, rejected bool) (bool, string) {
+		return rejected && got == oc.IETFInterfaces_InterfaceType_ethernetCsmacd, "mandatory leaf, delete rejected"
+	})
+	keepFVDefault := retainRule[bool](func(got bool, _ bool) (bool, string) {
+		return got, "YANG default true"
+	})
 	for _, p := range []string{e.port1, e.port2} {
 		path := gnmi.OC().Interface(p)
+		must(journalLeaf(ctx, c, j, 8, p+" config/type", path.Type().Config(), keepType), "journal type")
 		must(journalLeaf(ctx, c, j, 8, p+" config/enabled", path.Enabled().Config()), "journal enabled")
 		must(journalLeaf(ctx, c, j, 8, p+" config/id", path.Id().Config()), "journal id")
-		must(journalLeaf(ctx, c, j, 8, p+" config/forwarding-viable", path.ForwardingViable().Config()), "journal forwarding-viable")
+		must(journalLeaf(ctx, c, j, 8, p+" config/forwarding-viable", path.ForwardingViable().Config(), keepFVDefault), "journal forwarding-viable")
 		if deviations.ExplicitPortSpeed(e.dut) {
 			must(journalLeaf(ctx, c, j, 8, p+" ethernet/config/port-speed", path.Ethernet().PortSpeed().Config()), "journal port-speed")
 		}
@@ -909,7 +953,7 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 	must(e.journalMemberSubinterfaces(ctx), "record port-2 subinterfaces")
 	must(e.journalAggregate(ctx), "journal aggregate")
 	e.configureAggregate(ctx, t)
-	t.Logf("README Setup: %s ieee8023adLag, lag-type LACP, min-links 1, LACP ACTIVE/FAST, enabled true; member %s id %d (forwarding-viable not written)", e.lagName, e.port2, port2P4RTID)
+	t.Logf("README Setup: %s ieee8023adLag, lag-type LACP, min-links 1, LACP ACTIVE/FAST, enabled true; member %s type ethernetCsmacd, id %d (forwarding-viable not written)", e.lagName, e.port2, port2P4RTID)
 
 	// README: subinterface 0 IPv4 (enabled true) on DUT port-1 and lag1
 	// (Cleanup Step 6 removes them). Whether subinterface 0 exists on DUT
@@ -923,18 +967,18 @@ func (e *testEnv) configureDUT(ctx context.Context, t *testing.T) {
 		v4 := gnmi.OC().Interface(a.intf).Subinterface(subinterfaceIdx).Ipv4()
 		must(journalLeaf(ctx, c, j, 6, a.intf+" ipv4/config/enabled", v4.Enabled().Config()), "journal ipv4 enabled")
 		must(journalLeaf(ctx, c, j, 6, a.intf+" ipv4 address "+a.at.IPv4, v4.Address(a.at.IPv4).Config()), "journal ipv4 address")
-		set("enabling IPv4 on "+a.intf, func(ctx context.Context) error {
-			_, err := ygnmi.Update(ctx, c, v4.Enabled().Config(), true)
+		// Subinterface 0 is written as one entry, with its key leaf
+		// config/index, so that DUTs that require the list entry to exist
+		// before its children accept it.
+		si := &oc.Interface_Subinterface{Index: ygot.Uint32(subinterfaceIdx)}
+		siV4 := si.GetOrCreateIpv4()
+		siV4.Enabled = ygot.Bool(true)
+		siV4.GetOrCreateAddress(a.at.IPv4).PrefixLength = ygot.Uint8(a.at.IPv4Len)
+		set("configuring subinterface 0 IPv4 "+a.at.IPv4CIDR()+" on "+a.intf, func(ctx context.Context) error {
+			_, err := ygnmi.Update(ctx, c, gnmi.OC().Interface(a.intf).Subinterface(subinterfaceIdx).Config(), si)
 			return err
 		})
-		set("configuring IPv4 "+a.at.IPv4CIDR()+" on "+a.intf, func(ctx context.Context) error {
-			_, err := ygnmi.Update(ctx, c, v4.Address(a.at.IPv4).Config(), &oc.Interface_Subinterface_Ipv4_Address{
-				Ip:           ygot.String(a.at.IPv4),
-				PrefixLength: ygot.Uint8(a.at.IPv4Len),
-			})
-			return err
-		})
-		t.Logf("README Setup: %s subinterface %d IPv4 enabled, %s", a.intf, subinterfaceIdx, a.at.IPv4CIDR())
+		t.Logf("README Setup: %s subinterface %d (index %d) IPv4 enabled, %s", a.intf, subinterfaceIdx, subinterfaceIdx, a.at.IPv4CIDR())
 	}
 
 	// README: subinterface 0 in network instance DEFAULT (Cleanup Step 5).
@@ -1190,12 +1234,22 @@ func (e *testEnv) journalAggregate(ctx context.Context) error {
 			return restoreMember(ctx)
 		},
 		verify: func(ctx context.Context) error {
+			// Some DUTs remove an aggregate asynchronously: wait (Watch,
+			// oper_state_timeout) until lag1 is gone, then confirm with Get.
+			wctx, wcancel := context.WithTimeout(ctx, operStateTimeout)
+			_, werr := ygnmi.Watch(wctx, c, gnmi.OC().Interface(e.lagName).Config(), func(v *ygnmi.Value[*oc.Interface]) error {
+				if !v.IsPresent() {
+					return nil
+				}
+				return ygnmi.Continue
+			}).Await()
+			wcancel()
 			lag, err := readConfig(ctx, c, gnmi.OC().Interface(e.lagName).Config())
 			if err != nil {
 				return err
 			}
 			if lag.IsPresent() {
-				return fmt.Errorf("%s still exists", e.lagName)
+				return fmt.Errorf("%s still exists after waiting up to %v (watch: %v)", e.lagName, operStateTimeout, werr)
 			}
 			cur, err := readConfig(ctx, c, memberAgg.Config())
 			if err != nil {
@@ -1232,10 +1286,12 @@ func (e *testEnv) configureAggregate(ctx context.Context, t *testing.T) {
 		Interval: oc.Lacp_LacpPeriodType_FAST,
 	}
 
-	// DUT port-2: aggregate-id lag1, enabled true, id 1002 (forwarding-viable
+	// DUT port-2: type ethernetCsmacd (mandatory on some DUTs in the same
+	// request), aggregate-id lag1, enabled true, id 1002 (forwarding-viable
 	// is not written in setup).
 	member := &oc.Interface{
 		Name:    ygot.String(e.port2),
+		Type:    oc.IETFInterfaces_InterfaceType_ethernetCsmacd,
 		Enabled: ygot.Bool(true),
 		Id:      ygot.Uint32(port2P4RTID),
 	}
@@ -1450,7 +1506,7 @@ func (e *testEnv) openP4RTSession(t *testing.T, deviceID uint64, electionID *p4p
 		return nil, fmt.Errorf("SetForwardingPipelineConfig on device %d: %v", deviceID, err)
 	}
 
-	sess := &p4rtSession{client: client, deviceID: deviceID, electionID: electionID, arbSeq: 1}
+	sess := &p4rtSession{client: client, deviceID: deviceID, electionID: electionID}
 
 	// Install the LLDP table entry (acl_wbb_ingress_table, ether_type
 	// 0x88cc mask 0xffff, priority 1, action acl_wbb_ingress_trap).
@@ -2033,6 +2089,9 @@ func (e *testEnv) cleanupRevertAndVerify(t *testing.T) {
 		failures = append(failures, fmt.Sprintf("/system/state/boot-time = %d, baseline %d (DUT rebooted or crashed)", bt, e.baseBootTime))
 	}
 
+	for _, n := range e.journal.retainedNotes() {
+		t.Logf("README Cleanup Step 9: %s", n)
+	}
 	if len(failures) > 0 {
 		t.Errorf("FAIL (cleanup not verified):\n  %s", strings.Join(failures, "\n  "))
 		return
