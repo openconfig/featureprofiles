@@ -175,8 +175,12 @@ These rules apply to every step and every subtest.
 * Configure DUT port-1 (singleton):
   * `/interfaces/interface/config/type` = `ethernetCsmacd`,
     `/interfaces/interface/config/enabled` = `true`,
-    `/interfaces/interface/config/id` = `1001`,
-    `/interfaces/interface/config/forwarding-viable` = `true`.
+    `/interfaces/interface/config/id` = `1001`.
+  * `/interfaces/interface/config/forwarding-viable` is not written in setup
+    on DUT port-1 or port-2. Its state must already be `true` (subtest entry
+    conditions); it is written only by the drain and undrain steps, so that a
+    DUT that rejects the leaf on a port fails at the step that needs it (STEP
+    S2 or L2, `FAIL` with the DUT error), not in setup.
   * Subinterface `0` in network instance `DEFAULT`, with
     `/interfaces/interface/subinterfaces/subinterface/ipv4/config/enabled` =
     `true`: IPv4 `192.0.2.1/30`
@@ -190,8 +194,7 @@ These rules apply to every step and every subtest.
     `/lacp/interfaces/interface/config/interval` = `FAST`.
   * DUT port-2: `/interfaces/interface/ethernet/config/aggregate-id` = `lag1`,
     `/interfaces/interface/config/enabled` = `true`,
-    `/interfaces/interface/config/id` = `1002`,
-    `/interfaces/interface/config/forwarding-viable` = `true`.
+    `/interfaces/interface/config/id` = `1002`.
   * `lag1` (`/interfaces/interface/config/enabled` = `true`) subinterface `0`
     in network instance `DEFAULT`, with IPv4 `enabled` = `true`: IPv4
     `192.0.2.5/30`.
@@ -396,17 +399,19 @@ runs whether the test passes, fails, or stops part way through
 * Subtest restore: each subtest registers its own restore before its first
   change. When a subtest ends for any reason, its restore sets
   `/interfaces/interface/config/forwarding-viable` = `true` on the port the
-  subtest drained, stops the ATE captures it started, and verifies the
-  `forwarding-viable` state. A failure in one subtest therefore never leaves a
-  port drained for the next subtest.
+  subtest drained if its state is not already `true`, stops the ATE captures
+  it started, and verifies the `forwarding-viable` state. A failure in one
+  subtest therefore never leaves a port drained for the next subtest.
 * Test cleanup: registered before the first configuration change of setup.
   It reverts every journaled change and verifies the DUT health, as described
   below.
 
 #### Cleanup rules
 
-* Cleanup has its own reserved budget (`cleanup_budget`). Every action is
-  bounded by `rpc_timeout` and retried up to `cleanup_retries` times. If the
+* Cleanup has its own reserved budget (`cleanup_budget`). Every RPC of an
+  action is bounded by `rpc_timeout`, every wait by its own timeout
+  (`fv_state_timeout` or `oper_state_timeout`), and each action is retried
+  up to `cleanup_retries` times. If the
   DUT does not answer, the action waits up to `dut_reachability_timeout` for
   gNMI or P4RT to answer before the next attempt.
 * Every action is idempotent: reverting a change that was never applied, or
@@ -432,9 +437,11 @@ The steps follow configuration dependencies, so that no step is rejected
 because another object still references what it removes.
 
 * Step 1 - Stop all ATE captures and protocols (including ATE LACP).
-* Step 2 - Undrain: set `/interfaces/interface/config/forwarding-viable` =
-  `true` on DUT port-1 and port-2 and verify the state within
-  `fv_state_timeout`. This comes first so that no port is left drained even if
+* Step 2 - Undrain: on DUT port-1 and port-2 whose
+  `/interfaces/interface/state/forwarding-viable` is not `true`, set
+  `/interfaces/interface/config/forwarding-viable` = `true` and verify the
+  state within `fv_state_timeout`; a port whose state is already `true` is not
+  written. This comes first so that no port is left drained even if
   a later step fails. It is a safety step only: Step 8 then reverts the
   journaled `forwarding-viable` leaf to its baseline, which means deleting it
   when it was absent at baseline.
