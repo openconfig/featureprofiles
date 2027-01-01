@@ -19,6 +19,7 @@ platform_exceptions: {
   }
   deviations: {
     skip_macaddress_check: true
+    prune_reserved_network_instances: true
   }
 }
 

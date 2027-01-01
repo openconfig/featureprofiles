@@ -37,13 +37,16 @@ var (
 func GetDeviceConfig(t testing.TB, dev gnmi.DeviceOrOpts) *oc.Root {
 	t.Helper()
 
+	dut := ondatra.DUT(t, "dut")
+	pruneReservedNIs := deviations.PruneReservedNetworkInstances(dut)
+
 	// Gets all the config (read-write) paths from root, not the state (read-only) paths.
 	config := gnmi.Get[*oc.Root](t, dev, gnmi.OC().Config())
 	WriteQuery(t, "Untouched", gnmi.OC().Config(), config)
 
 	// load the base oc config from the device state when no oc config is loaded
 	if !*baseOCConfigIsPresent {
-		if ondatra.DUT(t, "dut").Vendor() == ondatra.CISCO {
+		if dut.Vendor() == ondatra.CISCO {
 			intfsState := gnmi.GetAll(t, dev, gnmi.OC().InterfaceAny().State())
 			for _, intf := range intfsState {
 				ygot.PruneConfigFalse(oc.SchemaTree["Interface"], intf)
@@ -55,7 +58,11 @@ func GetDeviceConfig(t testing.TB, dev gnmi.DeviceOrOpts) *oc.Root {
 				intf.Mtu = nil
 				intf.HoldTime = nil
 				for _, sub := range intf.Subinterface {
+					if sub.Ipv4 != nil {
+						sub.Ipv4.Neighbor = nil
+					}
 					if sub.Ipv6 != nil {
+						sub.Ipv6.Neighbor = nil
 						sub.Ipv6.Autoconf = nil
 						if adv := sub.Ipv6.GetRouterAdvertisement(); adv != nil {
 							adv.Suppress = nil
@@ -72,6 +79,11 @@ func GetDeviceConfig(t testing.TB, dev gnmi.DeviceOrOpts) *oc.Root {
 				// only needed for containerOp
 				if vrf.GetName() == "**iid" {
 					continue
+				}
+				if pruneReservedNIs {
+					if _, ok := unpushableNetworkInstances[vrf.GetName()]; ok {
+						continue
+					}
 				}
 				if vrf.GetName() == "DEFAULT" {
 					config.NetworkInstance = nil
@@ -130,11 +142,11 @@ func GetDeviceConfig(t testing.TB, dev gnmi.DeviceOrOpts) *oc.Root {
 				iface.Ethernet = e
 			}
 			// need to set mac address for mgmt interface to nil
-			if iname == "MgmtEth0/RP0/CPU0/0" || iname == "MgmtEth0/RP1/CPU0/0" && deviations.SkipMacaddressCheck(ondatra.DUT(t, "dut")) {
+			if iname == "MgmtEth0/RP0/CPU0/0" || iname == "MgmtEth0/RP1/CPU0/0" && deviations.SkipMacaddressCheck(dut) {
 				e.MacAddress = nil
 			}
 			// need to set mac address for bundle interface to nil
-			if iface.Ethernet.AggregateId != nil && deviations.SkipMacaddressCheck(ondatra.DUT(t, "dut")) {
+			if iface.Ethernet.AggregateId != nil && deviations.SkipMacaddressCheck(dut) {
 				iface.Ethernet.MacAddress = nil
 				continue
 			}
@@ -162,6 +174,9 @@ func GetDeviceConfig(t testing.TB, dev gnmi.DeviceOrOpts) *oc.Root {
 	}
 
 	pruneUnsupportedPaths(config)
+	if pruneReservedNIs {
+		pruneUnpushableNetworkInstances(config)
+	}
 
 	WriteQuery(t, "Touched", gnmi.OC().Config(), config)
 	return config
@@ -191,6 +206,26 @@ func CopyDeviceConfig(t testing.TB, dut *ondatra.DUTDevice, config *oc.Root) *oc
 func pruneUnsupportedPaths(config *oc.Root) {
 	for _, ni := range config.NetworkInstance {
 		ni.Fdb = nil
+	}
+}
+
+// unpushableNetworkInstances lists reserved network-instance names that cannot
+// be pushed back via gNMI Set on platforms enabling PruneReservedNetworkInstances.
+var unpushableNetworkInstances = map[string]struct{}{
+	"vrf-any": {},
+	"**iid":   {},
+}
+
+// pruneUnpushableNetworkInstances removes reserved network instances that
+// cannot be pushed back via gNMI Set.
+func pruneUnpushableNetworkInstances(config *oc.Root) {
+	if config == nil {
+		return
+	}
+	for name := range config.NetworkInstance {
+		if _, ok := unpushableNetworkInstances[name]; ok {
+			delete(config.NetworkInstance, name)
+		}
 	}
 }
 

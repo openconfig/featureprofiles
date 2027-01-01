@@ -1737,6 +1737,12 @@ message Metadata {
     // Juniper: https://issuetracker.google.com/534122367
     bool bgp_route_reflector_client_via_cluster_id = 506;
 
+    // Device exposes reserved internal network-instance names (such as
+    // "vrf-any" and "**iid") that cannot be pushed back via gNMI Set and must
+    // be pruned before replaying baseline configuration.
+    // Cisco: https://github.com/openconfig/featureprofiles/pull/6057
+    bool prune_reserved_network_instances = 507;
+
     // Reserved field numbers and identifiers.
     reserved 84, 9, 28, 20, 38, 43, 90, 97, 55, 89, 19, 36, 35, 40, 113, 131, 141, 173, 234, 254, 231, 300, 241, 49, 313, 319, 345;
   }
