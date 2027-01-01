@@ -9,6 +9,8 @@
 - Community list set to defined community set
 - BGP protocol next-hop set to value provided in configuration
 - Redstribute static-route with "DROP" as the next-hop
+- Redistribute an IPv4 static route with an IPv6 next-hop into iBGP using
+  extended next-hop encoding (RFC 8950)
 
 ## Testbed type
 
@@ -537,6 +539,169 @@
 *   Initiate traffic from ATE port-3 to the DUT and destined to ```ipv4-drop-network``` i.e. ```2024:db8:64:64::/64```
 *   Validate that the traffic is received on ATE port-2
 
+### RT-1.27.23
+#### Redistribute an IPv4 static route with an IPv6 next-hop into iBGP using extended next-hop encoding
+---
+RT-1.27.23 to RT-1.27.25 run in order; each starts from the previous one's end
+state. `ap3-v6` is `2001:db8::a`. A subtest passes only if all its checks hold
+and each flow has less than 2% loss.
+
+*   On the DUT, configure an IPv4 static route for `198.51.100.0/24`, a network
+    behind ATE port-2, with next-hop `ap2-v6`.
+*   Configure prefix-set `prefix-set-xaf-v4` with `198.51.100.0/24` (`exact`)
+    and route-policy `route-policy-xaf-v4` that accepts it. Set the
+    import-policy of the existing `IPV4` `STATIC` to `BGP` table-connection to
+    `route-policy-xaf-v4`.
+*   Enable `IPV4_UNICAST` with extended next-hop encoding on the DUT neighbor
+    `ap3-v6` and on the ATE port-3 IPv6 peer, and apply an accept-all
+    import/export policy for this AFI-SAFI.
+*   Reset the `ap3-v6` session: set the neighbor `enabled` to `false`, wait
+    until it is not `ESTABLISHED`, set it to `true`, and wait until it is
+    `ESTABLISHED`. Then wait until `IPV4_UNICAST` is active and all BGP sessions
+    are `ESTABLISHED`.
+
+##### Validate test results
+
+*   Verify that the DUT loc-rib contains `198.51.100.0/24`.
+*   Verify that ATE port-3 receives `198.51.100.0/24` over the IPv6 iBGP session
+    with an IPv6 next-hop equal to `dp3-v6` or `ap2-v6`.
+*   Send IPv4 traffic from ATE port-3 to `198.51.100.0/24` and verify that ATE
+    port-2 receives it.
+
+#### Canonical OC
+```json
+{
+  "network-instances": {
+    "network-instance": [
+      {
+        "config": {
+          "name": "DEFAULT"
+        },
+        "name": "DEFAULT",
+        "protocols": {
+          "protocol": [
+            {
+              "config": {
+                "identifier": "STATIC",
+                "name": "DEFAULT"
+              },
+              "identifier": "STATIC",
+              "name": "DEFAULT",
+              "static-routes": {
+                "static": [
+                  {
+                    "config": {
+                      "prefix": "198.51.100.0/24"
+                    },
+                    "next-hops": {
+                      "next-hop": [
+                        {
+                          "config": {
+                            "index": "0",
+                            "next-hop": "2001:db8::6"
+                          },
+                          "index": "0"
+                        }
+                      ]
+                    },
+                    "prefix": "198.51.100.0/24"
+                  }
+                ]
+              }
+            },
+            {
+              "bgp": {
+                "neighbors": {
+                  "neighbor": [
+                    {
+                      "afi-safis": {
+                        "afi-safi": [
+                          {
+                            "afi-safi-name": "IPV4_UNICAST",
+                            "config": {
+                              "afi-safi-name": "IPV4_UNICAST",
+                              "enabled": true
+                            },
+                            "ipv4-unicast": {
+                              "config": {
+                                "extended-next-hop-encoding": true
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      "config": {
+                        "neighbor-address": "2001:db8::a"
+                      },
+                      "neighbor-address": "2001:db8::a"
+                    }
+                  ]
+                }
+              },
+              "config": {
+                "identifier": "BGP",
+                "name": "BGP"
+              },
+              "identifier": "BGP",
+              "name": "BGP"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
+```
+
+### RT-1.27.24
+#### Withdraw the redistributed IPv4 route when its IPv6 next-hop becomes unreachable or the static route is removed
+---
+
+*   Disable DUT port-2 and wait until its oper-status is `DOWN`. Re-enable DUT
+    port-2 even if this subtest fails.
+
+##### Validate test results
+
+*   Verify that `198.51.100.0/24` is no longer in the DUT loc-rib or on ATE
+    port-3.
+*   Enable DUT port-2 and verify that ATE port-3 receives `198.51.100.0/24`
+    again, with the next-hop as in RT-1.27.23.
+*   Delete the static route for `198.51.100.0/24` and verify the same
+    withdrawal.
+*   Configure the static route again and verify the same re-advertisement.
+*   Verify the traffic as in RT-1.27.23.
+
+### RT-1.27.25
+#### Do not advertise the IPv4 route with an IPv6 next-hop when extended next-hop encoding is disabled
+---
+Under RFC 8950 Section 4, Extended Next Hop Encoding signals receive support.
+When extended next-hop encoding is disabled on both the DUT neighbor `ap3-v6`
+and the ATE port-3 IPv6 peer, neither peer advertises the capability, so the DUT
+must not advertise `198.51.100.0/24` with an IPv6 next-hop to `ap3-v6`.
+
+*   Disable extended next-hop encoding for `IPV4_UNICAST` on both DUT neighbor
+    `ap3-v6` and the ATE port-3 IPv6 peer, then reset the `ap3-v6` session as in
+    RT-1.27.23.
+
+##### Validate test results
+
+*   Verify that the DUT loc-rib still contains `198.51.100.0/24` and that the
+    `ap3-v6` session is `ESTABLISHED`.
+*   For 30 seconds, verify that ATE port-3 has no route for `198.51.100.0/24`
+    with an IPv6 next-hop on the IPv6 iBGP session. Any IPv6 next-hop, including
+    IPv4-mapped (`::ffff:0:0/96`), fails; a route with an IPv4 next-hop passes.
+*   Re-enable extended next-hop encoding on both DUT neighbor `ap3-v6` and the
+    ATE port-3 IPv6 peer, reset the session as in RT-1.27.23, and verify the
+    route and next-hop as in RT-1.27.23.
+
+### Cleanup for RT-1.27.23 to RT-1.27.25
+
+*   Run once after RT-1.27.25, also if a subtest fails: enable DUT port-2; set
+    the `IPV4` `STATIC` to `BGP` import-policy back to `route-policy-v4`, then
+    delete the new static route, policy and prefix-set; remove `IPV4_UNICAST`
+    from `ap3-v6` on the DUT and the ATE, reset the session as in RT-1.27.23,
+    and wait until all BGP sessions are `ESTABLISHED`.
+
 ## Config parameter coverage
 
 *   /network-instances/network-instance/protocols/protocol/bgp/global/afi-safis/afi-safi/config/
@@ -698,10 +863,21 @@ paths:
   /routing-policy/policy-definitions/policy-definition/statements/statement/conditions/match-tag-set/state/match-set-options:
   /routing-policy/policy-definitions/policy-definition/statements/statement/conditions/match-tag-set/state/tag-set:
   /routing-policy/policy-definitions/policy-definition/statements/statement/config/name:
+  # Cross-address-family static route redistribution (RT-1.27.23 to RT-1.27.25)
+  /interfaces/interface/config/enabled:
+  /interfaces/interface/state/oper-status:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/config/afi-safi-name:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/ipv4-unicast/config/extended-next-hop-encoding:
+  /network-instances/network-instance/protocols/protocol/bgp/neighbors/neighbor/afi-safis/afi-safi/state/active:
+  /network-instances/network-instance/protocols/protocol/bgp/rib/afi-safis/afi-safi/ipv4-unicast/loc-rib/routes/route/state/prefix:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/config/prefix:
+  /network-instances/network-instance/protocols/protocol/static-routes/static/next-hops/next-hop/config/index:
+  /routing-policy/defined-sets/prefix-sets/prefix-set/config/name:
 rpcs:
   gnmi:
     gNMI.Get:
     gNMI.Set:
+    gNMI.Subscribe:
 ```
 
 ## Required DUT platform
