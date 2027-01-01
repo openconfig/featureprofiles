@@ -65,8 +65,7 @@ minimum threshold.
 
 *   Configuration
 
-    *   ECN profile can be created for different queues. ECN profiles per queue
-        can be applied to the output side of interfaces.
+    *   Apply the same ECN profile to all seven output queues on DUT port-3.
 
         min-threshold | max-threshold | enable-ecn | drop  | weight  | max-drop-probability-percent
                 ------------- | ------------- | ---------- | ----- | ------- | ----------------------------
@@ -99,6 +98,40 @@ minimum threshold.
 
 *   Verify that ECN bits are NOT set and packet drop counter dropped-pkts is
     incremented.
+
+The automated test applies the profile below to all seven output queues on DUT
+port-3. It uses a maximum threshold of 3,000,000 bytes rather than the
+maximum uint64 value specified in the procedure.
+
+### Canonical OC
+
+```json
+{
+  "openconfig-qos:qos": {
+    "queue-management-profiles": {
+      "queue-management-profile": [
+        {
+          "name": "queueManagementProfile",
+          "config": {
+            "name": "queueManagementProfile"
+          },
+          "wred": {
+            "uniform": {
+              "config": {
+                "min-threshold": "80000",
+                "max-threshold": "3000000",
+                "enable-ecn": true,
+                "drop": false,
+                "max-drop-probability-percent": 1
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
+```
 
 ## OpenConfig Path and RPC Coverage
 
