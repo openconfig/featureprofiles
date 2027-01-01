@@ -459,6 +459,11 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice, dutData *dutData) {
 	for _, l := range dutData.lags {
 		gnmi.Await(t, dut, gnmi.OC().Interface(l.LagName).AdminStatus().State(), 60*time.Second, oc.Interface_AdminStatus_UP)
 	}
+	// lo0 assigned to network instance only when present.
+	lo0 := netutil.LoopbackInterface(t, dut, 0)
+	if _, lo0Present := gnmi.Lookup(t, dut, gnmi.OC().Interface(lo0).Name().State()).Val(); deviations.ExplicitInterfaceInDefaultVRF(dut) && lo0Present {
+		fptest.AssignToNetworkInstance(t, dut, lo0, defaultNetworkInstance, 0)
+	}
 	dutData.isisData.ISISInterfaceNames = createISISInterfaceNames(t, dut, dutData)
 	b := &gnmi.SetBatch{}
 	cfgplugins.NewISIS(t, dut, dutData.isisData, b)
