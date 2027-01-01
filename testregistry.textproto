@@ -815,6 +815,11 @@ test: {
   exec: "https://github.com/openconfig/featureprofiles/blob/main/feature/platform/tests/breakout_subscription_test/breakout_subscription_test.go"
 }
 test: {
+  id: "PLT-1.4"
+  description: "Fan Tray Controller Inventory Consistency"
+  readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/platform/tests/fan_tray_controller_inventory_test/README.md"
+}
+test: {
   id: "Pathz-1"
   description: "Path-level Authorization (1-4) tests"
   readme: "https://github.com/openconfig/featureprofiles/blob/main/feature/gnsi/pathz/tests/pathz/README.md"
