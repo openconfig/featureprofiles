@@ -1,6 +1,7 @@
 package static_lsp_test
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
+	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
 	"github.com/openconfig/ondatra/netutil"
 	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
@@ -107,17 +109,6 @@ var (
 		{vlanID: 29, dutIPv4: "192.0.2.21", ateIPv4: "192.0.2.22", ipv4Len: 30, dutIPv6: "2001:db8:1:6::1", ateIPv6: "2001:db8:1:6::2", ipv6Len: 125, mplsV4Label: 99929, mplsV6Label: 99939, mplsV4Name: "lsp-v4-vlan29", mplsV6Name: "lsp-v6-vlan29"},
 	}
 
-	// IMIX frame size profile (64, 128, 256, 512, 1024, 1500, 9000 MTU bytes).
-	sizeWeightProfile = []otgconfighelpers.SizeWeightPair{
-		{Size: 64, Weight: 20},
-		{Size: 128, Weight: 20},
-		{Size: 256, Weight: 20},
-		{Size: 512, Weight: 10},
-		{Size: 1024, Weight: 10},
-		{Size: 1500, Weight: 18},
-		{Size: 9000, Weight: 2},
-	}
-
 	// Ingress Port 1 (corresponding to ingressPorts[0])
 	ateIngress1 = attrs.Attributes{
 		Name:    "ateIngress1",
@@ -177,6 +168,19 @@ var (
 		IPv6Len: ipv6PrefixLen,
 		MTU:     9216,
 	}
+
+	// Pad the two short IMIX bins explicitly. OTG implementations require up
+	// to 140 bytes for encapsulated IPv6 plus tracking; use 160 bytes so
+	// packet validity does not depend on the controller adjusting frame sizes.
+	// Preserve the combined short-frame weight and the jumbo-frame coverage.
+	sizeWeightProfile = []otgconfighelpers.SizeWeightPair{
+		{Size: 160, Weight: 40},
+		{Size: 256, Weight: 20},
+		{Size: 512, Weight: 10},
+		{Size: 1024, Weight: 10},
+		{Size: 1500, Weight: 18},
+		{Size: 9000, Weight: 2},
+	}
 )
 
 func TestMain(m *testing.M) {
@@ -186,6 +190,9 @@ func TestMain(m *testing.M) {
 func configInterfaceDUT(i *oc.Interface, a *attrs.Attributes, dut *ondatra.DUTDevice) *oc.Interface {
 	i.Description = ygot.String(a.Desc)
 	i.Type = oc.IETFInterfaces_InterfaceType_ethernetCsmacd
+	if !deviations.OmitL2MTU(dut) {
+		i.Mtu = ygot.Uint16(a.MTU + 14)
+	}
 
 	if deviations.InterfaceEnabled(dut) {
 		i.Enabled = ygot.Bool(true)
@@ -196,7 +203,7 @@ func configInterfaceDUT(i *oc.Interface, a *attrs.Attributes, dut *ondatra.DUTDe
 	if deviations.InterfaceEnabled(dut) && !deviations.IPv4MissingEnabled(dut) {
 		s4.Enabled = ygot.Bool(true)
 	}
-	s4.Mtu = ygot.Uint16(9216)
+	s4.Mtu = ygot.Uint16(a.MTU)
 	s4a := s4.GetOrCreateAddress(a.IPv4)
 	s4a.PrefixLength = ygot.Uint8(ipv4PrefixLen)
 
@@ -204,7 +211,7 @@ func configInterfaceDUT(i *oc.Interface, a *attrs.Attributes, dut *ondatra.DUTDe
 	if deviations.InterfaceEnabled(dut) {
 		s6.Enabled = ygot.Bool(true)
 	}
-	s6.Mtu = ygot.Uint32(9216)
+	s6.Mtu = ygot.Uint32(uint32(a.MTU))
 	s6a := s6.GetOrCreateAddress(a.IPv6)
 	s6a.PrefixLength = ygot.Uint8(ipv6PrefixLen)
 
@@ -304,6 +311,8 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) string {
 			i := &oc.Interface{Name: ygot.String(port.Name())}
 			i.Description = ygot.String("Egress LAG member " + port.Name())
 			i.Type = oc.IETFInterfaces_InterfaceType_ethernetCsmacd
+			// Members inherit the aggregate MTU. IOS XR rejects an explicit
+			// member MTU in the same configuration as bundle membership.
 			if deviations.InterfaceEnabled(dut) {
 				i.Enabled = ygot.Bool(true)
 			}
@@ -313,16 +322,24 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) string {
 	}
 
 	t.Cleanup(func() {
-		for _, portName := range ingressPorts {
-			gnmi.Delete(t, dut, d.Interface(dut.Port(t, portName).Name()).Subinterface(0).Config())
-		}
-		for _, cs := range custSubinterfaces {
-			gnmi.Delete(t, dut, d.Interface(aggID).Subinterface(cs.vlanID).Config())
-		}
+		// Remove the members first, then the aggregate and its LACP config in one
+		// Set. EOS rejects deleting either one while the other still refers to it.
 		cfgplugins.DeleteAggregate(t, dut, aggID, aggPorts)
-		gnmi.Delete(t, dut, d.Interface(aggID).Config())
-		gnmi.Delete(t, dut, d.Lacp().Interface(aggID).Config())
+		batch := &gnmi.SetBatch{}
+		gnmi.BatchDelete(batch, d.Lacp().Interface(aggID).Config())
+		gnmi.BatchDelete(batch, d.Interface(aggID).Config())
+		batch.Set(t, dut)
 	})
+	for _, cs := range custSubinterfaces {
+		t.Cleanup(func() {
+			gnmi.Delete(t, dut, d.Interface(aggID).Subinterface(cs.vlanID).Config())
+		})
+	}
+	for _, portName := range ingressPorts {
+		t.Cleanup(func() {
+			gnmi.Delete(t, dut, d.Interface(dut.Port(t, portName).Name()).Subinterface(0).Config())
+		})
+	}
 
 	// Enable MPLS forwarding, MPLSoGUE decapsulation, and the static LSP label bindings.
 	fptest.ConfigureDefaultNetworkInstance(t, dut)
@@ -336,7 +353,13 @@ func configureDUT(t *testing.T, dut *ondatra.DUTDevice) string {
 // configureGueDecap configures MPLSoGUE decapsulation on the DUT.
 func configureGueDecap(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
-	_, ni, pf := cfgplugins.SetupPolicyForwardingInfraOC(deviations.DefaultNetworkInstance(dut))
+	if dut.Vendor() == ondatra.CISCO && deviations.InterfacePolicyForwardingOCUnsupported(dut) {
+		// IOS XR terminates MPLS-over-UDP on an NVE local tunnel endpoint;
+		// apply-forwarding-policy is not supported on this platform.
+		configureCiscoMPLSUDPDecap(t, dut)
+		return
+	}
+	_, _, pf := cfgplugins.SetupPolicyForwardingInfraOC(deviations.DefaultNetworkInstance(dut))
 	ocPFParams := cfgplugins.OcPolicyForwardingParams{
 		NetworkInstanceName: deviations.DefaultNetworkInstance(dut),
 		AppliedPolicyName:   guePolicyName,
@@ -345,30 +368,129 @@ func configureGueDecap(t *testing.T, dut *ondatra.DUTDevice) {
 			IPv4DestAddress: outerDstIP + "/32",
 		},
 	}
-	cfgplugins.DecapGroupConfigGue(t, dut, pf, ocPFParams)
+	if deviations.GueGreDecapUnsupported(dut) {
+		cfgplugins.DecapGroupConfigGue(t, dut, pf, ocPFParams)
+		t.Cleanup(func() { cfgplugins.RemoveDecapGroupGue(t, dut, ocPFParams) })
+		return
+	}
+	// The packet is IPv4/UDP/MPLS, so match UDP and request MPLS-in-UDP
+	// decapsulation rather than the IP-in-IP match used by the generic helper.
+	rule := pf.GetOrCreatePolicy(guePolicyName).GetOrCreateRule(10)
+	rule.GetOrCreateIpv4().DestinationAddress = ygot.String(outerDstIP + "/32")
+	rule.GetOrCreateIpv4().Protocol = oc.PacketMatchTypes_IP_PROTOCOL_IP_UDP
+	rule.GetOrCreateTransport().DestinationPort = oc.UnionUint16(gueUDPPort)
+	rule.GetOrCreateAction().DecapsulateMplsInUdp = ygot.Bool(true)
 	for _, pName := range ingressPorts {
 		p := dut.Port(t, pName)
 		cfgplugins.ApplyPolicyToInterfaceOC(t, pf, p.Name(), guePolicyName)
 	}
-	if !deviations.GueGreDecapUnsupported(dut) {
-		cfgplugins.PushPolicyForwardingConfig(t, dut, ni)
-	}
+	pfPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).PolicyForwarding()
 	t.Cleanup(func() {
-		cfgplugins.RemoveDecapGroupGue(t, dut, cfgplugins.OcPolicyForwardingParams{AppliedPolicyName: guePolicyName})
+		gnmi.Delete(t, dut, pfPath.Policy(guePolicyName).Config())
 	})
+	for _, pName := range ingressPorts {
+		t.Cleanup(func() {
+			gnmi.Delete(t, dut, pfPath.Interface(dut.Port(t, pName).Name()).Config())
+		})
+	}
+	gnmi.Update(t, dut, pfPath.Config(), pf)
+}
+
+// configureCiscoMPLSUDPDecap creates an NVE endpoint for the outer destination.
+func configureCiscoMPLSUDPDecap(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	const nveName = "nve1"
+	loopback := netutil.LoopbackInterface(t, dut, 125)
+	for _, name := range []string{loopback, nveName} {
+		if gnmi.Lookup(t, dut, gnmi.OC().Interface(name).Config()).IsPresent() {
+			t.Fatalf("MPLS-over-UDP test requires unused interface %s", name)
+		}
+	}
+	i := &oc.Interface{
+		Name:    ygot.String(loopback),
+		Type:    oc.IETFInterfaces_InterfaceType_softwareLoopback,
+		Enabled: ygot.Bool(true),
+	}
+	i.GetOrCreateSubinterface(0).GetOrCreateIpv4().GetOrCreateAddress(outerDstIP).PrefixLength = ygot.Uint8(32)
+	t.Cleanup(func() { gnmi.Delete(t, dut, gnmi.OC().Interface(loopback).Config()) })
+	gnmi.Replace(t, dut, gnmi.OC().Interface(loopback).Config(), i)
+	// Cleanup runs in reverse order so the NVE is removed before its source.
+	t.Cleanup(func() { helpers.GnmiCLIConfig(t, dut, "no interface "+nveName+"\n") })
+	helpers.GnmiCLIConfig(t, dut, fmt.Sprintf(`interface %s
+ overlay-encapsulation mpls-udp
+ source-interface %s
+!
+`, nveName, loopback))
 }
 
 // clearNeighbors flushes ARP entries and IPv6 neighbors on the DUT.
 func clearNeighbors(t *testing.T, dut *ondatra.DUTDevice) {
 	t.Helper()
+	var commands []string
 	switch dut.Vendor() {
 	case ondatra.ARISTA:
-		helpers.GnmiCLIConfig(t, dut, "clear arp-cache\nclear ipv6 neighbors\n")
+		commands = []string{"clear arp-cache", "clear ipv6 neighbors"}
 	case ondatra.CISCO:
-		helpers.GnmiCLIConfig(t, dut, "clear arp-cache\nclear ipv6 neighbors\n")
+		commands = []string{"clear arp-cache location all", "clear ipv6 neighbors"}
 	case ondatra.JUNIPER:
-		helpers.GnmiCLIConfig(t, dut, "clear arp\nclear ipv6 neighbors\n")
+		commands = []string{"clear arp", "clear ipv6 neighbors"}
+	default:
+		t.Fatalf("Neighbor clearing is not implemented for %s", dut.Vendor())
 	}
+	cli := dut.RawAPIs().CLI(t)
+	for _, command := range commands {
+		result, err := cli.RunCommand(context.Background(), command)
+		if err != nil {
+			// The first command after a long idle period can fail on a stale CLI
+			// session. Clearing neighbors is idempotent, so retry once.
+			t.Logf("%s failed, retrying once: %v", command, err)
+			result, err = cli.RunCommand(context.Background(), command)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", command, err)
+		}
+		if result.Error() != "" || strings.Contains(result.Output(), "% Invalid") {
+			t.Fatalf("%s failed: %s %s", command, result.Error(), result.Output())
+		}
+	}
+}
+
+// configureIPv6PushLSP binds the IPv6 FEC to the label-imposing next-hop.
+func configureIPv6PushLSP(t *testing.T, dut *ondatra.DUTDevice, ingressName string) {
+	t.Helper()
+	if dut.Vendor() != ondatra.CISCO {
+		cfgplugins.NewStaticMplsLspPushLabel(t, dut, v6LSPName, ingressName, ateDst.IPv6, pushFECDstCIDR, mplsPushLabelV6, lspNextHopIndex, "ipv6")
+		t.Cleanup(func() { cfgplugins.RemoveStaticMplsLspPushLabel(t, dut, v6LSPName, ingressName) })
+		return
+	}
+	// The OC ingress next-hop alone does not associate an IP FEC with an
+	// LSP on IOS XR. Bind the prefix to a native static LSP and its route.
+	const localLabel = 100101
+	t.Cleanup(func() {
+		helpers.GnmiCLIConfig(t, dut, fmt.Sprintf(`mpls static
+ no lsp %s
+!
+router static
+ address-family ipv6 unicast
+  no %s %s
+ !
+!
+`, v6LSPName, pushFECDstCIDR, ateDst.IPv6))
+	})
+	helpers.GnmiCLIConfig(t, dut, fmt.Sprintf(`router static
+ address-family ipv6 unicast
+  %s %s
+ !
+!
+mpls static
+ lsp %s
+  in-label %d allocate per-prefix %s
+  forward
+   path 1 resolve-nexthop %s out-label %d
+  !
+ !
+!
+`, pushFECDstCIDR, ateDst.IPv6, v6LSPName, localLabel, pushFECDstCIDR, ateDst.IPv6, mplsPushLabelV6))
 }
 
 // verifyIPv6NeighborTelemetry validates that the DUT has resolved the IPv6 neighbor LinkLayerAddress.
@@ -446,7 +568,7 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 	pIngress1 := ate.Port(t, ingressPorts[0])
 	top.Ports().Add().SetName(pIngress1.ID())
 	src1Dev := top.Devices().Add().SetName(ateIngress1.Name)
-	src1Eth := src1Dev.Ethernets().Add().SetName(ateIngress1.Name + ".Eth").SetMac(ateIngress1.MAC)
+	src1Eth := src1Dev.Ethernets().Add().SetName(ateIngress1.Name + ".Eth").SetMac(ateIngress1.MAC).SetMtu(uint32(ateIngress1.MTU))
 	src1Eth.Connection().SetPortName(pIngress1.ID())
 	src1Eth.Ipv4Addresses().Add().SetName(ateIngress1.Name + ".IPv4").SetAddress(ateIngress1.IPv4).SetGateway(dutIngress1.IPv4).SetPrefix(uint32(ateIngress1.IPv4Len))
 	src1Eth.Ipv6Addresses().Add().SetName(ateIngress1.Name + ".IPv6").SetAddress(ateIngress1.IPv6).SetGateway(dutIngress1.IPv6).SetPrefix(uint32(ateIngress1.IPv6Len))
@@ -455,7 +577,7 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 	pIngress2 := ate.Port(t, ingressPorts[1])
 	top.Ports().Add().SetName(pIngress2.ID())
 	src2Dev := top.Devices().Add().SetName(ateIngress2.Name)
-	src2Eth := src2Dev.Ethernets().Add().SetName(ateIngress2.Name + ".Eth").SetMac(ateIngress2.MAC)
+	src2Eth := src2Dev.Ethernets().Add().SetName(ateIngress2.Name + ".Eth").SetMac(ateIngress2.MAC).SetMtu(uint32(ateIngress2.MTU))
 	src2Eth.Connection().SetPortName(pIngress2.ID())
 	src2Eth.Ipv4Addresses().Add().SetName(ateIngress2.Name + ".IPv4").SetAddress(ateIngress2.IPv4).SetGateway(dutIngress2.IPv4).SetPrefix(uint32(ateIngress2.IPv4Len))
 	src2Eth.Ipv6Addresses().Add().SetName(ateIngress2.Name + ".IPv6").SetAddress(ateIngress2.IPv6).SetGateway(dutIngress2.IPv6).SetPrefix(uint32(ateIngress2.IPv6Len))
@@ -467,13 +589,13 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 		p := ate.Port(t, portName)
 		top.Ports().Add().SetName(p.ID())
 		lagPort := lag.Ports().Add().SetPortName(p.ID())
-		lagPort.Ethernet().SetMac(ateDst.MAC).SetName("ateDstLag-" + p.ID())
+		lagPort.Ethernet().SetMac(ateDst.MAC).SetName("ateDstLag-" + p.ID()).SetMtu(uint32(ateDst.MTU))
 		lagPort.Lacp().SetActorActivity("active").SetActorPortNumber(uint32(i + 1)).SetActorPortPriority(1).SetLacpduTimeout(0)
 	}
 
 	// Base untagged egress destination (subinterface 0)
 	dstDev := top.Devices().Add().SetName(ateDst.Name)
-	dstEth := dstDev.Ethernets().Add().SetName(ateDst.Name + ".Eth").SetMac(ateDst.MAC)
+	dstEth := dstDev.Ethernets().Add().SetName(ateDst.Name + ".Eth").SetMac(ateDst.MAC).SetMtu(uint32(ateDst.MTU))
 	dstEth.Connection().SetLagName(lag.Name())
 	dstEth.Ipv4Addresses().Add().SetName(ateDst.Name + ".IPv4").SetAddress(ateDst.IPv4).SetGateway(dutDst.IPv4).SetPrefix(uint32(ateDst.IPv4Len))
 	dstEth.Ipv6Addresses().Add().SetName(ateDst.Name + ".IPv6").SetAddress(ateDst.IPv6).SetGateway(dutDst.IPv6).SetPrefix(uint32(ateDst.IPv6Len))
@@ -482,6 +604,11 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 	for _, cs := range custSubinterfaces {
 		cDev := top.Devices().Add().SetName(fmt.Sprintf("custDev-vlan%d", cs.vlanID))
 		cEth := cDev.Ethernets().Add().SetName(fmt.Sprintf("custEth-vlan%d", cs.vlanID)).SetMac(ateDst.MAC)
+		mtu := uint32(ateDst.MTU)
+		if cs.mtu != 0 {
+			mtu = cs.mtu
+		}
+		cEth.SetMtu(mtu)
 		cEth.Connection().SetLagName(lag.Name())
 		cEth.Vlans().Add().SetName(fmt.Sprintf("custVlan-%d", cs.vlanID)).SetId(cs.vlanID)
 
@@ -558,13 +685,31 @@ func configureStaticLSPs(t *testing.T, dut *ondatra.DUTDevice) {
 				helpers.GnmiCLIConfig(t, dut, del.String())
 			})
 		default:
-			t.Errorf("Deviation StaticMplsLspOCUnsupported is not handled for the dut: %v", dut.Vendor())
+			t.Fatalf("Deviation StaticMplsLspOCUnsupported is not handled for the dut: %v", dut.Vendor())
 		}
 		return
 	}
 	for _, l := range lsps {
 		setStaticLSP(t, dut, l)
 		t.Cleanup(func() { deleteStaticLSP(t, dut, l) })
+	}
+}
+
+// logCustomerForwardingState records both address-family adjacencies and the
+// static label bindings during live churn. It does not wait for recovery after
+// deleting configuration, so any forwarding interruption remains in the loss.
+func logCustomerForwardingState(t *testing.T, dut *ondatra.DUTDevice, aggID string, cs customerSubinterface, phase string) {
+	t.Helper()
+	sub := gnmi.OC().Interface(aggID).Subinterface(cs.vlanID)
+	v4, v4Present := gnmi.Lookup(t, dut, sub.Ipv4().Neighbor(cs.ateIPv4).State()).Val()
+	v6, v6Present := gnmi.Lookup(t, dut, sub.Ipv6().Neighbor(cs.ateIPv6).State()).Val()
+	t.Logf("%s: %s.%d IPv4 next-hop %s present=%t MAC=%q; IPv6 next-hop %s present=%t MAC=%q",
+		phase, aggID, cs.vlanID, cs.ateIPv4, v4Present, v4.GetLinkLayerAddress(), cs.ateIPv6, v6Present, v6.GetLinkLayerAddress())
+	if !deviations.StaticMplsLspOCUnsupported(dut) {
+		lsps := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Mpls().Lsps()
+		t.Logf("%s: static LSP %s present=%t; %s present=%t", phase,
+			cs.mplsV4Name, gnmi.Lookup(t, dut, lsps.StaticLsp(cs.mplsV4Name).Config()).IsPresent(),
+			cs.mplsV6Name, gnmi.Lookup(t, dut, lsps.StaticLsp(cs.mplsV6Name).Config()).IsPresent())
 	}
 }
 
@@ -686,18 +831,112 @@ func pushAndResolve(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config) {
 	otgutils.WaitForARP(t, otgObj, top, "IPv6")
 }
 
-// runFlows starts traffic, waits for all packets to be transmitted, and stops traffic.
+// runFlows measures a fresh fixed-packet batch for only the requested flows.
+// The caller must push a fresh OTG config before every run.
 func runFlows(t *testing.T, ate *ondatra.ATEDevice, flowNames []string) {
 	t.Helper()
-	otgObj := ate.OTG()
-	otgObj.StartTraffic(t)
-	defer otgObj.StopTraffic(t)
-	for _, name := range flowNames {
-		gnmi.Watch(t, otgObj, gnmi.OTG().Flow(name).Counters().OutPkts().State(), time.Minute, func(v *ygnmi.Value[uint64]) bool {
-			pkts, ok := v.Val()
-			return ok && pkts >= uint64(trafficPackets)
-		}).Await(t)
+	runFlowsDuringChange(t, ate, flowNames, nil)
+}
+
+// runFlowsDuringChange establishes forwarding before invoking change while
+// continuous traffic runs. It measures at least 10,000 packets and at least
+// 1,000 additional packets after the change; loss validation uses the whole run.
+// With a nil change, the configured fixed-packet duration is retained.
+func runFlowsDuringChange(t *testing.T, ate *ondatra.ATEDevice, flowNames []string, change func()) {
+	t.Helper()
+	if len(flowNames) == 0 {
+		t.Fatal("No traffic flows selected")
 	}
+	for _, name := range flowNames {
+		// A zero sample before START separates this run from the preceding batch.
+		// In particular, an old 10,000-packet sample must not end a new run at 179.
+		awaitFlowCounters(t, ate, name, "fresh counters before START", func(c *otgtelemetry.Flow_Counters) bool {
+			return c.GetOutPkts() == 0 && c.GetInPkts() == 0
+		})
+	}
+	setFlowTransmit(t, ate, flowNames, gosnappi.StateTrafficFlowTransmitState.START)
+	stopped := false
+	defer func() {
+		if !stopped {
+			setFlowTransmit(t, ate, flowNames, gosnappi.StateTrafficFlowTransmitState.STOP)
+		}
+	}()
+	targets := make(map[string]uint64)
+	for _, name := range flowNames {
+		targets[name] = trafficPackets
+	}
+	if change != nil {
+		beforeChange := make(map[string]uint64)
+		for _, name := range flowNames {
+			baseline := awaitFlowCounters(t, ate, name, "forwarding baseline before churn", func(c *otgtelemetry.Flow_Counters) bool {
+				return c.GetOutPkts() >= 1000 && c.GetInPkts() >= 1000
+			})
+			beforeChange[name] = baseline.GetOutPkts()
+		}
+		change()
+		for _, name := range flowNames {
+			// Some OTG servers report transmit=false even while counters advance.
+			// Check packet progress across the change and require a further
+			// post-change batch instead of relying on that boolean.
+			counters := awaitFlowCounters(t, ate, name, "transmit progress during churn", func(c *otgtelemetry.Flow_Counters) bool {
+				return c.GetOutPkts() > beforeChange[name]
+			})
+			targets[name] = max(uint64(trafficPackets), counters.GetOutPkts()+1000)
+		}
+	}
+	for _, name := range flowNames {
+		awaitFlowCounters(t, ate, name, "complete measurement", func(c *otgtelemetry.Flow_Counters) bool {
+			return c.GetOutPkts() >= targets[name]
+		})
+	}
+	setFlowTransmit(t, ate, flowNames, gosnappi.StateTrafficFlowTransmitState.STOP)
+	stopped = true
+	for _, name := range flowNames {
+		counters := awaitStoppedFlowCounters(t, ate, name)
+		if counters.GetOutPkts() < targets[name] {
+			t.Fatalf("Flow %s sent only %d packets, want at least %d", name, counters.GetOutPkts(), targets[name])
+		}
+		t.Logf("Fresh flow %s completed: Tx=%d Rx=%d (minimum Tx=%d)", name, counters.GetOutPkts(), counters.GetInPkts(), targets[name])
+	}
+}
+
+func setFlowTransmit(t *testing.T, ate *ondatra.ATEDevice, flowNames []string, state gosnappi.StateTrafficFlowTransmitStateEnum) {
+	t.Helper()
+	control := gosnappi.NewControlState()
+	control.Traffic().FlowTransmit().SetFlowNames(flowNames).SetState(state)
+	ate.OTG().SetControlState(t, control)
+}
+
+func awaitFlowCounters(t *testing.T, ate *ondatra.ATEDevice, name, phase string, ready func(*otgtelemetry.Flow_Counters) bool) *otgtelemetry.Flow_Counters {
+	t.Helper()
+	last, ok := gnmi.Watch(t, ate.OTG(), gnmi.OTG().Flow(name).Counters().State(), time.Minute, func(v *ygnmi.Value[*otgtelemetry.Flow_Counters]) bool {
+		c, present := v.Val()
+		return present && c != nil && c.OutPkts != nil && c.InPkts != nil && ready(c)
+	}).Await(t)
+	if !ok {
+		t.Fatalf("Flow %s did not reach %s; last counters: %v", name, phase, last)
+	}
+	counters, _ := last.Val()
+	return counters
+}
+
+// awaitStoppedFlowCounters waits for the counters to settle after STOP. The
+// transmit state alone cannot acknowledge STOP on servers that always report false.
+func awaitStoppedFlowCounters(t *testing.T, ate *ondatra.ATEDevice, name string) *otgtelemetry.Flow_Counters {
+	t.Helper()
+	path := gnmi.OTG().Flow(name).Counters().State()
+	previous := gnmi.Get(t, ate.OTG(), path)
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(time.Second)
+		current := gnmi.Get(t, ate.OTG(), path)
+		if current.GetOutPkts() == previous.GetOutPkts() && current.GetInPkts() == previous.GetInPkts() {
+			return current
+		}
+		previous = current
+	}
+	t.Fatalf("Flow %s counters kept advancing after STOP: %v", name, previous)
+	return nil
 }
 
 // TestStaticLSP verifies MPLSoGUE decapsulation and static MPLS label to egress next-hop forwarding.
@@ -750,31 +989,55 @@ func TestStaticLSP(t *testing.T) {
 
 	t.Run("PF-1.25.3: Verify decap traffic is unaffected by IPv4/IPv6 VLAN config changes", func(t *testing.T) {
 		t.Run("VLAN config churn", func(t *testing.T) {
-			// Test VLAN config churn on Dual-stack VLAN 26:
-			// Churn IPv4 address on VLAN 26 while IPv6 decap traffic flows on VLAN 26.
-			top.Flows().Clear()
-			createMPLSoGUEFlow(top, "mplsogue-cust-v6-vlan26", ateIngress2.Name+".IPv4", ateIngress2.MAC, 99936, innerIPv6Flow(), "cust-vlan26.IPv6")
-			createMPLSoGUEFlow(top, "mplsogue-cust-v4-vlan26", ateIngress1.Name+".IPv4", ateIngress1.MAC, 99926, innerIPv4Flow(), "cust-vlan26.IPv4")
-			pushAndResolve(t, ate, top)
-
 			cs26 := custSubinterfaces[6] // VLAN 26
-			removeSubinterfaceAddress(t, dut, aggID, cs26.vlanID, cs26.dutIPv4, "IPv4")
-			addSubinterfaceAddress(t, dut, aggID, cs26.vlanID, cs26.dutIPv4, cs26.ipv4Len, "IPv4")
-			runFlows(t, ate, []string{"mplsogue-cust-v6-vlan26"})
-			otgutils.LogFlowMetrics(t, ate.OTG(), top)
-			v6Val26 := &otgvalidationhelpers.OTGValidation{Flow: &otgvalidationhelpers.FlowParams{Name: "mplsogue-cust-v6-vlan26", TolerancePct: tolerance * 100}}
-			if err := v6Val26.ValidateLossOnFlows(t, ate); err != nil {
-				t.Errorf("IPv6 decap flow during IPv4 VLAN config churn: %v", err)
-			}
-
-			// Churn IPv6 address on VLAN 26 while IPv4 decap traffic flows on VLAN 26.
-			removeSubinterfaceAddress(t, dut, aggID, cs26.vlanID, cs26.dutIPv6, "IPv6")
-			addSubinterfaceAddress(t, dut, aggID, cs26.vlanID, cs26.dutIPv6, cs26.ipv6Len, "IPv6")
-			runFlows(t, ate, []string{"mplsogue-cust-v4-vlan26"})
-			otgutils.LogFlowMetrics(t, ate.OTG(), top)
-			v4Val26 := &otgvalidationhelpers.OTGValidation{Flow: &otgvalidationhelpers.FlowParams{Name: "mplsogue-cust-v4-vlan26", TolerancePct: tolerance * 100}}
-			if err := v4Val26.ValidateLossOnFlows(t, ate); err != nil {
-				t.Errorf("IPv4 decap flow during IPv6 VLAN config churn: %v", err)
+			for _, tc := range []struct {
+				name, family, address, flow, txName, txMAC, rxName string
+				prefixLen                                          uint8
+				label                                              uint32
+				inner                                              *otgconfighelpers.Flow
+			}{
+				{
+					name: "IPv4 address with IPv6 traffic", family: "IPv4",
+					address: cs26.dutIPv4, prefixLen: cs26.ipv4Len,
+					flow: "mplsogue-cust-v6-vlan26", label: cs26.mplsV6Label,
+					txName: ateIngress2.Name + ".IPv4", txMAC: ateIngress2.MAC,
+					rxName: "cust-vlan26.IPv6", inner: innerIPv6Flow(),
+				},
+				{
+					name: "IPv6 address with IPv4 traffic", family: "IPv6",
+					address: cs26.dutIPv6, prefixLen: cs26.ipv6Len,
+					flow: "mplsogue-cust-v4-vlan26", label: cs26.mplsV4Label,
+					txName: ateIngress1.Name + ".IPv4", txMAC: ateIngress1.MAC,
+					rxName: "cust-vlan26.IPv4", inner: innerIPv4Flow(),
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					top.Flows().Clear()
+					createMPLSoGUEFlow(top, tc.flow, tc.txName, tc.txMAC, tc.label, tc.inner, tc.rxName)
+					top.Flows().Items()[0].Duration().Continuous()
+					pushAndResolve(t, ate, top)
+					runFlowsDuringChange(t, ate, []string{tc.flow}, func() {
+						logCustomerForwardingState(t, dut, aggID, cs26, "before address deletion")
+						// Register restoration before deleting so a failed change does
+						// not leak the missing address into the following scenario.
+						restored := false
+						defer func() {
+							if !restored {
+								addSubinterfaceAddress(t, dut, aggID, cs26.vlanID, tc.address, tc.prefixLen, tc.family)
+							}
+						}()
+						removeSubinterfaceAddress(t, dut, aggID, cs26.vlanID, tc.address, tc.family)
+						logCustomerForwardingState(t, dut, aggID, cs26, "address deleted")
+						addSubinterfaceAddress(t, dut, aggID, cs26.vlanID, tc.address, tc.prefixLen, tc.family)
+						restored = true
+						logCustomerForwardingState(t, dut, aggID, cs26, "address restored")
+					})
+					otgutils.LogFlowMetrics(t, ate.OTG(), top)
+					val := &otgvalidationhelpers.OTGValidation{Flow: &otgvalidationhelpers.FlowParams{Name: tc.flow, TolerancePct: tolerance * 100}}
+					if err := val.ValidateLossOnFlows(t, ate); err != nil {
+						t.Errorf("Flow %s during %s address churn: %v", tc.flow, tc.family, err)
+					}
+				})
 			}
 		})
 
@@ -792,10 +1055,22 @@ func TestStaticLSP(t *testing.T) {
 			// Remove and re-add IPv4 static LSP decap config; verify IPv6 traffic unaffected.
 			top.Flows().Clear()
 			createMPLSoGUEFlow(top, "mplsogue-cust-v6-vlan26", ateIngress2.Name+".IPv4", ateIngress2.MAC, 99936, innerIPv6Flow(), "cust-vlan26.IPv6")
+			top.Flows().Items()[0].Duration().Continuous()
 			pushAndResolve(t, ate, top)
-			deleteStaticLSP(t, dut, v4LSP)
-			setStaticLSP(t, dut, v4LSP)
-			runFlows(t, ate, []string{"mplsogue-cust-v6-vlan26"})
+			runFlowsDuringChange(t, ate, []string{"mplsogue-cust-v6-vlan26"}, func() {
+				logCustomerForwardingState(t, dut, aggID, custSubinterfaces[6], "before LSP deletion")
+				restored := false
+				defer func() {
+					if !restored {
+						setStaticLSP(t, dut, v4LSP)
+					}
+				}()
+				deleteStaticLSP(t, dut, v4LSP)
+				logCustomerForwardingState(t, dut, aggID, custSubinterfaces[6], "LSP deleted")
+				setStaticLSP(t, dut, v4LSP)
+				restored = true
+				logCustomerForwardingState(t, dut, aggID, custSubinterfaces[6], "LSP restored")
+			})
 			otgutils.LogFlowMetrics(t, ate.OTG(), top)
 			v6Val26 := &otgvalidationhelpers.OTGValidation{Flow: &otgvalidationhelpers.FlowParams{Name: "mplsogue-cust-v6-vlan26", TolerancePct: tolerance * 100}}
 			if err := v6Val26.ValidateLossOnFlows(t, ate); err != nil {
@@ -805,10 +1080,22 @@ func TestStaticLSP(t *testing.T) {
 			// Remove and re-add IPv6 static LSP decap config; verify IPv4 traffic unaffected.
 			top.Flows().Clear()
 			createMPLSoGUEFlow(top, "mplsogue-cust-v4-vlan26", ateIngress1.Name+".IPv4", ateIngress1.MAC, 99926, innerIPv4Flow(), "cust-vlan26.IPv4")
+			top.Flows().Items()[0].Duration().Continuous()
 			pushAndResolve(t, ate, top)
-			deleteStaticLSP(t, dut, v6LSP)
-			setStaticLSP(t, dut, v6LSP)
-			runFlows(t, ate, []string{"mplsogue-cust-v4-vlan26"})
+			runFlowsDuringChange(t, ate, []string{"mplsogue-cust-v4-vlan26"}, func() {
+				logCustomerForwardingState(t, dut, aggID, custSubinterfaces[6], "before LSP deletion")
+				restored := false
+				defer func() {
+					if !restored {
+						setStaticLSP(t, dut, v6LSP)
+					}
+				}()
+				deleteStaticLSP(t, dut, v6LSP)
+				logCustomerForwardingState(t, dut, aggID, custSubinterfaces[6], "LSP deleted")
+				setStaticLSP(t, dut, v6LSP)
+				restored = true
+				logCustomerForwardingState(t, dut, aggID, custSubinterfaces[6], "LSP restored")
+			})
 			otgutils.LogFlowMetrics(t, ate.OTG(), top)
 			v4Val26 := &otgvalidationhelpers.OTGValidation{Flow: &otgvalidationhelpers.FlowParams{Name: "mplsogue-cust-v4-vlan26", TolerancePct: tolerance * 100}}
 			if err := v4Val26.ValidateLossOnFlows(t, ate); err != nil {
@@ -818,6 +1105,20 @@ func TestStaticLSP(t *testing.T) {
 	})
 
 	t.Run("PF-1.25.4: Verify MPLSoGUE DSCP/TTL preserve operation", func(t *testing.T) {
+		// Preserve the inner TTL across MPLS disposition rather than copying
+		// the decremented outer label TTL into the IP header.
+		if !deviations.MplsOCUnsupported(dut) {
+			ttlPath := gnmi.OC().NetworkInstance(deviations.DefaultNetworkInstance(dut)).Mpls().Global().TtlPropagation()
+			previous := gnmi.Lookup(t, dut, ttlPath.Config())
+			t.Cleanup(func() {
+				if value, present := previous.Val(); present {
+					gnmi.Update(t, dut, ttlPath.Config(), value)
+				} else {
+					gnmi.Delete(t, dut, ttlPath.Config())
+				}
+			})
+			gnmi.Update(t, dut, ttlPath.Config(), false)
+		}
 		packetvalidationhelpers.ClearCapture(t, top, ate)
 		top.Flows().Clear()
 		createMPLSoGUEFlow(top, "mplsogue-ipv4", ateIngress1.Name+".IPv4", ateIngress1.MAC, mplsLabelIPv4, innerIPv4PreserveSweepFlow(), ateDst.Name+".IPv4")
@@ -906,8 +1207,7 @@ func TestStaticLSP(t *testing.T) {
 		// Validate IPv6 Neighbor Discovery (ND) resolution on DUT telemetry leaf.
 		verifyIPv6NeighborTelemetry(t, dut, aggID, ateDst.MAC)
 
-		cfgplugins.NewStaticMplsLspPushLabel(t, dut, v6LSPName, pIngressPush.Name(), ateDst.IPv6, pushFECDstCIDR, mplsPushLabelV6, lspNextHopIndex, "ipv6")
-		t.Cleanup(func() { cfgplugins.RemoveStaticMplsLspPushLabel(t, dut, v6LSPName, pIngressPush.Name()) })
+		configureIPv6PushLSP(t, dut, pIngressPush.Name())
 
 		cs := packetvalidationhelpers.StartCapture(t, ate)
 		defer packetvalidationhelpers.StopCapture(t, ate, cs)

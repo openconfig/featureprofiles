@@ -16,6 +16,7 @@ platform_exceptions:  {
     mpls_unsupported:  true
     gue_gre_decap_unsupported:  true
     aggregate_atomic_update:  true
+    omit_l2_mtu:  true
   }
 }
 platform_exceptions:  {
@@ -25,5 +26,6 @@ platform_exceptions:  {
   deviations:  {
     ipv4_missing_enabled:  true
     use_old_oc_path_static_lsp_nh:  true
+    interface_policy_forwarding_unsupported:  true
   }
 }
