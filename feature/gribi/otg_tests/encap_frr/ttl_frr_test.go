@@ -906,7 +906,8 @@ func applyDirectBackupOverride(ctx context.Context, t *testing.T, args *testArgs
 		}
 		sIdx := len(args.client.Results(t))
 		args.client.Modify().ReplaceEntry(t, restoreNHGs...)
-		if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+		// Decouple cleanup from test ctx; awaitTimeout bounds each call with GRIBIAwaitTimeout.
+		if err := awaitTimeout(context.Background(), t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
 			t.Errorf("Override cleanup: REPLACE NHGs back failed: %v", err)
 		} else if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), sIdx, nil); err != nil {
 			t.Errorf("Override cleanup: REPLACE NHGs back error: %v", err)
@@ -922,7 +923,7 @@ func applyDirectBackupOverride(ctx context.Context, t *testing.T, args *testArgs
 		if len(delNHs) > 0 {
 			sIdx = len(args.client.Results(t))
 			args.client.Modify().DeleteEntry(t, delNHs...)
-			if err := awaitTimeout(ctx, t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
+			if err := awaitTimeout(context.Background(), t, args.client, baseScenario.GRIBIAwaitTimeout); err != nil {
 				t.Errorf("Override cleanup: DELETE temp NHs failed: %v", err)
 			} else if err := baseScenario.CheckNewGRIBIResults(args.client.Results(t), sIdx, nil); err != nil {
 				t.Errorf("Override cleanup: DELETE temp NHs error: %v", err)
@@ -1804,7 +1805,9 @@ func runTE1629(ctx context.Context, t *testing.T, args *testArgs, state *ttlSuit
 			portState(t, args, downPorts, true)
 			verifyPortStatus(t, args, downPorts, true)
 		}
-		deleteTTLIPv6EntryIfPresent(ctx, t, args)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), baseScenario.GRIBIAwaitTimeout)
+		defer cancel()
+		deleteTTLIPv6EntryIfPresent(cleanupCtx, t, args)
 	})
 
 	p3T2Bucket := []baseScenario.TTLBucket{
