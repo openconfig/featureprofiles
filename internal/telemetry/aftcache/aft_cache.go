@@ -1476,7 +1476,18 @@ func DeletionStoppingCondition(t *testing.T, _ *ondatra.DUTDevice, wantDeletePre
 }
 
 // InitialSyncStoppingCondition returns a PeriodicHook which can be used to check if all wanted prefixes have been received with given next hop IP addresses.
-func InitialSyncStoppingCondition(t *testing.T, _ *ondatra.DUTDevice, wantPrefixes, wantIPV4NHs, wantIPV6NHs map[string]bool) PeriodicHook {
+func InitialSyncStoppingCondition(t *testing.T, dut *ondatra.DUTDevice, wantPrefixes, wantIPV4NHs, wantIPV6NHs map[string]bool) PeriodicHook {
+	return InitialSyncStoppingConditionWithAbsentPrefixes(t, dut, wantPrefixes, nil, wantIPV4NHs, wantIPV6NHs)
+}
+
+// InitialSyncStoppingConditionWithAbsentPrefixes returns a PeriodicHook which
+// waits for all wanted prefixes and their next hops and stops only when none of
+// absentPrefixes are present in the current streamed AFT view. Absence is a
+// point-in-time check; this condition does not wait for an initial-sync marker.
+// Use it for an already-open stream transitioning to a new filter. For a fresh
+// subscription, use InitialSyncStoppingCondition and verify absence from the
+// resulting AFT snapshot so an initial leak fails immediately.
+func InitialSyncStoppingConditionWithAbsentPrefixes(t *testing.T, _ *ondatra.DUTDevice, wantPrefixes, absentPrefixes, wantIPV4NHs, wantIPV6NHs map[string]bool) PeriodicHook {
 	var (
 		nhFailMu    sync.Mutex
 		nhFailCount = make(map[*AFTStreamSession]int)
@@ -1491,11 +1502,12 @@ func InitialSyncStoppingCondition(t *testing.T, _ *ondatra.DUTDevice, wantPrefix
 			nPrefixes := len(wantPrefixes)
 
 			var (
-				nGot           int
-				nCorrect       int
-				diffs          map[string]int
-				checkPrefixDur time.Duration
-				checkNHDur     time.Duration
+				nGot             int
+				nCorrect         int
+				diffs            map[string]int
+				checkPrefixDur   time.Duration
+				checkNHDur       time.Duration
+				unexpectedPrefix string
 			)
 
 			// Inspect prefixes and next hops under a single read lock without
@@ -1530,6 +1542,15 @@ func InitialSyncStoppingCondition(t *testing.T, _ *ondatra.DUTDevice, wantPrefix
 				// All prefixes are present; release the diagnostic slice.
 				clear(ss.missingPrefixes)
 				ss.missingPrefixes = nil
+
+				for p := range absentPrefixes {
+					_, inV4 := v4[p]
+					_, inV6 := v6[p]
+					if inV4 || inV6 {
+						unexpectedPrefix = p
+						return nil
+					}
+				}
 
 				// Snapshot only the small NHG/NH tables (reusing exact ToAFT
 				// validation and resolveNHGCBF logic).
@@ -1602,6 +1623,11 @@ func InitialSyncStoppingCondition(t *testing.T, _ *ondatra.DUTDevice, wantPrefix
 				for _, p := range ss.missingPrefixes[:min(maxSamplePrefixes, len(ss.missingPrefixes))] {
 					t.Logf("%s Example missing prefix: %s", prefix, p)
 				}
+				return false, nil
+			}
+
+			if unexpectedPrefix != "" {
+				t.Logf("%s Unexpected prefix still present: %s", prefix, unexpectedPrefix)
 				return false, nil
 			}
 

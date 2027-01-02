@@ -47,6 +47,48 @@ var (
 	wantFailingNHs        = map[string]bool{"192.0.2.99": true}
 )
 
+func TestInitialSyncStoppingConditionWithAbsentPrefixes(t *testing.T) {
+	for _, tc := range []struct {
+		name, table, entry, prefix string
+	}{
+		{"IPv4", "ipv4-unicast", "ipv4-entry", "198.51.100.2/32"},
+		{"IPv6", "ipv6-unicast", "ipv6-entry", "2001:db8::2/128"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ss := newFailingNHSession(t, "dut")
+			if err := ss.Cache.addAFTNotification(prefixNotification("DEFAULT", tc.table, tc.entry, tc.prefix, 10, 100, true)); err != nil {
+				t.Fatal(err)
+			}
+			hook := InitialSyncStoppingConditionWithAbsentPrefixes(t, nil, failingNHWantPrefixes,
+				map[string]bool{tc.prefix: true}, map[string]bool{"192.0.2.2": true}, nil)
+			// Waiting for a forbidden prefix to disappear must not consume the
+			// next-hop failure budget, even across more than 20 checks.
+			for i := 0; i < 25; i++ {
+				if done, err := hook.PeriodicFunc(ss); done || err != nil {
+					t.Fatalf("while forbidden prefix is present: done=%v, err=%v, want false, nil", done, err)
+				}
+			}
+			if err := ss.Cache.addAFTNotification(notif(200, false, aftPath("DEFAULT"), nil,
+				&gnmipb.Path{Elem: []*gnmipb.PathElem{pathElem(tc.table), pathElem(tc.entry, "prefix", tc.prefix)}})); err != nil {
+				t.Fatal(err)
+			}
+			if done, err := hook.PeriodicFunc(ss); !done || err != nil {
+				t.Fatalf("after forbidden prefix deletion: done=%v, err=%v, want true, nil", done, err)
+			}
+			// Prefix absence alone cannot satisfy the wanted-prefix or next-hop checks.
+			missing := InitialSyncStoppingConditionWithAbsentPrefixes(t, nil, map[string]bool{tc.prefix: true}, nil, nil, nil)
+			if done, err := missing.PeriodicFunc(ss); done || err != nil {
+				t.Fatalf("with missing wanted prefix: done=%v, err=%v, want false, nil", done, err)
+			}
+			mismatch := InitialSyncStoppingConditionWithAbsentPrefixes(t, nil, failingNHWantPrefixes,
+				map[string]bool{tc.prefix: true}, wantFailingNHs, nil)
+			if done, err := mismatch.PeriodicFunc(ss); done || err != nil {
+				t.Fatalf("with mismatched next hops: done=%v, err=%v, want false, nil", done, err)
+			}
+		})
+	}
+}
+
 // TestInitialSyncStoppingConditionFailBudgetIsPerSession checks that the
 // next-hop failure budget (20 tries) is counted per session. Tests such as
 // afts_base pass the same stopping-condition hook to two ListenUntil
