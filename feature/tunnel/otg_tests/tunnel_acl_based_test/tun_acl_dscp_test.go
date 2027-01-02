@@ -17,8 +17,8 @@ package tun_acl_dscp_test
 import (
 	"context"
 	"fmt"
-	"log"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,11 +29,14 @@ import (
 	"github.com/openconfig/featureprofiles/internal/attrs"
 	"github.com/openconfig/featureprofiles/internal/deviations"
 	"github.com/openconfig/featureprofiles/internal/fptest"
+	"github.com/openconfig/featureprofiles/internal/otgutils"
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	"github.com/openconfig/ondatra/gnmi/oc/acl"
+	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -230,8 +233,7 @@ func configureOTG(t *testing.T, ate *ondatra.ATEDevice) gosnappi.Config {
 	ate.OTG().PushConfig(t, topo)
 	t.Logf("starting protocols...")
 	ate.OTG().StartProtocols(t)
-	time.Sleep(30 * time.Second)
-	//	otgutils.WaitForARP(t, otg, topo, "IPv4")
+	otgutils.WaitForARP(t, ate.OTG(), topo, "IPv4")
 	pb, _ := topo.Marshal().ToProto()
 	t.Log(pb.GetCaptures())
 	return topo
@@ -257,16 +259,42 @@ func sendTraffic(t *testing.T, ate *ondatra.ATEDevice) {
 // captureTrafficStats Captures traffic statistics and verifies for the loss
 func captureTrafficStats(t *testing.T, ate *ondatra.ATEDevice, config gosnappi.Config) {
 	otg := ate.OTG()
-	ap := ate.Port(t, "port1")
-	t.Log("get sent packets from port1 Traffic statistics")
-	aic1 := gnmi.OTG().Port(ap.ID()).Counters()
-	sentPkts := gnmi.Get(t, otg, aic1.OutFrames().State())
-	fptest.LogQuery(t, "ate:port1 counters", aic1.State(), gnmi.Get(t, otg, aic1.State()))
-	op := ate.Port(t, "port2")
-	aic2 := gnmi.OTG().Port(op.ID()).Counters()
-	t.Log("get recieved packets from port2 Traffic statistics")
-	rxPkts := gnmi.Get(t, otg, aic2.InFrames().State())
-	fptest.LogQuery(t, "ate:port2 counters", aic2.State(), gnmi.Get(t, otg, aic2.State()))
+	var prevOut, prevIn uint64
+	var havePrev bool
+	flowVal, ok := gnmi.Watch(t, otg, gnmi.OTG().Flow("IPv4").State(), 15*time.Second, func(val *ygnmi.Value[*otgtelemetry.Flow]) bool {
+		flow, present := val.Val()
+		if !present || flow == nil || flow.GetCounters() == nil || flow.GetTransmit() {
+			havePrev = false
+			return false
+		}
+		outRate := flow.GetOutFrameRate()
+		inRate := flow.GetInFrameRate()
+		if len(outRate) == 4 && len(inRate) == 4 {
+			return ygot.BinaryToFloat32(outRate) == 0 && ygot.BinaryToFloat32(inRate) == 0
+		}
+		c := flow.GetCounters()
+		outPkts, inPkts := c.GetOutPkts(), c.GetInPkts()
+		if havePrev && outPkts == prevOut && inPkts == prevIn {
+			return true
+		}
+		prevOut, prevIn, havePrev = outPkts, inPkts, true
+		return false
+	}).Await(t)
+	var flowCounters *otgtelemetry.Flow_Counters
+	if ok {
+		if flow, present := flowVal.Val(); present && flow != nil && flow.GetCounters() != nil {
+			flowCounters = flow.GetCounters()
+		}
+	}
+	if flowCounters == nil {
+		t.Logf("Flow IPv4 did not settle within 15s; reading latest counters")
+		flowCounters = gnmi.Get(t, otg, gnmi.OTG().Flow("IPv4").Counters().State())
+	}
+	sentPkts := flowCounters.GetOutPkts()
+	rxPkts := flowCounters.GetInPkts()
+	if sentPkts == 0 {
+		t.Fatalf("No packets were transmitted for flow IPv4")
+	}
 	var lostPkts uint64
 	t.Log("Verify Traffic statistics")
 	if rxPkts > sentPkts {
@@ -294,30 +322,76 @@ func captureTrafficStats(t *testing.T, ate *ondatra.ATEDevice, config gosnappi.C
 func ValidatePackets(t *testing.T, filename string) {
 	handle, err := pcap.OpenOffline(filename)
 	if err != nil {
-		log.Fatal(err)
+		t.Fatalf("Failed to open pcap file %s: %v", filename, err)
 	}
 	defer handle.Close()
+	expectedGreDstAddr, _, _ := strings.Cut(greDstAddr, "/")
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
+	encapPacketCount := 0
 	for packet := range packetSource.Packets() {
 		ipLayer := packet.Layer(layers.LayerTypeIPv4)
-		gre := packet.Layer(layers.LayerTypeGRE).(*layers.GRE)
 		if ipLayer == nil {
-			t.Errorf("IpLayer is null: %d", ipLayer)
+			continue
 		}
-		ipPacket, _ := ipLayer.(*layers.IPv4)
+		ipPacket, ok := ipLayer.(*layers.IPv4)
+		if !ok {
+			continue
+		}
 		if ipPacket.Protocol != GreProtocol {
-			t.Errorf("Packet is not encapslated properly. Encapsulated protocol is: %d", ipPacket.Protocol)
-		}
-		InnerPacket := gopacket.NewPacket(gre.Payload, gre.NextLayerType(), gopacket.Default)
-		IpInnerLayer := InnerPacket.Layer(layers.LayerTypeIPv4)
-		if IpInnerLayer != nil {
-			IpInnerPacket, _ := IpInnerLayer.(*layers.IPv4)
-			if IpInnerPacket.TOS != CorrespondingTOS {
-				t.Logf("IP TOS bit: %d", IpInnerPacket.TOS)
-				t.Errorf("DSCP(TOS) value is altered to: %d", IpInnerPacket.TOS)
+			if ipPacket.SrcIP.String() == EncapSrcMatch && ipPacket.DstIP.String() == EncapDstMatch {
+				t.Errorf("Packet is not encapsulated properly. Protocol is: %d", ipPacket.Protocol)
 			}
+			continue
 		}
+		isExpectedOuterGRE := ipPacket.SrcIP.String() == greSrcAddr && ipPacket.DstIP.String() == expectedGreDstAddr
+		greLayer := packet.Layer(layers.LayerTypeGRE)
+		if greLayer == nil {
+			if isExpectedOuterGRE {
+				t.Errorf("GRE layer is missing in packet with protocol %d (%s -> %s)", ipPacket.Protocol, ipPacket.SrcIP, ipPacket.DstIP)
+			}
+			continue
+		}
+		gre, ok := greLayer.(*layers.GRE)
+		if !ok {
+			if isExpectedOuterGRE {
+				t.Errorf("Failed to decode GRE layer in packet (%s -> %s)", ipPacket.SrcIP, ipPacket.DstIP)
+			}
+			continue
+		}
+		innerPacket := gopacket.NewPacket(gre.Payload, gre.NextLayerType(), gopacket.Default)
+		ipInnerLayer := innerPacket.Layer(layers.LayerTypeIPv4)
+		if ipInnerLayer == nil {
+			if isExpectedOuterGRE {
+				t.Errorf("Inner IPv4 layer is missing in GRE-encapsulated packet (%s -> %s)", ipPacket.SrcIP, ipPacket.DstIP)
+			}
+			continue
+		}
+		ipInnerPacket, ok := ipInnerLayer.(*layers.IPv4)
+		if !ok {
+			if isExpectedOuterGRE {
+				t.Errorf("Failed to decode inner IPv4 layer in GRE-encapsulated packet (%s -> %s)", ipPacket.SrcIP, ipPacket.DstIP)
+			}
+			continue
+		}
+		if ipInnerPacket.SrcIP.String() != EncapSrcMatch || ipInnerPacket.DstIP.String() != EncapDstMatch {
+			continue
+		}
+		if ipPacket.SrcIP.String() != greSrcAddr {
+			t.Errorf("Outer source IP is %s, expected %s", ipPacket.SrcIP.String(), greSrcAddr)
+		}
+		if ipPacket.DstIP.String() != expectedGreDstAddr {
+			t.Errorf("Outer destination IP is %s, expected %s", ipPacket.DstIP.String(), expectedGreDstAddr)
+		}
+		if ipInnerPacket.TOS != CorrespondingTOS {
+			t.Logf("IP TOS bit: %d", ipInnerPacket.TOS)
+			t.Errorf("DSCP(TOS) value is altered to: %d", ipInnerPacket.TOS)
+		}
+		encapPacketCount++
 	}
+	if encapPacketCount == 0 {
+		t.Fatalf("No GRE-encapsulated packets found in capture")
+	}
+	t.Logf("Validated %d GRE-encapsulated packets from capture", encapPacketCount)
 	t.Log("get dscp of inner header and verify whether orginal value is retained.")
 }
 
