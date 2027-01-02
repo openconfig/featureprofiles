@@ -234,9 +234,26 @@ func configurePBFPolicy(t *testing.T, dut *ondatra.DUTDevice) {
 	// VRF Selection Policy for IPv6
 	p6 := pf.GetOrCreatePolicy(vrfPolicyv6)
 	p6.SetType(oc.Policy_Type_VRF_SELECTION_POLICY)
+	// Keep IPv6 ND (RFC 4861) in the default network instance so it is not
+	// redirected into VRF-100: multicast NS/RS/RA (ff02::/16) and unicast
+	// solicited NA / NUD NS sent to link-local (fe80::/10) or to the DUT port
+	// addresses.
+	defaultNI := deviations.DefaultNetworkInstance(dut)
 	r20 := p6.GetOrCreateRule(10)
 	r20.GetOrCreateIpv6().SetDestinationAddress("ff02::/16")
-	r20.GetOrCreateAction().NetworkInstance = ygot.String(deviations.DefaultNetworkInstance(dut))
+	r20.GetOrCreateAction().NetworkInstance = ygot.String(defaultNI)
+
+	r20LinkLocal := p6.GetOrCreateRule(11)
+	r20LinkLocal.GetOrCreateIpv6().SetDestinationAddress("fe80::/10")
+	r20LinkLocal.GetOrCreateAction().NetworkInstance = ygot.String(defaultNI)
+
+	r20DUTPort2 := p6.GetOrCreateRule(12)
+	r20DUTPort2.GetOrCreateIpv6().SetDestinationAddress(dutPort2.IPv6 + "/128")
+	r20DUTPort2.GetOrCreateAction().NetworkInstance = ygot.String(defaultNI)
+
+	r20DUTPort3 := p6.GetOrCreateRule(13)
+	r20DUTPort3.GetOrCreateIpv6().SetDestinationAddress(dutPort3.IPv6 + "/128")
+	r20DUTPort3.GetOrCreateAction().NetworkInstance = ygot.String(defaultNI)
 
 	r21 := p6.GetOrCreateRule(20)
 	r21.GetOrCreateIpv6().SetSourceAddress(atePort2.IPv6 + "/128")
