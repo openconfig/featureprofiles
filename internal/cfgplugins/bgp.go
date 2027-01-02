@@ -181,6 +181,7 @@ type BGPSession struct {
 	ATEPorts        []*attrs.Attributes
 	afiTypes        []oc.E_BgpTypes_AFI_SAFI_TYPE
 	networkInstance string
+	bgpInstanceName string
 }
 
 // BGPConfig holds all parameters needed to configure BGP on the DUT.
@@ -260,6 +261,7 @@ func NewBGPSession(t *testing.T, pc PortCount, ni *string) *BGPSession {
 		OndatraDUTPorts: make([]*ondatra.Port, int(pc)),
 		OndatraATEPorts: make([]*ondatra.Port, int(pc)),
 		ATEIntfs:        make([]gosnappi.Device, int(pc)),
+		bgpInstanceName: bgpName,
 	}
 
 	if pc == PortCount1 {
@@ -294,6 +296,15 @@ func NewBGPSession(t *testing.T, pc PortCount, ni *string) *BGPSession {
 	}
 
 	return conf
+}
+
+// WithBGPInstanceName sets the protocol name used for the DUT BGP instance.
+func (bs *BGPSession) WithBGPInstanceName(name string) *BGPSession {
+	if name == "" {
+		name = bgpName
+	}
+	bs.bgpInstanceName = name
+	return bs
 }
 
 // WithEBGP adds eBGP specific config
@@ -339,7 +350,7 @@ func (bs *BGPSession) WithEBGP(t *testing.T, afiTypes []oc.E_BgpTypes_AFI_SAFI_T
 		}
 	}
 
-	niProtocol := bs.DUTConf.GetOrCreateNetworkInstance(bs.networkInstance).GetOrCreateProtocol(PTBGP, bgpName)
+	niProtocol := bs.DUTConf.GetOrCreateNetworkInstance(bs.networkInstance).GetOrCreateProtocol(PTBGP, bs.bgpInstanceName)
 	neighborConfig := bs.buildNeigborConfig(isSamePG, isSameAS, bgpPorts)
 	niProtocol.Bgp = BuildBGPOCConfig(t, bs.DUT, dutPort1.IPv4, afiTypes, neighborConfig)
 
