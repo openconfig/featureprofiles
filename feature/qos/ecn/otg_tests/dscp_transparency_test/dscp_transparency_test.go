@@ -29,10 +29,12 @@ import (
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	"github.com/openconfig/featureprofiles/internal/otgutils"
 	"github.com/openconfig/featureprofiles/internal/qoscfg"
+	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
 	"github.com/openconfig/ondatra/gnmi/oc"
 	otgtelemetry "github.com/openconfig/ondatra/gnmi/otg"
+	"github.com/openconfig/ygnmi/ygnmi"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -475,20 +477,29 @@ func getQueueCounters(t *testing.T, dut *ondatra.DUTDevice) map[entname.QoSClass
 			qPath.TransmitOctets(),
 		)
 	}
-	root := gnmi.Get(t, dut, batch.State())
-	for _, egressQueueName := range allQueueNames {
-		q := root.GetQos().GetInterface(ep.Name()).GetOutput().GetQueue(string(egressQueueName))
-		var dropped, txPkts, txOctets uint64
-		if q != nil {
-			dropped = q.GetDroppedPkts()
-			txPkts = q.GetTransmitPkts()
-			txOctets = q.GetTransmitOctets()
+	// Periodic samples keep fetching counters if the initial sync is empty.
+	opts := dut.GNMIOpts().WithYGNMIOpts(
+		ygnmi.WithSubscriptionMode(gpb.SubscriptionMode_SAMPLE),
+		ygnmi.WithSampleInterval(10*time.Second),
+	)
+	_, ok := gnmi.Watch(t, opts, batch.State(), 30*time.Second, func(v *ygnmi.Value[*oc.Root]) bool {
+		root, _ := v.Val()
+		output := root.GetQos().GetInterface(ep.Name()).GetOutput()
+		for _, queueName := range allQueueNames {
+			q := output.GetQueue(string(queueName))
+			if q == nil || q.DroppedPkts == nil || q.TransmitPkts == nil || q.TransmitOctets == nil {
+				return false
+			}
+			qc[queueName] = &queueCounters{
+				droppedPackets:  q.GetDroppedPkts(),
+				transmitPackets: q.GetTransmitPkts(),
+				transmitOctets:  q.GetTransmitOctets(),
+			}
 		}
-		qc[egressQueueName] = &queueCounters{
-			droppedPackets:  dropped,
-			transmitPackets: txPkts,
-			transmitOctets:  txOctets,
-		}
+		return true
+	}).Await(t)
+	if !ok {
+		t.Fatalf("Timed out waiting for QoS egress counters on %s", ep.Name())
 	}
 	return qc
 }
