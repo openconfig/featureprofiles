@@ -51,6 +51,7 @@ func NewSFlowGlobalCfg(t *testing.T, batch *gnmi.SetBatch, newcfg *oc.Sampling_S
 		}
 		c.Dscp = ygot.Uint8(8)
 		if p.Egress {
+			port1Name := d.Port(t, "port1").Name()
 			port2Name := d.Port(t, "port2").Name()
 			intfCfg := c.GetOrCreateInterface(port2Name)
 			intfCfg.Enabled = ygot.Bool(true)
@@ -59,6 +60,9 @@ func NewSFlowGlobalCfg(t *testing.T, batch *gnmi.SetBatch, newcfg *oc.Sampling_S
 				c.SetIngressSamplingRate(p.MinSamplingRate)
 				switch d.Vendor() {
 				case ondatra.ARISTA:
+					// EOS enables ingress sFlow on all interfaces by default once sflow run is active;
+					// disable ingress sFlow on port1 so only egress samples from port2 are exported.
+					c.GetOrCreateInterface(port1Name).Enabled = ygot.Bool(false)
 					helpers.GnmiCLIConfig(t, d, fmt.Sprintf("interface %s\nsflow egress enable", port2Name))
 				}
 			} else {
