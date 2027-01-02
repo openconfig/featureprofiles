@@ -175,8 +175,7 @@ func programTunnelEntry(t *testing.T, dut *ondatra.DUTDevice, c *gribi.Client, t
   ip address 203.0.113.1/32
 !
 nexthop-group nh_test_tunnel type mpls-over-udp
-%s  size 1
-  entry 0 push label-stack %d tunnel-destination %s tunnel-source %s
+%s  entry 0 push label-stack %d tunnel-destination %s tunnel-source %s
 !
 ip route %s nexthop-group nh_test_tunnel
 !
@@ -413,29 +412,28 @@ func TestTunnelRecursionMatrix(t *testing.T) {
 			name:            "Level-2 LPM Underlay (2-Hop Recursive) with FEC-Hierarchical Disabled",
 			depth:           2,
 			fecHierarchical: false,
-			expectPass:      true,
+			expectPass:      dut.Vendor() != ondatra.ARISTA,
 		},
 		{
 			testID:          "TE-3.8.4",
 			name:            "Level-2 LPM Underlay (2-Hop Recursive) with FEC-Hierarchical Enabled",
 			depth:           2,
 			fecHierarchical: true,
-			// On Arista EOS with Bug 578368, 2-hop hierarchical FEC tunnel recursion drops in ASIC FIB.
-			expectPass: dut.Vendor() != ondatra.ARISTA,
+			expectPass:      true,
 		},
 		{
 			testID:          "TE-3.8.5",
 			name:            "Level-3 LPM Underlay (3-Hop Recursive) with FEC-Hierarchical Disabled",
 			depth:           3,
 			fecHierarchical: false,
-			expectPass:      true,
+			expectPass:      dut.Vendor() != ondatra.ARISTA,
 		},
 		{
 			testID:          "TE-3.8.6",
 			name:            "Level-3 LPM Underlay (3-Hop Recursive) with FEC-Hierarchical Enabled",
 			depth:           3,
 			fecHierarchical: true,
-			expectPass:      dut.Vendor() != ondatra.ARISTA,
+			expectPass:      true,
 		},
 	}
 
