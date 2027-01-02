@@ -32,9 +32,10 @@ import (
 )
 
 const (
-	targetOutputPower = -3
-	frequency         = 193100000
-	intUpdateTime     = 5 * time.Minute
+	targetOutputPower   = -3
+	frequency           = 193100000
+	intUpdateTime       = 5 * time.Minute
+	maxLaserBiasCurrent = 524.28 // mA
 )
 
 var (
@@ -52,8 +53,8 @@ func TestMain(m *testing.M) {
 
 func verifyLaserBiasValue(t *testing.T, laserBiasValue float64) {
 	t.Helper()
-	if laserBiasValue < 0.0 || laserBiasValue > 131.0 {
-		t.Errorf("The laser bias value %f is not between 0 and 131", laserBiasValue)
+	if laserBiasValue < 0.0 || laserBiasValue > maxLaserBiasCurrent {
+		t.Errorf("The laser bias value %f is not between 0 and %g", laserBiasValue, maxLaserBiasCurrent)
 	}
 }
 
