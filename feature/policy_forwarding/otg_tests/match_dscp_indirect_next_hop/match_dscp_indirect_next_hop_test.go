@@ -218,8 +218,11 @@ func configTrafficPolicy(t *testing.T, dut *ondatra.DUTDevice, name string) {
 		npRuleAction1 := npRule1.GetOrCreateAction()
 		npRuleAction1.SetNextHop(ipvNHv6)
 
-		interfaceName := dut.Port(t, "port1").Name()
-		npi := npf.GetOrCreateInterface(interfaceName)
+		interfaceID := interfaceName
+		if deviations.InterfaceRefInterfaceIDFormat(dut) || deviations.InterfaceIDFormatRequiredForPolicyForwarding(dut) {
+			interfaceID = interfaceName + ".0"
+		}
+		npi := npf.GetOrCreateInterface(interfaceID)
 		npri := npi.GetOrCreateInterfaceRef()
 		npri.SetInterface(interfaceName)
 		npri.SetSubinterface(uint32(0))
@@ -343,7 +346,6 @@ func createBGPNeighbor(localAs, peerAs uint32, dut *ondatra.DUTDevice) *oc.Netwo
 
 	d := &oc.Root{}
 	ni1 := d.GetOrCreateNetworkInstance(deviations.DefaultNetworkInstance(dut))
-	ni1.SetType(oc.NetworkInstanceTypes_NETWORK_INSTANCE_TYPE_DEFAULT_INSTANCE)
 	niProto := ni1.GetOrCreateProtocol(oc.PolicyTypes_INSTALL_PROTOCOL_TYPE_BGP, "BGP")
 	bgp := niProto.GetOrCreateBgp()
 
