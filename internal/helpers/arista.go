@@ -17,8 +17,10 @@ package helpers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	gpb "github.com/openconfig/gnmi/proto/gnmi"
 	"github.com/openconfig/ondatra"
@@ -26,7 +28,25 @@ import (
 
 const (
 	coppCounterPrefix = "arista-platform-control-plane-traffic-counters:"
+	portsUpTimeout    = 15 * time.Minute
 )
+
+// ConfigureSandMdbProfile sets the MDB profile on an Arista Sand DUT, saves the
+// running config and reboots the DUT, since a new MDB profile only takes effect
+// after a reboot. It waits for the bound ports that were up before the reboot
+// to come back up. It does nothing on other platforms, which have no MDB.
+func ConfigureSandMdbProfile(t *testing.T, dut *ondatra.DUTDevice, profile string) {
+	t.Helper()
+	if platform := AristaPlatform(t, dut); platform != "sand" {
+		t.Logf("ConfigureSandMdbProfile: skipping MDB profile on %q platform", platform)
+		return
+	}
+	upIntfs := FetchOperStatusUPIntfs(t, dut, true)
+	GnmiCLIConfig(t, dut, fmt.Sprintf("platform sand mdb profile %s", profile))
+	GnmiCLIConfig(t, dut, "write memory")
+	RebootDUT(t, dut)
+	ValidateOperStatusUPIntfs(t, dut, upIntfs, portsUpTimeout)
+}
 
 // AristaPlatform detects the Arista ASIC platform type (e.g. "sand" or "strata")
 // by issuing a gNMI Get to the control-plane-traffic vendor/arista path.
