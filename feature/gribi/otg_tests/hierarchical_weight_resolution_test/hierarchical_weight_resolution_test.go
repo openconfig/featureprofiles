@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math/rand"
 	"net"
 	"strconv"
 	"strings"
@@ -69,6 +70,10 @@ const (
 	policyName        = "redirect-to-VRF1"
 	ipipProtocol      = 4
 	trafficPPS        = 10000
+	// udpSrcPortCount is the number of random UDP source ports in the flow. It
+	// is prime so the source port does not cycle in step with the other
+	// incrementing header fields (counts 65000 and 50000).
+	udpSrcPortCount = 4999
 )
 
 var (
@@ -184,6 +189,24 @@ func filterPacketReceived(t *testing.T, flow string, ate *ondatra.ATEDevice) map
 		inPct[k] = (float64(v) / float64(total)) * 100.0
 	}
 	return inPct
+}
+
+// randomPorts returns count random UDP ports in [start, end). Random source
+// ports decorrelate the L4 hash input from the inner IPv4 addresses and the
+// UDP destination port, which otherwise all increment in lockstep.
+func randomPorts(t *testing.T, start, end uint32, count int) []uint32 {
+	t.Helper()
+	if count <= 0 || end <= start {
+		t.Fatalf("randomPorts: invalid range [%d, %d) or count %d", start, end, count)
+	}
+	seed := time.Now().UnixNano()
+	t.Logf("Using random seed %d for UDP source ports", seed)
+	r := rand.New(rand.NewSource(seed))
+	ports := make([]uint32, count)
+	for i := range ports {
+		ports[i] = start + uint32(r.Int63n(int64(end-start)))
+	}
+	return ports
 }
 
 // configureGRIBIClient configures a new GRIBI client with PRESERVE and FIB_ACK.
@@ -468,7 +491,7 @@ func testTraffic(t *testing.T, ate *ondatra.ATEDevice, top gosnappi.Config) map[
 	v4Inner.Src().Increment().SetStart(innerSrcIPv4Start).SetCount(ipv4FlowCount)
 	v4Inner.Dst().Increment().SetStart(innerDstIPv4Start).SetCount(ipv4FlowCount)
 	udp := flowipv4.Packet().Add().Udp()
-	udp.SrcPort().Increment().SetStart(1024).SetCount(50000).SetStep(1)
+	udp.SrcPort().SetValues(randomPorts(t, 1024, 65535, udpSrcPortCount))
 	udp.DstPort().Increment().SetStart(1024).SetCount(50000).SetStep(1)
 	flowipv4.EgressPacket().Add().Ethernet()
 	vlan := flowipv4.EgressPacket().Add().Vlan()
