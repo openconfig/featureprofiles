@@ -96,18 +96,21 @@ var (
 	errNonAtomicUpdate = errors.New("non-atomic AFT update (gNMI spec Section 2.1.1)")
 )
 
-func subscriptionPaths(dut *ondatra.DUTDevice) map[string][]string {
-	defaultNetworkInstance := deviations.DefaultNetworkInstance(dut)
+// subscriptionPathsForNetworkInstances returns AFT entry paths for
+// routeNetworkInstance and the supporting next-hop-group/next-hop paths for
+// nextHopNetworkInstance. Some platforms publish those supporting objects in
+// a different network instance from the route entries.
+func subscriptionPathsForNetworkInstances(routeNetworkInstance, nextHopNetworkInstance string) map[string][]string {
 	return map[string][]string{
 		"prefix": {
-			fmt.Sprintf("network-instances/network-instance[name=%s]/afts/ipv4-unicast/ipv4-entry", defaultNetworkInstance),
-			fmt.Sprintf("network-instances/network-instance[name=%s]/afts/ipv6-unicast/ipv6-entry", defaultNetworkInstance),
+			fmt.Sprintf("network-instances/network-instance[name=%s]/afts/ipv4-unicast/ipv4-entry", routeNetworkInstance),
+			fmt.Sprintf("network-instances/network-instance[name=%s]/afts/ipv6-unicast/ipv6-entry", routeNetworkInstance),
 		},
 		"nhg": {
-			fmt.Sprintf("network-instances/network-instance[name=%s]/afts/next-hop-groups/next-hop-group", defaultNetworkInstance),
+			fmt.Sprintf("network-instances/network-instance[name=%s]/afts/next-hop-groups/next-hop-group", nextHopNetworkInstance),
 		},
 		"nh": {
-			fmt.Sprintf("network-instances/network-instance[name=%s]/afts/next-hops/next-hop", defaultNetworkInstance),
+			fmt.Sprintf("network-instances/network-instance[name=%s]/afts/next-hops/next-hop", nextHopNetworkInstance),
 		},
 	}
 }
@@ -283,7 +286,8 @@ type nhRecord struct {
 type aftCache struct {
 	mu            sync.RWMutex
 	target        string
-	defaultNI     string
+	defaultNI     string // Network instance for route entries.
+	nextHopNI     string // Network instance for supporting next-hop groups and next hops.
 	prefixesV4    map[string]prefixRecord
 	prefixesV6    map[string]prefixRecord
 	peakV4        int
@@ -534,8 +538,15 @@ func findAFTInPath(a, b []*gnmipb.PathElem) (int, string) {
 	return -1, niName
 }
 
-func (c *aftCache) matchesNI(niName string) bool {
-	return niName == "" || niName == "*" || c.defaultNI == "" || niName == c.defaultNI
+func (c *aftCache) matchesNI(niName, table string) bool {
+	if table == "" {
+		return c.matchesNI(niName, "ipv4-unicast") || c.matchesNI(niName, "next-hops")
+	}
+	wantNI := c.defaultNI
+	if table == "next-hop-groups" || table == "next-hops" {
+		wantNI = c.nextHopNI
+	}
+	return niName == "" || niName == "*" || wantNI == "" || niName == wantNI
 }
 
 func isAFTTable(table string) bool {
@@ -551,7 +562,7 @@ func (c *aftCache) hasMatchingAFTUpdate(prefixElems []*gnmipb.PathElem, updates 
 	for _, u := range updates {
 		uElems := u.GetPath().GetElem()
 		aftIdx, niName := findAFTInPath(prefixElems, uElems)
-		if aftIdx < 0 || len(prefixElems)+len(uElems) < aftIdx+2 || !c.matchesNI(niName) {
+		if aftIdx < 0 || len(prefixElems)+len(uElems) < aftIdx+2 || !c.matchesNI(niName, elemAt(prefixElems, uElems, aftIdx+1).GetName()) {
 			continue
 		}
 		if isAFTTable(elemAt(prefixElems, uElems, aftIdx+1).GetName()) {
@@ -616,7 +627,7 @@ func (c *aftCache) applyAtomicUpdates(prefixElems []*gnmipb.PathElem, updates []
 	// Fast path: prefix already identifies the AFT table and entry key
 	// (standard for atomic per-entry updates).
 	if aftIdx, niName := findAFTInPath(prefixElems, nil); aftIdx >= 0 && len(prefixElems) >= aftIdx+3 {
-		if !c.matchesNI(niName) {
+		if !c.matchesNI(niName, prefixElems[aftIdx+1].GetName()) {
 			return nil
 		}
 		table := prefixElems[aftIdx+1].GetName()
@@ -640,7 +651,7 @@ func (c *aftCache) applyAtomicUpdates(prefixElems []*gnmipb.PathElem, updates []
 	for _, u := range updates {
 		uElems := u.GetPath().GetElem()
 		aftIdx, niName := findAFTInPath(prefixElems, uElems)
-		if aftIdx < 0 || len(prefixElems)+len(uElems) < aftIdx+2 || !c.matchesNI(niName) {
+		if aftIdx < 0 || len(prefixElems)+len(uElems) < aftIdx+2 || !c.matchesNI(niName, elemAt(prefixElems, uElems, aftIdx+1).GetName()) {
 			allSameEntry = false
 			continue
 		}
@@ -677,7 +688,7 @@ func (c *aftCache) applyAtomicUpdates(prefixElems []*gnmipb.PathElem, updates []
 	for _, u := range updates {
 		uElems := u.GetPath().GetElem()
 		aftIdx, niName := findAFTInPath(prefixElems, uElems)
-		if aftIdx < 0 || len(prefixElems)+len(uElems) < aftIdx+3 || !c.matchesNI(niName) {
+		if aftIdx < 0 || len(prefixElems)+len(uElems) < aftIdx+3 || !c.matchesNI(niName, elemAt(prefixElems, uElems, aftIdx+1).GetName()) {
 			continue
 		}
 		table := elemAt(prefixElems, uElems, aftIdx+1).GetName()
@@ -1063,28 +1074,31 @@ func (c *aftCache) applyDeletes(prefixElems []*gnmipb.PathElem, deletes []*gnmip
 		dElems := d.GetElem()
 		aftIdx, niName := findAFTInPath(prefixElems, dElems)
 		if aftIdx < 0 {
-			if isAFTAncestorDelete(prefixElems, dElems, c.defaultNI) {
+			if isAFTAncestorDelete(prefixElems, dElems, c.defaultNI) || isAFTAncestorDelete(prefixElems, dElems, c.nextHopNI) {
 				c.updateCount++
-				c.deleteAllMatchingLocked(ts)
+				c.deleteAllMatchingLocked(ts, niName)
 			}
 			continue
 		}
-		if !c.matchesNI(niName) {
+		total := len(prefixElems) + len(dElems)
+		var table string
+		if total > aftIdx+1 {
+			table = elemAt(prefixElems, dElems, aftIdx+1).GetName()
+		}
+		if !c.matchesNI(niName, table) {
 			continue
 		}
-		total := len(prefixElems) + len(dElems)
 		c.updateCount++
 
 		// Subtree delete of entire afts container.
 		if total == aftIdx+1 {
-			c.deleteAllMatchingLocked(ts)
+			c.deleteAllMatchingLocked(ts, niName)
 			continue
 		}
 
 		// Per gNMI spec Section 2.1.1, any delete at or below an atomic entry
 		// key removes the entire entry; table-level and wildcard deletes remove
 		// all matching entries in that table.
-		table := elemAt(prefixElems, dElems, aftIdx+1).GetName()
 		isTableDelete := func(entryElem, keyName string) (string, bool, bool) {
 			if total == aftIdx+2 {
 				return "", true, true
@@ -1187,22 +1201,29 @@ func (c *aftCache) applyDeletes(prefixElems []*gnmipb.PathElem, deletes []*gnmip
 	}
 }
 
-func (c *aftCache) deleteAllMatchingLocked(ts int64) {
-	if n := deleteOlder(c.prefixesV4, ts, prefixRecordTS); n > 0 {
+func deleteOlderForNI[K comparable, V any](m map[K]V, ts int64, tsOf func(V) int64, matches bool) int64 {
+	if !matches {
+		return 0
+	}
+	return deleteOlder(m, ts, tsOf)
+}
+
+func (c *aftCache) deleteAllMatchingLocked(ts int64, niName string) {
+	if n := deleteOlderForNI(c.prefixesV4, ts, prefixRecordTS, c.matchesNI(niName, "ipv4-unicast")); n > 0 {
 		c.recordDeletesLocked(n)
 		c.prefixesV4 = compactPrefixMap(c.prefixesV4, &c.peakV4)
 	}
-	if n := deleteOlder(c.prefixesV6, ts, prefixRecordTS); n > 0 {
+	if n := deleteOlderForNI(c.prefixesV6, ts, prefixRecordTS, c.matchesNI(niName, "ipv6-unicast")); n > 0 {
 		c.recordDeletesLocked(n)
 		c.prefixesV6 = compactPrefixMap(c.prefixesV6, &c.peakV6)
 	}
-	if n := deleteOlder(c.nextHopGroups, ts, nhgRecordTS); n > 0 {
+	if n := deleteOlderForNI(c.nextHopGroups, ts, nhgRecordTS, c.matchesNI(niName, "next-hop-groups")); n > 0 {
 		c.recordDeletesLocked(n)
 		if len(c.nextHopGroups) == 0 {
 			c.nextHopGroups = make(map[uint64]nhgRecord)
 		}
 	}
-	if n := deleteOlder(c.nextHops, ts, nhRecordTS); n > 0 {
+	if n := deleteOlderForNI(c.nextHops, ts, nhRecordTS, c.matchesNI(niName, "next-hops")); n > 0 {
 		c.recordDeletesLocked(n)
 		if len(c.nextHops) == 0 {
 			c.nextHops = make(map[uint64]nhRecord)
@@ -1214,6 +1235,7 @@ func newAFTCache(target, defaultNI string) *aftCache {
 	return &aftCache{
 		target:        target,
 		defaultNI:     defaultNI,
+		nextHopNI:     defaultNI,
 		prefixesV4:    make(map[string]prefixRecord),
 		prefixesV6:    make(map[string]prefixRecord),
 		nextHopGroups: make(map[uint64]nhgRecord),
@@ -1233,12 +1255,12 @@ type aftSubscriptionResponse struct {
 // This is somewhat bad practice. I was surprised that this function spawned a goroutine.
 // Functions should not return if they spawn goroutines. (Assume the caller will cancel the context
 // on return.)
-func aftSubscribe(ctx context.Context, t *testing.T, c gnmipb.GNMIClient, dut *ondatra.DUTDevice) <-chan *aftSubscriptionResponse {
+func aftSubscribe(ctx context.Context, t *testing.T, c gnmipb.GNMIClient, dut *ondatra.DUTDevice, subscriptionPaths map[string][]string) <-chan *aftSubscriptionResponse {
 	sub, err := c.Subscribe(ctx)
 	if err != nil {
 		t.Fatalf("error in Subscribe(): %v", err)
 	}
-	req, err := checkForRoutesRequest(dut)
+	req, err := checkForRoutesRequest(dut, subscriptionPaths)
 	if err != nil {
 		t.Fatalf("error preparing subscribe request: %v", err)
 	}
@@ -1284,9 +1306,20 @@ func (ss *AFTStreamSession) sessionPrefix() string {
 
 // NewAFTStreamSession constructs an AFTStreamSession. It subscribes to a given gNMI client.
 func NewAFTStreamSession(ctx context.Context, t *testing.T, c gnmipb.GNMIClient, dut *ondatra.DUTDevice) *AFTStreamSession {
+	defaultNetworkInstance := deviations.DefaultNetworkInstance(dut)
+	return NewAFTStreamSessionForNetworkInstances(ctx, t, c, dut, defaultNetworkInstance, defaultNetworkInstance)
+}
+
+// NewAFTStreamSessionForNetworkInstances constructs an AFT stream session for
+// route entries in routeNetworkInstance and next-hop-group/next-hop objects in
+// nextHopNetworkInstance.
+func NewAFTStreamSessionForNetworkInstances(ctx context.Context, t *testing.T, c gnmipb.GNMIClient, dut *ondatra.DUTDevice, routeNetworkInstance, nextHopNetworkInstance string) *AFTStreamSession {
+	subscriptionPaths := subscriptionPathsForNetworkInstances(routeNetworkInstance, nextHopNetworkInstance)
+	cache := newAFTCache(dut.Name(), routeNetworkInstance)
+	cache.nextHopNI = nextHopNetworkInstance
 	return &AFTStreamSession{
-		buffer:        aftSubscribe(ctx, t, c, dut),
-		Cache:         newAFTCache(dut.Name(), deviations.DefaultNetworkInstance(dut)),
+		buffer:        aftSubscribe(ctx, t, c, dut, subscriptionPaths),
+		Cache:         cache,
 		notifications: []*gnmipb.SubscribeResponse{},
 		debugMode:     false,
 	}
@@ -1766,7 +1799,7 @@ func VerifyAtomicFlagHook(t *testing.T) NotificationHook {
 	}
 }
 
-func checkForRoutesRequest(dut *ondatra.DUTDevice) (*gnmipb.SubscribeRequest, error) {
+func checkForRoutesRequest(dut *ondatra.DUTDevice, subscriptionPaths map[string][]string) (*gnmipb.SubscribeRequest, error) {
 	subReq := &gnmipb.SubscribeRequest_Subscribe{
 		Subscribe: &gnmipb.SubscriptionList{
 			Mode:     gnmipb.SubscriptionList_STREAM,
@@ -1774,7 +1807,7 @@ func checkForRoutesRequest(dut *ondatra.DUTDevice) (*gnmipb.SubscribeRequest, er
 			Encoding: gnmipb.Encoding_PROTO,
 		},
 	}
-	for _, paths := range subscriptionPaths(dut) {
+	for _, paths := range subscriptionPaths {
 		for _, p := range paths {
 			pp, err := ygot.StringToPath(p, ygot.StructuredPath)
 			if err != nil {
