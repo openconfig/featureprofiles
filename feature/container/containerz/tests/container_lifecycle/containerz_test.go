@@ -1405,3 +1405,132 @@ func TestVolumeMountOptions(t *testing.T) {
 		})
 	}
 }
+
+// TestComprehensiveCapabilities implements CNTR-1.11 validating that containers can be started
+// with each of the 38 standard Linux capabilities and with each of the 14 default capabilities
+// dropped.
+func TestComprehensiveCapabilities(t *testing.T) {
+	ctx := t.Context()
+	dut := ondatra.DUT(t, "dut")
+	cli := containerztest.Client(t, dut)
+
+	// Cleanup: remove the deployed test image when the test finishes.
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := cli.RemoveImage(cleanupCtx, imageName, "latest", true); err != nil && status.Code(err) != codes.NotFound {
+			t.Logf("Cleanup: RemoveImage(%q, \"latest\") failed: %v", imageName, err)
+		}
+	})
+
+	// Step 1: Deploy the base test image.
+	t.Logf("Ensuring base image %s:latest is deployed...", imageName)
+	progCh, err := cli.PushImage(ctx, imageName, "latest", containerTarPath(t), false)
+	if err != nil {
+		t.Fatalf("PushImage(%q, \"latest\", ...) failed: %v", imageName, err)
+	}
+	for prog := range progCh {
+		switch {
+		case prog.Error != nil:
+			t.Fatalf("PushImage(%q, \"latest\", ...) streaming error: %v", imageName, prog.Error)
+		case prog.Finished:
+			t.Logf("Pushed %s/latest for comprehensive capabilities test", imageName)
+		default:
+			t.Logf("%d bytes pushed for %s:latest", prog.BytesReceived, imageName)
+		}
+	}
+
+	runCapCase := func(t *testing.T, instName string, capAdd, capDrop []string) {
+		t.Helper()
+		stopped, removed := false, false
+		t.Cleanup(func() {
+			if stopped && removed {
+				return
+			}
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if !stopped {
+				if err := cli.StopContainer(cleanupCtx, instName, true); err != nil && status.Code(err) != codes.NotFound {
+					t.Logf("Cleanup: StopContainer(%q) failed: %v", instName, err)
+				}
+			}
+			if !removed {
+				if err := cli.RemoveContainer(cleanupCtx, instName, true); err != nil && status.Code(err) != codes.NotFound {
+					t.Logf("Cleanup: RemoveContainer(%q) failed: %v", instName, err)
+				}
+			}
+		})
+
+		// Start the container with the requested capability set.
+		startOpts := []client.StartOption{
+			client.WithCapabilities(capAdd, capDrop),
+		}
+		respInst, err := cli.StartContainer(ctx, imageName, "latest", "./cntrsrv", instName, startOpts...)
+		if err != nil {
+			t.Fatalf("StartContainer(%q, %q, add=%v, drop=%v) failed: %v", imageName, instName, capAdd, capDrop, err)
+		}
+		if respInst != instName {
+			t.Errorf("StartContainer(%q, %q, ...) = %q, want %q", imageName, instName, respInst, instName)
+		}
+
+		// Verify the container reaches RUNNING state.
+		if err := containerztest.WaitForRunning(ctx, t, cli, instName, 30*time.Second); err != nil {
+			t.Fatalf("WaitForRunning(ctx, t, cli, %q) failed: %v", instName, err)
+		}
+		t.Logf("Container %q started with add=%v drop=%v and confirmed RUNNING.", instName, capAdd, capDrop)
+
+		// Stop and remove the container cleanly.
+		if err := cli.StopContainer(ctx, instName, true); err != nil {
+			t.Errorf("StopContainer(%q) failed: %v", instName, err)
+		} else {
+			stopped = true
+		}
+		if err := cli.RemoveContainer(ctx, instName, true); err != nil {
+			t.Errorf("RemoveContainer(%q) failed: %v", instName, err)
+		} else {
+			removed = true
+		}
+	}
+
+	allCapabilities := []string{
+		// Administrative
+		"CAP_SYS_ADMIN", "CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_PTRACE",
+		"CAP_SYS_PACCT", "CAP_SYS_BOOT", "CAP_SYS_NICE", "CAP_SYS_RESOURCE",
+		"CAP_SYS_TIME", "CAP_SYS_TTY_CONFIG", "CAP_SYSLOG", "CAP_WAKE_ALARM",
+		"CAP_BLOCK_SUSPEND", "CAP_AUDIT_CONTROL", "CAP_AUDIT_READ", "CAP_AUDIT_WRITE",
+		// Networking
+		"CAP_NET_ADMIN", "CAP_NET_RAW", "CAP_NET_BIND_SERVICE", "CAP_NET_BROADCAST",
+		// Filesystem & Process
+		"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_FOWNER",
+		"CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP",
+		"CAP_LINUX_IMMUTABLE", "CAP_IPC_LOCK", "CAP_IPC_OWNER", "CAP_SYS_CHROOT",
+		"CAP_MKNOD", "CAP_LEASE", "CAP_SETFCAP", "CAP_MAC_ADMIN", "CAP_MAC_OVERRIDE",
+	}
+
+	// Subtest 1: Elevated capability granting across all 38 standard capabilities.
+	t.Run("CapAdd", func(t *testing.T) {
+		for _, capName := range allCapabilities {
+			t.Run(capName, func(t *testing.T) {
+				instName := fmt.Sprintf("test-cap-add-%s", strings.ToLower(strings.TrimPrefix(capName, "CAP_")))
+				runCapCase(t, instName, []string{capName}, nil)
+			})
+		}
+	})
+
+	droppedCapabilities := []string{
+		"CAP_NET_RAW", "CAP_SYS_CHROOT", "CAP_CHOWN", "CAP_DAC_OVERRIDE",
+		"CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_MKNOD",
+		"CAP_NET_BIND_SERVICE", "CAP_SETFCAP", "CAP_SETGID", "CAP_SETPCAP",
+		"CAP_SETUID", "CAP_AUDIT_WRITE",
+	}
+
+	// Subtest 2: Default capability dropping across all 14 default capabilities.
+	t.Run("CapDrop", func(t *testing.T) {
+		for _, capName := range droppedCapabilities {
+			t.Run(capName, func(t *testing.T) {
+				instName := fmt.Sprintf("test-cap-drop-%s", strings.ToLower(strings.TrimPrefix(capName, "CAP_")))
+				runCapCase(t, instName, nil, []string{capName})
+			})
+		}
+	})
+}
