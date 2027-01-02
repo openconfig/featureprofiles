@@ -18,9 +18,18 @@ platform_exceptions: {
 }
 platform_exceptions: {
   platform: {
+    vendor: CISCO
+  }
+  deviations: {
+    containerz_tls_insecure_skip_verify: true
+  }
+}
+platform_exceptions: {
+  platform: {
     vendor: NOKIA
   }
   deviations: {
+    containerz_tls_insecure_skip_verify: true
     explicit_interface_in_default_vrf: true
   }
 }
@@ -29,6 +38,7 @@ platform_exceptions: {
     vendor: JUNIPER
   }
   deviations: {
+    containerz_tls_insecure_skip_verify: true
     localhost_for_containerz: true
   }
 }
