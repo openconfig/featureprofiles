@@ -254,13 +254,18 @@ func TestPlatformBreakoutConfig(t *testing.T) {
 			portID := findPortByPMD(t, dut, tc.expectedPMD)
 
 			if portID == "" {
-				t.Logf("No port with matching PMD found, using convention-based approach")
-			} else {
-				portObj := dut.Port(t, portID)
-				t.Logf("Selected port %s (%s) for breakout testing", portID, portObj.Name())
+				var available []string
+				for _, p := range dut.Ports() {
+					available = append(available, fmt.Sprintf("%s (%s, PMD: %s)", p.ID(), p.Name(), p.PMD().String()))
+				}
+				sort.Strings(available)
+				t.Fatalf("No reserved port found on DUT %s with PMD type %s; reserved ports: [%s]",
+					dut.Name(), tc.expectedPMD, strings.Join(available, ", "))
 			}
+			portObj := dut.Port(t, portID)
+			t.Logf("Selected port %s (%s) for breakout testing", portID, portObj.Name())
 
-			BreakoutPortFullName := dut.Port(t, portID).Name()
+			BreakoutPortFullName := portObj.Name()
 			t.Logf("Breakout Interface Convention is: %s", BreakoutPortFullName)
 			expectedBreakOutPortConvention := extractPortPrefixRegex(BreakoutPortFullName)
 
@@ -491,13 +496,13 @@ func TestPlatformBreakoutConfig(t *testing.T) {
 								continue
 							}
 
-							if len(responses) > 0 {
+							if len(responses) > 0 && responses[len(responses)-1].GetReceived() > 0 {
 								t.Logf("Got ping responses on attempt %d: Items: %v, Content: %v",
 									attempt, len(responses), responses)
 								break
 							}
 
-							t.Logf("No responses received on attempt %d, retrying...", attempt)
+							t.Logf("No ping replies received on attempt %d (responses: %v), retrying...", attempt, responses)
 							time.Sleep(2 * time.Second)
 						}
 
@@ -511,12 +516,15 @@ func TestPlatformBreakoutConfig(t *testing.T) {
 						}
 						lastIndex := len(responses) - 1
 
-						if responses[0].Source != dutAddrs {
+						if responses[0].GetSource() != dutAddrs {
 							t.Errorf("Did not get a ping response from ATE source Interface. Expected %s, got %s.",
-								dutAddrs, responses[0].Source)
+								dutAddrs, responses[0].GetSource())
+						} else if responses[lastIndex].GetReceived() == 0 {
+							t.Errorf("Ping to ATE source Interface %s received no replies: got sent=%d received=%d, want received > 0",
+								dutAddrs, responses[lastIndex].GetSent(), responses[lastIndex].GetReceived())
 						} else {
 							t.Logf("Got a successful reply from ATE Source Interface: %s. Stats: Sent %v, Received %v",
-								responses[0].Source, responses[lastIndex].Sent, responses[lastIndex].Received)
+								responses[0].GetSource(), responses[lastIndex].GetSent(), responses[lastIndex].GetReceived())
 						}
 					}
 				})
