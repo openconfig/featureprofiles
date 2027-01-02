@@ -46,6 +46,8 @@ var portSpeed = map[ondatra.Speed]oc.E_IfEthernet_ETHERNET_SPEED{
 	ondatra.Speed100Gb: oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB,
 	ondatra.Speed400Gb: oc.IfEthernet_ETHERNET_SPEED_SPEED_400GB,
 	ondatra.Speed800Gb: oc.IfEthernet_ETHERNET_SPEED_SPEED_800GB,
+	// TODO: Replace with ondatra.Speed1600Gb once Ondatra releases S_1600GB.
+	ondatra.Speed(1600): oc.IfEthernet_ETHERNET_SPEED_SPEED_1600GB,
 }
 
 var enumToSpeedInfoMap = map[oc.E_IfEthernet_ETHERNET_SPEED]speedEnumInfo{
@@ -63,6 +65,7 @@ var enumToSpeedInfoMap = map[oc.E_IfEthernet_ETHERNET_SPEED]speedEnumInfo{
 	oc.IfEthernet_ETHERNET_SPEED_SPEED_400GB:  {"400G", 400_000_000_000},
 	oc.IfEthernet_ETHERNET_SPEED_SPEED_600GB:  {"600G", 600_000_000_000},
 	oc.IfEthernet_ETHERNET_SPEED_SPEED_800GB:  {"800G", 800_000_000_000},
+	oc.IfEthernet_ETHERNET_SPEED_SPEED_1600GB: {"1600G", 1_600_000_000_000},
 }
 
 // SetPortSpeed sets the DUT config for the interface port-speed according

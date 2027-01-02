@@ -20,6 +20,7 @@ import (
 
 	plqpb "github.com/openconfig/gnoi/packet_link_qualification"
 	"github.com/openconfig/ondatra"
+	"github.com/openconfig/ondatra/gnmi/oc"
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -35,11 +36,29 @@ func TestSpeedToBPS(t *testing.T) {
 		{ondatra.Speed100Gb, 100_000_000_000},
 		{ondatra.Speed400Gb, 400_000_000_000},
 		{ondatra.Speed800Gb, 800_000_000_000},
+		{ondatra.Speed(1600), 1_600_000_000_000},
 		{0, 0},
 	}
 	for _, tc := range tests {
 		if got := SpeedToBPS(tc.speed); got != tc.want {
 			t.Errorf("SpeedToBPS(%v) = %d, want %d", tc.speed, got, tc.want)
+		}
+	}
+}
+
+func TestParsePortSpeed(t *testing.T) {
+	tests := []struct {
+		speed oc.E_IfEthernet_ETHERNET_SPEED
+		want  uint64
+	}{
+		{oc.IfEthernet_ETHERNET_SPEED_SPEED_100GB, 100_000_000_000},
+		{oc.IfEthernet_ETHERNET_SPEED_SPEED_400GB, 400_000_000_000},
+		{oc.IfEthernet_ETHERNET_SPEED_SPEED_800GB, 800_000_000_000},
+		{oc.IfEthernet_ETHERNET_SPEED_SPEED_1600GB, 1_600_000_000_000},
+	}
+	for _, tc := range tests {
+		if got := ParsePortSpeed(tc.speed); got != tc.want {
+			t.Errorf("ParsePortSpeed(%v) = %d, want %d", tc.speed, got, tc.want)
 		}
 	}
 }
@@ -61,6 +80,11 @@ func TestComputeMinCapabilities(t *testing.T) {
 			desc:      "400G link raises max_bps bar",
 			targetBPS: 400_000_000_000,
 			wantMTU:   8184, wantPPS: 100_000_000, wantBPS: 400_000_000_000,
+		},
+		{
+			desc:      "1600G link raises max_bps bar",
+			targetBPS: 1_600_000_000_000,
+			wantMTU:   8184, wantPPS: 100_000_000, wantBPS: 1_600_000_000_000,
 		},
 		{
 			desc:      "target below default keeps 1e11",
@@ -133,6 +157,12 @@ func TestCalculateRateAndSize(t *testing.T) {
 		{
 			desc: "400G link, 10% of line rate", speed: 400_000_000_000, caps: defaultCaps, links: 2, duration: 180 * time.Second,
 			want: TrafficParams{PacketRate: 3_333_333, PacketSize: 1500, TargetBPS: 3_333_333 * 12000, Duration: 180 * time.Second},
+		},
+		{
+			desc: "1600G link, 10% of line rate", speed: 1_600_000_000_000,
+			caps:  &plqpb.PacketGeneratorCapabilities{MinMtu: 64, MaxMtu: 8184, MaxPps: 100_000_000, MaxBps: 1_600_000_000_000, MinSampleInterval: secs(10)},
+			links: 1, duration: 60 * time.Second,
+			want: TrafficParams{PacketRate: 13_333_333, PacketSize: 1500, TargetBPS: 13_333_333 * 12000, Duration: 60 * time.Second},
 		},
 		{
 			desc: "100G link", speed: 100_000_000_000, caps: defaultCaps, links: 2, duration: 180 * time.Second,
