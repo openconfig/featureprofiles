@@ -41,6 +41,8 @@ platform_exceptions: {
     isis_instance_enabled_required: true
     isis_interface_afi_unsupported: true
     isis_interface_authentication_container_unsupported: true
+    isis_metric_style_telemetry_unsupported: true
+    isis_lsp_metadata_leafs_unsupported: true
     fr_breakout_fix: true
   }
 }
