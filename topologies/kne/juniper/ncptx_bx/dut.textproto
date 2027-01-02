@@ -22,9 +22,5 @@ nodes: {
             key: "CPTX_COSIM"
             value: "BX"
         }
-        env: {
-            key: "JUNOS_EVOLVED_CONTAINER"
-            value: "1"
-        }
     }
 }
